@@ -804,6 +804,7 @@ fn test_prune_report_dirs_retention_and_protection() {
     File::create(leased_dir.join(".completed")).unwrap();
     let lease_file = leased_dir.join(".lease");
     let lease_handle = File::create(&lease_file).unwrap();
+    let _ = &lease_handle;
     #[cfg(unix)]
     {
         let cname = std::ffi::CString::new(leased_dir.to_str().unwrap()).unwrap();
@@ -1127,6 +1128,7 @@ fn test_prune_completed_run_with_alive_parent_pid_and_locked_run() {
     let locked_dir = reports_dir.join("sab-actively-locked");
     fs::create_dir(&locked_dir).unwrap();
     let locked_file = File::create(locked_dir.join(".lease")).unwrap();
+    let _ = &locked_file;
     fs::write(
         locked_dir.join(".lease_pid"),
         format!("{}\n", std::process::id()),

@@ -177,6 +177,108 @@ enum CandidateRead {
     Refused(String),
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn validate_candidate_ancestors(path: &Path) -> std::result::Result<(), String> {
+    let raw_parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if crate::safety::source_context::path_contains_private_discovery_state(raw_parent) {
+        return Err(format!(
+            "private discovery directory ancestor is not allowed ({})",
+            raw_parent.display()
+        ));
+    }
+    if !raw_parent.as_os_str().is_empty() && !raw_parent.is_absolute() {
+        for anc in raw_parent.ancestors() {
+            if anc.as_os_str().is_empty() || anc.as_os_str() == "." {
+                continue;
+            }
+            let am = std::fs::symlink_metadata(anc)
+                .map_err(|err| format!("failed to inspect ancestor metadata ({err})"))?;
+            if am.file_type().is_symlink() {
+                return Err(format!(
+                    "symlink ancestor is not allowed ({})",
+                    anc.display()
+                ));
+            }
+            if !am.is_dir() {
+                return Err(format!(
+                    "non-directory ancestor is not allowed ({})",
+                    anc.display()
+                ));
+            }
+        }
+    }
+    let full_parent = if raw_parent.is_absolute() {
+        raw_parent.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|err| format!("failed to resolve current directory ({err})"))?;
+        if raw_parent.as_os_str().is_empty() {
+            cwd
+        } else {
+            cwd.join(raw_parent)
+        }
+    };
+    if crate::safety::source_context::path_contains_private_discovery_state(&full_parent) {
+        return Err(format!(
+            "private discovery directory ancestor is not allowed ({})",
+            full_parent.display()
+        ));
+    }
+    for anc in full_parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if !std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                return Err(format!(
+                    "non-directory system root ancestor is not allowed ({})",
+                    anc.display()
+                ));
+            }
+            continue;
+        }
+        let am = std::fs::symlink_metadata(anc)
+            .map_err(|err| format!("failed to inspect ancestor metadata ({err})"))?;
+        if am.file_type().is_symlink() {
+            return Err(format!(
+                "symlink ancestor is not allowed ({})",
+                anc.display()
+            ));
+        }
+        if !am.is_dir() {
+            return Err(format!(
+                "non-directory ancestor is not allowed ({})",
+                anc.display()
+            ));
+        }
+    }
+    let canon_parent = std::fs::canonicalize(&full_parent)
+        .map_err(|err| format!("failed to canonicalize ancestor directory ({err})"))?;
+    if crate::safety::source_context::path_contains_private_discovery_state(&canon_parent) {
+        return Err(format!(
+            "private discovery directory ancestor is not allowed ({})",
+            canon_parent.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Hierarchical memory file system for `.selfware.md` files.
 ///
 /// Discovers memory files by walking up from the current working directory
@@ -186,10 +288,10 @@ pub struct MemorySystem;
 impl MemorySystem {
     /// Inspect and read a guidance or memory file found under one of its fixed
     /// names. `ErrorKind::NotFound` on `symlink_metadata` yields
-    /// `CandidateRead::Absent`. Any symlink (dangling or live), non-regular
-    /// file, hard-linked file (`nlink != 1`), `PermissionDenied`, capped-read
-    /// error, or UTF-8 error yields `CandidateRead::Refused` without loading
-    /// target bytes.
+    /// `CandidateRead::Absent`. Any symlink (leaf or ancestor, dangling or
+    /// live), non-regular file, non-directory ancestor, hard-linked file
+    /// (`nlink != 1`), `PermissionDenied`, capped-read error, or UTF-8 error
+    /// yields `CandidateRead::Refused` without loading target bytes.
     fn inspect_regular_file(path: &Path) -> CandidateRead {
         use std::io::Read;
 
@@ -229,6 +331,10 @@ impl MemorySystem {
                     meta.nlink()
                 ));
             }
+        }
+        if let Err(reason) = validate_candidate_ancestors(path) {
+            tracing::warn!("Refusing {}: {reason}", path.display());
+            return CandidateRead::Refused(reason);
         }
 
         let mut options = std::fs::OpenOptions::new();
@@ -652,3 +758,57 @@ impl MemorySystem {
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/memory_system/memory_system_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod private_discovery_ancestor_tests {
+    use super::{CandidateRead, MemorySystem};
+
+    #[test]
+    fn refuses_guidance_and_memory_files_under_private_discovery_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+
+        // Leaf `.claude.md` and `.selfware.md` in a normal directory remain allowed.
+        for normal_leaf in [".claude.md", ".selfware.md", "AGENTS.md", "CLAUDE.md"] {
+            let p = root.join(normal_leaf);
+            std::fs::write(&p, "hello guidance\n").unwrap();
+            assert!(
+                matches!(
+                    MemorySystem::inspect_regular_file(&p),
+                    CandidateRead::Loaded(_)
+                ),
+                "expected normal directory leaf `{normal_leaf}` to load"
+            );
+        }
+
+        // Any private-discovery directory ancestor (any case) must yield CandidateRead::Refused.
+        for priv_dir in [
+            ".claude",
+            ".CLAUDE",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
+            ".git",
+            ".selfware",
+        ] {
+            let sub = root.join(priv_dir).join("nested");
+            std::fs::create_dir_all(&sub).unwrap();
+            for leaf in ["AGENTS.md", "CLAUDE.md", ".claude.md", ".selfware.md"] {
+                let p = sub.join(leaf);
+                std::fs::write(&p, "secret instructions\n").unwrap();
+                match MemorySystem::inspect_regular_file(&p) {
+                    CandidateRead::Refused(reason) => {
+                        assert!(
+                            reason.contains("private discovery"),
+                            "unexpected refusal reason for {priv_dir}/{leaf}: {reason}"
+                        );
+                    }
+                    CandidateRead::Absent | CandidateRead::Loaded(_) => {
+                        panic!("expected CandidateRead::Refused for {priv_dir}/nested/{leaf}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -731,6 +731,29 @@ fn symlink_target_is_private_discovery(entry: &walkdir::DirEntry) -> bool {
         })
 }
 
+fn followed_workspace_file_is_safe(path: &Path, workspace: Option<&Path>) -> Option<PathBuf> {
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        return None;
+    }
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if crate::safety::source_context::path_contains_private_discovery_state(&raw_abs) {
+        return None;
+    }
+    let ws = workspace?;
+    let real = std::fs::canonicalize(path).ok()?;
+    if !real.starts_with(ws)
+        || crate::safety::source_context::path_contains_private_discovery_state(&real)
+    {
+        return None;
+    }
+    crate::safety::source_context::open_broad_discovery_regular(&real).ok()?;
+    Some(real)
+}
+
 fn vet_root(
     plan: &Plan,
     base: &Path,
@@ -849,16 +872,30 @@ fn vet_root(
         // bytes an innocuous name. Refuse the whole recursive command when
         // the discovered file identity cannot be confined. Depth zero is an
         // explicitly selected file and retains the ordinary exact-read path.
+        let mut followed_real: Option<PathBuf> = None;
         if entry.depth() > 0
             && entry.file_type().is_file()
             && !crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
         {
-            return Some(format!(
-                "`{}` would read `{rel}` whose file identity is not safe for broad discovery",
-                plan.program
-            ));
+            if plan.follow {
+                followed_real = followed_workspace_file_is_safe(entry.path(), workspace.as_deref());
+            }
+            if followed_real.is_none() {
+                return Some(format!(
+                    "`{}` would read `{rel}` whose file identity is not safe for broad discovery",
+                    plan.program
+                ));
+            }
         }
         let mut candidates = vec![rel.clone()];
+        if let (Some(real), Some(ws)) = (followed_real.as_deref(), workspace.as_deref()) {
+            if let Ok(ws_rel) = real.strip_prefix(ws) {
+                let ws_rel_str = ws_rel.to_string_lossy().into_owned();
+                if !ws_rel_str.is_empty() && !candidates.contains(&ws_rel_str) {
+                    candidates.push(ws_rel_str);
+                }
+            }
+        }
         if entry.path_is_symlink() {
             if let Ok(target) = std::fs::read_link(entry.path()) {
                 candidates.push(target.to_string_lossy().into_owned());

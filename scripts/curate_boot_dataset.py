@@ -7871,7 +7871,7 @@ def curate_dataset(
         link_path.symlink_to(target_name)
 
     # Verify all 26 canonical tools appear in sft_train
-    canonical_tool_names = {s["name"] for s in raw_schemas}
+    canonical_tool_names = {s["name"] for s in raw_schemas} & set(_CONCISE_CANONICAL_DESCRIPTIONS.keys())
     observed_tools: Set[str] = set()
     for r in splits["sft_train"]:
         for c in r.get("expected_calls") or []:

@@ -34,6 +34,84 @@ impl Default for CognitiveState {
     }
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Walk every ancestor of `parent` up to root `/` with `symlink_metadata`,
+/// continuing past existing directories, skipping only `NotFound` components,
+/// and refusing any symlink or non-directory ancestor. Returns `Ok(true)` when
+/// `parent` itself already exists as a real directory.
+fn check_cognitive_state_parent_dir(parent: &Path) -> anyhow::Result<bool> {
+    if !parent.is_absolute() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() || anc.as_os_str() == "." {
+                continue;
+            }
+            match fs::symlink_metadata(anc) {
+                Ok(am) => {
+                    if am.file_type().is_symlink() || !am.is_dir() {
+                        anyhow::bail!(
+                            "refusing cognitive state directory or ancestor that is a symlink or non-directory: {:?}",
+                            anc
+                        );
+                    }
+                }
+                Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(ae) => return Err(ae.into()),
+            }
+        }
+    }
+
+    let full_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+
+    let mut parent_exists = false;
+    for (idx, anc) in full_parent.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                parent_exists = true;
+            }
+            continue;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(am) => {
+                if am.file_type().is_symlink() || !am.is_dir() {
+                    anyhow::bail!(
+                        "refusing cognitive state directory or ancestor that is a symlink or non-directory: {:?}",
+                        anc
+                    );
+                }
+                if idx == 0 {
+                    parent_exists = true;
+                }
+            }
+            Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(ae) => return Err(ae.into()),
+        }
+    }
+    Ok(parent_exists)
+}
+
 impl CognitiveState {
     pub fn new() -> Self {
         Self {
@@ -60,10 +138,30 @@ impl CognitiveState {
     /// Save to a file
     pub fn save(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
         let path_ref = path.as_ref();
-        if let Some(parent) = path_ref.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        let parent = path_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_exists = check_cognitive_state_parent_dir(parent)?;
+        if !parent_exists {
+            fs::create_dir_all(parent)?;
+            if !check_cognitive_state_parent_dir(parent)? {
+                anyhow::bail!(
+                    "cognitive state directory missing after creation: {:?}",
+                    parent
+                );
             }
+        }
+        match fs::symlink_metadata(path_ref) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                anyhow::bail!(
+                    "refusing cognitive state target that is a symlink or non-regular file: {:?}",
+                    path_ref
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         let content = serde_json::to_string_pretty(self)?;
         crate::session::checkpoint::write_bytes_atomically(path_ref, content.as_bytes(), 0o600)?;
@@ -785,3 +883,61 @@ impl Default for CognitiveStateBuilder {
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/state/state_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_save_tests {
+    use super::*;
+
+    #[test]
+    fn test_save_refuses_symlinked_ancestor_without_creating_dir_or_writing_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_target = temp.path().join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+
+        let home_link = temp.path().join("home_link");
+        std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+        let state = CognitiveState::new();
+        let save_path = home_link.join(".selfware").join("cognitive_state.json");
+
+        // 1. `.selfware` does not exist in `real_target`: save must fail BEFORE create_dir_all.
+        let err_missing = state.save(&save_path).unwrap_err();
+        assert!(
+            err_missing.to_string().contains("symlink"),
+            "expected symlink refusal, got: {err_missing}"
+        );
+        assert!(
+            !real_target.join(".selfware").exists(),
+            "save must not create .selfware inside symlink target"
+        );
+
+        // 2. `.selfware` already exists in `real_target`: full-ancestor walk must still fail closed.
+        fs::create_dir_all(real_target.join(".selfware")).unwrap();
+        let err_existing = state.save(&save_path).unwrap_err();
+        assert!(
+            err_existing.to_string().contains("symlink"),
+            "expected symlink refusal when child dir exists, got: {err_existing}"
+        );
+        assert!(
+            !real_target
+                .join(".selfware")
+                .join("cognitive_state.json")
+                .exists(),
+            "save must not write JSON inside symlink target"
+        );
+
+        // 3. Leaf symlink under a real parent directory must also fail closed.
+        let real_home = temp.path().join("real_home").join(".selfware");
+        fs::create_dir_all(&real_home).unwrap();
+        let hijack_file = real_target.join("hijacked.json");
+        fs::write(&hijack_file, "ORIGINAL").unwrap();
+        let leaf_link = real_home.join("cognitive_state.json");
+        std::os::unix::fs::symlink(&hijack_file, &leaf_link).unwrap();
+        let err_leaf = state.save(&leaf_link).unwrap_err();
+        assert!(
+            err_leaf.to_string().contains("symlink"),
+            "expected leaf symlink refusal, got: {err_leaf}"
+        );
+        assert_eq!(fs::read_to_string(&hijack_file).unwrap(), "ORIGINAL");
+    }
+}

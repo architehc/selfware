@@ -1151,7 +1151,20 @@ impl DreamStatus {
 }
 
 fn is_macos_system_root_symlink(path: &Path) -> bool {
-    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn check_dream_state_dir(state_dir: &Path) -> Result<bool> {
@@ -1161,7 +1174,7 @@ fn check_dream_state_dir(state_dir: &Path) -> Result<bool> {
             break;
         }
         if is_macos_system_root_symlink(anc) {
-            if idx == 0 {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
                 dir_exists = true;
             }
             continue;

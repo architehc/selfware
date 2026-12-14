@@ -52,6 +52,7 @@
 // ============================================================================
 // Core modules (public API)
 // ============================================================================
+pub mod access;
 pub mod agent;
 pub mod api;
 pub mod cli;
@@ -66,6 +67,7 @@ pub mod lifecycle;
 pub mod lsp;
 pub mod mcp;
 pub mod safety;
+pub mod schedule;
 pub mod skills;
 pub mod swl;
 #[cfg(test)]

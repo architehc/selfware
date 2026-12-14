@@ -243,3 +243,105 @@ fn symlinked_trust_file_is_rejected_on_read_and_write() {
         "writing to a symlinked trusted_repos file must be refused"
     );
 }
+
+#[test]
+fn inspect_and_remove_trusted_config_cover_all_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let trust_parent = dir.path().join("dot_selfware");
+    std::fs::create_dir_all(&trust_parent).unwrap();
+    let trust = trust_parent.join("trusted_repos");
+    let cfg = dir.path().join("selfware.toml");
+    let sub_dir = dir.path().join("subdir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    assert_eq!(
+        inspect_config_trust_in(&trust, &cfg),
+        TrustState::MissingConfig
+    );
+    assert_eq!(
+        inspect_config_trust_in(&trust, &sub_dir),
+        TrustState::IsDirectory
+    );
+
+    std::fs::write(&cfg, "endpoint = \"http://127.0.0.1:8787/v1\"\n").unwrap();
+    assert_eq!(inspect_config_trust_in(&trust, &cfg), TrustState::Untrusted);
+
+    add_trusted_config_to(&trust, &cfg).unwrap();
+    assert_eq!(inspect_config_trust_in(&trust, &cfg), TrustState::Trusted);
+
+    // Mutate config -> StaleDigest
+    std::fs::write(&cfg, "endpoint = \"https://example.com/v1\"\n").unwrap();
+    assert_eq!(
+        inspect_config_trust_in(&trust, &cfg),
+        TrustState::StaleDigest
+    );
+
+    // Remove trust -> returns true, then false on second removal, state becomes Untrusted
+    assert!(remove_trusted_config_from(&trust, &cfg).unwrap());
+    assert!(!remove_trusted_config_from(&trust, &cfg).unwrap());
+    assert_eq!(inspect_config_trust_in(&trust, &cfg), TrustState::Untrusted);
+}
+
+#[test]
+fn add_and_remove_fail_closed_on_oversized_or_non_utf8_trust_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("selfware.toml");
+    std::fs::write(&cfg, "model = \"test\"\n").unwrap();
+
+    // Oversized > 1 MiB trust file must not be overwritten
+    let oversized_trust = dir.path().join("oversized_trusted_repos");
+    let big_bytes = vec![b'a'; (MAX_TRUST_FILE_BYTES as usize) + 16];
+    std::fs::write(&oversized_trust, &big_bytes).unwrap();
+    assert_eq!(
+        inspect_config_trust_in(&oversized_trust, &cfg),
+        TrustState::TrustFileInvalid
+    );
+    assert!(add_trusted_config_to(&oversized_trust, &cfg).is_err());
+    assert!(remove_trusted_config_from(&oversized_trust, &cfg).is_err());
+    assert_eq!(
+        std::fs::metadata(&oversized_trust).unwrap().len(),
+        big_bytes.len() as u64
+    );
+
+    // Non-UTF8 trust file must not be overwritten
+    let bad_utf8_trust = dir.path().join("bad_utf8_trusted_repos");
+    std::fs::write(&bad_utf8_trust, [0xff, 0xfe, 0xfd]).unwrap();
+    assert_eq!(
+        inspect_config_trust_in(&bad_utf8_trust, &cfg),
+        TrustState::TrustFileInvalid
+    );
+    assert!(add_trusted_config_to(&bad_utf8_trust, &cfg).is_err());
+    assert!(remove_trusted_config_from(&bad_utf8_trust, &cfg).is_err());
+    assert_eq!(std::fs::read(&bad_utf8_trust).unwrap(), [0xff, 0xfe, 0xfd]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_config_and_symlinked_trust_parent_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_cfg = dir.path().join("real.toml");
+    std::fs::write(&real_cfg, "model = \"test\"\n").unwrap();
+    let link_cfg = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+    let trust_dir = dir.path().join("trust_dir");
+    std::fs::create_dir_all(&trust_dir).unwrap();
+    let trust = trust_dir.join("trusted_repos");
+
+    assert_eq!(
+        inspect_config_trust_in(&trust, &link_cfg),
+        TrustState::SymlinkBlocked
+    );
+    assert!(add_trusted_config_to(&trust, &link_cfg).is_err());
+    assert!(remove_trusted_config_from(&trust, &link_cfg).is_err());
+
+    // Symlinked parent dir for trust_file
+    let link_parent = dir.path().join("link_parent");
+    std::os::unix::fs::symlink(&trust_dir, &link_parent).unwrap();
+    let trust_under_symlink = link_parent.join("trusted_repos");
+    assert_eq!(
+        inspect_config_trust_in(&trust_under_symlink, &real_cfg),
+        TrustState::TrustFileInvalid
+    );
+    assert!(add_trusted_config_to(&trust_under_symlink, &real_cfg).is_err());
+}

@@ -801,3 +801,101 @@ fn test_parse_typescript_extracts_enum_namespace_and_top_level_const_and_flags_u
         );
     }
 }
+
+#[test]
+fn test_parse_rust_same_line_items_unions_lifetimes_and_missing_semicolon_partial() {
+    let code = concat!(
+        "impl Widget { fn method_a(&self) -> usize { 1 } pub fn method_b(&self) {} }\n",
+        "pub fn alpha() {} pub fn beta() {}\n",
+        "pub struct UnitA; pub const LIMIT_X: usize = 4;\n",
+        "macro_rules! mk_val { () => { 1 }; } pub fn after_macro() {}\n",
+        "pub fn with_closure_and_array<T: 'static>(buf: &[u8; 4], p: *const u8) -> &'static str where T: 'static {\n",
+        "    let _ = (buf, p, std::iter::once(1).map(|v| { let y = v + 1; y }));\n",
+        "    \"ok\"\n",
+        "}\n",
+        "pub union RawBits { pub bits: u64 }\n",
+        "pub unsafe union UnsafeBits { pub raw: u32 }\n",
+    );
+    let parsed = parse_rust(code);
+    assert!(!parsed.partial, "expected complete Rust parse: {parsed:?}");
+
+    let by_name = |name: &str| {
+        parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name} in {:?}", parsed.symbols))
+    };
+    assert_eq!(by_name("Widget").kind, SymbolKind::Impl);
+    assert_eq!(by_name("method_a").kind, SymbolKind::Function);
+    assert_eq!(by_name("method_b").kind, SymbolKind::Function);
+    assert_eq!(by_name("alpha").kind, SymbolKind::Function);
+    assert_eq!(by_name("beta").kind, SymbolKind::Function);
+    assert_eq!(by_name("UnitA").kind, SymbolKind::Struct);
+    assert_eq!(by_name("LIMIT_X").kind, SymbolKind::Const);
+    assert_eq!(by_name("mk_val").kind, SymbolKind::Macro);
+    assert_eq!(by_name("after_macro").kind, SymbolKind::Function);
+    assert_eq!(by_name("with_closure_and_array").kind, SymbolKind::Function);
+
+    let raw_union = by_name("RawBits");
+    assert_eq!(raw_union.kind, SymbolKind::Struct);
+    assert_eq!(raw_union.signature, "union RawBits");
+    assert_eq!(raw_union.visibility, Visibility::Public);
+
+    let unsafe_union = by_name("UnsafeBits");
+    assert_eq!(unsafe_union.kind, SymbolKind::Struct);
+    assert_eq!(unsafe_union.signature, "union UnsafeBits");
+    assert_eq!(unsafe_union.visibility, Visibility::Public);
+
+    for malformed in [
+        "pub type MissingSemi = i32 pub fn after_missing_semi() {}\n",
+        "pub const BAD_CONST: i32 = 1 pub fn after_bad_const() {}\n",
+        "pub static BAD_STATIC: i32 = 1\npub fn after_bad_static() {}\n",
+        "pub union SemicolonUnion;\n",
+    ] {
+        let bad = parse_rust(malformed);
+        assert!(
+            bad.partial,
+            "expected partial=true on malformed Rust declaration:\n{malformed}\ngot: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn test_parse_python_semicolon_separated_definitions_and_partial_flags() {
+    let py = concat!(
+        "def alpha(): pass; def beta(x: int) -> int: return x\n",
+        "class First: x = 1; def method(self): pass\n",
+        "seed = 1; async def gamma(): return seed\n",
+    );
+    let parsed = parse(py, Language::Python);
+    assert!(
+        !parsed.partial,
+        "semicolon-separated Python definitions must parse cleanly: {parsed:?}"
+    );
+    for (name, kind) in [
+        ("alpha", SymbolKind::Function),
+        ("beta", SymbolKind::Function),
+        ("First", SymbolKind::Class),
+        ("method", SymbolKind::Function),
+        ("gamma", SymbolKind::Function),
+    ] {
+        let sym = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name} in {:?}", parsed.symbols));
+        assert_eq!(sym.kind, kind);
+    }
+
+    for malformed_py in [
+        "def ok_fn(): pass; def broken(\n",
+        "if ready: def unextracted_branch_fn(): pass\n",
+    ] {
+        let bad = parse(malformed_py, Language::Python);
+        assert!(
+            bad.partial,
+            "expected partial=true on unextracted Python clause:\n{malformed_py}\ngot: {bad:?}"
+        );
+    }
+}

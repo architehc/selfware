@@ -1579,6 +1579,7 @@ where
 /// predictable `.tmp` path cannot redirect the caller's write. The returned
 /// path stays on the destination filesystem and can be passed to
 /// [`replace_atomically`] after the file is written and synced.
+#[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) fn create_atomic_temp_file(
     destination: &std::path::Path,
     unix_mode: u32,

@@ -2321,13 +2321,14 @@ async fn verify_boot_server_ready(
         return false;
     };
 
-    let health_engine_proof = has_llama_health_proof(&health_val);
+    let mut health_engine_proof = has_llama_health_proof(&health_val);
     let is_native_engine = is_native_engine_health(&health_val);
-    let health_model = health_val
+    let mut health_model = health_val
         .get("model")
         .and_then(|s| s.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let models_url = format!("http://127.0.0.1:{}/v1/models", port);
     let Ok(models_resp) = client.get(&models_url).send().await else {
@@ -2335,7 +2336,7 @@ async fn verify_boot_server_ready(
     };
     if !models_resp.status().is_success() {
         return false;
-    }
+    };
     let Ok(models_val) = models_resp.json::<serde_json::Value>().await else {
         return false;
     };
@@ -2362,22 +2363,87 @@ async fn verify_boot_server_ready(
         return false;
     }
 
-    // Both `/health` and `/v1/models` must succeed: when `health.model` is
-    // present, it must agree with the accepted row and either `/health` or the
-    // row must carry llama/native engine proof; when `health.model` is absent,
-    // slot telemetry alone is insufficient and the accepted `/v1/models` row
-    // must itself carry `has_llama_model_entry_proof`.
+    if health_model.is_none()
+        && !health_engine_proof
+        && !is_native_engine
+        && entries.iter().any(|&(_, entry_proof)| entry_proof)
+    {
+        let props_url = format!("http://127.0.0.1:{}/props", port);
+        if let Some(props_id) = query_llama_server_props_identity(client, &props_url, None).await {
+            health_model = Some(props_id.model);
+            health_engine_proof = true;
+        }
+    }
+
+    // Both `/health` and `/v1/models` must succeed: `/health` (or verified
+    // upstream `llama-server` `/props` telemetry when `/health` is bare
+    // `{"status":"ok"}`) must supply a non-empty model identity that agrees
+    // with the accepted `/v1/models` row, and either `/health`/`/props` or
+    // the row must carry llama/native engine proof.
+    let Some(ref hm) = health_model else {
+        return false;
+    };
     entries.iter().any(|&(id, entry_proof)| {
         model_id_matches_boot_expectation(id, expected_model, is_native_engine)
-            && match health_model {
-                Some(hm) => {
-                    (health_engine_proof || entry_proof)
-                        && (hm.eq_ignore_ascii_case(id)
-                            || model_id_matches_boot_expectation(hm, Some(id), is_native_engine))
-                }
-                None => entry_proof,
-            }
+            && (health_engine_proof || entry_proof)
+            && (hm.eq_ignore_ascii_case(id)
+                || model_id_matches_boot_expectation(hm, Some(id), is_native_engine))
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LlamaPropsIdentity {
+    pub model: String,
+    pub n_ctx: usize,
+}
+
+/// Extract verified upstream `llama-server` model identity and active `n_ctx`
+/// from a `/props` JSON payload (`default_generation_settings.n_ctx > 0`,
+/// `total_slots` or `build_info` proof, and `model_alias` or `model_path`).
+pub(crate) fn extract_llama_props_identity(json: &serde_json::Value) -> Option<LlamaPropsIdentity> {
+    let n_ctx = extract_llama_props_n_ctx(json)?;
+    let has_llama_props_proof = json.get("total_slots").and_then(|v| v.as_u64()).is_some()
+        || json
+            .get("build_info")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_llama_props_proof {
+        return None;
+    }
+    let alias = json
+        .get("model_alias")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let from_path = json
+        .get("model_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| std::path::Path::new(p).file_name().and_then(|f| f.to_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let model = alias.or(from_path)?;
+    Some(LlamaPropsIdentity { model, n_ctx })
+}
+
+pub(crate) async fn query_llama_server_props_identity(
+    client: &reqwest::Client,
+    props_url: &str,
+    timeout: Option<Duration>,
+) -> Option<LlamaPropsIdentity> {
+    let mut req = client.get(props_url);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    extract_llama_props_identity(&json)
 }
 
 /// Extract the active `llama-server` context window (`n_ctx`) from a `/props`

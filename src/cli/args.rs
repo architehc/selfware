@@ -914,6 +914,20 @@ pub(crate) enum Commands {
         command: MobileCommands,
     },
 
+    /// Check and configure API, endpoint, proxy/TLS, folder, trust, and device access
+    #[command(display_order = 27)]
+    Access {
+        #[command(subcommand)]
+        command: AccessCommands,
+    },
+
+    /// Manage cronjobs and scheduled workspace commands or agent tasks
+    #[command(visible_alias = "cron", display_order = 28)]
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommands,
+    },
+
     /// Introspect tool/CLI JSON schemas and verify tool calls in a hermetic sandbox
     #[command(display_order = 35)]
     Tools(ToolsArgs),
@@ -1802,7 +1816,7 @@ pub(crate) struct ToolsArgs {
     #[arg(long, conflicts_with = "include_context")]
     pub no_include_context: bool,
 
-    /// Include the 26 canonical boot/guide/mobile schemas (`boot_tools`) in `--schemas-json` output (default: true)
+    /// Include the 33 canonical boot/guide/mobile/access/schedule schemas (`boot_tools`) in `--schemas-json` output (default: true)
     #[arg(
         long,
         default_value_t = true,
@@ -1829,4 +1843,334 @@ pub(crate) struct ToolsArgs {
     /// Target platform policy checks for `--verify-batch` (`linux`, `macos`, `windows`, `ios`, `android`)
     #[arg(long, value_enum, requires = "verify_batch")]
     pub platform: Option<TargetPlatform>,
+}
+
+/// Domain filter for `selfware access check`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AccessCheckKindArg {
+    #[default]
+    All,
+    Api,
+    Endpoint,
+    Proxy,
+    Folder,
+    Trust,
+    Device,
+}
+
+/// Target list for `selfware access set folder`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AccessFolderListArg {
+    #[default]
+    Allowed,
+    Denied,
+}
+
+/// Subcommands of `selfware access`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum AccessCommands {
+    /// Inspect API keys, endpoints, proxy/TLS, folder allowlists, repo trust, and device permissions
+    Check {
+        /// Access domain to inspect
+        #[arg(long, value_enum, default_value_t = AccessCheckKindArg::All)]
+        kind: AccessCheckKindArg,
+        /// Optional workspace, folder, config, or device path to inspect
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Optional endpoint URL to inspect
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+        /// Optional Android ADB serial to check
+        #[arg(long, value_name = "SERIAL")]
+        serial: Option<String>,
+        /// Perform live network/OS probing where applicable
+        #[arg(long)]
+        live: bool,
+        /// Skip ADB device probing
+        #[arg(long)]
+        skip_adb: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate (dry-run by default) or apply (`--apply`) guarded access settings
+    Set {
+        #[command(subcommand)]
+        target: AccessSetCommands,
+    },
+}
+
+/// Target domains for `selfware access set`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum AccessSetCommands {
+    /// Store an API key in the OS keyring for an endpoint (never plaintext in selfware.toml)
+    ApiKey {
+        /// Target endpoint URL (defaults to active config endpoint or default endpoint)
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+        /// API key secret value
+        #[arg(long, visible_alias = "key", value_name = "KEY")]
+        value: Option<String>,
+        /// Explicitly allow plaintext http:// for a trusted remote LAN endpoint
+        #[arg(long)]
+        allow_plaintext_remote: bool,
+        /// Persist changes (default is dry-run)
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Force dry-run without persisting
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or remove a path in `[safety] allowed_paths` or `denied_paths`
+    Folder {
+        /// Project folder path or pattern
+        path: String,
+        /// Remove entry instead of adding
+        #[arg(long)]
+        remove: bool,
+        /// Safety list to update (`allowed` or `denied`)
+        #[arg(long, value_enum, default_value_t = AccessFolderListArg::Allowed)]
+        list: AccessFolderListArg,
+        /// Record trust in `~/.selfware/trusted_repos` after applying
+        #[arg(long)]
+        trust: bool,
+        /// Persist changes (default is dry-run)
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Force dry-run without persisting
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record or revoke SHA-256 trust for a `selfware.toml` file
+    Trust {
+        /// Path to `selfware.toml` (defaults to `./selfware.toml`)
+        #[arg(default_value = "selfware.toml")]
+        path: String,
+        /// Revoke trust for the config file instead of adding it
+        #[arg(long, visible_alias = "untrust", alias = "remove")]
+        revoke: bool,
+        /// Persist changes (default is dry-run)
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Force dry-run without persisting
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate proxy and TLS CA environment variables and generate safe exports
+    Proxy {
+        /// Proposed `HTTP_PROXY` URL
+        #[arg(long)]
+        http_proxy: Option<String>,
+        /// Proposed `HTTPS_PROXY` URL
+        #[arg(long)]
+        https_proxy: Option<String>,
+        /// Proposed `ALL_PROXY` URL
+        #[arg(long)]
+        all_proxy: Option<String>,
+        /// Proposed `NO_PROXY` list (must bypass `127.0.0.1` and `localhost` when proxies are set)
+        #[arg(long)]
+        no_proxy: Option<String>,
+        /// Proposed `SSL_CERT_FILE` PEM path
+        #[arg(long)]
+        ssl_cert_file: Option<String>,
+        /// Proposed `SSL_CERT_DIR` directory path
+        #[arg(long)]
+        ssl_cert_dir: Option<String>,
+        /// Proposed `REQUESTS_CA_BUNDLE` PEM path
+        #[arg(long)]
+        requests_ca_bundle: Option<String>,
+        /// Include `SELFWARE_ALLOW_PLAINTEXT_REMOTE=1` in planned exports
+        #[arg(long)]
+        allow_plaintext_remote: bool,
+        /// Apply/emit active configuration (default is dry-run)
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Force dry-run
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tighten local file/directory modes (0600/0700) or record foreground peripheral consent (refuses OS TCC mutation)
+    Device {
+        /// Target (`modes`, peripheral interface name, or path)
+        #[arg(default_value = "modes")]
+        target: String,
+        /// Optional mode (e.g. `0600`) or peripheral interface name
+        #[arg(long)]
+        value: Option<String>,
+        /// Simulate app in background (blocks foreground-only peripherals)
+        #[arg(long)]
+        background: bool,
+        /// Explicit user confirmation for sensitive peripherals
+        #[arg(long)]
+        user_confirmed: bool,
+        /// Persist changes (default is dry-run)
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Force dry-run without persisting
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands of `selfware schedule` (alias `cron`).
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum ScheduleCommands {
+    /// List scheduled jobs from the JSON store
+    List {
+        /// Path to schedules JSON store (defaults to ~/.selfware/schedules.json)
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a 5-field cron expression or job ID, workdir, command/task, and upcoming runs
+    Check {
+        /// Cron expression or existing job ID/name
+        #[arg(value_name = "ID_OR_EXPR")]
+        id_or_expr: Option<String>,
+        /// Explicit 5-field cron expression or macro
+        #[arg(long, value_name = "CRON")]
+        expr: Option<String>,
+        /// Optional shell command to validate against safety guardrails
+        #[arg(long, value_name = "CMD", conflicts_with = "task")]
+        command: Option<String>,
+        /// Optional agent task prompt to validate
+        #[arg(long, value_name = "TASK", conflicts_with = "command")]
+        task: Option<String>,
+        /// Path to schedules JSON store for duplicate/overlap detection
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a new scheduled job after validating cron, workdir, and command/task guardrails
+    Add {
+        /// Unique job name
+        #[arg(long, value_name = "NAME")]
+        name: String,
+        /// 5-field cron expression or macro (@hourly, @daily, @weekly, @monthly, @yearly)
+        #[arg(long, value_name = "EXPR")]
+        cron: String,
+        /// Bounded shell command to execute when due
+        #[arg(
+            long,
+            value_name = "CMD",
+            conflicts_with = "task",
+            required_unless_present = "task"
+        )]
+        command: Option<String>,
+        /// Agent task prompt to record when due
+        #[arg(
+            long,
+            value_name = "TASK",
+            conflicts_with = "command",
+            required_unless_present = "command"
+        )]
+        task: Option<String>,
+        /// Whether the job starts enabled (true/false)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            value_parser = clap::value_parser!(bool)
+        )]
+        enabled: bool,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing scheduled job by ID or unique name
+    Update {
+        /// Job ID or unique name
+        id: String,
+        /// New job name
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// New 5-field cron expression or macro
+        #[arg(long, value_name = "EXPR")]
+        cron: Option<String>,
+        /// New shell command
+        #[arg(long, value_name = "CMD", conflicts_with = "task")]
+        command: Option<String>,
+        /// New agent task prompt
+        #[arg(long, value_name = "TASK", conflicts_with = "command")]
+        task: Option<String>,
+        /// Enable or disable the job (true/false)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        enabled: Option<bool>,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a scheduled job by ID or unique name
+    Enable {
+        /// Job ID or unique name
+        id: String,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a scheduled job by ID or unique name
+    Disable {
+        /// Job ID or unique name
+        id: String,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a scheduled job by ID or unique name
+    Remove {
+        /// Job ID or unique name
+        id: String,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run all enabled due jobs (or preview with `--dry-run`), gated on killswitch and guardrails
+    RunDue {
+        /// Plan due jobs without executing commands or updating the store
+        #[arg(long)]
+        dry_run: bool,
+        /// Override current UTC timestamp (RFC3339, e.g. 2026-12-13T15:00:00Z)
+        #[arg(long, value_name = "RFC3339")]
+        now: Option<String>,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }

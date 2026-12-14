@@ -901,8 +901,6 @@ async fn full_compact_with_safety_cancelable(
 
         let mut pushed_file_section = false;
         if initial_msg_tokens < remaining_file_budget {
-            let content_pool = remaining_file_budget.saturating_sub(initial_msg_tokens);
-            let per_file_token_cap = (content_pool / eligible_files.len().max(1)).max(64);
             let mut used_file_tokens = initial_msg_tokens;
             let mut included: Vec<IncludedRecentFile> = Vec::new();
             let mut skipped_for_budget: Vec<String> = Vec::new();
@@ -928,18 +926,17 @@ async fn full_compact_with_safety_cancelable(
                     )
                     .content;
                     let avail = remaining_file_budget.saturating_sub(used_file_tokens);
-                    let file_cap = per_file_token_cap.min(avail);
-                    if file_cap < 32 {
+                    if avail < 32 {
                         skipped_for_budget.push(quoted_label.clone());
                         continue;
                     }
                     let empty_section = format!("\n### {quoted_label}\n```\n\n```\n");
                     let wrapper_tok = crate::token_count::estimate_content_tokens(&empty_section);
-                    if wrapper_tok >= file_cap {
+                    if wrapper_tok >= avail {
                         skipped_for_budget.push(quoted_label.clone());
                         continue;
                     }
-                    let mut inner_cap = file_cap.saturating_sub(wrapper_tok);
+                    let mut inner_cap = avail.saturating_sub(wrapper_tok);
                     let mut accepted: Option<(String, String, usize, usize)> = None;
                     loop {
                         let truncated =
@@ -956,7 +953,7 @@ async fn full_compact_with_safety_cancelable(
                         let candidate_msg_tok =
                             crate::token_count::estimate_message_tokens(&Message::user(&candidate));
                         let section_delta = candidate_msg_tok.saturating_sub(used_file_tokens);
-                        if candidate_msg_tok <= remaining_file_budget && section_delta <= file_cap {
+                        if candidate_msg_tok <= remaining_file_budget && section_delta <= avail {
                             accepted =
                                 Some((candidate, sanitized_section, candidate_msg_tok, inner_cap));
                             break;
@@ -965,7 +962,7 @@ async fn full_compact_with_safety_cancelable(
                             break;
                         }
                         let over_total = candidate_msg_tok.saturating_sub(remaining_file_budget);
-                        let over_cap = section_delta.saturating_sub(file_cap);
+                        let over_cap = section_delta.saturating_sub(avail);
                         let step = over_total.max(over_cap).max(1);
                         inner_cap = inner_cap.saturating_sub(step);
                     }

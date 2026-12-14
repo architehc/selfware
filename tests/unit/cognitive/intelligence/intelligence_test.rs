@@ -1159,3 +1159,31 @@ fn test_extract_rust_symbols_checked_marks_malformed_or_unextracted_items_partia
     assert_eq!(intel.completeness().partial_symbol_files, 1);
     assert!(intel.completeness().is_incomplete());
 }
+
+#[test]
+fn test_extract_rust_symbols_checked_handles_parens_closures_lifetimes_and_missing_semicolons() {
+    let clean_src = "pub fn with_closure_and_static<T: 'static>(v: usize, buf: &[u8; 4]) -> &'static str where T: 'static { let _ = (buf, std::iter::once(v).map(|x| { let y = x + 1; y })); \"ok\" } pub fn second_fn() {}\n";
+    let (clean_syms, clean_partial) =
+        ProjectIntelligence::extract_rust_symbols_checked(Path::new("clean.rs"), clean_src);
+    assert!(
+        !clean_partial,
+        "balanced closure inside parens and 'static bounds must not set partial: {clean_syms:?}"
+    );
+    assert!(clean_syms
+        .iter()
+        .any(|s| s.name == "with_closure_and_static"));
+    assert!(clean_syms.iter().any(|s| s.name == "second_fn"));
+
+    for bad_src in [
+        "pub type MissingSemi = i32 pub fn trailing_fn() {}\n",
+        "pub const MISSING_SEMI_CONST: usize = 1\npub fn next_item() {}\n",
+        "pub static MISSING_SEMI_STATIC: usize = 1\npub fn next_item() {}\n",
+    ] {
+        let (syms, partial) =
+            ProjectIntelligence::extract_rust_symbols_checked(Path::new("bad.rs"), bad_src);
+        assert!(
+            partial,
+            "missing semicolon before trailing declaration must set partial=true on {bad_src:?}, got {syms:?}"
+        );
+    }
+}

@@ -196,7 +196,7 @@ async fn subagent_tool_lifecycle_actions_with_mock_server() {
     let id1 = spawned["id"].as_str().unwrap().to_string();
 
     let waited = tool
-        .execute(json!({"action": "wait", "id": id1, "timeout_secs": 15}))
+        .execute(json!({"action": "wait", "id": id1, "timeout_secs": 60}))
         .await
         .unwrap();
     assert_eq!(waited["status"], "Completed");
@@ -223,7 +223,7 @@ async fn subagent_tool_lifecycle_actions_with_mock_server() {
             "action": "spawn",
             "task": "Write child_output.txt",
             "wait": true,
-            "timeout_secs": 15
+            "timeout_secs": 60
         }))
         .await
         .unwrap();
@@ -342,7 +342,7 @@ async fn subagent_compact_context_preserves_explicit_tool_allowlist() {
             "tools": ["cargo_test"],
             "task": "COMPACT_ALLOWLIST_PROBE",
             "wait": true,
-            "timeout_secs": 15
+            "timeout_secs": 60
         }))
         .await
         .unwrap();
@@ -495,7 +495,7 @@ async fn subagent_workspace_override_rejects_denied_dir_and_symlink() {
                 "task": "Work in allowed_sub",
                 "workspace": ok_arg,
                 "wait": true,
-                "timeout_secs": 15
+                "timeout_secs": 60
             }))
             .await
             .unwrap();

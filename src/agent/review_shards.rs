@@ -53,7 +53,7 @@
 //! the phase runs before the history exists, deterministically, and the
 //! model keeps `file_read` for follow-up.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -871,9 +871,24 @@ pub struct ShardRunReport {
 
 impl ShardRunReport {
     pub(crate) fn render_line(&mut self) {
+        let unreadable_suffix = if self.unreadable.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<&str> = self.unreadable.iter().take(3).map(String::as_str).collect();
+            let more = if self.unreadable.len() > 3 {
+                format!(", +{} more", self.unreadable.len() - 3)
+            } else {
+                String::new()
+            };
+            format!(
+                "; {} slice(s) not read by shards ({}{more})",
+                self.unreadable.len(),
+                shown.join(", ")
+            )
+        };
         if self.shards == 0 {
             self.line = format!(
-                "review shards: none run for {} files{}",
+                "review shards: none run for {} files{}{unreadable_suffix}",
                 self.files_targeted,
                 self.stopped
                     .as_ref()
@@ -925,6 +940,7 @@ impl ShardRunReport {
         if let Some(why) = &self.stopped {
             line.push_str(&format!("; stopped: {why}"));
         }
+        line.push_str(&unreadable_suffix);
         self.line = line;
     }
 }
@@ -1058,6 +1074,40 @@ fn verify_answer(slices: &[&Slice], answer: &ShardAnswer) -> ShardOutcome {
     out
 }
 
+/// Pick a 1-based split line `mid` (`slice.start <= mid < slice.end`) near the
+/// framed-token midpoint so an oversized multi-line slice splits cleanly into
+/// `(slice.start, mid)` and `(mid + 1, slice.end)`.
+fn split_slice_midpoint_line(slice: &Slice) -> usize {
+    debug_assert!(slice.start < slice.end);
+    let numbered = numbered_lines(&slice.content);
+    if numbered.len() < 2 {
+        return slice.start + (slice.end - slice.start) / 2;
+    }
+    let weights: Vec<(usize, usize)> = numbered
+        .iter()
+        .map(|(n, text)| {
+            let framed = crate::cognitive::memory_system::frame_untrusted_file(
+                "review_file",
+                &slice.path,
+                text,
+            );
+            (*n, estimate_content_tokens(&framed).max(1))
+        })
+        .collect();
+    let total_weight: usize = weights.iter().map(|(_, w)| *w).sum();
+    let half = total_weight / 2;
+    let mut acc = 0usize;
+    let mut split_idx = 0usize;
+    for (idx, &(_, w)) in weights.iter().enumerate().take(weights.len() - 1) {
+        if idx > 0 && acc + w > half {
+            break;
+        }
+        acc += w;
+        split_idx = idx;
+    }
+    weights[split_idx].0.clamp(slice.start, slice.end - 1)
+}
+
 fn render_shard_prompt(
     task: &str,
     inventory: &str,
@@ -1168,6 +1218,7 @@ where
                     task_cap = task_cap.saturating_sub(excess);
                 }
             }
+            return empty_task_msgs;
         }
         return skeleton_msgs;
     }
@@ -1187,6 +1238,237 @@ where
         inv_room = inv_room.saturating_sub(excess);
     }
     skeleton_msgs
+}
+
+#[derive(Clone, Copy)]
+struct ShardPromptConfig<'a> {
+    task: &'a str,
+    context_length: usize,
+    shard_output_reserve: usize,
+    max_prompt_tokens: usize,
+}
+
+/// Fixed-point shard prompt builder.
+///
+/// Every shard prompt is verified at its real `(idx, shards.len())` header —
+/// never against an inflated `final_total + 1` probe. Shards that already fit
+/// at `final_total` are preserved; overflowing multi-slice or multi-line shards
+/// are split and re-verified at the updated real `shards.len()`; and an
+/// unsplittable single-line (or non-shrinking) slice is marked `unreadable`
+/// only when its prompt exceeds `max_prompt_tokens` at the real post-split
+/// `(idx, shards.len())`.
+async fn finalize_shard_prompts<I, F, Fut>(
+    initial_groups: Vec<Vec<usize>>,
+    slices: &mut Vec<Slice>,
+    cfg: ShardPromptConfig<'_>,
+    unreadable: &mut Vec<String>,
+    mut render_inventory: I,
+    mut fetch_sub_slice: F,
+) -> (Vec<Vec<usize>>, Vec<Vec<Message>>)
+where
+    I: FnMut(usize) -> String,
+    F: FnMut(String, usize, usize, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Slice, String>>,
+{
+    let mut shards: Vec<Vec<usize>> = initial_groups
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .collect();
+    let mut non_shrinking = HashSet::<usize>::new();
+
+    loop {
+        if shards.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let final_total = shards.len();
+        let mut prompts: Vec<Vec<Message>> = Vec::with_capacity(final_total);
+        let mut measured_tokens: Vec<usize> = Vec::with_capacity(final_total);
+
+        for (idx, group) in shards.iter().enumerate() {
+            let refs: Vec<&Slice> = group.iter().map(|&j| &slices[j]).collect();
+            let msgs = assemble_shard_messages(
+                cfg.task,
+                idx,
+                final_total,
+                &refs,
+                cfg.context_length,
+                cfg.shard_output_reserve,
+                &mut render_inventory,
+            );
+            let tok = measure_shard_request_tokens(&msgs);
+            prompts.push(msgs);
+            measured_tokens.push(tok);
+        }
+
+        if measured_tokens
+            .iter()
+            .all(|&tok| tok <= cfg.max_prompt_tokens)
+        {
+            return (shards, prompts);
+        }
+
+        let has_splittable_overflow = shards.iter().enumerate().any(|(idx, group)| {
+            if measured_tokens[idx] <= cfg.max_prompt_tokens {
+                return false;
+            }
+            if group.len() > 1 {
+                return true;
+            }
+            let solo_idx = group[0];
+            slices[solo_idx].start < slices[solo_idx].end && !non_shrinking.contains(&solo_idx)
+        });
+
+        if has_splittable_overflow {
+            let mut next_shards: Vec<Vec<usize>> = Vec::with_capacity(final_total + 1);
+            for (idx, group) in shards.into_iter().enumerate() {
+                if measured_tokens[idx] <= cfg.max_prompt_tokens {
+                    next_shards.push(group);
+                    continue;
+                }
+
+                if group.len() > 1 {
+                    let split_total = final_total.saturating_add(1);
+                    let mut queue: VecDeque<usize> = group.into_iter().collect();
+                    let mut first_split = true;
+                    while !queue.is_empty() {
+                        if queue.len() == 1 {
+                            if let Some(only) = queue.pop_front() {
+                                next_shards.push(vec![only]);
+                            }
+                            break;
+                        }
+                        let candidate: Vec<usize> = queue.drain(..).collect();
+                        let shard_idx = next_shards.len();
+                        let shard_total = split_total.max(shard_idx + 1);
+                        if !first_split {
+                            let cand_refs: Vec<&Slice> =
+                                candidate.iter().map(|&j| &slices[j]).collect();
+                            let cand_msgs = assemble_shard_messages(
+                                cfg.task,
+                                shard_idx,
+                                shard_total,
+                                &cand_refs,
+                                cfg.context_length,
+                                cfg.shard_output_reserve,
+                                &mut render_inventory,
+                            );
+                            if measure_shard_request_tokens(&cand_msgs) <= cfg.max_prompt_tokens {
+                                next_shards.push(candidate);
+                                break;
+                            }
+                        }
+                        first_split = false;
+
+                        let first_ref = [&slices[candidate[0]]];
+                        let first_msgs = assemble_shard_messages(
+                            cfg.task,
+                            shard_idx,
+                            shard_total,
+                            &first_ref,
+                            cfg.context_length,
+                            cfg.shard_output_reserve,
+                            &mut render_inventory,
+                        );
+                        let best = if measure_shard_request_tokens(&first_msgs)
+                            > cfg.max_prompt_tokens
+                        {
+                            1usize
+                        } else {
+                            let mut best = 1usize;
+                            let mut lo = 2usize;
+                            let mut hi = candidate.len() - 1;
+                            while lo <= hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let mid_refs: Vec<&Slice> =
+                                    candidate[..mid].iter().map(|&j| &slices[j]).collect();
+                                let mid_msgs = assemble_shard_messages(
+                                    cfg.task,
+                                    shard_idx,
+                                    shard_total,
+                                    &mid_refs,
+                                    cfg.context_length,
+                                    cfg.shard_output_reserve,
+                                    &mut render_inventory,
+                                );
+                                if measure_shard_request_tokens(&mid_msgs) <= cfg.max_prompt_tokens
+                                {
+                                    best = mid;
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid - 1;
+                                }
+                            }
+                            best
+                        };
+                        next_shards.push(candidate[..best].to_vec());
+                        for &rem in candidate[best..].iter().rev() {
+                            queue.push_front(rem);
+                        }
+                    }
+                    continue;
+                }
+
+                let solo_idx = group[0];
+                let (solo_path, solo_start, solo_end, solo_total, can_split) = {
+                    let s = &slices[solo_idx];
+                    let can_split = s.start < s.end && !non_shrinking.contains(&solo_idx);
+                    (s.path.clone(), s.start, s.end, s.total_lines, can_split)
+                };
+                if !can_split {
+                    next_shards.push(group);
+                    continue;
+                }
+
+                let mid_line = split_slice_midpoint_line(&slices[solo_idx]);
+                let orig_span = solo_end - solo_start;
+                let left_res =
+                    fetch_sub_slice(solo_path.clone(), solo_start, mid_line, solo_total).await;
+                let right_res =
+                    fetch_sub_slice(solo_path.clone(), mid_line + 1, solo_end, solo_total).await;
+                let non_shrunk = matches!(&left_res, Ok(p) if p.end.saturating_sub(p.start) >= orig_span)
+                    || matches!(&right_res, Ok(p) if p.end.saturating_sub(p.start) >= orig_span);
+                if non_shrunk {
+                    non_shrinking.insert(solo_idx);
+                    next_shards.push(vec![solo_idx]);
+                } else {
+                    for ((sub_s, sub_e), res) in [
+                        ((solo_start, mid_line), left_res),
+                        ((mid_line + 1, solo_end), right_res),
+                    ] {
+                        match res {
+                            Ok(piece) => {
+                                let piece_idx = slices.len();
+                                slices.push(piece);
+                                next_shards.push(vec![piece_idx]);
+                            }
+                            Err(err) => {
+                                unreadable.push(format!("{solo_path}:{sub_s}-{sub_e} — {err}"));
+                            }
+                        }
+                    }
+                }
+            }
+            shards = next_shards;
+            continue;
+        }
+
+        // Every overflowing shard at the real `final_total` is an unsplittable
+        // single slice. Remove ONLY the most over-budget one and re-verify the
+        // remaining shards at the updated `shards.len()`.
+        let (worst_idx, worst_tokens) = measured_tokens
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, tok)| tok > cfg.max_prompt_tokens)
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .expect("at least one shard exceeded max_prompt_tokens");
+        let solo_idx = shards.remove(worst_idx)[0];
+        let s = &slices[solo_idx];
+        unreadable.push(format!(
+            "{}:{}-{} — shard prompt ({worst_tokens} tokens) exceeds {}-token prompt budget",
+            s.path, s.start, s.end, cfg.max_prompt_tokens
+        ));
+    }
 }
 
 impl Agent {
@@ -1384,7 +1666,7 @@ impl Agent {
             .min(gov.streams_max.max(1))
             .min(gov.global_max.max(1));
         let mut unreadable = Vec::new();
-        let slices = self
+        let mut slices = self
             .review_slices(&root, &targets, budget, &mut unreadable)
             .await;
         let metas: Vec<SliceMeta> = slices
@@ -1394,32 +1676,43 @@ impl Agent {
                 tokens: s.tokens,
             })
             .collect();
-        let content_tokens: usize = slices.iter().map(|s| s.tokens).sum();
-        let pack_budget = balanced_shard_tokens(content_tokens, parallelism, budget);
-        let shards = pack_shards(&metas, pack_budget);
+        let total_slice_tokens: usize = slices.iter().map(|s| s.tokens).sum();
+        let pack_budget = balanced_shard_tokens(total_slice_tokens, parallelism, budget);
+        let pending_groups = pack_shards(&metas, pack_budget);
         let task = self.task_context_for_classification().to_string();
         let shard_output_reserve = cfg.shard_max_tokens.max(1024);
-        let prompts: Vec<Vec<Message>> = shards
-            .iter()
-            .enumerate()
-            .map(|(i, idx)| {
-                let refs: Vec<&Slice> = idx.iter().map(|&j| &slices[j]).collect();
-                assemble_shard_messages(
-                    &task,
-                    i,
-                    shards.len(),
-                    &refs,
-                    self.config.context_length,
-                    shard_output_reserve,
-                    |room| self.render_review_shard_inventory(room),
-                )
-            })
-            .collect();
+        let max_prompt_tokens = self
+            .config
+            .context_length
+            .saturating_sub(shard_output_reserve);
+        let prompt_cfg = ShardPromptConfig {
+            task: &task,
+            context_length: self.config.context_length,
+            shard_output_reserve,
+            max_prompt_tokens,
+        };
+        let (shards, prompts) = {
+            let this = &*self;
+            let root_ref = root.as_path();
+            finalize_shard_prompts(
+                pending_groups,
+                &mut slices,
+                prompt_cfg,
+                &mut unreadable,
+                |room| this.render_review_shard_inventory(room),
+                move |path, s, e, total| async move {
+                    this.fetch_review_slice(root_ref, &path, s, e, total).await
+                },
+            )
+            .await
+        };
+        let dispatched_slices: usize = shards.iter().map(Vec::len).sum();
+        let content_tokens: usize = shards.iter().flatten().map(|&j| slices[j].tokens).sum();
         let files_targeted = targets.len();
         let start_detail = format!(
             "reading {} files ({} slices, {} tokens measured) in {} shards of ≤{} tokens, {} in parallel",
             files_targeted,
-            slices.len(),
+            dispatched_slices,
             crate::analysis::repo_inventory::group(content_tokens),
             shards.len(),
             crate::analysis::repo_inventory::group(pack_budget),
@@ -1539,7 +1832,7 @@ impl Agent {
             parallelism,
             shard_token_budget: pack_budget,
             content_tokens,
-            slices: slices.len(),
+            slices: dispatched_slices,
             files_targeted,
             ..Default::default()
         };
@@ -1715,11 +2008,10 @@ impl Agent {
         report.unreadable = unreadable;
         report.render_line();
         self.review_shard_progress("review_shards_done", &report.line.clone());
+        let msg_overhead = crate::token_count::estimate_message_tokens(&Message::user(""));
         let used_tokens = crate::token_count::estimate_messages_tokens(&self.messages)
-            .saturating_add(super::context::work_ledger_token_cap(
-                self.max_context_tokens,
-            ))
-            .saturating_add(256);
+            .saturating_add(self.measured_attached_work_ledger_tokens(&self.messages))
+            .saturating_add(msg_overhead);
         let note_budget = self.max_context_tokens.saturating_sub(used_tokens);
         let note = self.with_review_session(|s| {
             s.set_shard_report(report.clone());

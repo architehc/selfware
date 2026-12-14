@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -185,19 +185,223 @@ pub(crate) fn validate_broad_discovery_file_handle(
     }
 }
 
-/// Open one implicitly discovered corpus file without following a final
-/// symlink and require that its inode has exactly one filesystem name.
-///
-/// Private-directory pruning is path based. A hard link can give bytes from
-/// private or out-of-root state an innocuous in-root name, so repository-wide
-/// discovery must refuse multiply linked files. Exact, explicitly named file
-/// reads deliberately use their existing checked-read path instead.
-pub(crate) fn open_broad_discovery_regular(path: &Path) -> std::io::Result<std::fs::File> {
+#[cfg(any(unix, windows))]
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(any(unix, windows))]
+fn macos_private_root_alias(path: &Path) -> Option<PathBuf> {
+    for (alias, real) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rel) = path.strip_prefix(alias) {
+            return Some(if rel.as_os_str().is_empty() {
+                PathBuf::from(real)
+            } else {
+                Path::new(real).join(rel)
+            });
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn strip_workspace_prefix_variants<'a>(
+    path_lex: &'a Path,
+    path_sys: Option<&'a Path>,
+    ws_lex: &Path,
+    ws_sys: Option<&Path>,
+    ws_canon: Option<&Path>,
+) -> Option<&'a Path> {
+    for ws_cand in [Some(ws_lex), ws_sys, ws_canon].into_iter().flatten() {
+        if let Ok(rel) = path_lex.strip_prefix(ws_cand) {
+            return Some(rel);
+        }
+        if let Some(ps) = path_sys {
+            if let Ok(rel) = ps.strip_prefix(ws_cand) {
+                return Some(rel);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(wc) = ws_canon {
+        let wc_plain = strip_windows_verbatim_prefix(wc);
+        if let Ok(rel) = path_lex.strip_prefix(&wc_plain) {
+            return Some(rel);
+        }
+        if let Some(ps) = path_sys {
+            if let Ok(rel) = ps.strip_prefix(&wc_plain) {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(unix, windows))]
+fn path_is_lexically_inside_workspace(
+    path_lex: &Path,
+    path_sys: Option<&Path>,
+    ws_lex: &Path,
+    ws_sys: Option<&Path>,
+    ws_canon: Option<&Path>,
+) -> bool {
+    strip_workspace_prefix_variants(path_lex, path_sys, ws_lex, ws_sys, ws_canon).is_some()
+}
+
+/// Verify on an already-opened descriptor's resolved `real_path` that no
+/// intermediate directory along `path` was swapped for (or traversed through)
+/// a symlink, that a workspace path did not escape the active workspace root,
+/// and that the descriptor did not hop into private discovery state.
+#[cfg(any(unix, windows))]
+pub(crate) fn verify_broad_discovery_descriptor_matches_path(
+    path: &Path,
+    real_path: &Path,
+) -> std::io::Result<()> {
+    if path_contains_private_discovery_state(path) {
+        return Err(broad_discovery_refusal(
+            "broad discovery refuses private discovery state",
+        ));
+    }
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let lex_abs = normalize_lexical_path(&raw_abs);
+    let lex_sys = macos_private_root_alias(&lex_abs);
+
+    if path_contains_private_discovery_state(&raw_abs)
+        || path_contains_private_discovery_state(&lex_abs)
+        || path_contains_private_discovery_state(real_path)
+    {
+        return Err(broad_discovery_refusal(
+            "broad discovery refuses private discovery state",
+        ));
+    }
+
+    // 1. Inside `workspace_root`: require the descriptor's real path to stay
+    //    inside `canon_ws` with zero intermediate symlink hops.
+    let ws_cur = crate::tools::workspace_root::current_path();
+    let ws_abs = if ws_cur.is_absolute() {
+        ws_cur
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&ws_cur))
+            .unwrap_or(ws_cur)
+    };
+    let ws_lex = normalize_lexical_path(&ws_abs);
+    let ws_sys = macos_private_root_alias(&ws_lex);
+    let ws_canon = std::fs::canonicalize(&ws_lex).ok();
+
+    let rel_in_ws = strip_workspace_prefix_variants(
+        &lex_abs,
+        lex_sys.as_deref(),
+        &ws_lex,
+        ws_sys.as_deref(),
+        ws_canon.as_deref(),
+    );
+
+    if let Some(rel) = rel_in_ws {
+        let canon_ws = ws_canon.ok_or_else(|| {
+            broad_discovery_refusal(
+                "broad discovery cannot canonicalize workspace root for descriptor verification",
+            )
+        })?;
+        let expected = canon_ws.join(rel);
+        if !real_path.starts_with(&canon_ws) || real_path != expected {
+            return Err(broad_discovery_refusal(
+                "broad discovery refuses intermediate symlink or workspace escape",
+            ));
+        }
+        return Ok(());
+    }
+
+    // 2. Outside `workspace_root`: fast exact match against lexical path (or
+    //    macOS `/private/{var,tmp,etc}` root alias / Windows verbatim prefix).
+    if real_path == lex_abs || lex_sys.as_deref() == Some(real_path) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if strip_windows_verbatim_prefix(real_path) == lex_abs {
+        return Ok(());
+    }
+
+    // 3. Fallback for OS-managed roots that may carry platform aliases (such as
+    //    Windows 8.3 `RUNNER~1` in `TEMP` or an admin-symlinked `HOME`/`TMPDIR`):
+    //    require zero symlink hops below the deepest matching OS root anchor.
+    let os_anchors = [
+        Some(std::env::temp_dir()),
+        dirs::data_local_dir(),
+        dirs::config_dir(),
+        dirs::home_dir(),
+    ];
+    let mut best_match: Option<(usize, PathBuf, PathBuf)> = None;
+    for anchor in os_anchors.into_iter().flatten() {
+        let anchor_lex = normalize_lexical_path(&anchor);
+        let anchor_sys = macos_private_root_alias(&anchor_lex);
+        let rel_opt = lex_abs.strip_prefix(&anchor_lex).ok().or_else(|| {
+            lex_sys
+                .as_deref()
+                .zip(anchor_sys.as_deref())
+                .and_then(|(ls, asys)| ls.strip_prefix(asys).ok())
+        });
+        if let Some(rel) = rel_opt.filter(|r| !r.as_os_str().is_empty()) {
+            let depth = anchor_lex.components().count();
+            if best_match.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                best_match = Some((depth, anchor_lex, rel.to_path_buf()));
+            }
+        }
+    }
+    if let Some((_, anchor_lex, rel)) = best_match {
+        let canon_anchor = std::fs::canonicalize(&anchor_lex)?;
+        let expected = canon_anchor.join(rel);
+        if real_path == expected {
+            return Ok(());
+        }
+    }
+
+    Err(broad_discovery_refusal(
+        "broad discovery refuses intermediate symlink or directory swap",
+    ))
+}
+
+#[cfg(any(unix, windows))]
+fn open_broad_discovery_regular_raw(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
 
     #[cfg(unix)]
-    {
+    let file = {
         use std::os::unix::fs::OpenOptionsExt;
 
         // O_NONBLOCK prevents a raced special file from hanging the open;
@@ -206,34 +410,76 @@ pub(crate) fn open_broad_discovery_regular(path: &Path) -> std::io::Result<std::
         options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = options.open(path)?;
         validate_broad_discovery_file_handle(&file)?;
-        if !path_contains_private_discovery_state(path) {
-            let real_path = crate::safety::path_validator::fd_real_path(&file, path)?;
-            if path_contains_private_discovery_state(&real_path) {
-                return Err(broad_discovery_refusal(
-                    "broad discovery refuses private discovery state",
-                ));
+        {
+            use std::os::unix::io::AsRawFd;
+            // Regular file confirmed: restore blocking mode before reading.
+            // SAFETY: plain fcntl flag get/set on a live descriptor.
+            unsafe {
+                let fd = file.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags != -1 {
+                    libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                }
             }
         }
-        Ok(file)
-    }
+        file
+    };
 
     #[cfg(windows)]
-    {
+    let file = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = options.open(path)?;
         validate_broad_discovery_file_handle(&file)?;
-        if !path_contains_private_discovery_state(path) {
-            let real_path = crate::safety::path_validator::fd_real_path(&file, path)?;
-            if path_contains_private_discovery_state(&real_path) {
-                return Err(broad_discovery_refusal(
-                    "broad discovery refuses private discovery state",
-                ));
-            }
-        }
-        Ok(file)
+        file
+    };
+
+    let real_path = crate::safety::path_validator::fd_real_path(&file, path)?;
+    Ok((file, real_path))
+}
+
+#[cfg(any(unix, windows))]
+fn open_broad_discovery_regular_with_real_path(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
+    if path_contains_private_discovery_state(path) {
+        return Err(broad_discovery_refusal(
+            "broad discovery refuses private discovery state",
+        ));
+    }
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let lex_abs = normalize_lexical_path(&raw_abs);
+    if path_contains_private_discovery_state(&raw_abs)
+        || path_contains_private_discovery_state(&lex_abs)
+    {
+        return Err(broad_discovery_refusal(
+            "broad discovery refuses private discovery state",
+        ));
+    }
+    let (file, real_path) = open_broad_discovery_regular_raw(path)?;
+    verify_broad_discovery_descriptor_matches_path(path, &real_path)?;
+    Ok((file, real_path))
+}
+
+/// Open one implicitly discovered corpus file without following a final
+/// symlink, require that its inode has exactly one filesystem name, and prove
+/// from the opened descriptor that no intermediate directory was swapped for a
+/// symlink escaping the workspace or entering private discovery state.
+///
+/// Private-directory pruning is path based. A hard link can give bytes from
+/// private or out-of-root state an innocuous in-root name, so repository-wide
+/// discovery must refuse multiply linked files. Exact, explicitly named file
+/// reads deliberately use their existing checked-read path instead.
+pub(crate) fn open_broad_discovery_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(any(unix, windows))]
+    {
+        open_broad_discovery_regular_with_real_path(path).map(|(file, _)| file)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -246,10 +492,172 @@ pub(crate) fn open_broad_discovery_regular(path: &Path) -> std::io::Result<std::
     }
 }
 
+/// Open an implicitly discovered regular file confined to `root`, requiring
+/// `nlink == 1`, non-private discovery state, workspace containment when `root`
+/// sits inside the active workspace, and that the opened descriptor's resolved
+/// real path stays strictly inside the canonical `root` without intermediate
+/// symlink hops below `root`.
+pub(crate) fn open_broad_discovery_regular_in_root(
+    root: &Path,
+    path: &Path,
+) -> std::io::Result<std::fs::File> {
+    if path_contains_private_discovery_state(path) || path_contains_private_discovery_state(root) {
+        return Err(broad_discovery_refusal(
+            "broad discovery refuses private discovery state",
+        ));
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+        let raw_abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let lex_abs = normalize_lexical_path(&raw_abs);
+        let lex_sys = macos_private_root_alias(&lex_abs);
+        let root_abs = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(root)
+        };
+        let root_lex = normalize_lexical_path(&root_abs);
+        let root_sys = macos_private_root_alias(&root_lex);
+        if path_contains_private_discovery_state(&raw_abs)
+            || path_contains_private_discovery_state(&lex_abs)
+            || path_contains_private_discovery_state(&root_abs)
+            || path_contains_private_discovery_state(&root_lex)
+        {
+            return Err(broad_discovery_refusal(
+                "broad discovery refuses private discovery state",
+            ));
+        }
+
+        let canon_root = std::fs::canonicalize(root)?;
+        if path_contains_private_discovery_state(&canon_root) {
+            return Err(broad_discovery_refusal(
+                "broad discovery refuses private discovery state",
+            ));
+        }
+
+        // Enforce workspace containment whenever `root` or `path` is lexically
+        // inside the active workspace root (including macOS `/tmp|/var|/etc`
+        // aliases against canonical `/private/...` workspaces and vice versa).
+        let ws_cur = crate::tools::workspace_root::current_path();
+        let ws_abs = if ws_cur.is_absolute() {
+            ws_cur
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&ws_cur))
+                .unwrap_or(ws_cur)
+        };
+        let ws_lex = normalize_lexical_path(&ws_abs);
+        let ws_sys = macos_private_root_alias(&ws_lex);
+        let ws_canon = std::fs::canonicalize(&ws_lex).ok();
+        let in_ws = path_is_lexically_inside_workspace(
+            &root_lex,
+            root_sys.as_deref(),
+            &ws_lex,
+            ws_sys.as_deref(),
+            ws_canon.as_deref(),
+        ) || path_is_lexically_inside_workspace(
+            &lex_abs,
+            lex_sys.as_deref(),
+            &ws_lex,
+            ws_sys.as_deref(),
+            ws_canon.as_deref(),
+        );
+        let canon_ws = if in_ws {
+            let cw = ws_canon.ok_or_else(|| {
+                broad_discovery_refusal(
+                    "broad discovery cannot canonicalize workspace root for descriptor verification",
+                )
+            })?;
+            if !canon_root.starts_with(&cw) {
+                return Err(broad_discovery_refusal(
+                    "broad discovery refuses workspace escape",
+                ));
+            }
+            Some(cw)
+        } else {
+            None
+        };
+
+        let (file, real_path) = open_broad_discovery_regular_raw(path)?;
+        if path_contains_private_discovery_state(&real_path) {
+            return Err(broad_discovery_refusal(
+                "broad discovery refuses private discovery state",
+            ));
+        }
+        if !real_path.starts_with(&canon_root) {
+            return Err(broad_discovery_refusal(
+                "broad discovery descriptor escaped scan root",
+            ));
+        }
+        if canon_ws
+            .as_deref()
+            .is_some_and(|cw| !real_path.starts_with(cw))
+        {
+            return Err(broad_discovery_refusal(
+                "broad discovery refuses workspace escape",
+            ));
+        }
+
+        let rel_in_root = strip_workspace_prefix_variants(
+            &lex_abs,
+            lex_sys.as_deref(),
+            &root_lex,
+            root_sys.as_deref(),
+            Some(&canon_root),
+        );
+        let Some(rel) = rel_in_root else {
+            return Err(broad_discovery_refusal(
+                "broad discovery path is outside scan root",
+            ));
+        };
+        if real_path != canon_root.join(rel) {
+            return Err(broad_discovery_refusal(
+                "broad discovery refuses intermediate symlink or directory swap",
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, path);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "broad discovery cannot verify hard-link count on this platform",
+        ))
+    }
+}
+
 /// Whether a path is safe to admit through implicit repository discovery.
-/// Any open, type, reparse/symlink, or link-count failure is fail-closed.
+/// Any open, type, reparse/symlink, private-component, or link-count failure is fail-closed.
 pub(crate) fn broad_discovery_file_is_safe(path: &Path) -> bool {
-    !path_contains_private_discovery_state(path) && open_broad_discovery_regular(path).is_ok()
+    if path_contains_private_discovery_state(path) {
+        return false;
+    }
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        cwd.join(path)
+    };
+    if path_contains_private_discovery_state(&raw_abs) {
+        return false;
+    }
+    open_broad_discovery_regular(path).is_ok()
+}
+
+/// Whether `path` discovered under an explicit validated search `root` is safe
+/// to admit without any intermediate symlink hop below `root`.
+pub(crate) fn broad_discovery_file_is_safe_in_root(root: &Path, path: &Path) -> bool {
+    !path_contains_private_discovery_state(path)
+        && open_broad_discovery_regular_in_root(root, path).is_ok()
 }
 
 /// Read one implicitly discovered corpus file as UTF-8 from a single
@@ -257,6 +665,7 @@ pub(crate) fn broad_discovery_file_is_safe(path: &Path) -> bool {
 /// [`crate::tools::file::MAX_SOURCE_READ_SIZE`] (`10 MiB`), returning the
 /// typed error (`ToolError::FileTooLarge` or `std::io::Error`) for callers
 /// that distinguish oversized skips from binary/permission failures.
+#[cfg(test)]
 pub(crate) fn read_broad_discovery_utf8_detailed(path: &Path) -> anyhow::Result<String> {
     if path_contains_private_discovery_state(path) {
         return Err(
@@ -264,6 +673,21 @@ pub(crate) fn read_broad_discovery_utf8_detailed(path: &Path) -> anyhow::Result<
         );
     }
     let file = open_broad_discovery_regular(path)?;
+    crate::tools::file::read_handle_to_string_capped(file, crate::tools::file::MAX_SOURCE_READ_SIZE)
+}
+
+/// Read one implicitly discovered corpus file confined to an explicit
+/// validated search `root`, capped at [`crate::tools::file::MAX_SOURCE_READ_SIZE`].
+pub(crate) fn read_broad_discovery_utf8_detailed_in_root(
+    root: &Path,
+    path: &Path,
+) -> anyhow::Result<String> {
+    if path_contains_private_discovery_state(path) {
+        return Err(
+            broad_discovery_refusal("broad discovery refuses private discovery state").into(),
+        );
+    }
+    let file = open_broad_discovery_regular_in_root(root, path)?;
     crate::tools::file::read_handle_to_string_capped(file, crate::tools::file::MAX_SOURCE_READ_SIZE)
 }
 
@@ -1045,5 +1469,234 @@ mod private_discovery_root_tests {
         assert!(!broad_discovery_file_is_safe(&bridged_file));
         assert!(open_broad_discovery_regular(&bridged_file).is_err());
         assert!(read_broad_discovery_utf8(&bridged_file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broad_discovery_refuses_intermediate_symlink_to_outside_non_private_directory() {
+        use std::os::unix::fs::symlink;
+
+        let ws_tmp = tempfile::tempdir().expect("ws tempdir");
+        let outside_tmp = tempfile::tempdir().expect("outside tempdir");
+
+        let legit_dir = ws_tmp.path().join("src");
+        std::fs::create_dir_all(&legit_dir).expect("create src");
+        let legit_file = legit_dir.join("lib.rs");
+        std::fs::write(&legit_file, "pub fn inside() {}\n").expect("write legit");
+
+        let outside_file = outside_tmp.path().join("leak.rs");
+        std::fs::write(&outside_file, "pub fn outside_non_private() {}\n").expect("write outside");
+
+        let swapped_dir = legit_dir.join("swapped");
+        symlink(outside_tmp.path(), &swapped_dir).expect("symlink outside dir into src/swapped");
+        let escaped_file = swapped_dir.join("leak.rs");
+
+        // 1. Without WorkspaceRoot scope set: legit single-link file passes,
+        //    escaped intermediate-symlink file fails closed on all entrypoints.
+        assert!(broad_discovery_file_is_safe(&legit_file));
+        assert!(open_broad_discovery_regular_in_root(ws_tmp.path(), &legit_file).is_ok());
+        assert!(!broad_discovery_file_is_safe(&escaped_file));
+        assert!(open_broad_discovery_regular(&escaped_file).is_err());
+        assert!(open_broad_discovery_regular_in_root(ws_tmp.path(), &escaped_file).is_err());
+        assert!(read_broad_discovery_utf8(&escaped_file).is_err());
+
+        // 2. With WorkspaceRoot::fixed active: workspace containment also fails closed.
+        let ws_root =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_tmp.path().to_path_buf());
+        crate::tools::workspace_root::sync_scope(ws_root, || {
+            assert!(broad_discovery_file_is_safe(&legit_file));
+            assert!(!broad_discovery_file_is_safe(&escaped_file));
+            assert!(open_broad_discovery_regular(&escaped_file).is_err());
+            assert!(open_broad_discovery_regular_in_root(ws_tmp.path(), &escaped_file).is_err());
+            assert!(read_broad_discovery_utf8(&escaped_file).is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broad_discovery_in_root_refuses_escaping_symlink_root_across_macos_private_aliases() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Helper-level coverage of all `/tmp|/var|/etc` <-> `/private/...` combinations
+        //    (runs identically on Linux and macOS).
+        for (path_raw, ws_raw, ws_canon_raw, expected) in [
+            (
+                "/tmp/sw_ws/escape_link",
+                "/private/tmp/sw_ws",
+                "/private/tmp/sw_ws",
+                true,
+            ),
+            (
+                "/var/folders/ab/cd/ws/escape_link",
+                "/private/var/folders/ab/cd/ws",
+                "/private/var/folders/ab/cd/ws",
+                true,
+            ),
+            (
+                "/private/tmp/sw_ws/escape_link",
+                "/tmp/sw_ws",
+                "/private/tmp/sw_ws",
+                true,
+            ),
+            (
+                "/tmp/sw_ws-sibling/escape_link",
+                "/private/tmp/sw_ws",
+                "/private/tmp/sw_ws",
+                false,
+            ),
+        ] {
+            let p_lex = Path::new(path_raw);
+            let p_sys = macos_private_root_alias(p_lex);
+            let w_lex = Path::new(ws_raw);
+            let w_sys = macos_private_root_alias(w_lex);
+            let w_canon = Path::new(ws_canon_raw);
+            assert_eq!(
+                path_is_lexically_inside_workspace(
+                    p_lex,
+                    p_sys.as_deref(),
+                    w_lex,
+                    w_sys.as_deref(),
+                    Some(w_canon),
+                ),
+                expected,
+                "unexpected membership for path={path_raw} vs ws={ws_raw}"
+            );
+        }
+
+        // 2. End-to-end filesystem check under `/tmp` (where on macOS `/tmp/...` is an alias
+        //    for canonical `/private/tmp/...`): an escaping symlink passed as `root` via the
+        //    alias spelling MUST fail closed when `WorkspaceRoot` holds the canonical
+        //    `/private/...` path, and vice versa, while an internal symlink root stays allowed.
+        let ws_alias_tmp = tempfile::Builder::new()
+            .prefix("sw-ws-alias-")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().expect("fallback ws tempdir"));
+        let outside_tmp = tempfile::Builder::new()
+            .prefix("sw-outside-alias-")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().expect("fallback outside tempdir"));
+
+        let ws_alias_path = ws_alias_tmp.path().to_path_buf();
+        let ws_canon_path = ws_alias_path.canonicalize().expect("canonicalize ws");
+
+        let real_inside = ws_alias_path.join("real_src");
+        std::fs::create_dir_all(&real_inside).expect("create real_src");
+        std::fs::write(real_inside.join("inside.rs"), "pub fn ok() {}\n").expect("write inside");
+
+        let internal_link_alias = ws_alias_path.join("internal_link");
+        symlink(&real_inside, &internal_link_alias).expect("create internal symlink");
+        let internal_link_canon = ws_canon_path.join("internal_link");
+
+        std::fs::write(
+            outside_tmp.path().join("outside.rs"),
+            "pub fn escaped() {}\n",
+        )
+        .expect("write outside");
+        let escape_link_alias = ws_alias_path.join("escape_link");
+        symlink(outside_tmp.path(), &escape_link_alias).expect("create escaping symlink");
+        let escape_link_canon = ws_canon_path.join("escape_link");
+
+        // WorkspaceRoot fixed to canonical `/private/tmp/...` while `root` uses `/tmp/...` alias:
+        let canon_ws_scope =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon_path.clone());
+        crate::tools::workspace_root::sync_scope(canon_ws_scope, || {
+            assert!(
+                open_broad_discovery_regular_in_root(
+                    &escape_link_alias,
+                    &escape_link_alias.join("outside.rs"),
+                )
+                .is_err(),
+                "escaping symlink root via /tmp alias must fail closed under /private/tmp workspace"
+            );
+            assert!(
+                !broad_discovery_file_is_safe_in_root(
+                    &escape_link_alias,
+                    &escape_link_alias.join("outside.rs"),
+                ),
+                "broad_discovery_file_is_safe_in_root must reject escaping /tmp alias root"
+            );
+            assert!(
+                open_broad_discovery_regular_in_root(
+                    &internal_link_alias,
+                    &internal_link_alias.join("inside.rs"),
+                )
+                .is_ok(),
+                "in-workspace symlink root via /tmp alias must remain allowed"
+            );
+        });
+
+        // WorkspaceRoot fixed to `/tmp/...` alias while `root` uses canonical `/private/tmp/...`:
+        let alias_ws_scope =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_alias_path.clone());
+        crate::tools::workspace_root::sync_scope(alias_ws_scope, || {
+            assert!(
+                open_broad_discovery_regular_in_root(
+                    &escape_link_canon,
+                    &escape_link_canon.join("outside.rs"),
+                )
+                .is_err(),
+                "escaping symlink root via /private/tmp path must fail closed under /tmp workspace"
+            );
+            assert!(
+                open_broad_discovery_regular_in_root(
+                    &internal_link_canon,
+                    &internal_link_canon.join("inside.rs"),
+                )
+                .is_ok(),
+                "in-workspace symlink root via /private/tmp path must remain allowed"
+            );
+        });
+    }
+
+    #[test]
+    fn broad_discovery_refuses_lexical_and_root_private_discovery_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_canon = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(ws_canon.join("public.rs"), "pub fn ok() {}\n").unwrap();
+
+        for priv_dir_name in [
+            ".claude",
+            ".CLAUDE",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
+            ".git",
+            ".selfware",
+        ] {
+            let priv_dir = ws_canon.join(priv_dir_name);
+            std::fs::create_dir_all(&priv_dir).unwrap();
+            let secret = priv_dir.join("secret.rs");
+            std::fs::write(&secret, "pub fn secret() {}\n").unwrap();
+
+            let scope = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone());
+            crate::tools::workspace_root::sync_scope(scope, || {
+                assert!(
+                    open_broad_discovery_regular(&secret).is_err(),
+                    "open_broad_discovery_regular must refuse lexical private path {priv_dir_name}"
+                );
+                assert!(
+                    open_broad_discovery_regular_in_root(&priv_dir, &secret).is_err(),
+                    "open_broad_discovery_regular_in_root must refuse private scan root {priv_dir_name}"
+                );
+                assert!(
+                    open_broad_discovery_regular_in_root(&ws_canon, &secret).is_err(),
+                    "open_broad_discovery_regular_in_root must refuse private child {priv_dir_name}"
+                );
+                assert!(
+                    !broad_discovery_file_is_safe(&secret),
+                    "broad_discovery_file_is_safe must refuse {priv_dir_name}"
+                );
+                let dotdot = priv_dir.join("..").join("public.rs");
+                assert!(
+                    open_broad_discovery_regular(&dotdot).is_err(),
+                    "raw path traversing private directory {priv_dir_name}/../public.rs must fail closed"
+                );
+                assert!(
+                    verify_broad_discovery_descriptor_matches_path(&secret, &secret).is_err(),
+                    "verify_broad_discovery_descriptor_matches_path must refuse lexical private path {priv_dir_name}"
+                );
+            });
+        }
     }
 }

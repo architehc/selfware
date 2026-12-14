@@ -717,3 +717,115 @@ async fn test_store_fails_closed_and_clears_index_complete_on_zero_and_partial_w
         "index_complete must not stay true after a partial write failure"
     );
 }
+
+#[tokio::test]
+async fn test_store_fails_closed_on_corrupt_or_unreadable_primary_without_writing_secondary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LongTermStore::new(dir.path().to_path_buf());
+
+    // 1. Corrupt regular primary `{safe_id}.json` must fail `store()` immediately:
+    //    never fall through to a disambiguated secondary path and never overwrite/delete primary.
+    let primary_path = dir.path().join("corrupt_id.json");
+    let secondary_path = dir
+        .path()
+        .join(format!("{}.json", disambiguated_record_stem("corrupt_id")));
+    std::fs::write(&primary_path, "{not valid TemporalRecord json").unwrap();
+
+    let err = store
+        .store(&[make_record_with(
+            "corrupt_id",
+            "fresh content",
+            vec![],
+            vec![],
+        )])
+        .await
+        .expect_err("corrupt primary record file must fail store() instead of writing secondary");
+    assert!(
+        err.to_string().contains("corrupt_id"),
+        "expected record id in error: {err}"
+    );
+    assert!(
+        !secondary_path.exists(),
+        "corrupt primary must never write disambiguated secondary {}",
+        secondary_path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&primary_path).unwrap(),
+        "{not valid TemporalRecord json",
+        "corrupt primary must remain untouched on disk"
+    );
+
+    // 2. Unreadable regular primary (chmod 0o000, when not running as root) also fails closed
+    //    without writing a disambiguated secondary file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } != 0 {
+            let locked_primary = dir.path().join("locked_id.json");
+            let locked_secondary = dir
+                .path()
+                .join(format!("{}.json", disambiguated_record_stem("locked_id")));
+            std::fs::write(&locked_primary, "{\"id\":\"locked_id\"}").unwrap();
+            std::fs::set_permissions(&locked_primary, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let res = store
+                .store(&[make_record_with("locked_id", "fresh", vec![], vec![])])
+                .await;
+            std::fs::set_permissions(&locked_primary, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(
+                res.is_err(),
+                "unreadable primary record must fail store() instead of falling through"
+            );
+            assert!(
+                !locked_secondary.exists(),
+                "unreadable primary must never create disambiguated secondary"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_consolidation_store_refuses_symlinked_ancestor_above_selfware() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    symlink(&real_target, &home_link).unwrap();
+
+    // 1. Neither `.selfware` nor `consolidation` exists yet under `real_target`.
+    let missing_leaf = home_link.join(".selfware").join("consolidation");
+    let store = LongTermStore::new(missing_leaf);
+    assert!(
+        store.load_all().is_err(),
+        "missing leaf under symlinked ancestor must fail load_all instead of returning Ok([])"
+    );
+    assert!(store.load_all_report().is_err());
+    assert!(store.query_by_tag("any").is_err());
+    assert!(store.index_existing().await.is_err());
+    assert!(
+        store.store(&[make_record("rec_1")]).await.is_err(),
+        "store() must refuse create_dir_all through symlinked ancestor"
+    );
+    assert!(
+        !real_target.join(".selfware").exists(),
+        "store() must not create directories inside real_target through home_link"
+    );
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+    //    existing ancestor is real while `home_link` above it is a symlink), both load and store
+    //    must still fail closed without creating `consolidation`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(store.load_all().is_err());
+    assert!(store.load_all_report().is_err());
+    assert!(store.query_by_tag("any").is_err());
+    assert!(store.index_existing().await.is_err());
+    assert!(store.store(&[make_record("rec_2")]).await.is_err());
+    assert!(
+        !real_target.join(".selfware").join("consolidation").exists(),
+        "consolidation leaf must never be created inside real_target"
+    );
+}

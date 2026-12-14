@@ -219,12 +219,13 @@ pub(crate) fn source_files(
         }
     }
 
-    // .gitignore: keep only what git would show. A target whose every file
-    // is ignored (the caller pointed at an ignored tree on purpose) keeps
-    // the walk's own result rather than coming back empty.
+    // .gitignore: inside a git work tree, retain only what `git ls-files`
+    // considers visible — including when every walked source file is ignored
+    // (an all-ignored tree yields zero files with `gitignore_applied = true`,
+    // matching `RepoInventory::scan`).
     // NOTE(fixer S): single `git ls-files` spawn, via the inventory helper
     // (sanitized env); route through the shared git-spawn helper.
-    if !walk.files.is_empty() {
+    if !walk.files.is_empty() || std::fs::symlink_metadata(target.join(".git")).is_ok() {
         let probe = crate::analysis::repo_inventory::probe_git_visible_files(target);
         apply_git_visible_filter(&mut walk, target, probe, walk_saw_non_utf8);
     }
@@ -267,15 +268,95 @@ pub(crate) fn apply_git_visible_filter(
                     Err(_) => kept.push(p.clone()),
                 }
             }
-            if !kept.is_empty() || !invalid_utf8_paths.is_empty() {
-                walk.files = kept;
-                walk.gitignore_applied = true;
-            }
+            walk.files = kept;
+            walk.gitignore_applied = true;
         }
         crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => {}
         crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
             walk.truncated = true;
             walk.gitignore_error = Some(reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::introspect::{CodeIntrospect, CodeQuery, IntrospectResult, MAX_WALK_DEPTH};
+    use crate::tools::Tool;
+    use serde_json::json;
+
+    fn write_fixture(root: &Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn all_gitignored_work_tree_yields_empty_walk_with_gitignore_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+
+        // Case 1: `.gitignore` ignores `*` so `git ls-files` returns 0 paths.
+        write_fixture(root, ".gitignore", "*\n");
+        write_fixture(
+            root,
+            "src/ignored.rs",
+            "pub fn leaked_ignored_symbol() {}\n",
+        );
+
+        let walked = source_files(root, None, MAX_WALK_DEPTH).unwrap();
+        assert!(walked.files.is_empty(), "{walked:?}");
+        assert!(walked.gitignore_applied, "{walked:?}");
+        assert!(!walked.truncated, "{walked:?}");
+        assert!(walked.gitignore_error.is_none(), "{walked:?}");
+
+        let safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", root.to_string_lossy())],
+            ..SafetyConfig::default()
+        };
+        let introspected: IntrospectResult = serde_json::from_value(
+            CodeIntrospect::with_safety_config(safety.clone())
+                .execute(json!({"target": root.to_string_lossy(), "max_tokens": 8000}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(introspected.coverage.files_total, 0);
+        assert_eq!(introspected.coverage.files_included, 0);
+        assert!(introspected.coverage.gitignore_applied);
+        assert!(!introspected.truncated);
+        assert!(!introspected.content.contains("leaked_ignored_symbol"));
+
+        let queried = CodeQuery::with_safety_config(safety)
+            .execute(json!({
+                "query": "leaked_ignored_symbol",
+                "scope": root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(queried["total_matches"], 0, "{queried}");
+        assert_eq!(queried["truncated"], false, "{queried}");
+        assert_eq!(queried["incomplete_corpus"], false, "{queried}");
+
+        // Case 2: non-source files are visible in `git ls-files`, while every
+        // walked code file is gitignored (`kept` is empty, `visible` is non-empty).
+        write_fixture(root, ".gitignore", "*.rs\n");
+        write_fixture(root, "README.md", "# visible non-code\n");
+        let walked_code_ignored = source_files(root, None, MAX_WALK_DEPTH).unwrap();
+        assert!(
+            walked_code_ignored.files.is_empty(),
+            "{walked_code_ignored:?}"
+        );
+        assert!(walked_code_ignored.gitignore_applied);
+        assert!(!walked_code_ignored.truncated);
     }
 }

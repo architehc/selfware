@@ -1121,13 +1121,12 @@ where
 
     let stage_valid = match std::fs::symlink_metadata(&stage_dest) {
         Ok(meta) => {
-            let mut ok =
-                !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0;
+            let ok = !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0;
             #[cfg(unix)]
-            {
+            let ok = {
                 use std::os::unix::fs::MetadataExt;
-                ok = ok && meta.nlink() == 1;
-            }
+                ok && meta.nlink() == 1
+            };
             ok
         }
         Err(_) => false,

@@ -530,21 +530,13 @@ impl AttemptGuard {
             *last = usage.clone();
         }
         attempt.raw_usage = Some(usage.clone());
-        let prior_had_nonzero_prompt = attempt
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.effective_prompt_tokens_for_floor() > 0);
         if effective_coverage.prompt {
             if let Some(floor) = attempt.expected_prompt_floor {
                 let snapshot_effective = usage.effective_prompt_tokens_for_floor();
-                if snapshot_effective > 0 {
-                    let ok = usage.verifies_prompt_floor(floor);
-                    attempt.prompt_floor_verified = if prior_had_nonzero_prompt {
-                        Some(attempt.prompt_floor_verified.unwrap_or(true) && ok)
-                    } else {
-                        Some(ok)
-                    };
-                    if !ok {
+                let ok = usage.verifies_prompt_floor(floor);
+                attempt.prompt_floor_verified = Some(ok);
+                if !ok {
+                    if snapshot_effective > 0 {
                         tracing::warn!(
                             model = %attempt.model,
                             reported_prompt_tokens = usage.prompt_tokens,
@@ -552,11 +544,7 @@ impl AttemptGuard {
                             expected_prompt_floor = floor,
                             "Provider reported prompt_tokens below expected prompt floor on attempt"
                         );
-                    }
-                } else if !prior_had_nonzero_prompt {
-                    let ok = usage.verifies_prompt_floor(floor);
-                    attempt.prompt_floor_verified = Some(ok);
-                    if !ok {
+                    } else {
                         tracing::warn!(
                             model = %attempt.model,
                             reported_prompt_tokens = usage.prompt_tokens,
@@ -567,9 +555,9 @@ impl AttemptGuard {
                     }
                 }
             }
-        } else if !usage.is_complete_for_budget() && !prior_had_nonzero_prompt {
+        } else if !usage.is_complete_for_budget() {
             if let Some(floor) = attempt.expected_prompt_floor {
-                let ok = usage.verifies_prompt_floor(floor);
+                let ok = effective_coverage.prompt && usage.verifies_prompt_floor(floor);
                 attempt.prompt_floor_verified = Some(ok);
                 if !ok {
                     tracing::warn!(
@@ -1365,5 +1353,66 @@ mod tests {
         assert_eq!(est.completion_tokens, 120);
         assert_eq!(est.total_tokens, 3_620);
         assert_eq!(ledger.total().total_tokens, 3_620);
+    }
+
+    #[test]
+    fn trailing_zero_or_all_zero_snapshot_clears_sticky_prompt_floor_verified() {
+        let ledger = UsageLedger::default();
+
+        // 1. Above-floor snapshot followed by explicit zero prompt_tokens (0/5/5).
+        let attempt1 = ledger.begin("m");
+        attempt1.set_expected_prompt_floor(Some(2_000));
+        attempt1.record_with_coverage(
+            &Usage {
+                prompt_tokens: 3_000,
+                completion_tokens: 1,
+                total_tokens: 3_001,
+                ..Default::default()
+            },
+            UsageCoverage::all(),
+        );
+        assert_eq!(ledger.attempts()[0].prompt_floor_verified, Some(true));
+
+        attempt1.record_with_coverage(
+            &Usage {
+                prompt_tokens: 0,
+                completion_tokens: 5,
+                total_tokens: 5,
+                ..Default::default()
+            },
+            UsageCoverage::all(),
+        );
+        attempt1.complete();
+
+        let snap1 = &ledger.attempts()[0];
+        assert_eq!(snap1.prompt_floor_verified, Some(false));
+        assert_eq!(snap1.raw_usage.as_ref().unwrap().prompt_tokens, 0);
+        assert_eq!(snap1.usage.as_ref().unwrap().prompt_tokens, 3_000);
+
+        // 2. Above-floor snapshot followed by incomplete 0/0/0 snapshot.
+        let attempt2 = ledger.begin("m");
+        attempt2.set_expected_prompt_floor(Some(2_000));
+        attempt2.record_json(
+            r#"{"usage":{"prompt_tokens":3000,"completion_tokens":1,"total_tokens":3001}}"#,
+        );
+        assert_eq!(ledger.attempts()[1].prompt_floor_verified, Some(true));
+
+        attempt2
+            .record_json(r#"{"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#);
+        attempt2.complete();
+
+        let snap2 = &ledger.attempts()[1];
+        assert_eq!(snap2.prompt_floor_verified, Some(false));
+        assert_eq!(snap2.raw_usage.as_ref().unwrap().total_tokens, 0);
+        assert_eq!(snap2.usage.as_ref().unwrap().prompt_tokens, 3_000);
+
+        // 3. Completion-only delta omitting prompt_tokens does not overwrite verified prompt floor.
+        let attempt3 = ledger.begin("m");
+        attempt3.set_expected_prompt_floor(Some(2_000));
+        attempt3.record_json(r#"{"usage":{"prompt_tokens":3000}}"#);
+        assert_eq!(ledger.attempts()[2].prompt_floor_verified, Some(true));
+        attempt3.record_json(r#"{"usage":{"completion_tokens":12}}"#);
+        attempt3.complete();
+        assert_eq!(ledger.attempts()[2].prompt_floor_verified, Some(true));
     }
 }

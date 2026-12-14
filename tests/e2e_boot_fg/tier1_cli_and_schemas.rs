@@ -275,7 +275,7 @@ fn t1_functiongemma_boot_tool_declarations_have_valid_openai_schema_shape() {
 }
 
 #[test]
-fn t1_boot_schemas_json_exports_26_canonical_tools_desktop_and_mobile() {
+fn t1_boot_schemas_json_exports_28_canonical_tools_desktop_and_mobile() {
     let env = IsolatedSelfwareEnv::new();
     let schemas = env.run_json(&["boot", "--schemas-json"]);
     let arr = schemas
@@ -283,14 +283,14 @@ fn t1_boot_schemas_json_exports_26_canonical_tools_desktop_and_mobile() {
         .expect("boot --schemas-json must emit a JSON array");
     assert_eq!(
         arr.len(),
-        26,
-        "expected 26 canonical tools (19 desktop + 7 mobile-only), got {}",
+        33,
+        "expected 33 canonical tools (26 desktop + 7 mobile-only), got {}",
         arr.len()
     );
 
     let names: Vec<&str> = arr.iter().filter_map(|s| s["name"].as_str()).collect();
     for expected in [
-        // 19 desktop tools (including Feature 19 folder-access tools)
+        // 26 desktop tools (including folder-access, access_*, and schedule_* tools)
         "diagnose_hardware",
         "diagnose_environment",
         "diagnose_endpoint",
@@ -310,6 +310,13 @@ fn t1_boot_schemas_json_exports_26_canonical_tools_desktop_and_mobile() {
         "setup_mobile_tunnel",
         "request_foreground_consent",
         "select_endpoint",
+        "access_check",
+        "access_set",
+        "schedule_list",
+        "schedule_check",
+        "schedule_set",
+        "schedule_remove",
+        "schedule_run_due",
         // 7 mobile Micro-App tools
         "create_micro_app",
         "edit_micro_app",
@@ -341,7 +348,7 @@ fn t1_boot_schemas_json_exports_26_canonical_tools_desktop_and_mobile() {
                 .is_some_and(|sf| sf.iter().any(|v| v.as_str() == Some("mobile")))
         })
         .count();
-    assert_eq!(desktop_count, 19, "expected 19 desktop-tagged schemas");
+    assert_eq!(desktop_count, 26, "expected 26 desktop-tagged schemas");
     assert_eq!(mobile_count, 19, "expected 19 mobile-tagged schemas");
 
     for entry in arr {

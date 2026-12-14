@@ -175,10 +175,25 @@ fn is_macos_system_root_symlink(
     raw_dir: &std::path::Path,
     full_dir: &std::path::Path,
 ) -> bool {
-    cfg!(target_os = "macos")
-        && candidate != raw_dir
-        && candidate != full_dir
-        && matches!(candidate.to_str(), Some("/var" | "/tmp" | "/etc"))
+    #[cfg(target_os = "macos")]
+    {
+        candidate != raw_dir
+            && candidate != full_dir
+            && ((candidate == std::path::Path::new("/var")
+                && std::fs::read_link(candidate).ok().as_deref()
+                    == Some(std::path::Path::new("private/var")))
+                || (candidate == std::path::Path::new("/tmp")
+                    && std::fs::read_link(candidate).ok().as_deref()
+                        == Some(std::path::Path::new("private/tmp")))
+                || (candidate == std::path::Path::new("/etc")
+                    && std::fs::read_link(candidate).ok().as_deref()
+                        == Some(std::path::Path::new("private/etc"))))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, raw_dir, full_dir);
+        false
+    }
 }
 
 fn inspect_no_symlink_dir_candidate(
@@ -190,7 +205,10 @@ fn inspect_no_symlink_dir_candidate(
     match std::fs::symlink_metadata(candidate) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                if is_target_leaf || !is_macos_system_root_symlink(candidate, raw_dir, full_dir) {
+                if is_target_leaf
+                    || !is_macos_system_root_symlink(candidate, raw_dir, full_dir)
+                    || !std::fs::metadata(candidate).is_ok_and(|m| m.is_dir())
+                {
                     anyhow::bail!(
                         "refusing symlinked output directory or ancestor: {}",
                         candidate.display()

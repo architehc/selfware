@@ -2080,11 +2080,11 @@ fn validate_compose_command_value(
     }
 }
 
-pub fn dockerfile_references_private_discovery(dockerfile: &std::path::Path) -> anyhow::Result<()> {
-    if !dockerfile.is_file() {
-        return Ok(());
-    }
-    let text = crate::tools::file::read_to_string_capped(dockerfile, 1024 * 1024)?;
+pub fn dockerfile_bytes_reference_private_discovery(
+    bytes: &[u8],
+    dockerfile_label: &std::path::Path,
+) -> anyhow::Result<()> {
+    let text = String::from_utf8_lossy(bytes);
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -2093,9 +2093,26 @@ pub fn dockerfile_references_private_discovery(dockerfile: &std::path::Path) -> 
         if let Some(priv_dir) = command_arg_references_private_discovery(trimmed) {
             anyhow::bail!(
                 "Dockerfile '{}' references private discovery directory '{priv_dir}'",
-                dockerfile.display()
+                dockerfile_label.display()
             );
         }
     }
     Ok(())
+}
+
+pub fn dockerfile_references_private_discovery(dockerfile: &std::path::Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(dockerfile) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return Ok(()),
+        Ok(_) | Err(_) => {}
+    }
+    let file =
+        crate::safety::source_context::open_broad_discovery_regular(dockerfile).map_err(|e| {
+            anyhow::anyhow!(
+                "Refusing Dockerfile '{}' (must be regular single-link file): {e}",
+                dockerfile.display()
+            )
+        })?;
+    let bytes = crate::tools::file::read_handle_to_bytes_capped(file, 1024 * 1024)?;
+    dockerfile_bytes_reference_private_discovery(&bytes, dockerfile)
 }

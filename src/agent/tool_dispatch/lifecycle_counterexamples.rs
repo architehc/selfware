@@ -215,10 +215,240 @@ fn the_dispatcher_and_phi_split_commands_the_same_way() {
         "cargo build && ./run.sh",
         "make; make install",
         "cat f | tee out.txt",
+        "ls -la\npython3 fix.py",
+        "echo hi\r\npython3 fix.py",
     ] {
         assert!(
             super::helpers::split_shell_segments(command).len() > 1,
             "`{command}` is a compound command and must split"
+        );
+    }
+}
+
+#[test]
+fn newline_chains_and_command_substitutions_never_hide_behind_observational_prefixes() {
+    for command in [
+        "ls -la\npython3 fix.py",
+        "echo hi\npython3 fix.py",
+        "echo hi\nbash deploy.sh",
+        "cd /tmp\npython3 fix.py",
+        "ls -la\r\npython3 fix.py",
+        "echo $(python3 fix.py)",
+        "ls `python3 fix.py`",
+        "echo \"$(python3 fix.py &)\"",
+        "echo \"`python3 fix.py &`\"",
+        "echo \"it's $(python3 fix.py)\"",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` executes a second command or substitution and must not be observational"
+        );
+        assert!(
+            classified_as_mutating(command),
+            "`{command}` must advance the mutation sequence"
+        );
+    }
+
+    // Operators inside `$(...)` or backticks stay inside that segment rather
+    // than splitting the outer command into misleading fragments.
+    assert_eq!(
+        super::helpers::split_shell_segments("echo \"$(python3 fix.py &)\""),
+        vec!["echo \"$(python3 fix.py &)\"".to_string()]
+    );
+    assert_eq!(
+        super::helpers::split_shell_segments("ls `python3 fix.py &`"),
+        vec!["ls `python3 fix.py &`".to_string()]
+    );
+
+    // Single-quoted `$(...)` and backticks are literal text in Bourne shell.
+    for literal in ["echo '$(python3 fix.py)'", "echo '`python3 fix.py`'"] {
+        assert!(
+            shell_command_is_observational(literal),
+            "`{literal}` prints literal single-quoted text and stays observational"
+        );
+        assert!(!classified_as_mutating(literal));
+    }
+}
+
+#[test]
+fn escaped_cr_before_lf_and_process_substitutions_never_hide_behind_observational_prefixes() {
+    assert_eq!(
+        super::helpers::split_shell_segments("echo hi\\\r\npython3 fix.py"),
+        vec!["echo hi\\\r".to_string(), "python3 fix.py".to_string()]
+    );
+    assert_eq!(
+        super::helpers::split_shell_segments("cat file\\\r\npython3 fix.py"),
+        vec!["cat file\\\r".to_string(), "python3 fix.py".to_string()]
+    );
+    assert_eq!(
+        super::helpers::split_shell_segments("cat <(echo a; python3 fix.py)"),
+        vec!["cat <(echo a; python3 fix.py)".to_string()]
+    );
+
+    for command in [
+        "echo hi\\\r\npython3 fix.py",
+        "cat file\\\r\npython3 fix.py",
+        "ls -la\\\r\npython3 fix.py",
+        "cat <(python3 fix.py)",
+        "diff <(python3 fix.py) file",
+        "cat <(echo a; python3 fix.py)",
+        "cat >(python3 fix.py)",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` executes a second command or process substitution and must not be observational"
+        );
+        assert!(
+            classified_as_mutating(command),
+            "`{command}` must advance the mutation sequence"
+        );
+        assert!(
+            crate::phi::observer::command_may_mutate(command),
+            "`{command}` must also register as potentially mutating in Phi's observer"
+        );
+    }
+
+    // Bash does NOT perform process substitution inside single or double quotes,
+    // and genuine POSIX `\` + `\n` remains a single observational command.
+    for literal in [
+        "echo '<(python3 fix.py)'",
+        "echo \"<(python3 fix.py)\"",
+        "grep \"<(\" src/lib.rs",
+        "echo hi \\\n  world",
+    ] {
+        assert!(
+            shell_command_is_observational(literal),
+            "`{literal}` does not run a process substitution or second command"
+        );
+        assert!(!classified_as_mutating(literal), "`{literal}`");
+    }
+}
+
+#[test]
+fn posix_backslash_lf_continuations_and_git_output_flags_never_hide_behind_read_only_prefixes() {
+    assert_eq!(
+        super::helpers::fold_posix_backslash_lf_continuations("echo \"$\\\n(python3 fix.py)\""),
+        "echo \"$(python3 fix.py)\""
+    );
+    assert_eq!(
+        super::helpers::fold_posix_backslash_lf_continuations("find . -\\\ndelete"),
+        "find . -delete"
+    );
+    assert_eq!(
+        super::helpers::fold_posix_backslash_lf_continuations("echo '$\\\n(python3 fix.py)'"),
+        "echo '$\\\n(python3 fix.py)'"
+    );
+    assert_eq!(
+        super::helpers::fold_posix_backslash_lf_continuations("echo hi\\\r\npython3 fix.py"),
+        "echo hi\\\r\npython3 fix.py"
+    );
+
+    for command in [
+        "echo \"$\\\n(python3 fix.py)\"",
+        "echo $\\\n(python3 fix.py)",
+        "cat <\\\n(python3 fix.py)",
+        "cat >\\\n(python3 fix.py)",
+        "find . \\\n-delete",
+        "find . -\\\ndelete",
+        "find . \\\n-exec rm {} +",
+        "find . \\\n-fprint out.txt",
+        "find .\t-delete",
+        "git diff --output=out",
+        "git diff --output out",
+        "git log --output=out",
+        "git show --output=out",
+        "git diff --ext-diff",
+        "git \\\ndiff --output=out",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` writes or runs a subcommand after POSIX continuation folding"
+        );
+        assert!(
+            classified_as_mutating(command),
+            "`{command}` must advance mutation_sequence"
+        );
+        assert!(
+            crate::phi::observer::command_may_mutate(command),
+            "`{command}` must also register as potentially mutating in Phi's observer"
+        );
+    }
+
+    for literal in [
+        "echo '$\\\n(python3 fix.py)'",
+        "echo hi \\\n  world",
+        "find . \\\n  -name '*.rs'",
+    ] {
+        assert!(
+            shell_command_is_observational(literal),
+            "`{literal}` stays observational"
+        );
+        assert!(!classified_as_mutating(literal), "`{literal}`");
+        assert!(
+            !crate::phi::observer::command_may_mutate(literal),
+            "`{literal}`"
+        );
+    }
+}
+
+#[test]
+fn go_test_compile_only_and_mvn_skip_tests_classify_with_authoritative_compile_kind() {
+    use super::helpers::{
+        command_is_noop_verification, shell_command_verification_kind, VerificationKind,
+    };
+
+    for standalone_skip in [
+        "go test -c",
+        "go test -c ./...",
+        "GOFLAGS=-c go test",
+        "export GOFLAGS=-c && go test ./...",
+        "mvn test -DskipTests",
+        "mvn test -DskipTests=true",
+        "mvn test -Dmaven.test.skip=true",
+        "MAVEN_OPTS=-DskipTests mvn test",
+    ] {
+        assert!(
+            command_is_noop_verification(standalone_skip),
+            "`{standalone_skip}` executes no tests and must be noop"
+        );
+        assert!(
+            !shell_command_is_verification(standalone_skip),
+            "`{standalone_skip}` must not classify as test verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(standalone_skip),
+            None,
+            "`{standalone_skip}` must never return TestExecution"
+        );
+    }
+
+    for real_test in ["go test -c=false ./...", "mvn test -DskipTests=false"] {
+        assert!(!command_is_noop_verification(real_test), "`{real_test}`");
+        assert!(shell_command_is_verification(real_test), "`{real_test}`");
+        assert_eq!(
+            shell_command_verification_kind(real_test),
+            Some(VerificationKind::TestExecution),
+            "`{real_test}` disables the skip flag and runs tests"
+        );
+    }
+
+    for compound_compile in [
+        "go test -c && go vet ./...",
+        "mvn test -DskipTests && cargo clippy",
+        "mvn test -Dmaven.test.skip=true && cargo check",
+    ] {
+        assert!(
+            !command_is_noop_verification(compound_compile),
+            "`{compound_compile}` runs a real compile/lint check"
+        );
+        assert!(
+            shell_command_is_verification(compound_compile),
+            "`{compound_compile}` must classify as verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound_compile),
+            Some(VerificationKind::CompileOrLint),
+            "`{compound_compile}` must classify as CompileOrLint, never TestExecution"
         );
     }
 }
@@ -301,10 +531,16 @@ mod agent_lifecycle {
     /// uncommitted changes, and asserting "some refusal" would let a test pass
     /// for a reason it never meant to check.
     async fn verification_refusal(agent: &mut Agent) -> Option<String> {
-        agent
-            .check_completion_gate()
+        let verdict = if let Some(root) = agent.task_verification_root.clone() {
+            crate::tools::workspace_root::scope(
+                crate::tools::workspace_root::WorkspaceRoot::fixed(root),
+                agent.check_completion_gate(),
+            )
             .await
-            .filter(|r| r.contains("FailingTestsAccepted") || r.contains("StaleVerification"))
+        } else {
+            agent.check_completion_gate().await
+        };
+        verdict.filter(|r| r.contains("FailingTestsAccepted") || r.contains("StaleVerification"))
     }
 
     /// Put a tool call through the same function both dispatch sites call.
@@ -946,5 +1182,235 @@ mod agent_lifecycle {
         );
         dispatch(&mut agent, "npm_install", json!({}), true);
         assert_eq!(agent.mutation_sequence, 2, "an install rewrites lockfiles");
+    }
+
+    #[tokio::test]
+    async fn escaped_crlf_and_input_process_substitution_advance_mutation_sequence() {
+        let (mut agent, _dir) = agent().await;
+        dispatch(
+            &mut agent,
+            "file_write",
+            json!({ "path": "calculator.py", "content": "def add(a, b): return a + b\n" }),
+            true,
+        );
+        shell(&mut agent, "python3 -m unittest", true);
+        assert_eq!(agent.mutation_sequence, 1);
+        assert_eq!(agent.last_successful_verification_mutation_sequence, 1);
+
+        shell(&mut agent, "echo hi\\\r\npython3 fix.py", true);
+        assert_eq!(
+            agent.mutation_sequence, 2,
+            "escaped CR before LF splits in bash; the trailing script must advance mutation_sequence"
+        );
+        shell(
+            &mut agent,
+            "echo hi\\\r\nsed -i s/add/plus/ calculator.py",
+            true,
+        );
+        assert_eq!(
+            agent.mutation_sequence, 3,
+            "escaped CR before LF before non-verification edit must advance mutation_sequence without crediting verification"
+        );
+        assert!(
+            agent.last_successful_verification_mutation_sequence < agent.mutation_sequence,
+            "earlier passing verification must now lag behind current mutation_sequence"
+        );
+
+        shell(&mut agent, "python3 -m unittest", true);
+        assert_eq!(agent.last_successful_verification_mutation_sequence, 3);
+
+        shell(&mut agent, "cat <(python3 fix.py)", true);
+        assert_eq!(
+            agent.mutation_sequence, 4,
+            "input process substitution runs a subprocess and must advance mutation_sequence"
+        );
+        assert!(
+            agent.last_successful_verification_mutation_sequence < agent.mutation_sequence,
+            "input process substitution must invalidate prior verification freshness"
+        );
+
+        // Drive the completion gate across both `\\\r\n` and `<(...)`: a prior
+        // failing suite is outdated into `StaleVerification` (not left at the
+        // old revision as `FailingTestsAccepted`) when either form executes.
+        shell(&mut agent, "python3 -m unittest", false);
+        shell(
+            &mut agent,
+            "echo hi\\\r\nsed -i s/plus/sum/ calculator.py",
+            true,
+        );
+        assert_eq!(agent.mutation_sequence, 5);
+        shell(&mut agent, "python3 -m py_compile calculator.py", true);
+        let refusal_crlf = verification_refusal(&mut agent).await;
+        assert!(
+            refusal_crlf.as_deref().is_some_and(|r| {
+                r.contains("StaleVerification") && r.contains("python3 -m unittest")
+            }),
+            "escaped CRLF mutation must outdate prior suite into StaleVerification, got: {refusal_crlf:?}"
+        );
+
+        shell(&mut agent, "python3 -m unittest", false);
+        shell(&mut agent, "cat <(python3 fix.py)", true);
+        assert_eq!(agent.mutation_sequence, 6);
+        shell(&mut agent, "python3 -m py_compile calculator.py", true);
+        let refusal_proc_sub = verification_refusal(&mut agent).await;
+        assert!(
+            refusal_proc_sub.as_deref().is_some_and(|r| {
+                r.contains("StaleVerification") && r.contains("python3 -m unittest")
+            }),
+            "input process substitution must outdate prior suite into StaleVerification, got: {refusal_proc_sub:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_precheck_before_failing_compile_books_compile_runner_and_blocks_until_compile_passes(
+    ) {
+        let (mut agent, _dir) = agent().await;
+        dispatch(
+            &mut agent,
+            "file_write",
+            json!({ "path": "src/lib.rs", "content": "pub fn broken() -> i32 { \"nope\" }\n" }),
+            true,
+        );
+
+        shell(&mut agent, "pytest --collect-only && cargo check", false);
+        assert_eq!(agent.verification_failures.outstanding().len(), 1);
+        assert_eq!(
+            agent.verification_failures.outstanding()[0].check_id,
+            "cargo check",
+            "skip precheck must not hijack the failing compile runner's check_id"
+        );
+
+        // Passing `pytest --collect-only` must NOT clear the failing `cargo check`.
+        shell(&mut agent, "pytest --collect-only", true);
+        assert_eq!(agent.verification_failures.outstanding().len(), 1);
+        assert!(
+            verification_refusal(&mut agent)
+                .await
+                .as_deref()
+                .is_some_and(|r| r.contains("FailingTestsAccepted")),
+            "compile failure must remain blocking after a collect-only run"
+        );
+
+        // Passing `cargo check` clears the compile failure.
+        shell(&mut agent, "cargo check", true);
+        assert!(agent.verification_failures.is_empty());
+        assert!(verification_refusal(&mut agent).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn posix_backslash_lf_continuations_and_git_output_flags_advance_mutation_sequence_and_stale_gate(
+    ) {
+        let (mut agent, _dir) = agent().await;
+        dispatch(
+            &mut agent,
+            "file_write",
+            json!({ "path": "calculator.py", "content": "def add(a, b): return a + b\n" }),
+            true,
+        );
+        shell(&mut agent, "python3 -m unittest", true);
+        assert_eq!(agent.mutation_sequence, 1);
+        assert_eq!(agent.last_successful_verification_mutation_sequence, 1);
+
+        // Genuine POSIX continuation and single-quoted `$\<LF>(` stay read-only.
+        shell(&mut agent, "echo hi \\\n  world", true);
+        shell(&mut agent, "echo '$\\\n(python3 fix.py)'", true);
+        assert_eq!(
+            agent.mutation_sequence, 1,
+            "benign POSIX continuation and single-quoted literal must not advance mutation_sequence"
+        );
+
+        let mut expected_seq = 1usize;
+        for writer_cmd in [
+            "echo \"$\\\n(python3 fix.py)\"",
+            "echo $\\\n(python3 fix.py)",
+            "cat <\\\n(python3 fix.py)",
+            "find . \\\n-delete",
+            "find . -\\\ndelete",
+            "git diff --output=out",
+        ] {
+            shell(&mut agent, writer_cmd, true);
+            expected_seq += 1;
+            assert_eq!(
+                agent.mutation_sequence, expected_seq,
+                "`{writer_cmd}` must advance mutation_sequence"
+            );
+            assert!(
+                agent.last_successful_verification_mutation_sequence < agent.mutation_sequence,
+                "`{writer_cmd}` must invalidate prior verification freshness"
+            );
+            let refusal = verification_refusal(&mut agent).await;
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|r| r.contains("StaleVerification")),
+                "`{writer_cmd}` must force StaleVerification until re-verified, got: {refusal:?}"
+            );
+            shell(&mut agent, "python3 -m unittest", true);
+            assert_eq!(
+                agent.last_successful_verification_mutation_sequence,
+                expected_seq
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn go_test_compile_only_and_mvn_skip_tests_before_failing_lint_book_authoritative_lint_runner(
+    ) {
+        let (mut agent, dir) = agent().await;
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/demo\n\ngo 1.21\n",
+        )
+        .expect("write fixture go.mod");
+        std::fs::write(dir.path().join("pom.xml"), "<project/>\n").expect("write fixture pom.xml");
+
+        dispatch(
+            &mut agent,
+            "file_write",
+            json!({ "path": "src/lib.rs", "content": "pub fn broken() -> i32 { \"nope\" }\n" }),
+            true,
+        );
+
+        // 1. `go test -c && go vet ./...` books `go vet ./...`; passing `go test -c` never clears it.
+        shell(&mut agent, "go test -c && go vet ./...", false);
+        assert_eq!(agent.verification_failures.outstanding().len(), 1);
+        assert_eq!(
+            agent.verification_failures.outstanding()[0].check_id,
+            "go vet ./...",
+            "`go test -c` skip precheck must not hijack failing `go vet ./...`"
+        );
+        shell(&mut agent, "go test -c", true);
+        assert_eq!(agent.verification_failures.outstanding().len(), 1);
+        assert!(
+            verification_refusal(&mut agent)
+                .await
+                .as_deref()
+                .is_some_and(|r| r.contains("FailingTestsAccepted")),
+            "`go vet ./...` failure must remain blocking after `go test -c` pass"
+        );
+        shell(&mut agent, "go vet ./...", true);
+        assert!(agent.verification_failures.is_empty());
+        assert!(verification_refusal(&mut agent).await.is_none());
+
+        // 2. `mvn test -DskipTests && cargo clippy` books `cargo clippy`; passing `mvn test -DskipTests` never clears it.
+        shell(&mut agent, "mvn test -DskipTests && cargo clippy", false);
+        assert_eq!(agent.verification_failures.outstanding().len(), 1);
+        assert_eq!(
+            agent.verification_failures.outstanding()[0].check_id,
+            "cargo clippy",
+            "`mvn test -DskipTests` skip precheck must not hijack failing `cargo clippy`"
+        );
+        shell(&mut agent, "mvn test -DskipTests", true);
+        assert_eq!(agent.verification_failures.outstanding().len(), 1);
+        assert!(
+            verification_refusal(&mut agent)
+                .await
+                .as_deref()
+                .is_some_and(|r| r.contains("FailingTestsAccepted")),
+            "`cargo clippy` failure must remain blocking after `mvn test -DskipTests` pass"
+        );
+        shell(&mut agent, "cargo clippy", true);
+        assert!(agent.verification_failures.is_empty());
+        assert!(verification_refusal(&mut agent).await.is_none());
     }
 }

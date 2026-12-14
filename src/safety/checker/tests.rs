@@ -5967,3 +5967,339 @@ fn test_shell_exec_blocks_attached_short_option_ssrf_encodings_and_glued_urls() 
         );
     }
 }
+
+#[test]
+fn test_shell_exec_ssrf_fails_closed_past_nested_substitution_and_sh_c_depth_cap() {
+    use crate::errors::{SafetyError, SelfwareError};
+
+    let config = SafetyConfig::default();
+    let checker = SafetyChecker::new(&config);
+
+    // Exactly 4 nested frames (`depth == 4`) still inspect bare/glued hosts directly:
+    let depth4_cmd =
+        "sh -c 'sh -c \"echo $(echo $(echo $(curl -x2852039166 http://example.com)))\"'";
+    let depth4_args = serde_json::json!({ "command": depth4_cmd }).to_string();
+    let depth4_err = checker
+        .check_tool_call(&create_test_call("shell_exec", &depth4_args))
+        .expect_err("depth-4 sh -c + substitution bare-host SSRF must be blocked");
+    assert!(
+        matches!(
+            depth4_err,
+            SelfwareError::Safety(SafetyError::BlockedEncodedMetadata)
+        ),
+        "expected BlockedEncodedMetadata at depth==4 for `{depth4_cmd}`, got: {depth4_err:?}"
+    );
+
+    // 5+ nested `$(...)` / `sh -c` frames hiding bare numeric hosts or glued short-option hosts
+    // (which outer URL regexes do not catch) must fail closed at the depth>4 cap with
+    // `SafetyError::NetworkPolicyViolation`, while scheme-bearing metadata URLs fail closed via
+    // `DangerousCommandPattern` or `NetworkPolicyViolation`.
+    for bare_blocked_cmd in [
+        "echo $(echo $(echo $(echo $(echo $(curl -Hx 2852039166)))))",
+        "echo $(echo $(echo $(echo $(echo $(curl -x2852039166 http://example.com)))))",
+        "echo $(echo $(echo $(echo $(echo $(curl -HHost:2852039166 http://example.com)))))",
+        "sh -c 'echo $(echo $(echo $(echo $(echo $(curl -x2852039166 http://example.com)))))'",
+    ] {
+        let args = serde_json::json!({ "command": bare_blocked_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        let err = checker.check_tool_call(&call).expect_err(&format!(
+            "5+ nested bare-host shell SSRF `{bare_blocked_cmd}` must fail closed"
+        ));
+        assert!(
+            matches!(
+                err,
+                SelfwareError::Safety(SafetyError::NetworkPolicyViolation { .. })
+            ),
+            "expected NetworkPolicyViolation at depth>4 cap for `{bare_blocked_cmd}`, got: {err:?}"
+        );
+    }
+
+    for scheme_blocked_cmd in [
+        "echo $(echo $(echo $(echo $(echo $(curl -s http://169.254.169.254)))))",
+        "sh -c 'echo $(echo $(echo $(echo $(curl -s http://169.254.169.254))))'",
+    ] {
+        let args = serde_json::json!({ "command": scheme_blocked_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        let err = checker.check_tool_call(&call).expect_err(&format!(
+            "5+ nested scheme shell SSRF `{scheme_blocked_cmd}` must fail closed"
+        ));
+        assert!(
+            matches!(
+                err,
+                SelfwareError::Safety(
+                    SafetyError::NetworkPolicyViolation { .. }
+                        | SafetyError::DangerousCommandPattern { .. }
+                        | SafetyError::BlockedCloudMetadata { .. }
+                        | SafetyError::BlockedEncodedMetadata
+                        | SafetyError::BlockedLinkLocal
+                )
+            ),
+            "expected typed SafetyError for `{scheme_blocked_cmd}`, got: {err:?}"
+        );
+    }
+
+    // Glued short-option checks inside the 0..=4 nesting cap still block SSRF and allow benign public proxies.
+    let within_cap_blocked = "echo $(echo $(echo $(echo $(curl -x2852039166 http://example.com))))";
+    let blocked_call = create_test_call(
+        "shell_exec",
+        &serde_json::json!({ "command": within_cap_blocked }).to_string(),
+    );
+    assert!(
+        checker.check_tool_call(&blocked_call).is_err(),
+        "4-deep glued short-option SSRF within cap must still be blocked"
+    );
+
+    let within_cap_allowed =
+        "echo $(echo $(echo $(echo $(curl -x8.8.8.8:8080 https://example.com/))))";
+    let allowed_call = create_test_call(
+        "shell_exec",
+        &serde_json::json!({ "command": within_cap_allowed }).to_string(),
+    );
+    assert!(
+        checker.check_tool_call(&allowed_call).is_ok(),
+        "4-deep benign public proxy within cap must remain allowed"
+    );
+}
+
+#[test]
+fn test_shell_exec_allows_public_param_fallbacks_and_fails_closed_past_depth_cap() {
+    use crate::errors::{SafetyError, SelfwareError};
+
+    let config = SafetyConfig::default();
+    let checker = SafetyChecker::new(&config);
+
+    let nest_param_fallback = |leaf: &str, depth: usize| -> String {
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("${{x:-{s}}}");
+        }
+        s
+    };
+
+    // 1. Public / allowed `${name:-fallback}` bare hosts, suffixed targets, and simple variable refs stay allowed.
+    let nested_64_public = format!("curl {}", nest_param_fallback("example.com", 64));
+    for allowed_cmd in [
+        "curl ${HOST:-example.com}",
+        "curl \"${HOST:-example.com}\"",
+        "ping ${HOST:-8.8.8.8}",
+        "curl ${HOST:-example.com}:8080/health",
+        "curl ${HOST:-127.0.0.1}:8080/v1/models",
+        "curl $HOST",
+        "curl ${HOST}",
+        "curl ${HOST}:8080/health",
+        nested_64_public.as_str(),
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": allowed_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "public/allowed shell parameter fallback `{allowed_cmd}` must remain allowed"
+        );
+    }
+
+    // 2. Metadata / encoded-IP fallbacks within the 64-level cap remain blocked (bare and with suffixes).
+    let nested_64_ssrf = format!("curl {}:80/", nest_param_fallback("2852039166", 64));
+    for blocked_cmd in [
+        "curl ${HOST:-169.254.169.254}",
+        "curl ${HOST:-2852039166}",
+        "curl ${HOST:-2852039166}:80/",
+        "curl ${@:-2852039166}:80/",
+        "curl ${$:+2852039166}:80/",
+        nested_64_ssrf.as_str(),
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": blocked_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "metadata parameter fallback `{blocked_cmd}` must be blocked"
+        );
+    }
+
+    // 3. 66-deep (> 64 cap) nested fallbacks — bare, with `:port/path` suffix, inside `http://...`,
+    //    `/dev/tcp/...`, attached options, or variable assignments — and residual unclosed fallbacks
+    //    must all fail closed with `SafetyError::NetworkPolicyViolation`.
+    let deep_66 = nest_param_fallback("2852039166", 66);
+    let deep_bare = format!("curl {deep_66}");
+    let deep_suffixed = format!("curl {deep_66}:80/meta-data");
+    let deep_http = format!("curl http://{deep_66}:80/");
+    let deep_dev_tcp = format!("cat < /dev/tcp/{deep_66}/80");
+    let deep_opt = format!("curl -x{deep_66}:8080 https://example.com/");
+    let deep_assign = format!("H={deep_66}; curl http://$H/");
+    let unclosed_fallback_with_suffix = "curl '${HOST:-2852039166:80/'";
+
+    for fail_closed_cmd in [
+        deep_bare.as_str(),
+        deep_suffixed.as_str(),
+        deep_http.as_str(),
+        deep_dev_tcp.as_str(),
+        deep_opt.as_str(),
+        deep_assign.as_str(),
+        unclosed_fallback_with_suffix,
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": fail_closed_cmd }).to_string(),
+        );
+        let err = checker.check_tool_call(&call).expect_err(&format!(
+            "excessively nested or unreduced fallback `{fail_closed_cmd}` must fail closed"
+        ));
+        assert!(
+            matches!(
+                err,
+                SelfwareError::Safety(SafetyError::NetworkPolicyViolation { .. })
+            ),
+            "expected NetworkPolicyViolation for `{fail_closed_cmd}`, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_extract_nested_shell_command_double_dash_and_positional_args() {
+    use crate::safety::checker::validation::extract_nested_shell_command;
+
+    assert_eq!(
+        extract_nested_shell_command(&["-c", "--", "git -C . reset --hard"], 0).as_deref(),
+        Some("git -C . reset --hard")
+    );
+    assert_eq!(
+        extract_nested_shell_command(&["-ec", "--", "rm -d ./empty_dir"], 0).as_deref(),
+        Some("rm -d ./empty_dir")
+    );
+    assert_eq!(
+        extract_nested_shell_command(&["-c", "git -C . \"$@\"", "_", "reset", "--hard"], 0)
+            .as_deref(),
+        Some("git -C . reset --hard")
+    );
+    assert_eq!(
+        extract_nested_shell_command(&["-c", "rm -d \"$1\"", "_", "./empty_dir"], 0).as_deref(),
+        Some("rm -d ./empty_dir")
+    );
+
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+    for blocked in [
+        r#"sh -c -- "cat .env""#,
+        r#"sh -c 'cat "$1"' _ .env"#,
+        r#"sh -c 'cat "$@"' _ .env"#,
+    ] {
+        assert!(
+            checker.check_tool_call(&shell_call(blocked)).is_err(),
+            "SafetyChecker must block `{blocked}`"
+        );
+    }
+}
+
+#[test]
+fn test_curl_glob_full_enumeration_caps_and_non_target_flag_handling() {
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+
+    // Middle values inside small curl numeric/brace ranges hitting IMDS or link-local must be blocked.
+    for ssrf_cmd in [
+        "curl 'http://169.254.169.[250-255]/latest/meta-data/'",
+        "curl 'http://[168-170].254.169.254/latest/meta-data/'",
+        "curl http://169.254.169.{250..255}/latest/meta-data/",
+        "curl -H 'Host: 169.254.169.254' https://example.com/",
+        "curl --header='X-Forwarded-Host: 2852039166' https://example.com/",
+        "curl 'http://[::1][169.254.169.254]/'",
+    ] {
+        assert!(
+            checker.check_tool_call(&shell_call(ssrf_cmd)).is_err(),
+            "curl range/header SSRF `{ssrf_cmd}` must be blocked"
+        );
+    }
+
+    // Ranges, brace lists, multi-bracket authorities, or malformed globs exceeding cap fail closed.
+    for cap_or_malformed in [
+        "curl 'https://example.com/[1-20]'",
+        "curl https://example.com/{1..20}",
+        "curl 'https://example.com/{a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17}'",
+        "curl 'http://[::1][example.com]/'",
+        "curl 'https://example.com/[unclosed'",
+        "curl 'https://example.com/{unclosed'",
+    ] {
+        let res = checker.check_tool_call(&shell_call(cap_or_malformed));
+        assert!(
+            matches!(
+                res,
+                Err(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::NetworkPolicyViolation { .. }
+                ))
+            ),
+            "expected NetworkPolicyViolation for `{cap_or_malformed}`, got: {res:?}"
+        );
+    }
+
+    // Benign JSON/body/format/header flags with braces or brackets must remain allowed.
+    for benign_cmd in [
+        r#"curl -s -X POST -H 'Content-Type: application/json' -d '{"items":[1,2,3]}' https://example.com/api"#,
+        r#"curl -s -w '%{http_code}\n' https://example.com/health"#,
+        "curl 'https://example.com/page[1-4]'",
+    ] {
+        let res = checker.check_tool_call(&shell_call(benign_cmd));
+        assert!(
+            res.is_ok(),
+            "benign curl command `{benign_cmd}` must pass, got: {res:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_subshell_cwd_stack_and_clobber_readwrite_redirects() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let canon = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(canon.join(".git")).unwrap();
+    std::fs::write(canon.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    symlink(canon.join(".git"), canon.join("git_alias")).unwrap();
+    std::fs::create_dir_all(canon.join("sub")).unwrap();
+    std::fs::write(canon.join("sub/notes.txt"), "ok\n").unwrap();
+    symlink(canon.join(".git"), canon.join("sub/link")).unwrap();
+    std::fs::create_dir_all(canon.join("scoped")).unwrap();
+    std::fs::write(canon.join("scoped/HEAD"), "public\n").unwrap();
+    symlink(canon.join(".git"), canon.join("sub/scoped")).unwrap();
+
+    let cfg = SafetyConfig {
+        allowed_paths: Vec::new(),
+        ..SafetyConfig::default()
+    };
+    let checker = SafetyChecker::with_working_dir(&cfg, canon);
+
+    for blocked in [
+        "(cd sub && cat <> ../git_alias/HEAD)",
+        "(cd sub && wc < link/HEAD)",
+        "(cd sub && wc < scoped/HEAD)",
+        "echo hi | (cd sub && wc < link/HEAD)",
+        "(echo x | tee .env)",
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked));
+        let Err(err) = res else {
+            panic!("expected `{blocked}` to be blocked");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private")
+                || msg.contains("sensitive")
+                || msg.contains("denied")
+                || msg.contains("blocked"),
+            "unexpected error for `{blocked}`: {msg}"
+        );
+    }
+
+    for allowed in [
+        "(cd sub && echo pwned >| notes.txt)",
+        "(cd sub && echo pwned &> notes.txt)",
+        "(cd sub && echo ok) && wc -l < scoped/HEAD",
+        "echo $((2 + 3))",
+    ] {
+        let res = checker.check_tool_call(&shell_call(allowed));
+        assert!(
+            res.is_ok(),
+            "expected `{allowed}` to pass SafetyChecker, got: {res:?}"
+        );
+    }
+}

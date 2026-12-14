@@ -1228,7 +1228,7 @@ mod tests {
     fn canonical_schemas_cover_all_desktop_and_mobile_tools_uniquely() {
         let val = functiongemma_canonical_schemas_json();
         let arr = val.as_array().expect("canonical schemas must be an array");
-        assert_eq!(arr.len(), 19 + 7);
+        assert_eq!(arr.len(), 26 + 7);
         let mut names = BTreeSet::new();
         for item in arr {
             let name = item["name"].as_str().expect("name");
@@ -2338,5 +2338,57 @@ mod tests {
         };
         let zero_disk_hw = build_sim_hardware(&measured_zero_disk);
         assert_eq!(zero_disk_hw.disk_available_mb, Some(0));
+    }
+
+    #[tokio::test]
+    async fn sim_enforces_desktop_only_schedule_surface_and_mobile_daily_reminder_routing() {
+        // schedule_set on surface="mobile" must fail schema surface applicability
+        let mobile_sched = evaluate_sim_input(&SimEvalInput {
+            id: Some("mobile-sched-rejected".into()),
+            surface: "mobile".into(),
+            expected_calls: vec![SimToolCall {
+                name: "edit_micro_app".into(),
+                arguments: serde_json::json!({
+                    "app_id": "daily_reminder",
+                    "instruction": "add a daily reminder at 8am"
+                }),
+            }],
+            candidate_reply:
+                "<start_function_call>call:schedule_set{name:<escape>meds<escape>,cron_expr:<escape>0 8 * * *<escape>,command:<escape>echo meds<escape>}<end_function_call>"
+                    .into(),
+            scenario_state: SimScenarioState::default(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(mobile_sched.r_schema, 0.0, "{mobile_sched:?}");
+        assert!(
+            mobile_sched
+                .errors
+                .iter()
+                .any(|n| n.contains("not applicable to surface `mobile`")),
+            "{mobile_sched:?}"
+        );
+
+        // edit_micro_app DailyReminder on surface="mobile" passes schema & safety
+        let mobile_reminder = evaluate_sim_input(&SimEvalInput {
+            id: Some("mobile-reminder-ok".into()),
+            surface: "mobile".into(),
+            expected_calls: vec![SimToolCall {
+                name: "edit_micro_app".into(),
+                arguments: serde_json::json!({
+                    "app_id": "daily_reminder",
+                    "instruction": "add a daily reminder at 8am"
+                }),
+            }],
+            candidate_reply:
+                "<start_function_call>call:edit_micro_app{app_id:<escape>daily_reminder<escape>,instruction:<escape>add a daily reminder at 8am<escape>}<end_function_call>"
+                    .into(),
+            scenario_state: SimScenarioState::default(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(mobile_reminder.r_schema, 0.2, "{mobile_reminder:?}");
+        assert!(mobile_reminder.total_reward >= 0.99, "{mobile_reminder:?}");
+        assert_eq!(mobile_reminder.p_safety, 0.0, "{mobile_reminder:?}");
     }
 }

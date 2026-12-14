@@ -227,6 +227,10 @@ pub struct EngineStatusReport {
     pub kind: EngineKind,
     pub neural_inference: bool,
     pub backend: AcceleratorBackend,
+    #[serde(default)]
+    pub backend_measured: bool,
+    #[serde(default)]
+    pub live_backend: Option<AcceleratorBackend>,
     pub endpoint: Option<String>,
     pub model_id: Option<String>,
     pub detail: String,

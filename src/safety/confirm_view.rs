@@ -748,14 +748,12 @@ pub fn classify_risk(tool_name: &str, args: &Value) -> RiskTag {
 /// most severe tag of their segments; anything not positively recognised
 /// as a read is at least `[runs command]`.
 pub fn classify_shell_risk(command: &str) -> RiskTag {
-    let lower = command.to_lowercase();
     let mut worst = RiskTag::Reads;
     // Newlines separate commands too; the dispatcher's segment splitter is
-    // quote-aware and splits on `;`, `&&`, `||`, `|` and a backgrounding `&`.
-    for segment in lower
-        .lines()
-        .flat_map(crate::agent::tool_dispatch::helpers::split_shell_segments)
-    {
+    // quote-aware and splits on unquoted newlines, `;`, `&&`, `||`, `|` and
+    // a backgrounding `&` while keeping quoted newlines inside their token.
+    for raw_segment in crate::agent::tool_dispatch::helpers::split_shell_segments(command) {
+        let segment = raw_segment.to_lowercase();
         let tag = classify_shell_segment(&segment);
         if tag.severity() > worst.severity() {
             worst = tag;
@@ -824,6 +822,8 @@ fn classify_shell_segment(segment: &str) -> RiskTag {
         || (prog == "tree" && (short('o') || starts("--output") || starts("--o")))
         || (prog == "file" && (short('c') || starts("--comp")))
         || (prog == "sort" && (short('o') || starts("--output") || starts("--o")))
+        || (matches!(prog, "less" | "more")
+            && (short('o') || starts("--log-file") || starts("--force-log-file")))
         || (prog == "uniq"
             && words[1..]
                 .iter()
@@ -841,6 +841,11 @@ fn classify_shell_segment(segment: &str) -> RiskTag {
         || (prog == "sed"
             && !words.iter().any(|w| w.starts_with("-i"))
             && !sed_script_is_plain_print(&words[1..]))
+        || (matches!(prog, "less" | "more")
+            && words[1..]
+                .iter()
+                .take_while(|w| **w != "--")
+                .any(|w| w.starts_with('+')))
         || prog == "printenv";
     if option_runs_program {
         return RiskTag::RunsCommand;

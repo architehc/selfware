@@ -838,7 +838,7 @@ fn git_args_are_read(args: &[Word]) -> bool {
 }
 
 fn xdotool_args_are_read(args: &[Word]) -> bool {
-    let Some(sub) = args.first().map(|w| w.text.as_str()) else {
+    let Some(sub) = args.first().map(|w| w.text.to_ascii_lowercase()) else {
         return false;
     };
     let query = sub.starts_with("get") || sub == "search";
@@ -846,13 +846,16 @@ fn xdotool_args_are_read(args: &[Word]) -> bool {
     // windowkill` closes a window, `exec` runs a program.
     query
         && !args[1..].iter().any(|w| {
-            let t = w.text.as_str();
+            let t = w.text.to_ascii_lowercase();
             t.starts_with("window")
                 || t.starts_with("key")
                 || t.starts_with("mouse")
                 || t.starts_with("set_")
                 || t.starts_with("behave")
-                || matches!(t, "type" | "click" | "exec" | "sleep")
+                || matches!(
+                    t.as_str(),
+                    "type" | "click" | "exec" | "sleep" | "selectwindow"
+                )
         })
 }
 

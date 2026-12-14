@@ -4395,24 +4395,70 @@ impl Agent {
                     );
                     return lines;
                 }
+                let expected_model = self.config.model.clone();
                 let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
                     trimmed,
                     "User Endpoint",
                     None,
-                    Some(&self.config.model),
+                    Some(&expected_model),
                     Some(self.config.context_length),
                     None,
                     std::time::Duration::from_millis(3000),
                 )
                 .await;
-                let Some(chosen) = probed else {
+                let chosen = match probed {
+                    Some(chosen) => chosen,
+                    None => {
+                        if let Some(other) = crate::boot::endpoint_scout::probe_openai_endpoint(
+                            trimmed,
+                            "User Endpoint",
+                            None,
+                            None,
+                            None,
+                            None,
+                            std::time::Duration::from_millis(1500),
+                        )
+                        .await
+                        {
+                            if crate::boot::endpoint_scout::boot_model_ids_agree(
+                                &other.model,
+                                &expected_model,
+                            ) {
+                                other
+                            } else {
+                                emit(format!(
+                                    "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
+                                    crate::config::redact_endpoint(trimmed),
+                                    other.model,
+                                    expected_model,
+                                    crate::config::redact_endpoint(&self.config.endpoint),
+                                ));
+                                return lines;
+                            }
+                        } else {
+                            emit(format!(
+                                "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint serving `{}` (active endpoint `{}` unchanged).",
+                                crate::config::redact_endpoint(trimmed),
+                                expected_model,
+                                crate::config::redact_endpoint(&self.config.endpoint),
+                            ));
+                            return lines;
+                        }
+                    }
+                };
+                if !crate::boot::endpoint_scout::boot_model_ids_agree(
+                    &chosen.model,
+                    &expected_model,
+                ) {
                     emit(format!(
-                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint (active endpoint `{}` unchanged).",
+                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
                         crate::config::redact_endpoint(trimmed),
+                        chosen.model,
+                        expected_model,
                         crate::config::redact_endpoint(&self.config.endpoint),
                     ));
                     return lines;
-                };
+                }
                 let ctx_display = chosen
                     .context_length
                     .map(|n| n.to_string())
@@ -4524,5 +4570,48 @@ mod endpoint_slash_tests {
             "other-fallback-model",
             "lfm3-1.7b-gsq-1gb"
         ));
+
+        // Live server serving an unrelated model (`other-unrelated-model`) MUST also be refused by
+        // `/endpoint <url>` without overwriting `agent.config().model` or `agent.config().endpoint`.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let port = listener.local_addr().expect("local addr").port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /health") {
+                    r#"{"status":"ok","slots_idle":1,"model":"other-unrelated-model"}"#
+                } else {
+                    r#"{"object":"list","data":[{"id":"other-unrelated-model","owned_by":"llamacpp","max_model_len":65536}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let unrelated_url = format!("http://127.0.0.1:{port}/v1");
+        let mismatch_out = agent
+            .handle_endpoint_command_with_options(&unrelated_url, false)
+            .await
+            .join("\n");
+        srv.abort();
+        assert!(
+            mismatch_out.contains("Refused `/endpoint` switch")
+                && mismatch_out.contains("unchanged"),
+            "disagreeing catalog on `/endpoint <url>` must be refused: {mismatch_out}"
+        );
+        assert_eq!(agent.config().endpoint, "https://llm.selfware.design/v1");
+        assert_eq!(agent.config().model, "deepseek-v4.1-flash");
+        assert_eq!(agent.config().context_length, 131_072);
     }
 }

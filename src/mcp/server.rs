@@ -1145,11 +1145,12 @@ impl McpServer {
                         }
                     }
                     if let Ok(relative) = e.path().strip_prefix(&self.project_root) {
-                        if self.safety.is_path_denied(relative) {
-                            return false;
-                        }
                         if let Some(rel_str) = relative.to_str() {
-                            if self.safety.check_path(rel_str).is_err() {
+                            if self.is_discovery_rel_path_policy_ignored(
+                                relative,
+                                rel_str,
+                                e.path_is_symlink(),
+                            ) {
                                 return false;
                             }
                         }
@@ -1185,9 +1186,11 @@ impl McpServer {
                                     omitted_non_utf8 = omitted_non_utf8.saturating_add(1);
                                     continue;
                                 };
-                                if !self.safety.is_path_denied(relative)
-                                    && self.safety.check_path(rel_str).is_ok()
-                                {
+                                if !self.is_discovery_rel_path_policy_ignored(
+                                    relative,
+                                    rel_str,
+                                    entry.path_is_symlink(),
+                                ) {
                                     if crate::safety::source_context::broad_discovery_file_is_safe(
                                         entry.path(),
                                     ) {
@@ -1324,6 +1327,52 @@ impl McpServer {
         tree
     }
 
+    /// Whether `relative` (`rel_str`) under `self.project_root` is excluded by
+    /// configured deny rules, private-discovery rules, or allow-list policy.
+    ///
+    /// For non-symlink entries (`!is_symlink`) whose `check_path` fails solely
+    /// with `SafetyError::PathCanonicalizationFailed` because `open(O_RDONLY)`
+    /// hit `EACCES` on a `0o000` directory/file, keep the entry visible to the
+    /// walker (unless excluded by `denied_paths` or `allowed_paths`) so
+    /// `read_dir` / `open_broad_discovery_regular` surfaces `unreadable_entries`
+    /// / `walk_error` instead of silently pretending the entry does not exist.
+    fn is_discovery_rel_path_policy_ignored(
+        &self,
+        relative: &Path,
+        rel_str: &str,
+        is_symlink: bool,
+    ) -> bool {
+        if crate::safety::source_context::path_contains_private_discovery_state(relative)
+            || self.safety.matches_configured_path_rule(rel_str)
+        {
+            return true;
+        }
+        match self.safety.check_path(rel_str) {
+            Ok(()) => false,
+            Err(crate::errors::SelfwareError::Safety(
+                crate::errors::SafetyError::PathCanonicalizationFailed { .. },
+            )) if !is_symlink => {
+                if self.safety.config.allowed_paths.is_empty() {
+                    false
+                } else {
+                    let base_canon = self
+                        .project_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.project_root.clone());
+                    let candidate_canon = base_canon.join(relative);
+                    let validator = crate::safety::path_validator::PathValidator::new(
+                        &self.safety.config,
+                        self.project_root.clone(),
+                    );
+                    !validator
+                        .is_path_in_allowed_list(&candidate_canon.to_string_lossy(), rel_str)
+                        .unwrap_or(false)
+                }
+            }
+            Err(_) => true,
+        }
+    }
+
     fn classify_tree_entry(&self, entry: &std::fs::DirEntry) -> TreeEntryClass {
         let raw_name = entry.file_name();
         if raw_name.as_encoded_bytes().first() == Some(&b'.') {
@@ -1339,20 +1388,17 @@ impl McpServer {
         {
             return TreeEntryClass::Ignored;
         }
-        if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
-            if self.safety.is_path_denied(relative) {
-                return TreeEntryClass::Ignored;
-            }
-            let Some(rel_str) = relative.to_str() else {
-                return TreeEntryClass::NonUtf8;
-            };
-            if self.safety.check_path(rel_str).is_err() {
-                return TreeEntryClass::Ignored;
-            }
-        }
         let Ok(ft) = entry.file_type() else {
             return TreeEntryClass::UnsafeOrUnreadable;
         };
+        if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
+            let Some(rel_str) = relative.to_str() else {
+                return TreeEntryClass::NonUtf8;
+            };
+            if self.is_discovery_rel_path_policy_ignored(relative, rel_str, ft.is_symlink()) {
+                return TreeEntryClass::Ignored;
+            }
+        }
         if ft.is_symlink() {
             return TreeEntryClass::UnsafeOrUnreadable;
         }

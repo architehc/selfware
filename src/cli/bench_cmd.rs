@@ -54,6 +54,29 @@ pub(crate) fn classify_bench_suite(tasks_passed: usize, tasks_total: usize) -> B
     }
 }
 
+/// Record a benchmark suite's status onto `failed_suites` and return its display glyph.
+///
+/// Both `Failed` and `PartialPass` count as failed suites (`AGENTS.md` Rule 3:
+/// missed tasks must never produce a green overall `"Benchmark complete"` exit 0).
+#[cfg(any(feature = "bench-harness", test))]
+pub(crate) fn record_bench_suite_status<'a>(
+    failed_suites: &mut Vec<&'a str>,
+    suite_name: &'a str,
+    status: BenchSuiteStatus,
+) -> colored::ColoredString {
+    match status {
+        BenchSuiteStatus::Passed => "✓".green(),
+        BenchSuiteStatus::PartialPass => {
+            failed_suites.push(suite_name);
+            "◐".yellow()
+        }
+        BenchSuiteStatus::Failed => {
+            failed_suites.push(suite_name);
+            "✗".red()
+        }
+    }
+}
+
 /// Determine whether a `selfware bench` run succeeded overall.
 ///
 /// Mirrors `benchRunSucceeded` in `formal/HarnessAndTwinBounds.lean`:
@@ -72,16 +95,18 @@ pub(crate) fn bench_run_succeeded(
     }
 }
 
-/// Require at least one `ProjectStatus::Green` project before reporting long-test
-/// process success (AGENTS.md Rule 3: Honest status over optimistic success).
+/// Require every executed project (`total_projects > 0 && green_count == total_projects`)
+/// to finish `ProjectStatus::Green` before reporting long-test process success
+/// (AGENTS.md Rule 3: Honest status over optimistic success).
 #[cfg(any(feature = "bench-harness", test))]
 pub(crate) fn ensure_long_test_succeeded(green_count: usize, total_projects: usize) -> Result<()> {
     if total_projects == 0 {
         anyhow::bail!("Long-running test failed: 0 projects executed");
     }
-    if green_count == 0 {
+    if green_count != total_projects {
         anyhow::bail!(
-            "Long-running test failed: 0/{} projects finished GREEN",
+            "Long-running test failed: {}/{} projects finished GREEN",
+            green_count,
             total_projects
         );
     }
@@ -255,14 +280,7 @@ pub(crate) async fn handle_bench_command(
             match runner.run(tasks).await {
                 Ok(report) => {
                     let status = classify_bench_suite(report.tasks_passed, report.tasks_total);
-                    let badge = match status {
-                        BenchSuiteStatus::Passed => "✓".green(),
-                        BenchSuiteStatus::PartialPass => "◐".yellow(),
-                        BenchSuiteStatus::Failed => {
-                            failed_suites.push("throughput");
-                            "✗".red()
-                        }
-                    };
+                    let badge = record_bench_suite_status(&mut failed_suites, "throughput", status);
                     if report.total_queue_wait_ms > 0 {
                         println!(
                             "{} Throughput: {:.0} tok/s ({:.0} tok/s active infer) | p50: {:.1}s ({:.1}s infer) | {}/{} passed\n",
@@ -388,14 +406,7 @@ pub(crate) async fn handle_bench_command(
             match runner.run(tasks).await {
                 Ok(report) => {
                     let status = classify_bench_suite(report.tasks_passed, report.tasks_total);
-                    let badge = match status {
-                        BenchSuiteStatus::Passed => "✓".green(),
-                        BenchSuiteStatus::PartialPass => "◐".yellow(),
-                        BenchSuiteStatus::Failed => {
-                            failed_suites.push("multilang");
-                            "✗".red()
-                        }
-                    };
+                    let badge = record_bench_suite_status(&mut failed_suites, "multilang", status);
                     if report.total_queue_wait_ms > 0 {
                         println!(
                             "{} Multi-lang: {}/{} passed | {:.0} tok/s ({:.0} tok/s active infer)\n",
@@ -629,7 +640,7 @@ pub(crate) async fn handle_long_test_command(
         let compiles_count = counts.get(&ProjectStatus::Compiles).copied().unwrap_or(0);
         let wrote_count = counts.get(&ProjectStatus::Wrote).copied().unwrap_or(0);
         let fail_count = counts.get(&ProjectStatus::Fail).copied().unwrap_or(0);
-        if green_count > 0 && total_projects > 0 {
+        if total_projects > 0 && green_count == total_projects {
             println!("{} Test complete!\n", "✓".green());
         } else {
             println!(
@@ -938,7 +949,7 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
 mod tests {
     use super::{
         bench_run_succeeded, build_throughput_bench_tasks, classify_bench_suite,
-        ensure_long_test_succeeded, BenchSuiteStatus,
+        ensure_long_test_succeeded, record_bench_suite_status, BenchSuiteStatus,
     };
 
     #[test]
@@ -1000,10 +1011,33 @@ mod tests {
     }
 
     #[test]
-    fn long_test_requires_at_least_one_green_project() {
+    fn partial_pass_suite_counts_as_failed_suite_and_fails_bench_run() {
+        for suite_name in ["throughput", "multilang"] {
+            let mut failed_suites = Vec::new();
+            let partial = classify_bench_suite(3, 4);
+            assert_eq!(partial, BenchSuiteStatus::PartialPass);
+            let badge = record_bench_suite_status(&mut failed_suites, suite_name, partial);
+            assert!(badge.to_string().contains('◐'));
+            assert_eq!(failed_suites, vec![suite_name]);
+            assert!(
+                !bench_run_succeeded(true, 1, failed_suites.len()),
+                "PartialPass in `{suite_name}` must fail the overall bench run"
+            );
+        }
+
+        let mut passed_failed_suites = Vec::new();
+        let passed = classify_bench_suite(4, 4);
+        let ok_badge = record_bench_suite_status(&mut passed_failed_suites, "throughput", passed);
+        assert!(ok_badge.to_string().contains('✓'));
+        assert!(passed_failed_suites.is_empty());
+        assert!(bench_run_succeeded(true, 1, passed_failed_suites.len()));
+    }
+
+    #[test]
+    fn long_test_requires_all_projects_green() {
         assert!(ensure_long_test_succeeded(0, 0).is_err());
         assert!(ensure_long_test_succeeded(0, 4).is_err());
-        assert!(ensure_long_test_succeeded(1, 4).is_ok());
+        assert!(ensure_long_test_succeeded(1, 4).is_err());
         assert!(ensure_long_test_succeeded(4, 4).is_ok());
     }
 

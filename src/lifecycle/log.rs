@@ -316,84 +316,83 @@ fn rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn validate_log_parent_dirs(path: &Path, create_missing: bool) -> std::io::Result<bool> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(true);
     };
-    for anc in parent.ancestors() {
+    let mut parent_exists = false;
+    for (idx, anc) in parent.ancestors().enumerate() {
         if anc.as_os_str().is_empty() {
             break;
         }
-        if anc.file_name().and_then(|n| n.to_str()) == Some(".selfware") {
-            match std::fs::symlink_metadata(anc) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                parent_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!(
-                            "refusing symlink or non-directory .selfware path {}",
+                            "refusing symlink or non-directory lifecycle log ancestor {}",
                             anc.display()
                         ),
                     ));
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    match std::fs::symlink_metadata(parent) {
-        Ok(pm) => {
-            if pm.file_type().is_symlink() || !pm.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing symlink or non-directory lifecycle log parent {}",
-                        parent.display()
-                    ),
-                ));
-            }
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            for anc in parent.ancestors().skip(1) {
-                if anc.as_os_str().is_empty() {
-                    break;
-                }
-                match std::fs::symlink_metadata(anc) {
-                    Ok(am) => {
-                        if am.file_type().is_symlink() || !am.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!(
-                                    "refusing symlink or non-directory lifecycle log ancestor {}",
-                                    anc.display()
-                                ),
-                            ));
-                        }
-                        break;
-                    }
-                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(ae) => return Err(ae),
+                if idx == 0 {
+                    parent_exists = true;
                 }
             }
-            if !create_missing {
-                return Ok(false);
-            }
-            std::fs::create_dir_all(parent)?;
-            let pm = std::fs::symlink_metadata(parent)?;
-            if pm.file_type().is_symlink() || !pm.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing symlink or non-directory lifecycle log parent {}",
-                        parent.display()
-                    ),
-                ));
-            }
-            Ok(true)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
+    if parent_exists {
+        return Ok(true);
+    }
+    if !create_missing {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(parent)?;
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            continue;
+        }
+        let pm = std::fs::symlink_metadata(anc)?;
+        if pm.file_type().is_symlink() || !pm.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-directory lifecycle log ancestor {}",
+                    anc.display()
+                ),
+            ));
+        }
+    }
+    Ok(true)
 }
 
 fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
@@ -486,3 +485,52 @@ fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io
 #[cfg(test)]
 #[path = "../../tests/unit/lifecycle/log_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod ancestor_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_log_refuses_symlinked_ancestor_above_selfware_on_read_and_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_target = dir.path().join("real_target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let home_link = dir.path().join("home_link");
+        std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+        let record = TransitionRecord::now(Entity::Task, "t1", None, "queued", Some("start"), "ok");
+        let log = EventLog::at(
+            home_link
+                .join(".selfware")
+                .join("state")
+                .join("events.jsonl"),
+        );
+
+        // 1. Neither `.selfware` nor `state` exists yet inside `real_target`.
+        let (recs, _, errs) = log.read_all_detailed();
+        assert!(recs.is_empty());
+        assert!(
+            !errs.is_empty(),
+            "missing leaf under symlinked ancestor must record a read error, not empty success"
+        );
+        assert!(log.read_all_strict().is_err());
+        assert!(log.last_state(Entity::Task, "t1").is_err());
+        assert!(
+            log.try_append(&record, false).is_err(),
+            "try_append must refuse create_dir_all through a symlinked ancestor"
+        );
+        assert!(!real_target.join(".selfware").exists());
+
+        // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+        //    existing ancestor is real while `home_link` above it is a symlink), read and append
+        //    must still fail closed without creating `state`.
+        std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+        assert!(log.read_all_strict().is_err());
+        assert!(log.last_state(Entity::Task, "t1").is_err());
+        assert!(log.try_append(&record, false).is_err());
+        assert!(
+            !real_target.join(".selfware").join("state").exists(),
+            "state leaf must never be created inside real_target"
+        );
+    }
+}

@@ -132,24 +132,48 @@ fn test_build_symbol_patterns_mod() {
 }
 
 #[test]
+fn test_build_symbol_patterns_union() {
+    let patterns = build_symbol_patterns("union", "Word").unwrap();
+    assert_eq!(patterns.len(), 1);
+    assert_eq!(patterns[0].1, "union");
+}
+
+#[test]
+fn test_build_symbol_patterns_static() {
+    let patterns = build_symbol_patterns("static", "GLOBAL").unwrap();
+    assert_eq!(patterns.len(), 1);
+    assert_eq!(patterns[0].1, "static");
+}
+
+#[test]
+fn test_build_symbol_patterns_macro() {
+    let patterns = build_symbol_patterns("macro", "make_it").unwrap();
+    assert_eq!(patterns.len(), 1);
+    assert_eq!(patterns[0].1, "macro");
+}
+
+#[test]
 fn test_build_symbol_patterns_all() {
     let patterns = build_symbol_patterns("all", "anything").unwrap();
-    assert_eq!(patterns.len(), 8);
+    assert_eq!(patterns.len(), 11);
     let types: Vec<&str> = patterns.iter().map(|p| p.1).collect();
     assert!(types.contains(&"function"));
     assert!(types.contains(&"struct"));
     assert!(types.contains(&"enum"));
+    assert!(types.contains(&"union"));
     assert!(types.contains(&"trait"));
     assert!(types.contains(&"impl"));
     assert!(types.contains(&"const"));
+    assert!(types.contains(&"static"));
     assert!(types.contains(&"type"));
     assert!(types.contains(&"mod"));
+    assert!(types.contains(&"macro"));
 }
 
 #[test]
 fn test_build_symbol_patterns_unknown_falls_back_to_all() {
     let patterns = build_symbol_patterns("unknown_type", "test").unwrap();
-    assert_eq!(patterns.len(), 8);
+    assert_eq!(patterns.len(), 11);
 }
 
 // =========================================================================
@@ -592,6 +616,8 @@ async fn test_glob_find_skips_hardlinked_files() {
         !names.iter().any(|p| p.ends_with("linked.txt")),
         "hard-linked files (nlink > 1) must be excluded by broad_discovery_file_is_safe: {names:?}"
     );
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["incomplete_corpus"], true, "{result}");
 }
 
 #[tokio::test]
@@ -737,4 +763,288 @@ async fn test_unreadable_subdirectory_surfaces_walk_errors_for_glob_find_and_sym
         !sym_err.is_empty(),
         "first_walk_error must be non-empty: {sym_res}"
     );
+}
+
+#[tokio::test]
+async fn test_clean_directory_is_not_truncated_and_omitted_hardlink_or_non_utf8_marks_truncated() {
+    let clean = tempfile::tempdir().unwrap();
+    std::fs::write(clean.path().join("clean.rs"), "pub fn clean_fn() {}\n").unwrap();
+
+    let glob = GlobFind::with_safety_config(permissive_safety_config());
+    let clean_glob = glob
+        .execute(json!({"pattern": "**/*.rs", "path": clean.path()}))
+        .await
+        .unwrap();
+    assert_eq!(clean_glob["count"], 1, "{clean_glob}");
+    assert_eq!(clean_glob["truncated"], false, "{clean_glob}");
+    assert_eq!(clean_glob["incomplete_corpus"], false, "{clean_glob}");
+
+    let symbols = SymbolSearch::with_safety_config(permissive_safety_config());
+    let clean_sym = symbols
+        .execute(json!({"name": "clean_fn", "path": clean.path()}))
+        .await
+        .unwrap();
+    assert_eq!(clean_sym["count"], 1, "{clean_sym}");
+    assert_eq!(clean_sym["truncated"], false, "{clean_sym}");
+    assert_eq!(clean_sym["incomplete_corpus"], false, "{clean_sym}");
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // Hard-linked `.rs` file is omitted from `symbol_search` and forces `truncated: true`.
+        let hl_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(hl_dir.path().join("ok.rs"), "pub fn visible_ok() {}\n").unwrap();
+        let secret_rs = outside.path().join("secret.rs");
+        std::fs::write(&secret_rs, "pub fn linked_hidden() {}\n").unwrap();
+        std::fs::hard_link(&secret_rs, hl_dir.path().join("linked.rs")).unwrap();
+
+        let hl_sym = symbols
+            .execute(json!({"name": "linked_hidden", "path": hl_dir.path()}))
+            .await
+            .unwrap();
+        assert_eq!(hl_sym["count"], 0, "{hl_sym}");
+        assert_eq!(hl_sym["truncated"], true, "{hl_sym}");
+        assert_eq!(hl_sym["incomplete_corpus"], true, "{hl_sym}");
+        assert!(hl_sym["unreadable_files"].as_u64().unwrap_or(0) >= 1);
+
+        // Strict non-UTF-8 path rejection without `U+FFFD` lossy replacement (works on APFS & ext4).
+        let bad_path = clean.path().join(OsStr::from_bytes(b"bad_\xff.rs"));
+        let glob_pat = glob::Pattern::new("**/*.rs").unwrap();
+        let glob_opts = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        let safety = permissive_safety_config();
+        assert!(matches!(
+            evaluate_glob_file_path(clean.path(), &bad_path, &glob_pat, glob_opts, &safety),
+            GlobCandidateDisposition::NonUtf8
+        ));
+        assert_eq!(
+            classify_symbol_search_file_path(clean.path(), &bad_path, &safety),
+            SymbolPathDisposition::NonUtf8
+        );
+
+        // End-to-end walk check on filesystems permitting raw non-UTF-8 filenames (e.g. ext4/tmpfs).
+        let raw_dir = tempfile::tempdir().unwrap();
+        std::fs::write(raw_dir.path().join("ok.rs"), "pub fn ok_utf8() {}\n").unwrap();
+        let raw_bad = raw_dir.path().join(OsStr::from_bytes(b"bad_\xff.rs"));
+        if std::fs::write(&raw_bad, "pub fn ok_utf8() {}\n").is_ok() {
+            let g_out = glob
+                .execute(json!({"pattern": "**/*.rs", "path": raw_dir.path()}))
+                .await
+                .unwrap();
+            assert_eq!(g_out["truncated"], true, "{g_out}");
+            assert_eq!(g_out["incomplete_corpus"], true, "{g_out}");
+            assert!(g_out["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| !f["path"].as_str().unwrap().contains('\u{fffd}')));
+
+            let s_out = symbols
+                .execute(json!({"name": "ok_utf8", "path": raw_dir.path()}))
+                .await
+                .unwrap();
+            assert_eq!(s_out["truncated"], true, "{s_out}");
+            assert_eq!(s_out["incomplete_corpus"], true, "{s_out}");
+            assert!(s_out["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| !s["file"].as_str().unwrap().contains('\u{fffd}')));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_symbol_search_extracts_attributed_items_statics_unions_macros_and_flags_partial_decls(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("items.rs"),
+        r#"
+#[inline] pub fn only_decl() {}
+#[cfg_attr(all(unix, not(miri)), derive(Clone, Copy))] pub struct AttrStruct;
+pub static GLOBAL: u32 = 1;
+pub union Word {
+    pub bits: u32,
+    pub float: f32,
+}
+macro_rules! make_it {
+    () => {};
+}
+"#,
+    )
+    .unwrap();
+
+    let tool = SymbolSearch::with_safety_config(permissive_safety_config());
+
+    for (query, sym_type, expected_name) in [
+        ("only_decl", "function", "only_decl"),
+        ("AttrStruct", "struct", "AttrStruct"),
+        ("GLOBAL", "static", "GLOBAL"),
+        ("Word", "union", "Word"),
+        ("make_it", "macro", "make_it"),
+    ] {
+        let res = tool
+            .execute(json!({"name": query, "symbol_type": sym_type, "path": dir.path()}))
+            .await
+            .unwrap();
+        assert_eq!(
+            res["count"], 1,
+            "expected {expected_name} ({sym_type}): {res}"
+        );
+        assert_eq!(res["symbols"][0]["name"], expected_name, "{res}");
+        assert_eq!(res["symbols"][0]["symbol_type"], sym_type, "{res}");
+        assert_eq!(res["truncated"], false, "{res}");
+        assert_eq!(res["incomplete_corpus"], false, "{res}");
+    }
+
+    let all_res = tool
+        .execute(json!({"name": "", "symbol_type": "all", "path": dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(all_res["count"], 5, "{all_res}");
+    assert_eq!(all_res["truncated"], false, "{all_res}");
+
+    // Multi-line split signature where the declaration keyword line lacks the item name
+    // must mark `partial_files > 0`, `incomplete_corpus == true`, and `truncated == true`
+    // instead of claiming a complete 0-match scan.
+    let partial_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        partial_dir.path().join("split.rs"),
+        "pub fn\nsplit_decl_name() {}\n",
+    )
+    .unwrap();
+    let partial_res = tool
+        .execute(json!({"name": "split_decl_name", "symbol_type": "function", "path": partial_dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(partial_res["count"], 0, "{partial_res}");
+    assert_eq!(partial_res["partial_files"], 1, "{partial_res}");
+    assert_eq!(partial_res["incomplete_corpus"], true, "{partial_res}");
+    assert_eq!(partial_res["truncated"], true, "{partial_res}");
+}
+
+#[tokio::test]
+async fn test_symbol_search_extracts_multiple_rust_declarations_on_same_line_and_flags_trailing_split_decl(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("same_line.rs"),
+        concat!(
+            "impl Foo { fn bar(&self) {} }\n",
+            "impl MyTrait for TargetType { pub fn trait_method(&self) {} }\n",
+            "pub fn alpha_fn() {} pub fn beta_fn() {}\n",
+            "mod inline_mod { pub struct InnerStruct; }\n",
+            "struct UnitA; pub const LIMIT_X: i32 = 1;\n",
+            "pub fn make_iter(buf: &[u8; 4]) -> impl Iterator<Item = u8> { let _ = (buf, const { 1 + 1 }); std::iter::empty() }\n",
+        ),
+    )
+    .unwrap();
+
+    let tool = SymbolSearch::with_safety_config(permissive_safety_config());
+
+    for (query, sym_type, expected_line) in [
+        ("Foo", "impl", 1u64),
+        ("bar", "function", 1u64),
+        ("TargetType", "impl", 2u64),
+        ("trait_method", "function", 2u64),
+        ("alpha_fn", "function", 3u64),
+        ("beta_fn", "function", 3u64),
+        ("inline_mod", "mod", 4u64),
+        ("InnerStruct", "struct", 4u64),
+        ("UnitA", "struct", 5u64),
+        ("LIMIT_X", "const", 5u64),
+        ("make_iter", "function", 6u64),
+    ] {
+        let res = tool
+            .execute(json!({"name": query, "symbol_type": sym_type, "path": dir.path()}))
+            .await
+            .unwrap();
+        assert_eq!(res["count"], 1, "expected {query} ({sym_type}): {res}");
+        assert_eq!(res["symbols"][0]["name"], query, "{res}");
+        assert_eq!(res["symbols"][0]["symbol_type"], sym_type, "{res}");
+        assert_eq!(res["symbols"][0]["line"], expected_line, "{res}");
+        assert_eq!(res["partial_files"], 0, "{res}");
+        assert_eq!(res["incomplete_corpus"], false, "{res}");
+        assert_eq!(res["truncated"], false, "{res}");
+    }
+
+    // Trailing incomplete declaration after `{` on the same line must set
+    // `partial_files == 1`, `incomplete_corpus == true`, and `truncated == true`.
+    let partial_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        partial_dir.path().join("trailing_split.rs"),
+        "impl Foo { pub fn\ntrailing_split_fn(&self) {}\n}\n",
+    )
+    .unwrap();
+
+    let foo_res = tool
+        .execute(json!({"name": "Foo", "symbol_type": "impl", "path": partial_dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(foo_res["count"], 1, "{foo_res}");
+    assert_eq!(foo_res["partial_files"], 1, "{foo_res}");
+    assert_eq!(foo_res["incomplete_corpus"], true, "{foo_res}");
+    assert_eq!(foo_res["truncated"], true, "{foo_res}");
+
+    let miss_res = tool
+        .execute(json!({"name": "trailing_split_fn", "symbol_type": "function", "path": partial_dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(miss_res["count"], 0, "{miss_res}");
+    assert_eq!(miss_res["partial_files"], 1, "{miss_res}");
+    assert_eq!(miss_res["incomplete_corpus"], true, "{miss_res}");
+    assert_eq!(miss_res["truncated"], true, "{miss_res}");
+}
+
+#[tokio::test]
+async fn test_symbol_search_handles_unsafe_union_closure_in_parens_lifetime_static_and_missing_semicolon(
+) {
+    let clean_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        clean_dir.path().join("clean_clauses.rs"),
+        concat!(
+            "pub unsafe union UnsafeRaw { pub bits: u64 }\n",
+            "pub fn uses_static_and_closure<T: 'static>(v: usize, arr: &[u8; 4]) { let _ = (arr, std::iter::once(v).map(|x| { let y = x + 1; y })); } pub fn trailing_after_closure() {}\n",
+        ),
+    )
+    .unwrap();
+
+    let tool = SymbolSearch::with_safety_config(permissive_safety_config());
+
+    for (query, sym_type) in [
+        ("UnsafeRaw", "union"),
+        ("uses_static_and_closure", "function"),
+        ("trailing_after_closure", "function"),
+    ] {
+        let res = tool
+            .execute(json!({"name": query, "symbol_type": sym_type, "path": clean_dir.path()}))
+            .await
+            .unwrap();
+        assert_eq!(res["count"], 1, "expected {query}: {res}");
+        assert_eq!(res["partial_files"], 0, "{res}");
+        assert_eq!(res["incomplete_corpus"], false, "{res}");
+        assert_eq!(res["truncated"], false, "{res}");
+    }
+
+    let missing_semi_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        missing_semi_dir.path().join("missing_semi.rs"),
+        "pub type AliasA = u32 pub fn hidden_after_missing_semi() {}\n",
+    )
+    .unwrap();
+    let alias_res = tool
+        .execute(json!({"name": "AliasA", "symbol_type": "type", "path": missing_semi_dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(alias_res["count"], 1, "{alias_res}");
+    assert_eq!(alias_res["partial_files"], 1, "{alias_res}");
+    assert_eq!(alias_res["incomplete_corpus"], true, "{alias_res}");
+    assert_eq!(alias_res["truncated"], true, "{alias_res}");
 }

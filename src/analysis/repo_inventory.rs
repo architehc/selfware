@@ -69,6 +69,8 @@ pub enum FileRole {
 pub enum GitignoreStatus {
     /// `git ls-files --cached --others --exclude-standard` filtered the walk.
     Applied,
+    /// `.gitignore` was not probed because discovery refused a private root.
+    NotProbed,
     /// The root is not inside a git work tree: only the built-in pruning ran.
     NotAGitRepository,
     /// Running `git ls-files` failed (missing `git`, `safe.directory` refusal,
@@ -418,7 +420,10 @@ impl RepoInventory {
             || self.skipped_symlinks() > 0
             || self.private_root_refused()
             || self.files.iter().any(|f| f.invalid_utf8)
-            || matches!(self.gitignore, GitignoreStatus::GitCommandFailed(_))
+            || matches!(
+                self.gitignore,
+                GitignoreStatus::GitCommandFailed(_) | GitignoreStatus::NotProbed
+            )
     }
 
     /// Walk `root` and build the inventory. Deterministic: same tree, same
@@ -439,7 +444,7 @@ impl RepoInventory {
             paths.clear();
             symlink_paths.clear();
             skipped_symlinks = 0;
-            GitignoreStatus::NotAGitRepository
+            GitignoreStatus::NotProbed
         } else {
             match probe_git_visible_files(&root) {
                 GitVisibleProbe::Visible {
@@ -449,23 +454,21 @@ impl RepoInventory {
                     for bad in git_invalid {
                         invalid_utf8_paths_set.insert(bad);
                     }
-                    if !visible.is_empty() || !invalid_utf8_paths_set.is_empty() {
-                        paths.retain(|p| match p.strip_prefix(&root) {
-                            Ok(rel) => match strict_slash_path(rel) {
-                                Ok(slashed) => visible.contains(&slashed),
-                                Err(_) => false,
-                            },
+                    paths.retain(|p| match p.strip_prefix(&root) {
+                        Ok(rel) => match strict_slash_path(rel) {
+                            Ok(slashed) => visible.contains(&slashed),
                             Err(_) => false,
-                        });
-                        symlink_paths.retain(|p| match p.strip_prefix(&root) {
-                            Ok(rel) => match strict_slash_path(rel) {
-                                Ok(slashed) => visible.contains(&slashed),
-                                Err(_) => true,
-                            },
-                            Err(_) => false,
-                        });
-                        skipped_symlinks = symlink_paths.len();
-                    }
+                        },
+                        Err(_) => false,
+                    });
+                    symlink_paths.retain(|p| match p.strip_prefix(&root) {
+                        Ok(rel) => match strict_slash_path(rel) {
+                            Ok(slashed) => visible.contains(&slashed),
+                            Err(escaped) => invalid_utf8_paths_set.contains(&escaped),
+                        },
+                        Err(_) => false,
+                    });
+                    skipped_symlinks = symlink_paths.len();
                     GitignoreStatus::Applied
                 }
                 GitVisibleProbe::NotAGitRepository => GitignoreStatus::NotAGitRepository,
@@ -786,6 +789,9 @@ impl RepoInventory {
         out.push(format!("Repository inventory — {}", self.root));
         let ignore = match &self.gitignore {
             GitignoreStatus::Applied => "gitignore applied".to_string(),
+            GitignoreStatus::NotProbed => {
+                "gitignore not probed (private discovery root refused)".to_string()
+            }
             GitignoreStatus::NotAGitRepository => {
                 "not a git repository: gitignore NOT applied".to_string()
             }
@@ -973,9 +979,9 @@ impl RepoInventory {
                 crate::safety::source_context::quote_untrusted_label(reason),
             ));
         }
-        if self.private_root_refused() {
+        if self.private_root_refused() || matches!(self.gitignore, GitignoreStatus::NotProbed) {
             warning_lines.push(
-                "Incomplete discovery: private_root_refused=true (scan root is private discovery state)."
+                "Incomplete discovery: private_root_refused=true (scan root is private discovery state; gitignore not probed (private discovery root refused))."
                     .to_string(),
             );
         }
@@ -1204,31 +1210,51 @@ fn fit_compact_plan_lines(
             )
         }
     };
-    let mut prefix = head_text.to_string();
-    let mut accepted: Vec<String> = Vec::new();
-    for e in plan {
-        let line = format!(
-            "\n- {} ({}){}",
-            crate::safety::source_context::quote_untrusted_label(&e.path),
-            e.lines,
-            reason_tag(e)
-        );
-        let rest = plan.len() - accepted.len() - 1;
-        let tail = footer(rest);
-        if estimate_content_tokens(&format!("{prefix}{line}{tail}")) > max_tokens {
-            break;
+    let lines: Vec<String> = plan
+        .iter()
+        .map(|e| {
+            format!(
+                "\n- {} ({}){}",
+                crate::safety::source_context::quote_untrusted_label(&e.path),
+                e.lines,
+                reason_tag(e)
+            )
+        })
+        .collect();
+    let build_candidate = |count: usize| -> String {
+        let tail = footer(plan.len() - count);
+        format!("{head_text}{}{tail}", lines[..count].concat())
+    };
+    let full = build_candidate(plan.len());
+    if estimate_content_tokens(&full) <= max_tokens {
+        return Some(full);
+    }
+    if plan.is_empty() {
+        return None;
+    }
+    let zero = build_candidate(0);
+    if estimate_content_tokens(&zero) > max_tokens {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = plan.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if estimate_content_tokens(&build_candidate(mid)) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        prefix.push_str(&line);
-        accepted.push(line);
+    }
+    while lo + 1 < plan.len() && estimate_content_tokens(&build_candidate(lo + 1)) <= max_tokens {
+        lo += 1;
     }
     loop {
-        let rest = plan.len() - accepted.len();
-        let tail = footer(rest);
-        let candidate = format!("{head_text}{}{tail}", accepted.concat());
+        let candidate = build_candidate(lo);
         if estimate_content_tokens(&candidate) <= max_tokens {
             return Some(candidate);
         }
-        accepted.pop()?;
+        lo = lo.checked_sub(1)?;
     }
 }
 
@@ -3354,6 +3380,36 @@ mod tests {
     }
 
     #[test]
+    fn all_gitignored_work_tree_retains_zero_files_under_applied_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(r)
+                .output()
+                .unwrap()
+        };
+        if !git(&["init", "-q"]).status.success() {
+            return; // git unavailable: nothing to assert
+        }
+        write(r, ".gitignore", "*\n");
+        write(r, "src/ignored.rs", "pub fn ignored_only() {}\n");
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert_eq!(inv.gitignore, GitignoreStatus::Applied);
+        assert!(
+            inv.files.is_empty(),
+            "all-ignored git work tree must retain 0 files when GitignoreStatus::Applied, got {:?}",
+            inv.files
+        );
+        assert_eq!(inv.totals.files, 0);
+        assert_eq!(inv.code.files, 0);
+        assert!(!inv.truncated());
+        assert!(inv.render_text(None).contains("[gitignore applied;"));
+    }
+
+    #[test]
     fn private_root_refusal_and_child_private_pruning_honesty() {
         let parent = tempfile::tempdir().unwrap();
         let private_root = parent.path().join(".claude/project");
@@ -3361,19 +3417,31 @@ mod tests {
 
         let inv = RepoInventory::scan(&private_root).unwrap();
         assert!(inv.files.is_empty());
+        assert_eq!(inv.gitignore, GitignoreStatus::NotProbed);
         assert!(inv.private_root_refused());
         assert_eq!(inv.walk_errors(), 0);
         assert!(inv.truncated());
         let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(json_val["gitignore"], "not_probed");
         assert_eq!(json_val["private_root_refused"], true);
         assert_eq!(json_val["truncated"], true);
         let plan = inv.review_plan(ReviewScope::whole_repository());
-        assert!(inv
-            .render_text(Some(&plan))
-            .contains("private_root_refused: true"));
-        assert!(inv
-            .render_compact(&plan, 2_000)
-            .contains("private_root_refused=true"));
+        let rendered_text = inv.render_text(Some(&plan));
+        assert!(
+            rendered_text.contains("gitignore not probed (private discovery root refused)"),
+            "{rendered_text}"
+        );
+        assert!(
+            !rendered_text.contains("not a git repository"),
+            "{rendered_text}"
+        );
+        assert!(rendered_text.contains("private_root_refused: true"));
+        let rendered_compact = inv.render_compact(&plan, 2_000);
+        assert!(rendered_compact.contains("private_root_refused=true"));
+        assert!(
+            rendered_compact.contains("gitignore not probed (private discovery root refused)"),
+            "{rendered_compact}"
+        );
 
         // Normal child `.git`, `.selfware`, and `.claude` directories are pruned
         // without marking the parent repository truncated.

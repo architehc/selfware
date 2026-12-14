@@ -1317,7 +1317,7 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
     persist_config_path: Option<&Path>,
     trust_confirmed: bool,
 ) -> Result<GuideEnableOutcome> {
-    let mut scouted = probe_openai_endpoint(
+    let mut scouted = match probe_openai_endpoint(
         &server_url,
         "Pure-Rust Local Guide Engine",
         None,
@@ -1327,11 +1327,36 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
         Duration::from_secs(5),
     )
     .await
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "Pure-Rust server started at `{server_url}`, but `/v1/models` verification failed."
-        )
-    })?;
+    {
+        Some(s) => s,
+        None => {
+            if let Some(other) = probe_openai_endpoint(
+                &server_url,
+                "Pure-Rust Local Guide Engine",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                if crate::boot::endpoint_scout::boot_model_ids_agree(&other.model, entry.model_id) {
+                    other
+                } else {
+                    bail!(
+                        "Refusing optimistic model switch: endpoint `{server_url}` advertised `/v1/models` id `{}`, which does not agree with requested guide model `{}`.",
+                        other.model,
+                        entry.model_id
+                    );
+                }
+            } else {
+                bail!(
+                    "Pure-Rust server started at `{server_url}`, but `/v1/models` verification failed."
+                );
+            }
+        }
+    };
     scouted.context_length = scouted.context_length.filter(|&ctx| ctx > 0);
 
     if !crate::boot::endpoint_scout::boot_model_ids_agree(&scouted.model, entry.model_id) {
@@ -2567,5 +2592,86 @@ strict_permissions = true
             "live /props n_ctx must be persisted: {written_props}"
         );
         props_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_and_persist_guide_endpoint_accepts_agreeing_spec_alias_on_cold_retry_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // First `/health` returns 503 (cold engine warming up during probe 1), so
+        // `probe_openai_endpoint(..., Some(entry.model_id))` returns `None`. Second
+        // `/health` during the unscoped retry returns 200 with spec alias
+        // `"FunctionGemma 270M IT"`, which agrees with `"boot-assistant"` via
+        // `boot_model_ids_agree` and must succeed rather than falsely claiming mismatch.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&health_hits);
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    let body = r#"{"object":"list","data":[{"id":"FunctionGemma 270M IT","owned_by":"selfware-rust-native","context_length":32768}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.starts_with("GET /health") {
+                    if hits_bg.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let body = r#"{"status":"loading"}"#;
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"status":"ok","model":"FunctionGemma 270M IT","engine":"selfware-rust-native","slots_idle":1}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                } else {
+                    let body = r#"{"id":"cmpl-1","object":"chat.completion","model":"FunctionGemma 270M IT","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let entry = find_guide_model("gemma").expect("gemma entry");
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("cold_retry.toml");
+        let outcome = verify_and_persist_guide_endpoint(
+            entry,
+            tmp.path().join("dummy.gguf"),
+            format!("http://127.0.0.1:{port}/v1"),
+            32_768,
+            Some(&cfg_path),
+            false,
+        )
+        .await
+        .expect("cold-retry unscoped probe returning agreeing spec alias must succeed");
+
+        assert!(health_hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(outcome.scouted.model, "FunctionGemma 270M IT");
+        assert_eq!(outcome.scouted.context_length, Some(32_768));
+        assert!(outcome.completion_verified);
+        assert!(cfg_path.exists());
+        srv.abort();
     }
 }

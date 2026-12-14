@@ -648,10 +648,20 @@ fn open_image_nofollow(path: &str) -> Result<std::fs::File> {
 
     #[cfg(any(unix, windows))]
     {
-        verify_image_descriptor_not_private(
+        let real_path = verify_image_descriptor_not_private(
             crate::safety::path_validator::fd_real_path(&file, std::path::Path::new(path)),
             path,
         )?;
+        crate::safety::source_context::verify_broad_discovery_descriptor_matches_path(
+            std::path::Path::new(path),
+            &real_path,
+        )
+        .with_context(|| {
+            format!(
+                "Refusing image descriptor that traversed an intermediate symlink or escaped workspace: {}",
+                path
+            )
+        })?;
         Ok(file)
     }
 }

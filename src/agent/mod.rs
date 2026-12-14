@@ -908,6 +908,148 @@ fn interpreter_script_run_is_observational(command: &str) -> bool {
     false
 }
 
+fn tsc_words_are_no_emit_only(args: &[crate::safety::shell_read::Word]) -> bool {
+    let mut saw_no_emit = false;
+    for word in args {
+        let lower = word.text.to_ascii_lowercase();
+        if matches!(lower.as_str(), "-b" | "--build" | "--incremental")
+            || lower.starts_with("--tsbuildinfofile")
+            || lower.starts_with("--generatetrace")
+        {
+            return false;
+        }
+        if lower == "--noemit" {
+            saw_no_emit = true;
+        }
+    }
+    saw_no_emit
+}
+
+fn segment_is_headless_project_runner(seg: &crate::safety::shell_read::Segment) -> bool {
+    let Some((prog, args)) = seg.program() else {
+        return false;
+    };
+    if seg.words.iter().any(|w| w.glob && w.text == prog) {
+        return false;
+    }
+    if args.iter().any(|w| {
+        let lower = w.text.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "--fix" | "--fix-only" | "--write" | "--in-place"
+        ) || lower.starts_with("--fix=")
+    }) {
+        return false;
+    }
+
+    let prog_lower = prog.to_ascii_lowercase();
+    let basename = prog_lower.rsplit('/').next().unwrap_or(prog_lower.as_str());
+    let first_arg = args.first().map(|w| w.text.to_ascii_lowercase());
+    let first_arg = first_arg.as_deref();
+
+    match basename {
+        "cargo" => {
+            if args.iter().any(|w| {
+                let lower = w.text.to_ascii_lowercase();
+                lower == "--config"
+                    || lower.starts_with("--config=")
+                    || lower == "-z"
+                    || lower.starts_with("-z")
+            }) {
+                return false;
+            }
+            match first_arg {
+                Some("test" | "check" | "clippy" | "nextest") => true,
+                Some("fmt") => {
+                    let rest = &args[1..];
+                    rest.iter().any(|w| w.text == "--check")
+                        && rest.iter().all(|w| {
+                            matches!(
+                                w.text.as_str(),
+                                "--" | "--check" | "--all" | "--verbose" | "-v" | "--quiet" | "-q"
+                            )
+                        })
+                }
+                _ => false,
+            }
+        }
+        "pytest" | "ctest" => true,
+        p if p.starts_with("python") || p.starts_with("pypy") => {
+            if first_arg == Some("-m")
+                && args.get(1).is_some_and(|m| {
+                    let ml = m.text.to_ascii_lowercase();
+                    ml.starts_with("pytest")
+                        || ml.starts_with("unittest")
+                        || matches!(ml.as_str(), "test" | "py_compile")
+                })
+            {
+                return true;
+            }
+            let joined = seg
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::agent::tool_dispatch::helpers::shell_command_runs_test_script(&joined)
+        }
+        "node" | "nodejs" => {
+            if args.iter().any(|w| w.text == "--test") {
+                return true;
+            }
+            let joined = seg
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::agent::tool_dispatch::helpers::shell_command_runs_test_script(&joined)
+        }
+        "npm" | "pnpm" | "yarn" | "bun" | "deno" | "dotnet" | "make" | "swift" | "lake" => {
+            first_arg == Some("test")
+        }
+        "npx" => match first_arg {
+            Some("jest" | "mocha" | "vitest" | "ava") => true,
+            Some("tsc") => tsc_words_are_no_emit_only(&args[1..]),
+            _ => false,
+        },
+        "tsc" => tsc_words_are_no_emit_only(args),
+        "go" => matches!(first_arg, Some("test" | "vet")),
+        "mvn" | "mvnw" => matches!(first_arg, Some("test" | "verify")),
+        "gradle" | "gradlew" => first_arg == Some("test"),
+        _ => {
+            if prog.starts_with("./") || prog.starts_with('/') {
+                let joined = seg
+                    .words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                crate::agent::tool_dispatch::helpers::shell_command_runs_test_script(&joined)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn headless_project_code_widening_allows(
+    folded: &str,
+    segments: &[crate::safety::shell_read::Segment],
+) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
+    if interpreter_script_run_is_observational(folded) {
+        return true;
+    }
+    crate::agent::tool_dispatch::helpers::shell_command_is_observational(folded)
+        && segments.iter().all(|seg| {
+            crate::safety::shell_read::segment_is_read(seg)
+                || segment_is_headless_project_runner(seg)
+        })
+}
+
 /// Consolidated file-context tracking.
 ///
 /// Groups the three previously-scattered file tracking structures into one
@@ -2144,45 +2286,34 @@ impl Agent {
 
         // Initialize cognitive state and load global episodic memory if available
         let mut cognitive_state = CognitiveState::new();
-        let global_memory_path =
-            learning::default_learning_data_dir().join("global_episodic_memory.json");
+        let learning_data_dir = learning::default_learning_data_dir();
+        let global_memory_path = learning_data_dir.join("global_episodic_memory.json");
 
-        if let Ok(content) = crate::session::checkpoint::read_regular_checkpoint_file(
-            &global_memory_path,
-            "global episodic memory",
-        ) {
-            if let Ok(loaded_memory) =
-                serde_json::from_str::<crate::cognitive::EpisodicMemory>(&content)
-            {
-                cognitive_state.episodic_memory = loaded_memory;
-                info!("Loaded global episodic memory for recursive self-improvement");
+        match crate::cognitive::self_improvement::check_engine_parent_dir(&learning_data_dir) {
+            Ok(true) => {
+                if let Ok(content) = crate::session::checkpoint::read_regular_checkpoint_file(
+                    &global_memory_path,
+                    "global episodic memory",
+                ) {
+                    if let Ok(loaded_memory) =
+                        serde_json::from_str::<crate::cognitive::EpisodicMemory>(&content)
+                    {
+                        cognitive_state.episodic_memory = loaded_memory;
+                        info!("Loaded global episodic memory for recursive self-improvement");
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(
+                    "Refusing global episodic memory under invalid learning directory: {}",
+                    e
+                );
             }
         }
 
-        // Load persisted self-improvement engine state if available
-        let improvement_engine_path =
-            learning::default_learning_data_dir().join("improvement_engine.json");
-
-        let self_improvement = if tokio::fs::try_exists(&improvement_engine_path)
-            .await
-            .unwrap_or(false)
-        {
-            match SelfImprovementEngine::load(&improvement_engine_path) {
-                Ok(engine) => {
-                    info!("Loaded persisted self-improvement engine state");
-                    engine
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to load improvement engine state: {}, starting fresh",
-                        e
-                    );
-                    SelfImprovementEngine::new()
-                }
-            }
-        } else {
-            SelfImprovementEngine::new()
-        };
+        // Load persisted self-improvement engine state if available (validating all ancestors)
+        let self_improvement = learning::load_persisted_improvement_engine(&learning_data_dir);
 
         // Detect project type for verification instructions
         let project_type = detect_project_type().await;
@@ -3910,27 +4041,33 @@ impl Agent {
         cwd: Option<&str>,
         allow_project_code: bool,
     ) -> HeadlessShellVerdict {
-        if cmd.trim().is_empty() {
+        let folded =
+            crate::agent::tool_dispatch::helpers::fold_posix_backslash_lf_continuations(cmd);
+        let folded = folded.as_ref();
+        if folded.trim().is_empty()
+            || crate::agent::tool_dispatch::helpers::segment_has_command_substitution(folded)
+        {
             return HeadlessShellVerdict::NotAllowed;
         }
-        let Ok(segments) = crate::safety::shell_read::parse(cmd) else {
+        let Ok(segments) = crate::safety::shell_read::parse(folded) else {
             return HeadlessShellVerdict::NotAllowed;
         };
-        let reads = crate::safety::confirm_view::classify_shell_risk(cmd)
-            == crate::safety::confirm_view::RiskTag::Reads;
+        let risk = crate::safety::confirm_view::classify_shell_risk(folded);
+        let reads = risk == crate::safety::confirm_view::RiskTag::Reads;
         let observational = reads
             || (allow_project_code
-                && (crate::agent::tool_dispatch::helpers::shell_command_is_observational(cmd)
-                    || interpreter_script_run_is_observational(cmd)));
+                && risk == crate::safety::confirm_view::RiskTag::RunsCommand
+                && headless_project_code_widening_allows(folded, &segments));
         if !observational
             || self.safety.check_shell_command_in(cmd, cwd).is_err()
+            || (folded != cmd && self.safety.check_shell_command_in(folded, cwd).is_err())
             || !git_segments_are_inert(&segments, cwd)
         {
             return HeadlessShellVerdict::NotAllowed;
         }
         use crate::safety::yolo::HeadlessReadGuard;
         match crate::safety::yolo::headless_read_shell_guard(
-            cmd,
+            folded,
             &segments,
             cwd,
             &self.config.safety.denied_paths,
@@ -5149,10 +5286,11 @@ impl Agent {
             p.model = scouted.model.clone();
             if let Some(ctx) = live_ctx {
                 p.context_length = ctx;
-            } else if !user_explicit_ctx {
+            } else {
                 p.context_length = crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH;
             }
-            if !user_explicit_max_tok && p.max_tokens > p.context_length / 2 {
+            if (!user_explicit_max_tok || live_ctx.is_none()) && p.max_tokens > p.context_length / 2
+            {
                 p.max_tokens = (p.context_length / 2).max(1024);
             }
             let has_nonempty_key = p
@@ -5198,11 +5336,14 @@ impl Agent {
         };
 
         let mut profile = profile;
-        if user_explicit_ctx {
+        if user_explicit_ctx && live_ctx.is_some() {
             profile.context_length = self.config.context_length;
         }
         if user_explicit_max_tok {
             profile.max_tokens = self.config.max_tokens;
+        }
+        if live_ctx.is_none() && profile.max_tokens > profile.context_length / 2 {
+            profile.max_tokens = (profile.context_length / 2).max(1024);
         }
 
         let mut config = self.config.clone();
@@ -5212,18 +5353,16 @@ impl Agent {
         config.max_tokens = profile.max_tokens;
         config.temperature = profile.temperature;
         config.context_length = profile.context_length;
-        if !user_explicit_ctx {
-            if live_ctx.is_some() {
-                config.sources.set(
-                    "context_length",
-                    crate::config::provenance::ConfigSource::AutoConfig,
-                );
-            } else {
-                config.sources.set(
-                    "context_length",
-                    crate::config::provenance::ConfigSource::Default,
-                );
-            }
+        if live_ctx.is_none() {
+            config.sources.set(
+                "context_length",
+                crate::config::provenance::ConfigSource::Default,
+            );
+        } else if !user_explicit_ctx {
+            config.sources.set(
+                "context_length",
+                crate::config::provenance::ConfigSource::AutoConfig,
+            );
         }
         config.extra_body = profile.extra_body.clone();
         config.agent.native_function_calling =
@@ -5943,19 +6082,35 @@ mod scout_failover_tests {
         );
         assert!(agent.config().max_tokens <= crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH / 2);
 
-        // 3. Explicit user-set `context_length` provenance is still preserved.
+        // 3. Explicit user-set `context_length` provenance from the previous endpoint is NOT
+        //    carried over when `scouted.context_length` is `None` (`ctx unknown`); it resets to
+        //    `UNKNOWN_MODEL_CONTEXT_LENGTH` with `ConfigSource::Default` and clamped `max_tokens`.
         let mut explicit_cfg = mock_agent_config("http://127.0.0.1:9/v1");
         explicit_cfg.context_length = 49_152;
-        explicit_cfg.max_tokens = 4_096;
+        explicit_cfg.max_tokens = 16_384;
         explicit_cfg.sources.set(
             "context_length",
+            crate::config::provenance::ConfigSource::ConfigFile("selfware.toml".into()),
+        );
+        explicit_cfg.sources.set(
+            "max_tokens",
             crate::config::provenance::ConfigSource::ConfigFile("selfware.toml".into()),
         );
         let mut explicit_agent = Agent::new(explicit_cfg).await.expect("explicit agent");
         explicit_agent
             .apply_scouted_endpoint(&unknown_live_ctx)
-            .expect("apply scouted endpoint preserving user-set context_length");
-        assert_eq!(explicit_agent.config().context_length, 49_152);
+            .expect("apply scouted endpoint withholding previous user-set context_length");
+        assert_eq!(
+            explicit_agent.config().context_length,
+            crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH
+        );
+        assert_eq!(
+            explicit_agent.config().source_of("context_length"),
+            crate::config::provenance::ConfigSource::Default
+        );
+        assert!(
+            explicit_agent.config().max_tokens <= crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH / 2
+        );
     }
 
     #[tokio::test]

@@ -5170,14 +5170,48 @@ async fn test_verified_passing_test_summary_and_build_candidate_metrics_reject_m
     };
     assert!(verified_passing_test_summary(&no_summary_out).is_err());
 
-    // 3. Zero exit with malformed `test result:` (no parsed counts) or any failed test must fail closed;
-    //    a genuine libtest `0 passed; 0 failed` summary parses as (0, 0).
+    // 3. Zero exit with malformed `test result:` (no parsed counts, or mixed beside a valid
+    //    numeric `test result:` line) or any failed test must fail closed; a genuine libtest
+    //    `0 passed; 0 failed` summary parses as (0, 0).
     let malformed_summary_out = std::process::Output {
         status: ok_status,
         stdout: b"test result: truncated\n".to_vec(),
         stderr: Vec::new(),
     };
     assert!(verified_passing_test_summary(&malformed_summary_out).is_err());
+
+    let mixed_malformed_stdout = std::process::Output {
+        status: ok_status,
+        stdout: b"test result: ok. 10 passed; 0 failed; 0 ignored\ntest result: truncated\n"
+            .to_vec(),
+        stderr: Vec::new(),
+    };
+    assert!(
+        verified_passing_test_summary(&mixed_malformed_stdout).is_err(),
+        "mixed numeric + non-numeric `test result:` lines in stdout must fail closed"
+    );
+
+    let mixed_malformed_stderr = std::process::Output {
+        status: ok_status,
+        stdout: b"test result: ok. 10 passed; 0 failed; 0 ignored\n".to_vec(),
+        stderr: b"  test result: truncated\n".to_vec(),
+    };
+    assert!(
+        verified_passing_test_summary(&mixed_malformed_stderr).is_err(),
+        "numeric `test result:` in stdout beside malformed `test result:` in stderr must fail closed"
+    );
+
+    let multi_binary_valid_out = std::process::Output {
+        status: ok_status,
+        stdout:
+            b"test result: ok. 4 passed; 0 failed; 0 ignored\ntest result: ok. 6 passed; 0 failed; 1 ignored\n"
+                .to_vec(),
+        stderr: Vec::new(),
+    };
+    assert_eq!(
+        verified_passing_test_summary(&multi_binary_valid_out).unwrap(),
+        (10, 10)
+    );
 
     let zero_passed_out = std::process::Output {
         status: ok_status,
@@ -5980,4 +6014,149 @@ async fn test_call_llm_uses_measured_messages_tokens_without_16_pad_and_agrees_w
     );
     assert!(micro_omitted.targets.is_empty());
     assert_eq!(micro_omitted.omitted_targets, vec![target_rel]);
+}
+
+#[test]
+fn test_classify_failed_candidate_test_output_records_malformed_summary_as_repairable_and_blacklists(
+) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let ok_status = std::process::ExitStatus::from_raw(0);
+    let fail_status = std::process::ExitStatus::from_raw(101 << 8);
+
+    // 1. Candidate printing a malformed/partial `test result:` line (even with exit 0)
+    // fails `verified_passing_test_summary` with a malformed-summary message AND is
+    // classified as `AttemptStatus::TestFailed` + `FailureClass::RepairableTestFailure`
+    // (NOT an infrastructure failure), so `load_failed_diff_shas` blacklists its diff SHA.
+    for malformed_out in [
+        std::process::Output {
+            status: ok_status,
+            stdout: b"test result: truncated\n".to_vec(),
+            stderr: Vec::new(),
+        },
+        std::process::Output {
+            status: ok_status,
+            stdout: b"test result: ok. 7 passed;\n".to_vec(),
+            stderr: Vec::new(),
+        },
+        std::process::Output {
+            status: fail_status,
+            stdout: b"test result: ok. 4 passed; 0 failed\n".to_vec(),
+            stderr: b"test result: FAILED.\n".to_vec(),
+        },
+    ] {
+        let err = verified_passing_test_summary(&malformed_out).unwrap_err();
+        if malformed_out.status.success() {
+            assert!(
+                err.contains("malformed"),
+                "expected malformed-summary diagnostic, got: {err}"
+            );
+        }
+        let classified = classify_failed_candidate_test_output(&malformed_out, "hyp-malformed");
+        assert!(!classified.is_infrastructure_failure, "{classified:?}");
+        assert_eq!(classified.status, AttemptStatus::TestFailed);
+        assert_eq!(
+            classified.failure_class,
+            FailureClass::RepairableTestFailure
+        );
+        assert!(
+            classified.failure_reason.contains("malformed"),
+            "{}",
+            classified.failure_reason
+        );
+    }
+
+    // 2. Verify `load_failed_diff_shas` keeps the malformed-summary candidate blacklisted
+    // while excluding a true summary-less harness/environment failure.
+    let dir = tempfile::tempdir().unwrap();
+    let attempts_file = dir.path().join("attempts.jsonl");
+
+    let malformed_cls = classify_failed_candidate_test_output(
+        &std::process::Output {
+            status: ok_status,
+            stdout: b"test result: truncated\n".to_vec(),
+            stderr: Vec::new(),
+        },
+        "hyp-malformed",
+    );
+    let harness_cls = classify_failed_candidate_test_output(
+        &std::process::Output {
+            status: fail_status,
+            stdout: Vec::new(),
+            stderr: b"error: linker crashed before running tests\n".to_vec(),
+        },
+        "hyp-env",
+    );
+    assert!(harness_cls.is_infrastructure_failure);
+    assert_eq!(harness_cls.status, AttemptStatus::InternalError);
+    assert_eq!(harness_cls.failure_class, FailureClass::EnvironmentError);
+
+    let nodes = [
+        AttemptNode {
+            id: "att-malformed".into(),
+            parent_id: None,
+            generation: 1,
+            branch_id: "b1".into(),
+            hypothesis_id: "hyp-malformed".into(),
+            description: "Candidate printed fake/truncated test result".into(),
+            diff_sha256: "sha-malformed-candidate".into(),
+            patch: Some("diff".into()),
+            sab_report_path: None,
+            metrics: None,
+            composite_score: None,
+            tokens_used: None,
+            wall_time_ms: 15,
+            status: malformed_cls.status,
+            failure_class: Some(malformed_cls.failure_class),
+            failure_reason: Some(malformed_cls.failure_reason),
+            output_tail: None,
+            binary_sha256: None,
+            base_commit: None,
+            committed_commit: None,
+            action_type: None,
+            git_tree_id: None,
+            created_at: "2026-12-14T00:00:00Z".into(),
+        },
+        AttemptNode {
+            id: "att-harness".into(),
+            parent_id: None,
+            generation: 1,
+            branch_id: "b2".into(),
+            hypothesis_id: "hyp-env".into(),
+            description: "Harness crash without summary".into(),
+            diff_sha256: "sha-harness-crash".into(),
+            patch: Some("diff2".into()),
+            sab_report_path: None,
+            metrics: None,
+            composite_score: None,
+            tokens_used: None,
+            wall_time_ms: 15,
+            status: harness_cls.status,
+            failure_class: Some(harness_cls.failure_class),
+            failure_reason: Some(harness_cls.failure_reason),
+            output_tail: None,
+            binary_sha256: None,
+            base_commit: None,
+            committed_commit: None,
+            action_type: None,
+            git_tree_id: None,
+            created_at: "2026-12-14T00:00:01Z".into(),
+        },
+    ];
+    let serialized = nodes
+        .iter()
+        .map(|n| serde_json::to_string(n).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&attempts_file, format!("{serialized}\n")).unwrap();
+
+    let blacklisted = load_failed_diff_shas(&attempts_file);
+    assert!(
+        blacklisted.contains("sha-malformed-candidate"),
+        "malformed `test result:` candidate must remain blacklisted: {blacklisted:?}"
+    );
+    assert!(
+        !blacklisted.contains("sha-harness-crash"),
+        "summary-less harness failure must not be blacklisted: {blacklisted:?}"
+    );
 }

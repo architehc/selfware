@@ -974,41 +974,112 @@ def save_arena_profile(workspace_root: Path, profile: Dict[str, Any]) -> bool:
         return False
 
 
+_PRIVATE_DISCOVERY_DIR_NAMES = frozenset(
+    {".claude", ".codex", ".agents", ".qwen", ".superpowers", ".git", ".selfware"}
+)
+
+
+def _has_private_discovery_dir_component(path: Path) -> bool:
+    return any(part.lower() in _PRIVATE_DISCOVERY_DIR_NAMES for part in path.parts)
+
+
 def collect_workspace_landmarks(workspace_root: Path, limit: int = 24) -> List[Dict[str, Any]]:
     """Collect real `pub fn` / `pub struct` / `pub enum` landmarks in `src/`."""
     landmarks: List[Dict[str, Any]] = []
+    try:
+        ws_abs = Path(os.path.abspath(workspace_root))
+        ws_real = Path(os.path.realpath(workspace_root))
+    except OSError:
+        return landmarks
+    if (
+        _has_private_discovery_dir_component(workspace_root)
+        or _has_private_discovery_dir_component(ws_abs)
+        or _has_private_discovery_dir_component(ws_real)
+    ):
+        return landmarks
     src_dir = workspace_root / "src"
     if not src_dir.is_dir() or src_dir.is_symlink():
         return landmarks
-    for candidate in sorted(src_dir.rglob("*.rs")):
+    try:
+        src_real = Path(os.path.realpath(src_dir))
+    except OSError:
+        return landmarks
+    if _has_private_discovery_dir_component(src_real):
+        return landmarks
+
+    for cur_root, dirs, files in os.walk(src_dir, topdown=True, followlinks=False):
+        dirs[:] = [
+            d
+            for d in sorted(dirs)
+            if d.lower() not in _PRIVATE_DISCOVERY_DIR_NAMES
+            and not os.path.islink(os.path.join(cur_root, d))
+        ]
         if len(landmarks) >= limit:
             break
-        try:
-            st = os.lstat(candidate)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 128 * 1024:
-                continue
-            rel = str(candidate.relative_to(workspace_root)).replace("\\", "/")
-            with open(candidate, "r", encoding="utf-8", errors="ignore") as f:
-                for idx, line in enumerate(f, start=1):
-                    stripped = line.strip()
-                    for prefix in ("pub fn ", "pub async fn ", "pub struct ", "pub enum "):
-                        if stripped.startswith(prefix):
-                            rest = stripped[len(prefix):]
-                            sym = re.match(r"^[A-Za-z0-9_]+", rest)
-                            if sym and len(sym.group(0)) >= 4:
-                                landmarks.append(
-                                    {
-                                        "rel_path": rel,
-                                        "line": idx,
-                                        "symbol": sym.group(0),
-                                        "snippet": stripped[:72],
-                                    }
-                                )
-                                break
-                    if len(landmarks) >= limit:
-                        break
-        except OSError:
+        cur_path = Path(cur_root)
+        if _has_private_discovery_dir_component(cur_path) or _has_private_discovery_dir_component(
+            Path(os.path.abspath(cur_path))
+        ):
             continue
+        for fname in sorted(files):
+            if not fname.endswith(".rs"):
+                continue
+            if len(landmarks) >= limit:
+                break
+            candidate = cur_path / fname
+            try:
+                if (
+                    _has_private_discovery_dir_component(candidate.parent)
+                    or _has_private_discovery_dir_component(Path(os.path.abspath(candidate)).parent)
+                ):
+                    continue
+                st = os.lstat(candidate)
+                if (
+                    stat.S_ISLNK(st.st_mode)
+                    or not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                    or st.st_size > 128 * 1024
+                ):
+                    continue
+                cand_real = Path(os.path.realpath(candidate))
+                if (
+                    src_real not in cand_real.parents
+                    or _has_private_discovery_dir_component(cand_real.parent)
+                ):
+                    continue
+                rel = str(candidate.relative_to(workspace_root)).replace("\\", "/")
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(candidate, flags)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1 or fst.st_size > 128 * 1024:
+                        os.close(fd)
+                        continue
+                    with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                        fd = -1
+                        for idx, line in enumerate(f, start=1):
+                            stripped = line.strip()
+                            for prefix in ("pub fn ", "pub async fn ", "pub struct ", "pub enum "):
+                                if stripped.startswith(prefix):
+                                    rest = stripped[len(prefix):]
+                                    sym = re.match(r"^[A-Za-z0-9_]+", rest)
+                                    if sym and len(sym.group(0)) >= 4:
+                                        landmarks.append(
+                                            {
+                                                "rel_path": rel,
+                                                "line": idx,
+                                                "symbol": sym.group(0),
+                                                "snippet": stripped[:72],
+                                            }
+                                        )
+                                        break
+                            if len(landmarks) >= limit:
+                                break
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            except OSError:
+                continue
     return landmarks
 
 

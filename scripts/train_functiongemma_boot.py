@@ -202,6 +202,29 @@ def _lstat_validate_dir_chain(directory: Path) -> None:
             raise ValueError(f"Refusing non-directory output path or ancestor: {full_cur}")
 
 
+def _validate_no_symlinks_in_dir_tree(directory: Path) -> None:
+    target_dir = Path(directory)
+    _lstat_validate_dir_chain(target_dir)
+    try:
+        root_st = os.lstat(target_dir)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(root_st.st_mode):
+        raise RuntimeError(f"Refusing symlinked directory: {target_dir}")
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise RuntimeError(f"Refusing non-directory path: {target_dir}")
+    for root, dirnames, filenames in os.walk(target_dir, followlinks=False):
+        root_path = Path(root)
+        root_lstat = os.lstat(root_path)
+        if stat.S_ISLNK(root_lstat.st_mode):
+            raise RuntimeError(f"Refusing symlinked subdirectory under {target_dir}: {root_path}")
+        for name in list(dirnames) + list(filenames):
+            entry_path = root_path / name
+            entry_st = os.lstat(entry_path)
+            if stat.S_ISLNK(entry_st.st_mode):
+                raise RuntimeError(f"Refusing planted symlink inside {target_dir}: {entry_path}")
+
+
 def _validate_no_symlink_output_parent(path: Path, confine_root: Optional[Path] = None) -> Path:
     target = Path(path)
     try:
@@ -6084,9 +6107,12 @@ def fuse_mlx_adapters(
     adapter_dir: Path,
     fused_dir: Path,
 ) -> Path:
+    fused_dir = Path(fused_dir)
     if fused_dir.is_symlink() or fused_dir.parent.is_symlink():
-        raise ValueError(f"Refusing symlinked fused_dir or parent: {fused_dir}")
+        raise RuntimeError(f"Refusing symlinked fused_dir or parent: {fused_dir}")
+    _validate_no_symlinks_in_dir_tree(fused_dir)
     _validate_no_symlink_output_parent(fused_dir / "config.json", confine_root=fused_dir.parent)
+    _validate_no_symlinks_in_dir_tree(fused_dir)
     mlx_ctx = _import_mlx()
     load = mlx_ctx["load"]
     save = mlx_ctx["save"]
@@ -6101,7 +6127,9 @@ def fuse_mlx_adapters(
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
     fused_dir.mkdir(parents=True, exist_ok=True)
+    _validate_no_symlinks_in_dir_tree(fused_dir)
     save(fused_dir, base_model, model, tokenizer, config, donate_model=False)
+    _validate_no_symlinks_in_dir_tree(fused_dir)
     return fused_dir
 
 

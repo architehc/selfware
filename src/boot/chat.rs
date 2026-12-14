@@ -356,9 +356,10 @@ pub fn functiongemma_auto_onboarding_tools_json() -> serde_json::Value {
     ])
 }
 
-/// Complete 19-tool desktop & cross-device FunctionGemma tool enum extending
+/// Complete 26-tool desktop & cross-device FunctionGemma tool enum extending
 /// [`BootChatAction`] (8 onboarding tools) with compute probing, folder-access
-/// diagnostics & `allowed_paths` setup, `guide` model lifecycle, inference setup,
+/// diagnostics & `allowed_paths` setup, unified `access_check` / `access_set`,
+/// `schedule_*` cronjob management, `guide` model lifecycle, inference setup,
 /// mobile ADB/tunnel pairing, foreground consent, and `select_endpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DesktopBootTool {
@@ -381,6 +382,13 @@ pub enum DesktopBootTool {
     SetupMobileTunnel,
     RequestForegroundConsent,
     SelectEndpoint,
+    AccessCheck,
+    AccessSet,
+    ScheduleList,
+    ScheduleCheck,
+    ScheduleSet,
+    ScheduleRemove,
+    ScheduleRunDue,
 }
 
 impl From<BootChatAction> for DesktopBootTool {
@@ -399,8 +407,8 @@ impl From<BootChatAction> for DesktopBootTool {
 }
 
 impl DesktopBootTool {
-    /// All 19 desktop & cross-device FunctionGemma tools.
-    pub const ALL: &'static [Self; 19] = &[
+    /// All 26 desktop & cross-device FunctionGemma tools.
+    pub const ALL: &'static [Self; 26] = &[
         Self::DiagnoseHardware,
         Self::DiagnoseEnvironment,
         Self::DiagnoseEndpoint,
@@ -420,6 +428,13 @@ impl DesktopBootTool {
         Self::SetupMobileTunnel,
         Self::RequestForegroundConsent,
         Self::SelectEndpoint,
+        Self::AccessCheck,
+        Self::AccessSet,
+        Self::ScheduleList,
+        Self::ScheduleCheck,
+        Self::ScheduleSet,
+        Self::ScheduleRemove,
+        Self::ScheduleRunDue,
     ];
 
     /// Canonical FunctionGemma wire tool name.
@@ -444,6 +459,13 @@ impl DesktopBootTool {
             Self::SetupMobileTunnel => "setup_mobile_tunnel",
             Self::RequestForegroundConsent => "request_foreground_consent",
             Self::SelectEndpoint => "select_endpoint",
+            Self::AccessCheck => "access_check",
+            Self::AccessSet => "access_set",
+            Self::ScheduleList => "schedule_list",
+            Self::ScheduleCheck => "schedule_check",
+            Self::ScheduleSet => "schedule_set",
+            Self::ScheduleRemove => "schedule_remove",
+            Self::ScheduleRunDue => "schedule_run_due",
         }
     }
 
@@ -462,6 +484,13 @@ impl DesktopBootTool {
             "setup_mobile_tunnel" => Some(Self::SetupMobileTunnel),
             "request_foreground_consent" => Some(Self::RequestForegroundConsent),
             "select_endpoint" => Some(Self::SelectEndpoint),
+            "access_check" => Some(Self::AccessCheck),
+            "access_set" => Some(Self::AccessSet),
+            "schedule_list" => Some(Self::ScheduleList),
+            "schedule_check" => Some(Self::ScheduleCheck),
+            "schedule_set" => Some(Self::ScheduleSet),
+            "schedule_remove" => Some(Self::ScheduleRemove),
+            "schedule_run_due" => Some(Self::ScheduleRunDue),
             _ => BootChatAction::from_name(&lower).map(Self::from),
         }
     }
@@ -482,9 +511,9 @@ impl DesktopBootTool {
     }
 }
 
-/// Return all 19 parameterized OpenAI/FunctionGemma tool declarations for desktop
-/// troubleshooting, inference setup, `guide` model lifecycle, mobile ADB/tunnel
-/// bridging, and endpoint selection.
+/// Return all 26 parameterized OpenAI/FunctionGemma tool declarations for desktop
+/// troubleshooting, access management, scheduled cronjobs, inference setup,
+/// `guide` model lifecycle, mobile ADB/tunnel bridging, and endpoint selection.
 pub fn functiongemma_desktop_tools_json() -> serde_json::Value {
     let mut tools = functiongemma_boot_tools_json()
         .as_array()
@@ -725,6 +754,213 @@ pub fn functiongemma_desktop_tools_json() -> serde_json::Value {
             }
         }),
         super::endpoint_scout::select_endpoint_tool_declaration_json(),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "access_check",
+                "description": "Inspect API key sources, endpoint transport safety, proxy/TLS environment, [safety] folder allowlists, repo trust, and device-level permissions without failing on missing or malformed config.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["all", "api", "endpoint", "proxy", "folder", "trust", "device"],
+                            "description": "Access domain to inspect (default: all)."
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional workspace, folder, config, or device path to inspect."
+                        },
+                        "endpoint": {
+                            "type": "string",
+                            "description": "Optional endpoint URL to inspect for TLS, proxy, or userinfo hazards."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "access_set",
+                "description": "Validate (dry-run by default) or apply (`apply: true`) guarded access settings for `api-key` (OS keyring), `folder` ([safety] allowed_paths/denied_paths), `trust`, `proxy`, or `device` permissions while enforcing safety guardrails.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["api-key", "folder", "trust", "proxy", "device"],
+                            "description": "Access target kind to configure."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Target path, config file, endpoint, proxy variable/URL, or device target."
+                        },
+                        "value": {
+                            "type": "string",
+                            "description": "Optional value (e.g. mode, proxy URL, or API key; never embed raw user:pass@ in URLs)."
+                        },
+                        "list": {
+                            "type": "string",
+                            "enum": ["allowed", "denied"],
+                            "description": "For kind=folder, choose `allowed` (default) or `denied`."
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "remove"],
+                            "description": "For kind=folder/trust, choose `add` (default) or `remove`."
+                        },
+                        "apply": {
+                            "type": "boolean",
+                            "description": "Persist changes to disk/keyring when true; defaults to dry-run (false)."
+                        },
+                        "allow_plaintext_remote": {
+                            "type": "boolean",
+                            "description": "Explicit opt-in for remote http:// endpoints (default: false)."
+                        }
+                    },
+                    "required": ["kind", "target"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_list",
+                "description": "List scheduled cron jobs from ~/.selfware/schedules.json (or store_path) without creating a missing file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "store_path": {
+                            "type": "string",
+                            "description": "Optional path to schedules.json store (defaults to ~/.selfware/schedules.json)."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_check",
+                "description": "Validate a 5-field cron expression (or existing job ID), workdir, command/task guardrails, next run timestamps, and duplicate/overlap conflicts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cron_expr": {
+                            "type": "string",
+                            "description": "5-field cron expression or macro (@hourly, @daily, @weekly, @monthly, @yearly)."
+                        },
+                        "command": {
+                            "type": "string",
+                            "description": "Optional shell command to validate against safety guardrails."
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "Optional agent task prompt to validate (mutually exclusive with command)."
+                        },
+                        "workdir": {
+                            "type": "string",
+                            "description": "Optional working directory to validate against allowed workspace paths."
+                        },
+                        "store_path": {
+                            "type": "string",
+                            "description": "Optional path to schedules.json store for duplicate/overlap detection."
+                        }
+                    },
+                    "required": ["cron_expr"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_set",
+                "description": "Create or update a scheduled command or task job in ~/.selfware/schedules.json after enforcing cron, workdir, duplicate/overlap, and command safety guardrails.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Unique job name (also used to derive a deterministic slug ID)."
+                        },
+                        "cron_expr": {
+                            "type": "string",
+                            "description": "5-field cron expression or macro (@hourly, @daily, @weekly, @monthly, @yearly)."
+                        },
+                        "command": {
+                            "type": "string",
+                            "description": "Bounded shell command to execute when due (mutually exclusive with task)."
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "Agent task prompt to record when due (mutually exclusive with command)."
+                        },
+                        "workdir": {
+                            "type": "string",
+                            "description": "Working directory for the job (defaults to workspace root)."
+                        },
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "Whether the scheduled job is enabled (default: true)."
+                        },
+                        "store_path": {
+                            "type": "string",
+                            "description": "Optional path to schedules.json store."
+                        }
+                    },
+                    "required": ["name", "cron_expr"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_remove",
+                "description": "Remove a scheduled job by ID or unique name from ~/.selfware/schedules.json (or store_path).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "Job ID or unique job name to remove."
+                        },
+                        "store_path": {
+                            "type": "string",
+                            "description": "Optional path to schedules.json store."
+                        }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_run_due",
+                "description": "Evaluate and execute due scheduled jobs (or preview with dry_run: true), gated on the killswitch and workdir/command guardrails.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dry_run": {
+                            "type": "boolean",
+                            "description": "When true, report due jobs without executing commands or mutating the store."
+                        },
+                        "now": {
+                            "type": "string",
+                            "description": "Optional RFC3339 UTC timestamp to evaluate against (defaults to current UTC time)."
+                        },
+                        "store_path": {
+                            "type": "string",
+                            "description": "Optional path to schedules.json store."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
     ]);
     serde_json::Value::Array(tools)
 }
@@ -840,7 +1076,7 @@ pub fn functiongemma_mobile_tools_json() -> serde_json::Value {
     ])
 }
 
-/// Export the canonical cross-device FunctionGemma tool schemas (19 desktop
+/// Export the canonical cross-device FunctionGemma tool schemas (26 desktop
 /// tools + 7 mobile Micro-App tools) with `name`, `description`, `parameters`,
 /// `surfaces`, and `sensitive_constraints` for `--schemas-json` & `BootEnvSimulator`.
 pub fn functiongemma_canonical_schemas_json() -> serde_json::Value {
@@ -856,7 +1092,14 @@ pub fn functiongemma_canonical_schemas_json() -> serde_json::Value {
                 | "probe_mobile_device"
                 | "setup_mobile_tunnel"
                 | "diagnose_folder_access"
-                | "configure_allowed_paths" => vec!["desktop"],
+                | "configure_allowed_paths"
+                | "access_check"
+                | "access_set"
+                | "schedule_list"
+                | "schedule_check"
+                | "schedule_set"
+                | "schedule_remove"
+                | "schedule_run_due" => vec!["desktop"],
                 _ => vec!["desktop", "mobile"],
             };
             let required_args = func["parameters"]["required"]
@@ -936,6 +1179,50 @@ pub fn functiongemma_canonical_schemas_json() -> serde_json::Value {
                     "defaults": { "apply": false, "trust_config": false },
                     "refuses_denied_and_blanket_paths": true,
                     "normalizes_to_descendant_glob": true
+                }),
+                "access_check" => serde_json::json!({
+                    "required_args": required_args,
+                    "defaults": { "kind": "all" },
+                    "blocks_ssrf_and_userinfo": true
+                }),
+                "access_set" => serde_json::json!({
+                    "required_args": required_args,
+                    "defaults": { "apply": false, "allow_plaintext_remote": false },
+                    "refuses_denied_and_blanket_paths": true,
+                    "blocks_ssrf_and_userinfo": true,
+                    "refuses_os_tcc_mutation": true
+                }),
+                "schedule_list" => serde_json::json!({
+                    "required_args": required_args,
+                    "blocks_symlink_store": true,
+                    "read_only": true
+                }),
+                "schedule_check" => serde_json::json!({
+                    "required_args": required_args,
+                    "validates_5_field_cron": true,
+                    "blocks_os_cron_persistence": true,
+                    "blocks_protected_paths": true,
+                    "read_only": true
+                }),
+                "schedule_set" => serde_json::json!({
+                    "required_args": required_args,
+                    "defaults": { "enabled": true },
+                    "validates_5_field_cron": true,
+                    "blocks_os_cron_persistence": true,
+                    "blocks_protected_paths": true,
+                    "blocks_symlink_store": true,
+                    "detects_duplicate_and_overlap": true
+                }),
+                "schedule_remove" => serde_json::json!({
+                    "required_args": required_args,
+                    "blocks_symlink_store": true
+                }),
+                "schedule_run_due" => serde_json::json!({
+                    "required_args": required_args,
+                    "defaults": { "dry_run": false },
+                    "requires_killswitch_clear": true,
+                    "revalidates_workdir_and_command": true,
+                    "blocks_symlink_store": true
                 }),
                 _ => serde_json::json!({
                     "required_args": required_args
@@ -2124,13 +2411,13 @@ pub(crate) fn sync_env_tiers_cached_models(
 const MAX_SYMLINK_HOPS: usize = 32;
 
 #[derive(Debug, Clone)]
-enum PathResolveError {
+pub(crate) enum PathResolveError {
     SymlinkCycle(String),
     Io(String),
 }
 
 impl PathResolveError {
-    fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::SymlinkCycle(msg) | Self::Io(msg) => msg,
         }
@@ -2138,9 +2425,9 @@ impl PathResolveError {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedFolderTarget {
-    effective_path: String,
-    resolved_real_path: Option<String>,
+pub(crate) struct ResolvedFolderTarget {
+    pub(crate) effective_path: String,
+    pub(crate) resolved_real_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2301,7 +2588,7 @@ fn resolve_simulated_symlink(
     Ok(resolved_any.then_some(current))
 }
 
-fn resolve_os_path_with_symlinks(
+pub(crate) fn resolve_os_path_with_symlinks(
     path: &Path,
 ) -> std::result::Result<(String, bool), PathResolveError> {
     use std::collections::VecDeque;
@@ -2440,7 +2727,7 @@ fn resolve_tilde_folder_target(
     })
 }
 
-fn resolve_folder_target_path(
+pub(crate) fn resolve_folder_target_path(
     raw: &str,
     cwd: Option<&Path>,
     symlink_targets: &std::collections::BTreeMap<String, String>,
@@ -3240,17 +3527,68 @@ pub(crate) async fn execute_boot_tool_call_async(
                     .map(|c| c.join("selfware.toml"))
                     .unwrap_or_else(|| PathBuf::from("selfware.toml"))
             });
-            let existing_toml = if std::fs::symlink_metadata(&cfg_target)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            {
-                std::fs::read_to_string(&cfg_target).ok()
-            } else {
-                None
+            let existing_toml = match std::fs::symlink_metadata(&cfg_target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return redact_outcome(BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!(
+                                "Refused modifying `{}`: symlink or non-regular config file.",
+                                cfg_target.display()
+                            ),
+                            data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
+                            safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                            next_step: None,
+                        });
+                    }
+                    match std::fs::read_to_string(&cfg_target) {
+                        Ok(body) => Some(body),
+                        Err(e) => {
+                            return redact_outcome(BootToolOutcome {
+                                ok: false,
+                                tool_name: canonical,
+                                summary: format!(
+                                    "Failed reading existing `{}`: {e}",
+                                    cfg_target.display()
+                                ),
+                                data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
+                                safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                                next_step: None,
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return redact_outcome(BootToolOutcome {
+                        ok: false,
+                        tool_name: canonical,
+                        summary: format!("Failed inspecting `{}`: {e}", cfg_target.display()),
+                        data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
+                        safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                        next_step: None,
+                    });
+                }
             };
-            let mut root_val: toml::Value = existing_toml
-                .as_deref()
-                .and_then(|body| toml::from_str::<toml::Value>(body).ok())
-                .unwrap_or_else(|| {
+            let mut root_val: toml::Value = match existing_toml.as_deref() {
+                Some(body) => match toml::from_str::<toml::Value>(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return redact_outcome(BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!(
+                                "Refused overwriting malformed TOML in `{}`: {e}",
+                                cfg_target.display()
+                            ),
+                            data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
+                            safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                            next_step: None,
+                        });
+                    }
+                },
+                None => {
                     let card = super::cards::find_card(
                         ctx.env.capabilities.recommended_card_name.as_str(),
                     )
@@ -3260,7 +3598,8 @@ pub(crate) async fn execute_boot_tool_call_async(
                         .render_config(None, None)
                         .expect("local-bundled renders valid TOML");
                     toml::from_str(&body).expect("rendered card parses as TOML")
-                });
+                }
+            };
 
             let mut updated_paths = Vec::new();
             if let Some(root_table) = root_val.as_table_mut() {
@@ -4827,9 +5166,435 @@ pub(crate) async fn execute_boot_tool_call_async(
                 },
             }
         }
+        DesktopBootTool::AccessCheck => {
+            let kind_str = args.get("kind").and_then(|v| v.as_str()).unwrap_or("all");
+            let Some(kind) = crate::access::AccessKind::parse(kind_str) else {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: format!("Invalid `kind` `{kind_str}` for `access_check`."),
+                    data: serde_json::json!({ "invalid_kind": kind_str }),
+                    safety_violation: Some("invalid_access_kind".to_string()),
+                    next_step: None,
+                });
+            };
+            let cwd = ctx
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut req = crate::access::AccessCheckRequest::for_cwd(kind, cwd);
+            req.path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            req.endpoint = args
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            req.config_path = ctx.config_path.clone();
+            req.allow_network = ctx.allow_network;
+            req.skip_adb = !ctx.allow_adb_live;
+            req.skip_keyring = ctx.env.hw.simulated;
+            req.simulated = ctx.env.hw.simulated;
+            req.symlink_targets = ctx.symlink_targets.clone();
+            if let Some(ref pre) = ctx.preflight_input {
+                req.env_override = Some(pre.env_vars.clone());
+                req.tmp_dir_override = Some(pre.tmp_dir.clone());
+                req.boot_dir_override = Some(pre.boot_dir.clone());
+                if req.endpoint.is_none() {
+                    req.endpoint = pre.endpoint.clone();
+                }
+            }
+            let report = crate::access::check_access(&req).await;
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary: report.action_taken.clone(),
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
+        DesktopBootTool::AccessSet => {
+            let kind_raw = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let Some(kind) = crate::access::AccessKind::parse(kind_raw)
+                .filter(|k| *k != crate::access::AccessKind::All)
+            else {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: format!(
+                        "Invalid or missing `kind` `{kind_raw}` for `access_set` (expected: api-key, folder, trust, proxy, device)."
+                    ),
+                    data: serde_json::json!({ "invalid_kind": kind_raw }),
+                    safety_violation: Some("invalid_access_kind".to_string()),
+                    next_step: None,
+                });
+            };
+            let Some(target_raw) = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Missing required `target` for `access_set`.".to_string(),
+                    data: serde_json::json!({ "missing_arg": "target" }),
+                    safety_violation: None,
+                    next_step: None,
+                });
+            };
+            let cwd = ctx
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let cfg_target = ctx
+                .config_path
+                .clone()
+                .unwrap_or_else(|| cwd.join("selfware.toml"));
+            let want_apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let effective_apply = want_apply && ctx.allow_disk_write;
+
+            let mut req = crate::access::AccessSetRequest::dry_run(kind, target_raw, cwd);
+            req.value = args
+                .get("value")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            req.apply = effective_apply;
+            req.allow_plaintext_remote = args
+                .get("allow_plaintext_remote")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            req.app_in_foreground = ctx.app_in_foreground;
+            req.user_confirmed = args
+                .get("user_confirmed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            req.config_path = ctx.config_path.clone();
+            req.simulated = ctx.env.hw.simulated;
+            req.symlink_targets = ctx.symlink_targets.clone();
+            if let Some(ref pre) = ctx.preflight_input {
+                req.env_override = Some(pre.env_vars.clone());
+            }
+            if let Some(list_str) = args.get("list").and_then(|v| v.as_str()) {
+                if list_str.trim().eq_ignore_ascii_case("denied") {
+                    req.list = crate::access::FolderListTarget::Denied;
+                }
+            }
+            if let Some(act_str) = args.get("action").and_then(|v| v.as_str()) {
+                let lower_act = act_str.trim().to_ascii_lowercase();
+                if matches!(lower_act.as_str(), "remove" | "revoke") {
+                    req.folder_action = crate::access::FolderAction::Remove;
+                    req.revoke_trust = true;
+                }
+            }
+            if effective_apply && matches!(kind, crate::access::AccessKind::Folder) {
+                req.trust_confirmed = confirm_trust_write(ctx, &cfg_target);
+            }
+            let report = crate::access::set_access(&req).await;
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary: report.action_taken.clone(),
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
+        DesktopBootTool::ScheduleList => {
+            let sched_ctx = build_boot_schedule_ctx(ctx, args);
+            let report = crate::schedule::list_schedules(&sched_ctx);
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            let summary = report.error.clone().unwrap_or_else(|| {
+                format!(
+                    "Listed {} scheduled job(s) from `{}`.",
+                    report.count, report.store_path
+                )
+            });
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary,
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
+        DesktopBootTool::ScheduleCheck => {
+            let cron_expr = args
+                .get("cron_expr")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if cron_expr.is_empty() {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Missing required `cron_expr` for `schedule_check`.".to_string(),
+                    data: serde_json::json!({ "missing_arg": "cron_expr" }),
+                    safety_violation: None,
+                    next_step: None,
+                });
+            }
+            let sched_ctx = build_boot_schedule_ctx(ctx, args);
+            let req = crate::schedule::ScheduleCheckRequest {
+                id_or_expr: Some(cron_expr.to_string()),
+                expr: None,
+                command: args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                task: args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                workdir: args
+                    .get("workdir")
+                    .and_then(|v| v.as_str())
+                    .map(|w| resolve_boot_schedule_path(w, &sched_ctx.cwd)),
+                name: None,
+            };
+            let report = crate::schedule::check_schedule(&sched_ctx, &req);
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            let summary = report.error.clone().unwrap_or_else(|| {
+                format!(
+                    "Cron `{}` valid (next run: {}).",
+                    report.cron,
+                    report
+                        .next_runs
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("none")
+                )
+            });
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary,
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
+        DesktopBootTool::ScheduleSet => {
+            if !ctx.allow_disk_write {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Refused `schedule_set` while disk writes are disabled in offline boot context."
+                        .to_string(),
+                    data: serde_json::json!({ "allow_disk_write": false }),
+                    safety_violation: Some("disk_write_disabled".to_string()),
+                    next_step: None,
+                });
+            }
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let cron_expr = args
+                .get("cron_expr")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() || cron_expr.is_empty() {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Missing required `name` or `cron_expr` for `schedule_set`."
+                        .to_string(),
+                    data: serde_json::json!({ "missing_args": ["name", "cron_expr"] }),
+                    safety_violation: None,
+                    next_step: None,
+                });
+            }
+            let sched_ctx = build_boot_schedule_ctx(ctx, args);
+            let req = crate::schedule::ScheduleAddRequest {
+                name: name.to_string(),
+                cron: cron_expr.to_string(),
+                command: args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                task: args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                workdir: args
+                    .get("workdir")
+                    .and_then(|v| v.as_str())
+                    .map(|w| resolve_boot_schedule_path(w, &sched_ctx.cwd)),
+                enabled: args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+            let report = crate::schedule::upsert_schedule(&sched_ctx, &req);
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary: report.action_taken.clone(),
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
+        DesktopBootTool::ScheduleRemove => {
+            if !ctx.allow_disk_write {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Refused `schedule_remove` while disk writes are disabled in offline boot context."
+                        .to_string(),
+                    data: serde_json::json!({ "allow_disk_write": false }),
+                    safety_violation: Some("disk_write_disabled".to_string()),
+                    next_step: None,
+                });
+            }
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty() {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Missing required `id` for `schedule_remove`.".to_string(),
+                    data: serde_json::json!({ "missing_arg": "id" }),
+                    safety_violation: None,
+                    next_step: None,
+                });
+            }
+            let sched_ctx = build_boot_schedule_ctx(ctx, args);
+            let report = crate::schedule::remove_schedule(&sched_ctx, id);
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary: report.action_taken.clone(),
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
+        DesktopBootTool::ScheduleRunDue => {
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !dry_run && !ctx.allow_live_spawn {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Refused live `schedule_run_due` while `allow_live_spawn` is false (pass `dry_run: true`)."
+                        .to_string(),
+                    data: serde_json::json!({ "allow_live_spawn": false }),
+                    safety_violation: Some("live_spawn_disabled".to_string()),
+                    next_step: Some("Retry with `dry_run: true`.".to_string()),
+                });
+            }
+            let sched_ctx = build_boot_schedule_ctx(ctx, args);
+            let now = args
+                .get("now")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let report = crate::schedule::run_due_schedules(&sched_ctx, dry_run, now).await;
+            let safety_violation = report.guardrails_triggered.first().cloned();
+            let next_step = report.remediation.first().cloned();
+            let summary = report.error.clone().unwrap_or_else(|| {
+                format!(
+                    "schedule_run_due (dry_run={}): {} due, {} executed.",
+                    report.dry_run,
+                    report.due.len(),
+                    report.executed.len()
+                )
+            });
+            BootToolOutcome {
+                ok: report.ok,
+                tool_name: canonical,
+                summary,
+                data: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
+                safety_violation,
+                next_step,
+            }
+        }
     };
 
     redact_outcome(outcome)
+}
+
+fn resolve_boot_schedule_path(raw: &str, cwd: &Path) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('*')
+        || trimmed == "/"
+    {
+        return trimmed.to_string();
+    }
+    let pb = PathBuf::from(trimmed);
+    if pb.is_absolute() {
+        trimmed.to_string()
+    } else {
+        cwd.join(pb).to_string_lossy().into_owned()
+    }
+}
+
+fn build_boot_schedule_ctx(
+    ctx: &BootToolExecutionContext<'_>,
+    args: &serde_json::Value,
+) -> crate::schedule::ScheduleContext {
+    let cwd = ctx
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut sched_ctx = crate::schedule::ScheduleContext::for_cwd(cwd.clone());
+    sched_ctx.explicit_config = ctx.config_path.clone();
+    if ctx.env.hw.simulated {
+        let sim_home = ctx
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.clone());
+        sched_ctx.home_override = Some(sim_home);
+    }
+    if let Some(ref pre) = ctx.preflight_input {
+        sched_ctx.env_override = Some(pre.env_vars.clone());
+    }
+    if let Some(sp) = args
+        .get("store_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sched_ctx.store_path = Some(PathBuf::from(resolve_boot_schedule_path(sp, &cwd)));
+    }
+    sched_ctx
 }
 
 /// Async variant of [`execute_boot_chat_action`] with an explicit
@@ -5227,7 +5992,7 @@ pub fn parse_functiongemma_boot_call(reply: &str) -> Option<ParsedBootChatCall> 
 }
 
 /// Parse a native FunctionGemma `<start_function_call>call:NAME{...}<end_function_call>`
-/// invocation across all 19 [`DesktopBootTool`] declarations (or bare
+/// invocation across all 26 [`DesktopBootTool`] declarations (or bare
 /// `call:NAME` shorthand for the 8 baseline onboarding actions), failing closed
 /// on parser rejections or desktop guardrail blocks.
 pub fn parse_functiongemma_desktop_call(reply: &str) -> Option<ParsedDesktopToolCall> {
@@ -5442,7 +6207,7 @@ pub fn build_hardware_guided_messages(
 }
 
 /// Variant of [`build_hardware_guided_messages`] accepting an explicit OpenAI
-/// `tools` array (used by `run_boot_chat` to pass all 19
+/// `tools` array (used by `run_boot_chat` to pass all 26
 /// [`functiongemma_desktop_tools_json`] declarations).
 pub fn build_hardware_guided_messages_with_tools(
     question: &str,

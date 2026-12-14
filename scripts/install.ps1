@@ -493,10 +493,6 @@ try {
         }
     }
 
-    $installCommitted = $true
-    Remove-InstallEntrySafe -LiteralPath $backupDir
-    $backupDir = $null
-
     $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
     $pathUpdated = $false
     if (-not $NoModifyPath) {
@@ -530,6 +526,10 @@ try {
             $env:Path = "$resolvedInstallDir;$env:Path"
         }
     }
+
+    $installCommitted = $true
+    Remove-InstallEntrySafe -LiteralPath $backupDir
+    $backupDir = $null
 
     if ($installCommitted) {
         Write-Host ""

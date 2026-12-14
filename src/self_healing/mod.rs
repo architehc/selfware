@@ -992,6 +992,57 @@ pub struct HealthPredictorState {
     pub stats: PredictorStatsSnapshot,
 }
 
+fn is_macos_system_root_symlink(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == std::path::Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref()
+                == Some(std::path::Path::new("private/var")))
+            || (path == std::path::Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref()
+                    == Some(std::path::Path::new("private/tmp")))
+            || (path == std::path::Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref()
+                    == Some(std::path::Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn validate_self_healing_dir(dir: &std::path::Path) -> anyhow::Result<bool> {
+    let mut dir_exists = false;
+    for (idx, anc) in dir.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                dir_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing self-healing state path through symlink or non-directory {}",
+                        anc.display()
+                    );
+                }
+                if idx == 0 {
+                    dir_exists = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dir_exists)
+}
+
 impl HealthPredictor {
     /// Save history and stats to a JSON file.
     pub fn save_history(&self, path: &std::path::Path) -> anyhow::Result<()> {
@@ -1004,8 +1055,11 @@ impl HealthPredictor {
             history,
             stats: self.stats.snapshot(),
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !validate_self_healing_dir(parent)? {
+                std::fs::create_dir_all(parent)?;
+            }
+            validate_self_healing_dir(parent)?;
         }
         let json = serde_json::to_string_pretty(&state)?;
         crate::session::checkpoint::write_bytes_atomically(path, json.as_bytes(), 0o600)?;
@@ -1014,6 +1068,16 @@ impl HealthPredictor {
 
     /// Load history and stats from a JSON file.
     pub fn load_history(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            validate_self_healing_dir(parent)?;
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!(
+                "Refusing to load symlink or non-regular self-healing file {}",
+                path.display()
+            );
+        }
         let data = crate::tools::file::read_to_string_capped(
             path,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
@@ -1049,8 +1113,11 @@ impl ErrorLearner {
             patterns,
             recovery_history,
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !validate_self_healing_dir(parent)? {
+                std::fs::create_dir_all(parent)?;
+            }
+            validate_self_healing_dir(parent)?;
         }
         let json = serde_json::to_string_pretty(&state)?;
         crate::session::checkpoint::write_bytes_atomically(path, json.as_bytes(), 0o600)?;
@@ -1059,6 +1126,16 @@ impl ErrorLearner {
 
     /// Load patterns and recovery history from a JSON file.
     pub fn load_patterns(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            validate_self_healing_dir(parent)?;
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!(
+                "Refusing to load symlink or non-regular self-healing file {}",
+                path.display()
+            );
+        }
         let data = crate::tools::file::read_to_string_capped(
             path,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
@@ -1076,22 +1153,10 @@ impl ErrorLearner {
 impl SelfHealingEngine {
     /// Save all persistent state to a directory.
     pub fn save_state(&self, dir: &std::path::Path) -> anyhow::Result<()> {
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                anyhow::bail!(
-                    "Refusing to save self-healing state into symlink or non-directory {}",
-                    dir.display()
-                );
-            }
+        if !validate_self_healing_dir(dir)? {
+            std::fs::create_dir_all(dir)?;
         }
-        std::fs::create_dir_all(dir)?;
-        let dir_meta = std::fs::symlink_metadata(dir)?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            anyhow::bail!(
-                "Refusing to save self-healing state into symlink or non-directory {}",
-                dir.display()
-            );
-        }
+        validate_self_healing_dir(dir)?;
         self.predictor
             .save_history(&dir.join("health_predictor.json"))?;
         self.learner
@@ -1100,40 +1165,12 @@ impl SelfHealingEngine {
     }
 
     /// Load persistent state from a directory. Genuinely missing (`NotFound`)
-    /// files are skipped; symlinks (including dangling symlinks), non-regular
-    /// files, and permission or stat/read errors fail closed.
+    /// files are skipped; symlinks (including dangling symlinks or symlinked
+    /// ancestors above `.selfware`), non-regular files, and permission or
+    /// stat/read errors fail closed.
     pub fn load_state(&self, dir: &std::path::Path) -> anyhow::Result<()> {
-        match std::fs::symlink_metadata(dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                for anc in dir.ancestors().skip(1) {
-                    if anc.as_os_str().is_empty() {
-                        break;
-                    }
-                    match std::fs::symlink_metadata(anc) {
-                        Ok(am) => {
-                            if am.file_type().is_symlink() || !am.is_dir() {
-                                anyhow::bail!(
-                                    "Refusing to load self-healing state through symlink or non-directory ancestor {}",
-                                    anc.display()
-                                );
-                            }
-                            break;
-                        }
-                        Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(ae) => return Err(ae.into()),
-                    }
-                }
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-            Ok(dir_meta) => {
-                if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-                    anyhow::bail!(
-                        "Refusing to load self-healing state from symlink or non-directory {}",
-                        dir.display()
-                    );
-                }
-            }
+        if !validate_self_healing_dir(dir)? {
+            return Ok(());
         }
 
         let predictor_path = dir.join("health_predictor.json");

@@ -549,6 +549,10 @@ TMP_DIR="$(mktemp -d)"
 BACKUP_DIR=""
 BACKUP_MANIFEST=""
 CREATED_MANIFEST=""
+WRAPPER_PATH=""
+WRAPPER_BACKUP=""
+WRAPPER_HAD_EXISTING=0
+WRAPPER_TOUCHED=0
 chmod_nosymlink_tree() {
   local root="$1"
   if [ -L "$root" ] || [ ! -e "$root" ]; then
@@ -628,6 +632,13 @@ cleanup() {
     else
       if ! cp -Rp "$BACKUP_DIR"/. "$INSTALL_DIR"/ 2>/dev/null; then
         restore_failed=1
+      fi
+    fi
+
+    if [ "$WRAPPER_TOUCHED" -eq 1 ] && [ -n "$WRAPPER_PATH" ]; then
+      rm -f "$WRAPPER_PATH" 2>/dev/null || true
+      if [ "$WRAPPER_HAD_EXISTING" -eq 1 ] && { [ -e "$WRAPPER_BACKUP" ] || [ -L "$WRAPPER_BACKUP" ]; }; then
+        mv "$WRAPPER_BACKUP" "$WRAPPER_PATH" 2>/dev/null || cp -Rp "$WRAPPER_BACKUP" "$WRAPPER_PATH" 2>/dev/null || true
       fi
     fi
 
@@ -786,13 +797,20 @@ else
   unzip -q "$ARCHIVE_PATH" -d "$STAGE_DIR"
 fi
 
+if [ -L "$STAGE_DIR/selfware" ] || [ -L "$STAGE_DIR/bin" ] || [ -L "$STAGE_DIR/bin/llama-server" ]; then
+  err "Extracted archive contains an unsafe symbolic link for 'selfware', 'bin', or 'bin/llama-server'."
+  exit 1
+fi
+
 if [ ! -f "$STAGE_DIR/selfware" ]; then
   err "Extracted archive does not contain expected 'selfware' binary at archive root."
   exit 1
 fi
 
-chmod 0755 "$STAGE_DIR/selfware"
-if [ -f "$STAGE_DIR/bin/llama-server" ]; then
+if [ ! -L "$STAGE_DIR/selfware" ] && [ -f "$STAGE_DIR/selfware" ]; then
+  chmod 0755 "$STAGE_DIR/selfware"
+fi
+if [ ! -L "$STAGE_DIR/bin" ] && [ ! -L "$STAGE_DIR/bin/llama-server" ] && [ -f "$STAGE_DIR/bin/llama-server" ]; then
   chmod 0755 "$STAGE_DIR/bin/llama-server"
 fi
 
@@ -925,11 +943,6 @@ while IFS= read -r backed_entry || [ -n "$backed_entry" ]; do
   fi
 done < "$BACKUP_MANIFEST"
 
-INSTALL_OK=1
-chmod_nosymlink_tree "$BACKUP_DIR"
-rm -rf "$BACKUP_DIR"
-BACKUP_DIR=""
-
 ABS_INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 mkdir -p "$BIN_DIR"
 ABS_BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
@@ -937,13 +950,26 @@ ABS_BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 if [ "$ABS_BIN_DIR" != "$ABS_INSTALL_DIR" ]; then
   QUOTED_TARGET="$(sh_single_quote "${ABS_INSTALL_DIR}/selfware")"
   WRAPPER_PATH="${ABS_BIN_DIR}/selfware"
-  rm -f "$WRAPPER_PATH"
-  cat > "$WRAPPER_PATH" <<EOF
+  WRAPPER_TMP="${TMP_DIR}/selfware.wrapper"
+  cat > "$WRAPPER_TMP" <<EOF
 #!/bin/sh
 exec ${QUOTED_TARGET} "\$@"
 EOF
+  chmod 0755 "$WRAPPER_TMP"
+  if [ -e "$WRAPPER_PATH" ] || [ -L "$WRAPPER_PATH" ]; then
+    WRAPPER_BACKUP="${TMP_DIR}/selfware.wrapper.bak"
+    mv "$WRAPPER_PATH" "$WRAPPER_BACKUP"
+    WRAPPER_HAD_EXISTING=1
+  fi
+  WRAPPER_TOUCHED=1
+  cp "$WRAPPER_TMP" "$WRAPPER_PATH"
   chmod 0755 "$WRAPPER_PATH"
 fi
+
+INSTALL_OK=1
+chmod_nosymlink_tree "$BACKUP_DIR"
+rm -rf "$BACKUP_DIR"
+BACKUP_DIR=""
 
 if [ "$INSTALL_OK" -eq 1 ]; then
   printf '\nInstalled Selfware bundle to: %s\n' "$ABS_INSTALL_DIR"
@@ -958,7 +984,8 @@ case ":${PATH:-}:" in
   *)
     printf '\nNote: %s is not in your PATH.\n' "$ABS_BIN_DIR"
     printf 'Add it to your shell profile (~/.zshrc or ~/.bashrc):\n'
-    printf '  export PATH="%s:$PATH"\n' "$ABS_BIN_DIR"
+    # shellcheck disable=SC2016
+    printf '  export PATH="%s:$%s"\n' "$ABS_BIN_DIR" "PATH"
     ;;
 esac
 

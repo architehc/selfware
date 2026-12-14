@@ -1713,6 +1713,152 @@ impl SafetyChecker {
                     }
                 }
             }
+            "access_check" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(kind) = args.get("kind").and_then(|v| v.as_str()) {
+                    if crate::access::AccessKind::parse(kind).is_none() {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!("Invalid access_check kind '{}'", kind),
+                        }));
+                    }
+                }
+                if let Some(ep) = args.get("endpoint").and_then(|v| v.as_str()) {
+                    if !ep.trim().is_empty() {
+                        self.check_endpoint_url(ep)?;
+                    }
+                }
+            }
+            "access_set" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !matches!(
+                    kind.to_ascii_lowercase().as_str(),
+                    "api-key" | "api_key" | "api" | "folder" | "trust" | "proxy" | "device"
+                ) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                        command: tool_name.to_string(),
+                        reason: format!("Invalid access_set kind '{}'", kind),
+                    }));
+                }
+                if let Some(target) = args.get("target").and_then(|v| v.as_str()) {
+                    let t = target.trim();
+                    if matches!(kind.to_ascii_lowercase().as_str(), "api-key" | "api_key" | "api" | "proxy")
+                        && t.contains("://")
+                    {
+                        self.check_endpoint_url(t)?;
+                    }
+                }
+            }
+            "schedule_list" | "schedule_remove" => {
+                let _args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+            }
+            "schedule_check" | "schedule_set" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(expr) = args.get("cron_expr").and_then(|v| v.as_str()) {
+                    if let Err(err) = crate::schedule::cron::parse_cron(expr) {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: err,
+                        }));
+                    }
+                }
+                let cmd_opt = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let task_opt = args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if cmd_opt.is_some() && task_opt.is_some() {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                        command: tool_name.to_string(),
+                        reason: "Specify either `command` or `task`, not both".to_string(),
+                    }));
+                }
+                if tool_name == "schedule_set" && cmd_opt.is_none() && task_opt.is_none() {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                        command: tool_name.to_string(),
+                        reason: "Specify exactly one non-empty `command` or `task`".to_string(),
+                    }));
+                }
+                if let Some(wd) = args.get("workdir").and_then(|v| v.as_str()) {
+                    let trimmed_wd = wd.trim();
+                    if !trimmed_wd.is_empty() {
+                        if let Some(reason) = crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(trimmed_wd) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: format!("Refused unsafe schedule workdir `{trimmed_wd}`: {reason}"),
+                            }));
+                        }
+                        if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(trimmed_wd) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: format!("Refused protected schedule workdir `{trimmed_wd}`"),
+                            }));
+                        }
+                    }
+                }
+                if let Some(cmd) = cmd_opt {
+                    if let Some(code) = crate::schedule::has_os_cron_or_scheduler_persistence(cmd) {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!(
+                                "Refused scheduled command attempting OS cron/scheduler persistence (`{code}`)"
+                            ),
+                        }));
+                    }
+                    if let Some(code) = crate::schedule::has_protected_path_reference(cmd) {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!(
+                                "Refused scheduled command referencing protected path (`{code}`)"
+                            ),
+                        }));
+                    }
+                    self.check_shell_command_in(cmd, None)?;
+                }
+                if let Some(task) = task_opt {
+                    if let Some(code) =
+                        crate::schedule::has_os_cron_or_scheduler_persistence_in_task(task)
+                    {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!(
+                                "Refused scheduled task instructing OS cron/scheduler persistence (`{code}`)"
+                            ),
+                        }));
+                    }
+                    if let Some(code) = crate::schedule::has_protected_path_reference(task) {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!(
+                                "Refused scheduled task referencing protected path (`{code}`)"
+                            ),
+                        }));
+                    }
+                }
+            }
+            "schedule_run_due" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(now) = args.get("now").and_then(|v| v.as_str()) {
+                    let trimmed = now.trim();
+                    if !trimmed.is_empty() && chrono::DateTime::parse_from_rfc3339(trimmed).is_err()
+                    {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!("Invalid RFC3339 `now` timestamp `{trimmed}`"),
+                        }));
+                    }
+                }
+            }
             unknown => {
                 // MCP tools are dynamically named `mcp_<server>_<tool>`; they are
                 // registered (user-configured servers), so don't hard-block them.
@@ -1887,10 +2033,12 @@ impl SafetyChecker {
                             // Check for shell command flags (e.g. ["bash", "-c", "cat .env"])
                             for (idx, &tok) in str_tokens.iter().enumerate() {
                                 if is_shell_command_flag(tok) {
-                                    if let Some(&cmd_payload) = str_tokens.get(idx + 1) {
-                                        self.check_shell_command(cmd_payload)?;
+                                    if let Some(cmd_payload) =
+                                        extract_nested_shell_command(&str_tokens, idx)
+                                    {
+                                        self.check_shell_command(&cmd_payload)?;
                                         self.check_shell_command_paths(
-                                            cmd_payload,
+                                            &cmd_payload,
                                             &self.working_dir,
                                         )?;
                                     }
@@ -2044,6 +2192,14 @@ impl SafetyChecker {
         let decoded_unquoted_words_ifs = decoded_unquoted_words_masked
             .as_deref()
             .map(expand_ifs_for_matching);
+        // Unquote single-word `'word'`/`"word"` splices (`"cron""tab"`) and
+        // unescape intra-word POSIX backslashes (`a\t`, `cr\ontab`) while keeping
+        // multi-word quoted prose masked.
+        let dequoted_words_masked = {
+            let unquoted = dequote_words_and_posix_escapes(&dollar_decoded);
+            normalize_shell_command_masked(&unquoted)
+        };
+        let dequoted_words_ifs = expand_ifs_for_matching(&dequoted_words_masked);
 
         // SECURITY: Check for dangerous patterns (against the masked form,
         // plus decoded forms when ANSI-C / locale / line-continuation decoding
@@ -2051,6 +2207,8 @@ impl SafetyChecker {
         for (pattern, description) in DANGEROUS_COMMAND_PATTERNS.iter() {
             if pattern.is_match(&masked)
                 || pattern.is_match(&masked_ifs)
+                || pattern.is_match(&dequoted_words_masked)
+                || pattern.is_match(&dequoted_words_ifs)
                 || decoded_masked
                     .as_deref()
                     .is_some_and(|m| pattern.is_match(m))
@@ -2349,19 +2507,20 @@ impl SafetyChecker {
             }
         }
 
+        // Enforce unified SSRF / cloud-metadata / non-canonical IP / IPv6 checks
+        // on URL tokens, `/dev/tcp` targets, inline script network endpoints,
+        // and bare host/IP arguments to network utilities (`curl`, `wget`, `nc`,
+        // `socat`, `ssh`, `scp`, `sftp`, `ping`, `dig`, `host`, `nslookup`,
+        // `openssl`, etc.) across raw, dollar-decoded, and var-expanded forms
+        // BEFORE `check_shell_command_paths` treats `/dev/tcp/...` as a file path.
+        self.check_shell_command_ssrf(cmd, &dollar_decoded, &expanded_forms)?;
+
         // The command BODY is also not covered by the allowed_paths
         // allow-list: only file_* tool `path` args and shell_exec's `cwd`
         // were validated, so `cat /etc/passwd` or `cp x ~/.ssh/y` succeeded
         // where the equivalent file_read/file_write was blocked (Safety P1).
         // Apply a conservative lexical check to file-targeting tokens.
         self.check_shell_command_paths(cmd, base)?;
-
-        // Enforce unified SSRF / cloud-metadata / non-canonical IP / IPv6 checks
-        // on URL tokens, `/dev/tcp` targets, inline script network endpoints,
-        // and bare host/IP arguments to network utilities (`curl`, `wget`, `nc`,
-        // `socat`, `ssh`, `scp`, `sftp`, `ping`, `dig`, `host`, `nslookup`,
-        // `openssl`, etc.) across raw, dollar-decoded, and var-expanded forms.
-        self.check_shell_command_ssrf(cmd, &dollar_decoded, &expanded_forms)?;
 
         // Check command chaining (against the masked form, same rationale
         // as the main dangerous-pattern pass above).
@@ -3350,6 +3509,7 @@ impl SafetyChecker {
         })?;
         let cmd = decoded_cmd.as_ref();
         let mut cwd = base.to_path_buf();
+        let mut subshell_cwds: Vec<std::path::PathBuf> = Vec::new();
         for body in &heredoc_bodies {
             if body.contains(":_authToken") {
                 return Err(SelfwareError::Safety(SafetyError::SecretDetected {
@@ -3360,21 +3520,42 @@ impl SafetyChecker {
             self.check_file_content_evasions("", body)?;
         }
         // Pipeline stages and backgrounded commands run in subshells: a `cd`
-        // there moves nothing after it. The list separators keep them apart.
-        let segments: Vec<(&str, bool)> = split_shell_commands(cmd)
+        // there moves nothing after it, whereas `(cd sub && ...)` shares a
+        // subshell cwd across its inner list segments and pops back on `)`.
+        let segments: Vec<(&str, usize, usize)> = split_shell_commands(cmd)
             .into_iter()
             .flat_map(|command| {
                 let stages = split_shell_pipeline(command);
-                let subshell = stages.len() > 1;
-                stages.into_iter().map(move |stage| (stage, subshell))
+                let stage_count = stages.len();
+                stages
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(stage_idx, stage)| (stage, stage_idx, stage_count))
             })
             .collect();
-        for (segment, subshell) in segments {
-            let tokens = split_shell_tokens_fallback(segment);
+        let pop_subshells =
+            |cwd: &mut std::path::PathBuf, stack: &mut Vec<std::path::PathBuf>, count: usize| {
+                for _ in 0..count {
+                    if let Some(saved) = stack.pop() {
+                        *cwd = saved;
+                    }
+                }
+            };
+        for (segment, stage_idx, stage_count) in segments {
+            let (clean_segment, open_parens, close_parens) =
+                strip_stage_subshell_parens(segment, subshell_cwds.len());
+            for _ in 0..open_parens {
+                subshell_cwds.push(cwd.clone());
+            }
+            let subshell =
+                stage_count > 1 && !(open_parens > close_parens && stage_idx + 1 == stage_count);
+            let tokens = split_shell_tokens_fallback(&clean_segment);
             if tokens.is_empty() {
+                pop_subshells(&mut cwd, &mut subshell_cwds, close_parens);
                 continue;
             }
             let Some(cmd_idx) = command_word_index(&tokens) else {
+                pop_subshells(&mut cwd, &mut subshell_cwds, close_parens);
                 continue;
             };
             let verb_norm = normalized_command_basename(&tokens[cmd_idx]);
@@ -3441,6 +3622,7 @@ impl SafetyChecker {
             // tee/sponge operands are write targets owned by the tee guard
             // (denied-only semantics, same as redirects) — skip them here.
             if verb == "tee" || verb == "sponge" {
+                pop_subshells(&mut cwd, &mut subshell_cwds, close_parens);
                 continue;
             }
             // Every operand is a full path-policy candidate — read-verb
@@ -3466,14 +3648,15 @@ impl SafetyChecker {
             let mut flags_done = false;
             // What to do with the token after a redirect or output-path flag:
             // `>` targets belong to the redirect guard (skip), `<` targets are
-            // reads we must check (take), `curl -o` / `wget -O` targets are
-            // writes we must check (take-write), `<<` heredoc delimiters are
-            // not paths (skip).
+            // reads we must check (take), `<>` targets open for read+write
+            // (take-read-write), `curl -o` / `wget -O` targets are writes we
+            // must check (take-write), `<<` heredoc delimiters are not paths (skip).
             enum Redirect {
                 None,
                 Skip,
                 Take,
                 TakeWrite,
+                TakeReadWrite,
             }
             let mut pending = Redirect::None;
             for (i, tok) in tokens.iter().enumerate() {
@@ -3497,17 +3680,54 @@ impl SafetyChecker {
                         }
                         continue;
                     }
+                    Redirect::TakeReadWrite => {
+                        pending = Redirect::None;
+                        if tok != "/dev/null" {
+                            self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Read)?;
+                            self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Write)?;
+                        }
+                        continue;
+                    }
                     Redirect::None => {}
                 }
                 let stripped = tok.trim_start_matches(|c: char| c.is_ascii_digit());
                 if let Some(rest) = stripped.strip_prefix("<<") {
-                    // Heredoc: `<<EOF` glues the delimiter word onto the
-                    // token; `<< EOF` takes the next one. Neither is a path.
+                    // Heredoc: `<<EOF` / `<<-EOF` glues the delimiter word onto the
+                    // token; `<< EOF` / `<<- EOF` takes the next one. Neither is a path.
                     // Here-string: `<<< 'data'` / `<<<data` feeds the word
                     // itself to stdin — it is data, never a path.
-                    if rest.is_empty() || rest == "<" {
+                    if rest.is_empty() || rest == "-" || rest == "<" {
                         pending = Redirect::Skip;
                     }
+                    continue;
+                }
+                if let Some(rest) = stripped.strip_prefix("<>") {
+                    // POSIX read-write redirect (`[n]<>word` or `[n]<> word`).
+                    if rest.is_empty() {
+                        pending = Redirect::TakeReadWrite;
+                    } else if rest != "/dev/null" {
+                        self.check_shell_path_candidate(rest, &cwd, ShellPathMode::Read)?;
+                        self.check_shell_path_candidate(rest, &cwd, ShellPathMode::Write)?;
+                    }
+                    continue;
+                }
+                if let Some(rest) = stripped.strip_prefix("<&") {
+                    // Descriptor duplication/close (`<&0`, `<&-`, `0<&3-`).
+                    if rest.is_empty() {
+                        pending = Redirect::Skip;
+                    } else {
+                        let is_fd_dup = rest == "-"
+                            || rest.bytes().all(|b| b.is_ascii_digit())
+                            || (rest.len() >= 2
+                                && rest.ends_with('-')
+                                && rest[..rest.len() - 1].bytes().all(|b| b.is_ascii_digit()));
+                        if !is_fd_dup {
+                            self.check_shell_path_candidate(rest, &cwd, ShellPathMode::Read)?;
+                        }
+                    }
+                    continue;
+                }
+                if stripped.starts_with("<(") || stripped.starts_with(">(") {
                     continue;
                 }
                 if let Some(rest) = stripped.strip_prefix('<') {
@@ -3520,16 +3740,16 @@ impl SafetyChecker {
                     }
                     continue;
                 }
-                if matches!(stripped, ">" | ">>" | ">|") {
-                    // A separated output-redirect target (`> file`) belongs
+                if matches!(stripped, ">" | ">>" | ">|" | "&>" | "&>>") {
+                    // A separated output-redirect target (`> file`, `&> file`) belongs
                     // to the redirect guard — skip it here. Glued forms
-                    // (`>file`, `2>file`, `>&1`) keep no state: their
+                    // (`>file`, `2>file`, `>&1`, `&>file`) keep no state: their
                     // targets are extracted from the raw command by the
                     // redirect guard.
                     pending = Redirect::Skip;
                     continue;
                 }
-                if stripped.starts_with('>') {
+                if stripped.starts_with('>') || stripped.starts_with("&>") {
                     continue;
                 }
                 if tok == "--" {
@@ -3656,7 +3876,11 @@ impl SafetyChecker {
                     // on subsequent file operands) without refusing pure
                     // directory-navigation controls (`cd ..; pwd`).
                     if matches!(verb, "cd" | "pushd")
-                        && (tok == "~" || tok == "." || tok == ".." || tok.contains("$("))
+                        && (tok == "~"
+                            || tok.contains("$(")
+                            || tok
+                                .split('/')
+                                .all(|p| !p.is_empty() && (p == "." || p == "..")))
                     {
                         continue;
                     }
@@ -3683,6 +3907,7 @@ impl SafetyChecker {
                     }
                 }
             }
+            pop_subshells(&mut cwd, &mut subshell_cwds, close_parens);
         }
         Ok(())
     }
@@ -5226,6 +5451,7 @@ impl SafetyChecker {
                 if options.allow_canonical_lan_ipv4
                     || parsed_url.is_ok()
                     || (raw_host.starts_with('[') && raw_host.ends_with(']'))
+                    || host_has_unparsed_brace_or_bracket(raw_host)
                 {
                     self.check_host_ssrf(raw_host, options, allow_private, true)?;
                 }
@@ -5252,6 +5478,13 @@ impl SafetyChecker {
         let host_trimmed = raw_host.trim();
         if host_trimmed.is_empty() {
             return Ok(());
+        }
+        if host_has_unparsed_brace_or_bracket(host_trimmed) {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: format!(
+                    "Blocked unparsed brace or bracket in network host '{host_trimmed}' during SSRF inspection"
+                ),
+            }));
         }
 
         // 1. IPv6 literals (with or without `[...]`, including `%` / `%25` zone IDs and
@@ -5421,9 +5654,10 @@ impl SafetyChecker {
 
         let decoded_unquoted =
             (dollar_decoded != cmd).then(|| unquote_single_word_literals(dollar_decoded));
-        let raw_var_expanded = expand_all_literal_shell_vars(cmd);
-        let decoded_var_expanded =
-            (dollar_decoded != cmd).then(|| expand_all_literal_shell_vars(dollar_decoded));
+        let raw_var_expanded = expand_all_literal_shell_vars(cmd)?;
+        let decoded_var_expanded = (dollar_decoded != cmd)
+            .then(|| expand_all_literal_shell_vars(dollar_decoded))
+            .transpose()?;
 
         let mut forms: Vec<&str> = Vec::with_capacity(6 + expanded_forms.len());
         forms.push(cmd);
@@ -5457,7 +5691,14 @@ impl SafetyChecker {
         shell_opts: UrlSafetyOptions,
         allow_private: bool,
     ) -> Result<()> {
-        for candidate in expand_shell_network_target_candidates(raw_url) {
+        for candidate in expand_shell_network_target_candidates(raw_url)? {
+            if contains_unreduced_param_expansion_fallback(&candidate) {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason:
+                        "Blocked unreduced shell parameter-expansion fallback during SSRF inspection"
+                            .to_string(),
+                }));
+            }
             self.check_url_ssrf_with_options(&candidate, shell_opts, allow_private)?;
         }
         Ok(())
@@ -5471,7 +5712,10 @@ impl SafetyChecker {
         depth: usize,
     ) -> Result<()> {
         if depth > 4 {
-            return Ok(());
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked excessively nested shell command/substitution depth during SSRF inspection"
+                    .to_string(),
+            }));
         }
 
         // 1. Bash `/dev/tcp/<host>/<port>` and `/dev/udp/<host>/<port>` pseudo-sockets
@@ -5481,10 +5725,20 @@ impl SafetyChecker {
                 let after = &rest[idx + marker.len()..];
                 let host_end = find_dev_socket_host_end(after);
                 let raw_host = &after[..host_end];
-                for candidate in expand_shell_network_target_candidates(raw_host) {
+                for candidate in expand_shell_network_target_candidates(raw_host)? {
                     let host = strip_matching_quotes(candidate.trim());
-                    if !host.is_empty() && !host.starts_with('$') {
-                        self.check_host_ssrf(host, shell_opts, allow_private, true)?;
+                    if !host.is_empty() {
+                        if contains_unreduced_param_expansion_fallback(host) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::NetworkPolicyViolation {
+                                    reason: "Blocked unreduced shell parameter-expansion fallback during SSRF inspection"
+                                        .to_string(),
+                                },
+                            ));
+                        }
+                        if !host.starts_with('$') {
+                            self.check_host_ssrf(host, shell_opts, allow_private, true)?;
+                        }
                     }
                 }
                 rest = &after[host_end..];
@@ -5524,15 +5778,20 @@ impl SafetyChecker {
                 }
             }
 
-            // Pure prose commands without subshells (`git commit -m "..."`, `echo "..."`)
+            // Pure prose or local text-pattern commands without subshells
+            // (`git commit -m "..."`, `echo "..."`, `grep -o 'http://[^ ]*' file`)
             // do not perform network I/O themselves.
-            let is_pure_prose_segment =
-                !has_subshell && matches!(lead_verb.as_str(), "git" | "echo" | "printf");
+            let is_pure_prose_segment = matches!(lead_verb.as_str(), "echo" | "printf")
+                || (!has_subshell
+                    && matches!(
+                        lead_verb.as_str(),
+                        "git" | "grep" | "rg" | "egrep" | "fgrep" | "sed" | "awk"
+                    ));
             if !is_pure_prose_segment {
                 for url_candidate in extract_shell_url_tokens(seg_trimmed) {
                     self.check_shell_url_ssrf(&url_candidate, shell_opts, allow_private)?;
                 }
-                let unwrapped_seg = unwrap_shell_param_fallbacks(seg_trimmed);
+                let unwrapped_seg = unwrap_shell_param_fallbacks_checked(seg_trimmed)?;
                 if unwrapped_seg != seg_trimmed {
                     for url_candidate in extract_shell_url_tokens(&unwrapped_seg) {
                         self.check_shell_url_ssrf(&url_candidate, shell_opts, allow_private)?;
@@ -5644,7 +5903,15 @@ impl SafetyChecker {
                         self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
                     }
                     for lit in extract_inline_script_host_candidates(seg_trimmed) {
-                        self.check_bare_network_target_ssrf(&lit, shell_opts, allow_private)?;
+                        let unwrapped_lit = unwrap_shell_param_fallbacks_checked(&lit)?;
+                        let candidate = unwrapped_lit.trim();
+                        if !candidate.contains(['{', '}', '(', ')', ';', ',']) {
+                            self.check_single_bare_network_target_ssrf(
+                                candidate,
+                                shell_opts,
+                                allow_private,
+                            )?;
+                        }
                     }
                     for raw_arg in arg_slice {
                         let unquoted_arg = strip_matching_quotes(raw_arg).trim();
@@ -5658,7 +5925,15 @@ impl SafetyChecker {
                             self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
                         }
                         for lit in extract_inline_script_host_candidates(unquoted_arg) {
-                            self.check_bare_network_target_ssrf(&lit, shell_opts, allow_private)?;
+                            let unwrapped_lit = unwrap_shell_param_fallbacks_checked(&lit)?;
+                            let candidate = unwrapped_lit.trim();
+                            if !candidate.contains(['{', '}', '(', ')', ';', ',']) {
+                                self.check_single_bare_network_target_ssrf(
+                                    candidate,
+                                    shell_opts,
+                                    allow_private,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -5672,12 +5947,126 @@ impl SafetyChecker {
                 for proto_rel in extract_protocol_relative_urls(seg_trimmed) {
                     self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
                 }
+                let mut skip_non_target_value = false;
+                let mut next_is_header_value = false;
                 for raw_arg in arg_slice {
                     let arg = strip_matching_quotes(raw_arg).trim();
                     if arg.is_empty() {
+                        skip_non_target_value = false;
+                        next_is_header_value = false;
+                        continue;
+                    }
+                    if skip_non_target_value {
+                        skip_non_target_value = false;
+                        for embedded in extract_shell_url_tokens(arg) {
+                            self.check_shell_url_ssrf(&embedded, shell_opts, allow_private)?;
+                        }
+                        continue;
+                    }
+                    if next_is_header_value {
+                        next_is_header_value = false;
+                        for embedded in extract_shell_url_tokens(arg) {
+                            self.check_shell_url_ssrf(&embedded, shell_opts, allow_private)?;
+                        }
+                        if let Some((hdr_name, hdr_val)) = arg.split_once(':') {
+                            if matches!(
+                                hdr_name.trim().to_ascii_lowercase().as_str(),
+                                "host" | "x-forwarded-host" | "x-original-host" | "forwarded"
+                            ) {
+                                self.check_bare_network_target_ssrf(
+                                    hdr_val.trim(),
+                                    shell_opts,
+                                    allow_private,
+                                )?;
+                            }
+                        } else {
+                            self.check_bare_network_target_ssrf(arg, shell_opts, allow_private)?;
+                        }
                         continue;
                     }
                     if arg.starts_with('-') {
+                        if matches!(
+                            arg,
+                            "-d" | "--data"
+                                | "--data-raw"
+                                | "--data-binary"
+                                | "--data-ascii"
+                                | "--data-urlencode"
+                                | "--json"
+                                | "-F"
+                                | "--form"
+                                | "--form-string"
+                                | "-w"
+                                | "--write-out"
+                                | "-A"
+                                | "--user-agent"
+                                | "-b"
+                                | "--cookie"
+                                | "-c"
+                                | "--cookie-jar"
+                                | "-o"
+                                | "--output"
+                                | "-O"
+                                | "--output-document"
+                                | "-T"
+                                | "--upload-file"
+                                | "-X"
+                                | "--request"
+                                | "-m"
+                                | "--max-time"
+                                | "--connect-timeout"
+                                | "--retry"
+                                | "--retry-delay"
+                                | "--retry-max-time"
+                        ) {
+                            skip_non_target_value = true;
+                            continue;
+                        }
+                        if matches!(arg, "-H" | "--header") {
+                            next_is_header_value = true;
+                            continue;
+                        }
+                        if arg.starts_with("--data")
+                            || arg.starts_with("--json=")
+                            || arg.starts_with("--form=")
+                            || arg.starts_with("--write-out=")
+                            || arg.starts_with("-d")
+                            || arg.starts_with("-w")
+                        {
+                            for cand in extract_attached_network_option_payloads(arg) {
+                                for embedded in extract_shell_url_tokens(&cand) {
+                                    self.check_shell_url_ssrf(
+                                        &embedded,
+                                        shell_opts,
+                                        allow_private,
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(hdr_rest) = arg
+                            .strip_prefix("-H")
+                            .filter(|r| !r.is_empty())
+                            .or_else(|| arg.strip_prefix("--header="))
+                        {
+                            let hdr_clean = strip_matching_quotes(hdr_rest.trim()).trim();
+                            for embedded in extract_shell_url_tokens(hdr_clean) {
+                                self.check_shell_url_ssrf(&embedded, shell_opts, allow_private)?;
+                            }
+                            if let Some((hdr_name, hdr_val)) = hdr_clean.split_once(':') {
+                                if matches!(
+                                    hdr_name.trim().to_ascii_lowercase().as_str(),
+                                    "host" | "x-forwarded-host" | "x-original-host" | "forwarded"
+                                ) {
+                                    self.check_bare_network_target_ssrf(
+                                        hdr_val.trim(),
+                                        shell_opts,
+                                        allow_private,
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
                         for cand in extract_attached_network_option_payloads(arg) {
                             if cand.contains("://") {
                                 self.check_shell_url_ssrf(&cand, shell_opts, allow_private)?;
@@ -5719,8 +6108,14 @@ impl SafetyChecker {
         let trimmed = raw_target
             .trim()
             .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
-        for candidate in expand_shell_network_target_candidates(trimmed) {
+        for candidate in expand_shell_network_target_candidates(trimmed)? {
             if candidate.contains("://") {
+                if contains_unreduced_param_expansion_fallback(&candidate) {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked unreduced shell parameter-expansion fallback during SSRF inspection"
+                            .to_string(),
+                    }));
+                }
                 self.check_url_ssrf_with_options(&candidate, shell_opts, allow_private)?;
             } else {
                 self.check_single_bare_network_target_ssrf(&candidate, shell_opts, allow_private)?;
@@ -5738,7 +6133,17 @@ impl SafetyChecker {
         let mut t = raw_target
             .trim()
             .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
-        if t.is_empty() || t.starts_with('$') {
+        if t.is_empty() {
+            return Ok(());
+        }
+        if contains_unreduced_param_expansion_fallback(t) {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason:
+                    "Blocked unreduced shell parameter-expansion fallback during SSRF inspection"
+                        .to_string(),
+            }));
+        }
+        if t.starts_with('$') {
             return Ok(());
         }
         // Strip `dig @server` leading `@`
@@ -5812,13 +6217,30 @@ impl SafetyChecker {
         if let Some(after_open) = before_slash.strip_prefix('[') {
             if let Some(close_idx) = after_open.find(']') {
                 let ipv6_host = &before_slash[..close_idx + 2];
-                return self.check_host_ssrf(ipv6_host, shell_opts, allow_private, false);
+                let tail = &after_open[close_idx + 1..];
+                if tail.is_empty()
+                    || (tail.starts_with(':') && !tail[1..].contains(['[', ']', '{', '}']))
+                {
+                    return self.check_host_ssrf(ipv6_host, shell_opts, allow_private, false);
+                }
             }
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: format!(
+                    "Blocked multi-bracket or malformed bracket authority '{before_slash}' during SSRF inspection"
+                ),
+            }));
         }
-        if before_slash.contains('[') && before_slash.contains(']') {
+        if before_slash.contains('[') || before_slash.contains(']') {
             let mut rem = before_slash;
             while let Some(open_idx) = rem.find('[') {
                 let prefix = &rem[..open_idx];
+                if !prefix.is_empty() && !prefix.ends_with(':') {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: format!(
+                            "Blocked unparsed bracket token '{before_slash}' during SSRF inspection"
+                        ),
+                    }));
+                }
                 for part in prefix.split(':') {
                     let part = part.trim();
                     if !part.is_empty() {
@@ -5827,11 +6249,22 @@ impl SafetyChecker {
                 }
                 let after_open = &rem[open_idx + 1..];
                 let Some(close_rel) = after_open.find(']') else {
-                    break;
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: format!(
+                            "Blocked unclosed bracket token '{before_slash}' during SSRF inspection"
+                        ),
+                    }));
                 };
                 let ipv6_host = &rem[open_idx..open_idx + 1 + close_rel + 1];
                 self.check_host_ssrf(ipv6_host, shell_opts, allow_private, false)?;
                 rem = &after_open[close_rel + 1..];
+                if !rem.is_empty() && !rem.starts_with(':') {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: format!(
+                            "Blocked multi-bracket or trailing authority '{before_slash}' during SSRF inspection"
+                        ),
+                    }));
+                }
             }
             for part in rem.split(':') {
                 let part = part.trim();
@@ -5932,7 +6365,7 @@ impl SafetyChecker {
 
     /// Check whether a raw argument token targets a configured denied path rule,
     /// ensuring configured security policies outrank MIME-type exemptions.
-    fn matches_configured_path_rule(&self, token: &str) -> bool {
+    pub(crate) fn matches_configured_path_rule(&self, token: &str) -> bool {
         let clean = token.trim().trim_start_matches("./");
         if clean.is_empty() {
             return false;
@@ -6196,6 +6629,79 @@ fn unquote_single_word_literals(cmd: &str) -> String {
     out
 }
 
+/// Unquote whitespace-free `'word'` / `"word"` literals (such as `"cron""tab"`)
+/// and drop unquoted POSIX intra-word backslash escapes (`cr\ontab`, `a\t`),
+/// while preserving multi-word quoted prose intact for downstream masking.
+fn dequote_words_and_posix_escapes(cmd: &str) -> String {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && shell_treats_backslash_as_escape() {
+            let next = chars[i + 1];
+            if next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '/' | '=') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+            out.push(c);
+            out.push(next);
+            i += 2;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() {
+                if quote == '"'
+                    && chars[j] == '\\'
+                    && j + 1 < chars.len()
+                    && shell_treats_backslash_as_escape()
+                {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == quote {
+                    break;
+                }
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[start..j].iter().collect();
+                let is_non_delim = |ch: char| {
+                    !ch.is_whitespace()
+                        && !matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '=')
+                };
+                let is_spliced = (i > 0 && is_non_delim(chars[i - 1]))
+                    || (j + 1 < chars.len() && is_non_delim(chars[j + 1]));
+                let is_single_word = is_spliced
+                    && !inner.is_empty()
+                    && !inner.chars().any(|ch| {
+                        ch.is_whitespace()
+                            || matches!(
+                                ch,
+                                ';' | '|' | '&' | '(' | ')' | '<' | '>' | '$' | '`' | '\\'
+                            )
+                    });
+                if is_single_word {
+                    out.push_str(&inner);
+                } else {
+                    out.push(quote);
+                    out.push_str(&inner);
+                    out.push(quote);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Tokenize a shell segment with `shlex::split`, falling back to a quote- and
 /// `${...}`-aware whitespace splitter when `shlex::split` returns `None` (e.g.
 /// on POSIX nested parameter expansions like `foo="${x#"'"}" cat '.env'`).
@@ -6414,14 +6920,19 @@ fn split_shell_pipeline(cmd: &str) -> Vec<&str> {
             }
         }
 
-        if !in_quotes && matches!(c, b';' | b'|' | b'&') {
-            // `||` and `&&` are two-byte operators (`;;` is not a thing).
-            let is_double = c != b';' && i + 1 < bytes.len() && bytes[i + 1] == c;
+        let is_redir_amp = c == b'&'
+            && ((i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+                || (i + 1 < bytes.len() && bytes[i + 1] == b'>'));
+        let is_clobber_pipe = c == b'|' && i > 0 && bytes[i - 1] == b'>';
+        if !in_quotes && matches!(c, b';' | b'|' | b'&') && !is_redir_amp && !is_clobber_pipe {
+            // `||`, `&&`, and `|&` are two-byte operators (`;;` is not a pipeline separator).
+            let is_two_byte = (c != b';' && i + 1 < bytes.len() && bytes[i + 1] == c)
+                || (c == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'&');
             if start < i {
                 parts.push(&cmd[start..i]);
             }
-            start = i + if is_double { 2 } else { 1 };
-            if is_double {
+            start = i + if is_two_byte { 2 } else { 1 };
+            if is_two_byte {
                 i += 1;
             }
         }
@@ -6433,6 +6944,137 @@ fn split_shell_pipeline(cmd: &str) -> Vec<&str> {
     }
 
     parts
+}
+
+/// Unwrap leading unquoted subshell `(` markers and matching trailing unquoted `)`
+/// closers from a single pipeline stage, returning `(cleaned_stage, open_count, close_count)`.
+/// Only strips `)` closers up to `prior_open_subshells + open_count`, preserving `case`
+/// pattern `)` tokens, `(( ... ))` arithmetic commands, quoted strings, backslash escapes,
+/// `${...}` expansions, and balanced inner `$(...)` / `<(...)` / `>(...)`.
+fn strip_stage_subshell_parens(stage: &str, prior_open_subshells: usize) -> (String, usize, usize) {
+    let trimmed = stage.trim();
+    if let Some(after_open) = trimmed.strip_prefix("((") {
+        if trimmed.ends_with("))") {
+            let inner = &after_open[..after_open.len().saturating_sub(2)];
+            let inner_trim = inner.trim_start();
+            let first_tok_end = inner_trim
+                .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | '|' | '&'))
+                .unwrap_or(inner_trim.len());
+            let first_tok = normalized_command_basename(&inner_trim[..first_tok_end]);
+            let is_known_cmd = FILE_TARGET_VERBS.contains(&first_tok.as_str())
+                || matches!(
+                    first_tok.as_str(),
+                    "ls" | "dir"
+                        | "sh"
+                        | "bash"
+                        | "zsh"
+                        | "dash"
+                        | "ksh"
+                        | "fish"
+                        | "csh"
+                        | "tcsh"
+                        | "eval"
+                        | "exec"
+                        | "env"
+                        | "sudo"
+                        | "doas"
+                        | "command"
+                        | "builtin"
+                        | "tee"
+                        | "sponge"
+                );
+            if !is_known_cmd {
+                return (stage.to_string(), 0, 0);
+            }
+        }
+    }
+
+    let mut rest = trimmed;
+    let mut open_parens = 0usize;
+    while let Some(after) = rest.strip_prefix('(') {
+        open_parens += 1;
+        rest = after.trim_start();
+    }
+    let mut avail_closers = prior_open_subshells.saturating_add(open_parens);
+
+    let bytes = rest.as_bytes();
+    let mut out = String::with_capacity(rest.len());
+    let mut close_parens = 0usize;
+    let mut inner_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && shell_treats_backslash_as_escape() {
+            out.push('\\');
+            if i + 1 < bytes.len() {
+                let ch = rest[i + 1..].chars().next().unwrap_or_default();
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_single && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let next_i = skip_posix_param_expansion(bytes, i);
+            out.push_str(&rest[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b'(' {
+                inner_depth += 1;
+                out.push('(');
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                if inner_depth > 0 {
+                    inner_depth -= 1;
+                    out.push(')');
+                } else {
+                    let tail = rest[i + 1..].trim_start();
+                    let valid_closer_tail = tail.is_empty()
+                        || tail.starts_with(')')
+                        || tail.starts_with('<')
+                        || tail.starts_with('>')
+                        || tail.starts_with("&>")
+                        || (tail.as_bytes()[0].is_ascii_digit()
+                            && tail
+                                .trim_start_matches(|c: char| c.is_ascii_digit())
+                                .starts_with(['<', '>']));
+                    if avail_closers > 0 && valid_closer_tail {
+                        avail_closers -= 1;
+                        close_parens += 1;
+                        out.push(' ');
+                    } else {
+                        out.push(')');
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let ch = rest[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, open_parens, close_parens)
 }
 
 /// Like [`split_shell_pipeline`], but also splits on unquoted newlines (`\n`)
@@ -6465,13 +7107,23 @@ fn split_shell_pipeline_with_newlines(cmd: &str) -> Vec<&str> {
                 in_quotes = false;
             }
         }
-        if !in_quotes && matches!(c, b';' | b'|' | b'&' | b'\n') {
-            let is_double = matches!(c, b'|' | b'&') && i + 1 < bytes.len() && bytes[i + 1] == c;
+        let is_redir_amp = c == b'&'
+            && ((i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+                || (i + 1 < bytes.len() && bytes[i + 1] == b'>'));
+        let is_clobber_pipe = c == b'|' && i > 0 && bytes[i - 1] == b'>';
+        if !in_quotes
+            && matches!(c, b';' | b'|' | b'&' | b'\n')
+            && !is_redir_amp
+            && !is_clobber_pipe
+        {
+            let is_two_byte =
+                (matches!(c, b'|' | b'&') && i + 1 < bytes.len() && bytes[i + 1] == c)
+                    || (c == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'&');
             if start < i {
                 parts.push(&cmd[start..i]);
             }
-            start = i + if is_double { 2 } else { 1 };
-            if is_double {
+            start = i + if is_two_byte { 2 } else { 1 };
+            if is_two_byte {
                 i += 1;
             }
         }
@@ -6537,55 +7189,251 @@ pub(crate) fn is_shell_command_flag(token: &str) -> bool {
     false
 }
 
+fn shell_quote_positional_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '+' | ',' | '@')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Expand POSIX positional parameters (`$@`, `$*`, `${@}`, `${*}`, `$0`..`$9`, `${N}`)
+/// in a `-c` shell script when trailing positional arguments `[arg0, arg1, ...]`
+/// are supplied (`sh -c '<script>' <arg0> <arg1...>`).
+/// Returns `Some(expanded)` only when at least one positional reference was expanded.
+pub(crate) fn expand_shell_positional_args(script: &str, trailing: &[&str]) -> Option<String> {
+    if trailing.is_empty() {
+        return None;
+    }
+    let arg0 = trailing[0];
+    let pos_args = &trailing[1..];
+    let chars: Vec<char> = script.chars().collect();
+    let mut out = String::with_capacity(script.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut expanded_any = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if !in_single && c == '\\' && i + 1 < chars.len() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single && !in_double {
+            // Match exact `"$@"`, `"${@}"`, `"$*"`, `"${*}"`, `"$N"`, `"${N}"`
+            if i + 3 < chars.len()
+                && chars[i + 1] == '$'
+                && matches!(chars[i + 2], '@' | '*')
+                && chars[i + 3] == '"'
+            {
+                expanded_any = true;
+                if chars[i + 2] == '@' {
+                    let quoted: Vec<String> = pos_args
+                        .iter()
+                        .map(|a| shell_quote_positional_arg(a))
+                        .collect();
+                    out.push_str(&quoted.join(" "));
+                } else {
+                    out.push_str(&shell_quote_positional_arg(&pos_args.join(" ")));
+                }
+                i += 4;
+                continue;
+            }
+            if i + 5 < chars.len()
+                && chars[i + 1] == '$'
+                && chars[i + 2] == '{'
+                && matches!(chars[i + 3], '@' | '*')
+                && chars[i + 4] == '}'
+                && chars[i + 5] == '"'
+            {
+                expanded_any = true;
+                if chars[i + 3] == '@' {
+                    let quoted: Vec<String> = pos_args
+                        .iter()
+                        .map(|a| shell_quote_positional_arg(a))
+                        .collect();
+                    out.push_str(&quoted.join(" "));
+                } else {
+                    out.push_str(&shell_quote_positional_arg(&pos_args.join(" ")));
+                }
+                i += 6;
+                continue;
+            }
+            if i + 3 < chars.len()
+                && chars[i + 1] == '$'
+                && chars[i + 2].is_ascii_digit()
+                && chars[i + 3] == '"'
+            {
+                let idx = chars[i + 2].to_digit(10).unwrap_or(0) as usize;
+                let val = if idx == 0 {
+                    arg0
+                } else {
+                    pos_args.get(idx - 1).copied().unwrap_or("")
+                };
+                expanded_any = true;
+                out.push_str(&shell_quote_positional_arg(val));
+                i += 4;
+                continue;
+            }
+            if i + 4 < chars.len() && chars[i + 1] == '$' && chars[i + 2] == '{' {
+                let mut j = i + 3;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 3 && j + 1 < chars.len() && chars[j] == '}' && chars[j + 1] == '"' {
+                    let digits: String = chars[i + 3..j].iter().collect();
+                    if let Ok(idx) = digits.parse::<usize>() {
+                        let val = if idx == 0 {
+                            arg0
+                        } else {
+                            pos_args.get(idx - 1).copied().unwrap_or("")
+                        };
+                        expanded_any = true;
+                        out.push_str(&shell_quote_positional_arg(val));
+                        i = j + 2;
+                        continue;
+                    }
+                }
+            }
+            in_double = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single && in_double {
+            in_double = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_single && c == '$' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '@' | '*') {
+                expanded_any = true;
+                out.push_str(&pos_args.join(" "));
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_digit() {
+                let idx = next.to_digit(10).unwrap_or(0) as usize;
+                let val = if idx == 0 {
+                    arg0
+                } else {
+                    pos_args.get(idx - 1).copied().unwrap_or("")
+                };
+                expanded_any = true;
+                out.push_str(val);
+                i += 2;
+                continue;
+            }
+            if next == '{' && i + 2 < chars.len() {
+                if i + 3 < chars.len() && matches!(chars[i + 2], '@' | '*') && chars[i + 3] == '}' {
+                    expanded_any = true;
+                    out.push_str(&pos_args.join(" "));
+                    i += 4;
+                    continue;
+                }
+                let mut j = i + 2;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 2 && j < chars.len() && chars[j] == '}' {
+                    let digits: String = chars[i + 2..j].iter().collect();
+                    if let Ok(idx) = digits.parse::<usize>() {
+                        let val = if idx == 0 {
+                            arg0
+                        } else {
+                            pos_args.get(idx - 1).copied().unwrap_or("")
+                        };
+                        expanded_any = true;
+                        out.push_str(val);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+
+    expanded_any.then_some(out)
+}
+
+fn assemble_nested_shell_command<T: AsRef<str>>(
+    inline_payload: Option<&str>,
+    tail: &[T],
+) -> Option<String> {
+    if let Some(payload) = inline_payload {
+        let trailing: Vec<&str> = tail.iter().map(|t| t.as_ref()).collect();
+        if let Some(expanded) = expand_shell_positional_args(payload, &trailing) {
+            return Some(expanded);
+        }
+        let mut res = payload.to_string();
+        for t in trailing {
+            res.push(' ');
+            res.push_str(t);
+        }
+        return Some(res);
+    }
+    let mut start = 0usize;
+    if tail.get(start).is_some_and(|t| t.as_ref() == "--") {
+        start += 1;
+    }
+    let script = tail.get(start)?.as_ref();
+    let trailing: Vec<&str> = tail[start + 1..].iter().map(|t| t.as_ref()).collect();
+    if let Some(expanded) = expand_shell_positional_args(script, &trailing) {
+        return Some(expanded);
+    }
+    if trailing.is_empty() {
+        return Some(script.to_string());
+    }
+    let mut joined = script.to_string();
+    for t in trailing {
+        joined.push(' ');
+        joined.push_str(t);
+    }
+    Some(joined)
+}
+
 /// Extract the nested shell command string from either an inline value (`--command=...`, `-c=...`, `-c...`, `-lc...`)
-/// or the adjacent token (`-c "..."`, `-lc "..."`).
+/// or the adjacent token (`-c "..."`, `-c -- "..."`, `-lc "..."`), expanding positional arguments when present.
 pub(crate) fn extract_nested_shell_command<T: AsRef<str>>(
     tokens: &[T],
     flag_idx: usize,
 ) -> Option<String> {
     let tok = tokens.get(flag_idx)?.as_ref();
+    let tail = &tokens[flag_idx + 1..];
     if let Some(val) = tok.strip_prefix("--command=") {
-        let mut res = val.to_string();
-        for t in &tokens[flag_idx + 1..] {
-            res.push(' ');
-            res.push_str(t.as_ref());
-        }
-        return Some(res);
+        return assemble_nested_shell_command(Some(val), tail);
     }
     if tok == "--command" || tok == "-c" {
-        if flag_idx + 1 < tokens.len() {
-            let joined = tokens[flag_idx + 1..]
-                .iter()
-                .map(|t| t.as_ref())
-                .collect::<Vec<_>>()
-                .join(" ");
-            return Some(joined);
-        }
-        return None;
+        return assemble_nested_shell_command(None, tail);
     }
     if tok.starts_with('-') && !tok.starts_with("--") {
         if let Some(c_pos) = tok.find('c') {
             if tok[1..c_pos].chars().all(|ch| ch.is_ascii_alphabetic()) {
                 let after_c = &tok[c_pos + 1..];
                 if after_c.is_empty() {
-                    // e.g. -lc "command" or -c "command"
-                    if flag_idx + 1 < tokens.len() {
-                        let joined = tokens[flag_idx + 1..]
-                            .iter()
-                            .map(|t| t.as_ref())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        return Some(joined);
-                    }
-                    return None;
+                    // e.g. -lc "command" or -c -- "command"
+                    return assemble_nested_shell_command(None, tail);
                 }
                 let payload = after_c.strip_prefix('=').unwrap_or(after_c);
-                let mut res = payload.to_string();
-                for t in &tokens[flag_idx + 1..] {
-                    res.push(' ');
-                    res.push_str(t.as_ref());
-                }
-                return Some(res);
+                return assemble_nested_shell_command(Some(payload), tail);
             }
         }
     }
@@ -7120,8 +7968,11 @@ pub fn shell_tee_write_targets(cmd: &str) -> Vec<String> {
         .unwrap_or_else(|_| std::borrow::Cow::Borrowed(stripped_cmd.as_ref()));
     let cmd = decoded_cmd.as_ref();
     let mut targets = Vec::new();
+    let mut open_subshells = 0usize;
     for segment in split_shell_pipeline(cmd) {
-        let tokens = split_shell_tokens_fallback(segment);
+        let (clean_segment, opened, closed) = strip_stage_subshell_parens(segment, open_subshells);
+        open_subshells = open_subshells.saturating_add(opened).saturating_sub(closed);
+        let tokens = split_shell_tokens_fallback(&clean_segment);
         let Some(cmd_idx) = command_word_index(&tokens) else {
             continue;
         };
@@ -8812,8 +9663,14 @@ fn extract_authority_host(after_scheme: &str) -> Option<&str> {
         .map(|(_, h)| h)
         .unwrap_or(authority);
     if let Some(after_open) = host_port.strip_prefix('[') {
-        let close_idx = after_open.find(']')?;
-        return Some(&host_port[..close_idx + 2]);
+        let Some(close_idx) = after_open.find(']') else {
+            return Some(host_port);
+        };
+        let tail = &after_open[close_idx + 1..];
+        if tail.is_empty() || (tail.starts_with(':') && !tail[1..].contains(['[', ']', '{', '}'])) {
+            return Some(&host_port[..close_idx + 2]);
+        }
+        return Some(host_port);
     }
     if host_port.matches(':').count() > 1 {
         return Some(host_port);
@@ -8967,15 +9824,25 @@ fn find_dev_socket_host_end(after: &str) -> usize {
     after.len()
 }
 
+const MAX_PARAM_FALLBACK_DEPTH: usize = 64;
+
 /// Unwrap POSIX/bash parameter-expansion fallbacks (`${VAR:-default}`, `${VAR-default}`,
 /// `${VAR:=default}`, `${VAR=default}`, `${VAR:+alt}`, `${VAR+alt}`) into their payload.
-fn unwrap_shell_param_fallbacks(input: &str) -> String {
+/// Fails closed with `SafetyError::NetworkPolicyViolation` if nesting exceeds
+/// `MAX_PARAM_FALLBACK_DEPTH`.
+fn unwrap_shell_param_fallbacks_checked(input: &str) -> Result<String> {
     unwrap_shell_param_fallbacks_inner(input, 0)
 }
 
-fn unwrap_shell_param_fallbacks_inner(input: &str, depth: usize) -> String {
-    if depth > 8 || !input.contains("${") {
-        return input.to_string();
+fn unwrap_shell_param_fallbacks_inner(input: &str, depth: usize) -> Result<String> {
+    if depth > MAX_PARAM_FALLBACK_DEPTH {
+        return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+            reason: "Blocked excessively nested shell parameter expansion during SSRF inspection"
+                .to_string(),
+        }));
+    }
+    if !input.contains("${") {
+        return Ok(input.to_string());
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -9003,7 +9870,7 @@ fn unwrap_shell_param_fallbacks_inner(input: &str, depth: usize) -> String {
                 let inner = &input[i + 2..j];
                 if let Some(fallback) = extract_param_expansion_fallback(inner) {
                     let unquoted = strip_matching_quotes(fallback);
-                    out.push_str(&unwrap_shell_param_fallbacks_inner(unquoted, depth + 1));
+                    out.push_str(&unwrap_shell_param_fallbacks_inner(unquoted, depth + 1)?);
                     i = j + 1;
                     continue;
                 }
@@ -9013,7 +9880,23 @@ fn unwrap_shell_param_fallbacks_inner(input: &str, depth: usize) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
+}
+
+fn contains_unreduced_param_expansion_fallback(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'$'
+            && bytes[i + 1] == b'{'
+            && (i == 0 || bytes[i - 1] != b'\\')
+            && extract_param_expansion_fallback(&input[i + 2..]).is_some()
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn extract_param_expansion_fallback(inner: &str) -> Option<&str> {
@@ -9032,6 +9915,8 @@ fn extract_param_expansion_fallback(inner: &str) -> Option<&str> {
         {
             name_end += 1;
         }
+    } else if matches!(bytes[0], b'@' | b'*' | b'?' | b'$' | b'!' | b'#' | b'-') {
+        name_end = 1;
     } else {
         return None;
     }
@@ -9047,40 +9932,269 @@ fn extract_param_expansion_fallback(inner: &str) -> Option<&str> {
     None
 }
 
-fn expand_one_curl_glob(s: &str) -> Option<Vec<String>> {
+fn is_redacted_alpha_bracket_placeholder(token: &str) -> bool {
+    let t = token.trim();
+    t.starts_with('[')
+        && t.ends_with(']')
+        && t.len() >= 4
+        && t[1..t.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_')
+}
+
+fn host_has_unparsed_brace_or_bracket(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || is_redacted_alpha_bracket_placeholder(trimmed) {
+        return false;
+    }
+    // Strip valid simple shell variable references `${VAR_NAME}` before scanning for `{` / `}`.
+    let bytes = trimmed.as_bytes();
+    let mut stripped = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel_close) = trimmed[i + 2..].find('}') {
+                let var_name = &trimmed[i + 2..i + 2 + rel_close];
+                if is_valid_shell_var_name(var_name) {
+                    i += 2 + rel_close + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let without_xargs_placeholder = stripped.replace("{}", "");
+    if without_xargs_placeholder.contains('{') || without_xargs_placeholder.contains('}') {
+        return true;
+    }
+    if stripped.contains('[') || stripped.contains(']') {
+        let valid_single_ipv6 = trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && !trimmed[1..trimmed.len() - 1].contains(['[', ']'])
+            && parse_ipv6_any_encoding(trimmed).is_some();
+        return !valid_single_ipv6;
+    }
+    false
+}
+
+fn expand_brace_dotdot_range(
+    prefix: &str,
+    inner: &str,
+    suffix: &str,
+    max_candidates: usize,
+) -> Result<Vec<String>> {
+    let parts: Vec<&str> = inner.split("..").collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+            reason: "Blocked malformed shell brace sequence range during SSRF inspection"
+                .to_string(),
+        }));
+    }
+    let (low, high) = (parts[0], parts[1]);
+    let step: u64 = if parts.len() == 3 {
+        let s = parts[2].parse::<u64>().map_err(|_| {
+            SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason:
+                    "Blocked non-positive or invalid shell brace range step during SSRF inspection"
+                        .to_string(),
+            })
+        })?;
+        if s == 0 {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked zero-step shell brace range during SSRF inspection".to_string(),
+            }));
+        }
+        s
+    } else {
+        1
+    };
+
+    if !low.is_empty()
+        && low.len() <= 10
+        && low.bytes().all(|b| b.is_ascii_digit())
+        && !high.is_empty()
+        && high.len() <= 10
+        && high.bytes().all(|b| b.is_ascii_digit())
+    {
+        let low_n = low.parse::<u64>().map_err(|_| {
+            SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked invalid numeric brace range bound during SSRF inspection"
+                    .to_string(),
+            })
+        })?;
+        let high_n = high.parse::<u64>().map_err(|_| {
+            SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked invalid numeric brace range bound during SSRF inspection"
+                    .to_string(),
+            })
+        })?;
+        let (start, end, asc) = if low_n <= high_n {
+            (low_n, high_n, true)
+        } else {
+            (high_n, low_n, false)
+        };
+        let count = (end - start) / step + 1;
+        if count > max_candidates as u64 {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked shell numeric brace range exceeding candidate cap during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+        let width = if (low.len() > 1 && low.starts_with('0'))
+            || (high.len() > 1 && high.starts_with('0'))
+        {
+            low.len().max(high.len())
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(count as usize);
+        let mut cur = low_n;
+        for _ in 0..count {
+            let rendered = if width > 0 {
+                format!("{cur:0>width$}")
+            } else {
+                cur.to_string()
+            };
+            out.push(format!("{prefix}{rendered}{suffix}"));
+            cur = if asc {
+                cur.saturating_add(step)
+            } else {
+                cur.saturating_sub(step)
+            };
+        }
+        return Ok(out);
+    }
+
+    if low.len() == 1
+        && high.len() == 1
+        && low.as_bytes()[0].is_ascii_alphanumeric()
+        && high.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        let (lb, hb) = (low.as_bytes()[0], high.as_bytes()[0]);
+        let (start, end, asc) = if lb <= hb {
+            (lb, hb, true)
+        } else {
+            (hb, lb, false)
+        };
+        let count = ((end - start) as u64) / step + 1;
+        if count > max_candidates as u64 {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked shell character brace range exceeding candidate cap during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        let mut cur = lb;
+        for _ in 0..count {
+            out.push(format!("{prefix}{}{suffix}", char::from(cur)));
+            cur = if asc {
+                cur.saturating_add(step as u8)
+            } else {
+                cur.saturating_sub(step as u8)
+            };
+        }
+        return Ok(out);
+    }
+
+    Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+        reason: "Blocked unsupported shell brace sequence range during SSRF inspection".to_string(),
+    }))
+}
+
+fn expand_one_curl_glob(s: &str, max_candidates: usize) -> Result<Option<Vec<String>>> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        // 1. Brace glob `{254}` or `{a,b}` (never `${VAR}`)
-        if bytes[i] == b'{' && (i == 0 || (bytes[i - 1] != b'$' && bytes[i - 1] != b'\\')) {
+        // 0. Skip simple `${VAR}` shell parameter references (fallbacks were already unwrapped).
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel_close) = s[i + 2..].find('}') {
+                let var_name = &s[i + 2..i + 2 + rel_close];
+                if is_valid_shell_var_name(var_name) {
+                    i += 2 + rel_close + 1;
+                    continue;
+                }
+            }
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked unreduced or malformed shell parameter brace expression during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+
+        // 1. Brace glob `{254}`, `{a,b}`, or `{1..5}` (including backslash-escaped `\{254\}` passed to curl)
+        if bytes[i] == b'{' {
+            let prefix_end = if i > 0 && bytes[i - 1] == b'\\' {
+                i - 1
+            } else {
+                i
+            };
             let mut close = None;
+            let mut saw_nested_open = false;
             let mut j = i + 1;
             while j < bytes.len() {
-                if bytes[j] == b'{' {
+                if bytes[j] == b'{' && !(j > 0 && bytes[j - 1] == b'$') {
+                    saw_nested_open = true;
                     break;
                 }
-                if bytes[j] == b'}' && bytes[j - 1] != b'\\' {
+                if bytes[j] == b'}' {
                     close = Some(j);
                     break;
                 }
                 j += 1;
             }
-            if let Some(cidx) = close {
-                let inner = &s[i + 1..cidx];
-                if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
-                    let prefix = &s[..i];
-                    let suffix = &s[cidx + 1..];
-                    let mut out = Vec::new();
-                    for item in inner.split(',').take(16) {
-                        out.push(format!("{prefix}{item}{suffix}"));
-                    }
-                    return Some(out);
-                }
+            if saw_nested_open {
+                // Advance to expand the innermost `{...}` first; outer `{...}` expands next round.
+                i += 1;
+                continue;
             }
+            let Some(cidx) = close else {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason: "Blocked unclosed brace glob in network target during SSRF inspection"
+                        .to_string(),
+                }));
+            };
+            let inner_raw = &s[i + 1..cidx];
+            if inner_raw.is_empty() {
+                // Empty `{}` is an `xargs -I{}` / `find -exec {}` placeholder, not a brace glob.
+                i = cidx + 1;
+                continue;
+            }
+            let inner = inner_raw.strip_suffix('\\').unwrap_or(inner_raw);
+            if inner.is_empty() || inner.chars().any(char::is_whitespace) {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason: "Blocked empty or whitespace-bearing brace glob in network target during SSRF inspection"
+                        .to_string(),
+                }));
+            }
+            let prefix = &s[..prefix_end];
+            let suffix = &s[cidx + 1..];
+            if !inner.contains(',') && inner.contains("..") {
+                return expand_brace_dotdot_range(prefix, inner, suffix, max_candidates).map(Some);
+            }
+            let items: Vec<&str> = inner.split(',').collect();
+            if items.len() > max_candidates {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason: "Blocked curl/shell brace list exceeding candidate cap during SSRF inspection"
+                        .to_string(),
+                }));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(format!("{prefix}{item}{suffix}"));
+            }
+            return Ok(Some(out));
         }
 
-        // 2. Bracket range glob `[1-1]`, `[0-9]`, `[a-z]`, `[1-254:1]` (never IPv6 literals)
-        if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'\\') {
+        // 2. Bracket expression: skip valid IPv6 literals `[::1]`; enumerate small curl ranges `[low-high[:step]]`
+        //    100% completely; fail closed with `NetworkPolicyViolation` on any larger or malformed bracket!
+        if bytes[i] == b'[' {
+            let prefix_end = if i > 0 && bytes[i - 1] == b'\\' {
+                i - 1
+            } else {
+                i
+            };
             let mut close = None;
             let mut j = i + 1;
             while j < bytes.len() {
@@ -9093,91 +10207,208 @@ fn expand_one_curl_glob(s: &str) -> Option<Vec<String>> {
                 }
                 j += 1;
             }
-            if let Some(cidx) = close {
-                let inner = &s[i + 1..cidx];
-                let range_part = match inner.rsplit_once(':') {
-                    Some((r, step))
-                        if !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit()) =>
-                    {
-                        r
-                    }
-                    _ => inner,
-                };
-                if let Some((low, high)) = range_part.split_once('-') {
-                    let is_num_range = !low.is_empty()
-                        && low.len() <= 10
-                        && low.bytes().all(|b| b.is_ascii_digit())
-                        && !high.is_empty()
-                        && high.len() <= 10
-                        && high.bytes().all(|b| b.is_ascii_digit());
-                    let is_char_range = low.len() == 1
-                        && high.len() == 1
-                        && low.as_bytes()[0].is_ascii_alphanumeric()
-                        && high.as_bytes()[0].is_ascii_alphanumeric();
-                    if is_num_range || is_char_range {
-                        let prefix = &s[..i];
-                        let suffix = &s[cidx + 1..];
-                        let mut out = vec![format!("{prefix}{low}{suffix}")];
-                        if high != low {
-                            out.push(format!("{prefix}{high}{suffix}"));
-                        }
-                        return Some(out);
-                    }
-                }
+            let Some(cidx) = close else {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason: "Blocked unclosed or nested bracket expression in network target during SSRF inspection"
+                        .to_string(),
+                }));
+            };
+            let bracketed = &s[i..=cidx];
+            if prefix_end == i
+                && (parse_ipv6_any_encoding(bracketed).is_some()
+                    || is_redacted_alpha_bracket_placeholder(bracketed))
+            {
+                i = cidx + 1;
+                continue;
             }
+            let inner_raw = &s[i + 1..cidx];
+            let inner = inner_raw.strip_suffix('\\').unwrap_or(inner_raw);
+            let (range_part, step) = match inner.rsplit_once(':') {
+                Some((r, step_str)) => {
+                    let parsed_step = step_str.parse::<u64>().map_err(|_| {
+                        SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                            reason:
+                                "Blocked invalid curl bracket range step during SSRF inspection"
+                                    .to_string(),
+                        })
+                    })?;
+                    if parsed_step == 0 {
+                        return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                            reason: "Blocked zero-step curl bracket range during SSRF inspection"
+                                .to_string(),
+                        }));
+                    }
+                    (r, parsed_step)
+                }
+                None => (inner, 1u64),
+            };
+            let Some((low, high)) = range_part.split_once('-') else {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason: "Blocked non-IPv6, non-range bracket expression in network target during SSRF inspection"
+                        .to_string(),
+                }));
+            };
+            let prefix = &s[..prefix_end];
+            let suffix = &s[cidx + 1..];
+
+            if !low.is_empty()
+                && low.len() <= 10
+                && low.bytes().all(|b| b.is_ascii_digit())
+                && !high.is_empty()
+                && high.len() <= 10
+                && high.bytes().all(|b| b.is_ascii_digit())
+            {
+                let low_n = low.parse::<u64>().map_err(|_| {
+                    SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked invalid curl numeric range bound during SSRF inspection"
+                            .to_string(),
+                    })
+                })?;
+                let high_n = high.parse::<u64>().map_err(|_| {
+                    SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked invalid curl numeric range bound during SSRF inspection"
+                            .to_string(),
+                    })
+                })?;
+                if high_n < low_n {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason:
+                            "Blocked descending curl numeric bracket range during SSRF inspection"
+                                .to_string(),
+                    }));
+                }
+                let count = (high_n - low_n) / step + 1;
+                if count > max_candidates as u64 {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked curl numeric bracket range exceeding candidate cap during SSRF inspection"
+                            .to_string(),
+                    }));
+                }
+                let width = if low.len() > 1 && low.starts_with('0') {
+                    low.len()
+                } else {
+                    0
+                };
+                let mut out = Vec::with_capacity(count as usize);
+                let mut cur = low_n;
+                for _ in 0..count {
+                    let rendered = if width > 0 {
+                        format!("{cur:0>width$}")
+                    } else {
+                        cur.to_string()
+                    };
+                    out.push(format!("{prefix}{rendered}{suffix}"));
+                    cur = cur.saturating_add(step);
+                }
+                return Ok(Some(out));
+            }
+
+            if low.len() == 1
+                && high.len() == 1
+                && low.as_bytes()[0].is_ascii_alphanumeric()
+                && high.as_bytes()[0].is_ascii_alphanumeric()
+            {
+                let (lb, hb) = (low.as_bytes()[0], high.as_bytes()[0]);
+                if hb < lb {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason:
+                            "Blocked descending curl character bracket range during SSRF inspection"
+                                .to_string(),
+                    }));
+                }
+                let count = ((hb - lb) as u64) / step + 1;
+                if count > max_candidates as u64 {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked curl character bracket range exceeding candidate cap during SSRF inspection"
+                            .to_string(),
+                    }));
+                }
+                let mut out = Vec::with_capacity(count as usize);
+                let mut cur = lb;
+                for _ in 0..count {
+                    out.push(format!("{prefix}{}{suffix}", char::from(cur)));
+                    cur = cur.saturating_add(step as u8);
+                }
+                return Ok(Some(out));
+            }
+
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason:
+                    "Blocked malformed curl bracket range in network target during SSRF inspection"
+                        .to_string(),
+            }));
         }
+
+        if bytes[i] == b'}' || bytes[i] == b']' {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked unmatched closing brace or bracket in network target during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+
         i += 1;
     }
-    None
+    Ok(None)
 }
 
 /// Expand shell `${VAR:-default}` fallbacks and `curl` brace/range URL globs into
-/// concrete target strings for SSRF inspection.
-fn expand_shell_network_target_candidates(raw: &str) -> Vec<String> {
+/// concrete target strings for SSRF inspection, failing closed with
+/// `SafetyError::NetworkPolicyViolation` whenever expansion is incomplete or exceeds bounds.
+fn expand_shell_network_target_candidates(raw: &str) -> Result<Vec<String>> {
     const MAX_CANDIDATES: usize = 16;
     const MAX_ROUNDS: usize = 16;
 
-    let unwrapped = unwrap_shell_param_fallbacks(raw);
-    let mut current = vec![unwrapped.clone()];
+    let unwrapped = unwrap_shell_param_fallbacks_checked(raw)?;
+    let mut current = vec![unwrapped];
+    let mut finished = false;
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
         let mut next = Vec::with_capacity(current.len());
         for item in &current {
-            if next.len() < MAX_CANDIDATES {
-                if let Some(expanded) = expand_one_curl_glob(item) {
-                    changed = true;
-                    for e in expanded {
-                        if next.len() < MAX_CANDIDATES && !next.contains(&e) {
-                            next.push(e);
+            if let Some(expanded) = expand_one_curl_glob(item, MAX_CANDIDATES)? {
+                changed = true;
+                for e in expanded {
+                    if !next.contains(&e) {
+                        if next.len() >= MAX_CANDIDATES {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::NetworkPolicyViolation {
+                                    reason: "Blocked curl/shell glob expansion exceeding candidate cap during SSRF inspection"
+                                        .to_string(),
+                                },
+                            ));
                         }
+                        next.push(e);
                     }
-                    continue;
                 }
-            }
-            if !next.contains(item) {
+            } else if !next.contains(item) {
+                if next.len() >= MAX_CANDIDATES {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked curl/shell glob expansion exceeding candidate cap during SSRF inspection"
+                            .to_string(),
+                    }));
+                }
                 next.push(item.clone());
             }
         }
         current = next;
         if !changed {
+            finished = true;
             break;
         }
     }
 
-    let mut result = Vec::with_capacity(current.len() + 2);
-    for cand in current {
-        if !result.contains(&cand) {
-            result.push(cand);
+    if !finished {
+        for item in &current {
+            if expand_one_curl_glob(item, MAX_CANDIDATES)?.is_some() {
+                return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                    reason: "Blocked curl/shell glob expansion exceeding round cap during SSRF inspection"
+                        .to_string(),
+                }));
+            }
         }
     }
-    if !result.contains(&unwrapped) {
-        result.push(unwrapped);
-    }
-    let raw_owned = raw.to_string();
-    if !result.contains(&raw_owned) {
-        result.push(raw_owned);
-    }
-    result
+
+    Ok(current)
 }
 
 fn replace_shell_var_occurrences(input: &str, name: &str, val: &str) -> String {
@@ -9247,7 +10478,7 @@ fn replace_shell_var_occurrences(input: &str, name: &str, val: &str) -> String {
     out
 }
 
-fn expand_all_literal_shell_vars(cmd: &str) -> String {
+fn expand_all_literal_shell_vars(cmd: &str) -> Result<String> {
     let mut vars: Vec<(String, String)> = Vec::new();
     for seg in split_shell_pipeline_with_newlines(cmd) {
         let mut seg_clean = seg.trim();
@@ -9263,10 +10494,12 @@ fn expand_all_literal_shell_vars(cmd: &str) -> String {
                 skip_next_arg = false;
                 continue;
             }
-            let clean = tok
-                .trim_start_matches(['(', '{'])
-                .trim_end_matches([')', '}'])
-                .trim();
+            let clean = tok.trim_start_matches(['(', '{']).trim_end_matches(')');
+            let clean = if clean.contains("${") {
+                clean.trim()
+            } else {
+                clean.trim_end_matches('}').trim()
+            };
             if clean.is_empty() {
                 continue;
             }
@@ -9301,7 +10534,7 @@ fn expand_all_literal_shell_vars(cmd: &str) -> String {
             if !is_valid_shell_var_name(name) {
                 break;
             }
-            let mut literal_val = unwrap_shell_param_fallbacks(strip_matching_quotes(val));
+            let mut literal_val = unwrap_shell_param_fallbacks_checked(strip_matching_quotes(val))?;
             for (prev_name, prev_val) in &vars {
                 literal_val = replace_shell_var_occurrences(&literal_val, prev_name, prev_val);
             }
@@ -9313,13 +10546,13 @@ fn expand_all_literal_shell_vars(cmd: &str) -> String {
         }
     }
     if vars.is_empty() {
-        return cmd.to_string();
+        return Ok(cmd.to_string());
     }
     let mut out = cmd.to_string();
     for (name, val) in vars {
         out = replace_shell_var_occurrences(&out, &name, &val);
     }
-    out
+    Ok(out)
 }
 
 /// Extract candidate URL/host payloads glued onto a leading-dash CLI option:

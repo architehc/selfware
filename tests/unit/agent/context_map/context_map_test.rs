@@ -1109,14 +1109,48 @@ fn test_total_tokens_matches_stats_sum_across_unregistered_loads_and_cost_increa
     );
     map.load_full(Path::new("header_heavy.rs"), "fn a() {}".into());
     assert_sum(&map);
+    let before_downgrade_total = map.total_tokens();
     let freed_downgrade = map.downgrade_to_skeleton(Path::new("header_heavy.rs"));
     assert_eq!(freed_downgrade, 0);
+    assert_eq!(
+        map.total_tokens(),
+        before_downgrade_total,
+        "cost-increasing downgrade must never raise total_tokens"
+    );
     assert_sum(&map);
 
-    // Evict tiny L3 file back to its measured L1 row cost (new_cost > old_cost).
+    // Cost-increasing eviction (tree_cost > old_cost) is refused so eviction never raises total_tokens.
+    let before_evict_total = map.total_tokens();
     let freed_evict = map.evict_to_tree(Path::new("tiny.rs"));
     assert_eq!(freed_evict, 0);
-    assert_eq!(map.stats().l1_tokens, registered_l1 + tiny_l1);
+    assert_eq!(
+        map.total_tokens(),
+        before_evict_total,
+        "cost-increasing evict_to_tree must never raise total_tokens"
+    );
+    assert_eq!(map.level_of(Path::new("tiny.rs")), Some(ContextMode::Full));
+    assert_eq!(map.stats().l1_tokens, registered_l1);
+    assert_sum(&map);
+
+    // Equal-cost eviction (tree_cost == old_cost) transitions Lite → Map with freed == 0 and unchanged total.
+    let eq_l1 = ContextMap::measure_tree_row_tokens(Path::new("equal_cost.rs"), 64);
+    map.register_tree_entry("equal_cost.rs".into(), 64);
+    map.load_skeleton(
+        Path::new("equal_cost.rs"),
+        FileSkeleton {
+            path: "equal_cost.rs".into(),
+            items: vec![],
+            token_count: eq_l1,
+        },
+    );
+    let before_eq_evict = map.total_tokens();
+    assert_eq!(map.evict_to_tree(Path::new("equal_cost.rs")), 0);
+    assert_eq!(
+        map.level_of(Path::new("equal_cost.rs")),
+        Some(ContextMode::Map)
+    );
+    assert_eq!(map.total_tokens(), before_eq_evict);
+    assert_eq!(map.stats().l1_tokens, registered_l1 + eq_l1);
     assert_sum(&map);
 
     // Evict a larger L3 file with a long path and confirm exact measured L1 row charge.
@@ -1130,7 +1164,7 @@ fn test_total_tokens_matches_stats_sum_across_unregistered_loads_and_cost_increa
     assert_sum(&map);
     let freed_long = map.evict_to_tree(&long_path);
     assert_eq!(freed_long, body_tokens - long_l1);
-    assert_eq!(map.stats().l1_tokens, registered_l1 + tiny_l1 + long_l1);
+    assert_eq!(map.stats().l1_tokens, registered_l1 + eq_l1 + long_l1);
     assert_sum(&map);
 }
 
@@ -1184,5 +1218,94 @@ fn test_render_tree_within_never_exceeds_budget_across_tiny_budgets_and_long_row
     assert!(
         rendered_60.contains("Legend:"),
         "budget 60 should fit legend alongside omission notice:\n{rendered_60}"
+    );
+}
+
+#[test]
+fn test_compress_to_fit_transitions_equal_cost_lite_to_map_and_refuses_cost_increasing_eviction() {
+    let mut cmap = ContextMap::new(100, 0.75, 0.20, 0.05);
+    let pa = Path::new("src/a.rs");
+    let pb = Path::new("src/b.rs");
+    let l1_a = ContextMap::measure_tree_row_tokens(pa, 100);
+    let l1_b = ContextMap::measure_tree_row_tokens(pb, 100);
+    cmap.register_tree_entry(pa.to_path_buf(), 100);
+    cmap.register_tree_entry(pb.to_path_buf(), 100);
+
+    // `pb` is Full without a skeleton; `pa` is downgraded to an equal-cost Lite skeleton (`l2 == l1_a`).
+    cmap.load_full(pb, code_with_token_floor(40));
+    cmap.load_skeleton(
+        pa,
+        FileSkeleton {
+            path: pa.to_path_buf(),
+            items: vec![],
+            token_count: l1_a,
+        },
+    );
+    cmap.load_full(pa, code_with_token_floor(40));
+    assert!(cmap.downgrade_to_skeleton(pa) > 0);
+    assert_eq!(cmap.level_of(pa), Some(ContextMode::Lite));
+
+    // Also include a 1-token unregistered Full entry (`1 < l1_tiny`) whose eviction would raise total_tokens.
+    let tiny = Path::new("tiny_inline.rs");
+    cmap.load_full(tiny, "x".into());
+    let tiny_tokens = estimate_content_tokens("x");
+    assert!(tiny_tokens < ContextMap::measure_tree_row_tokens(tiny, 1));
+
+    cmap.compress_to_fit(10_000);
+
+    assert_eq!(cmap.level_of(pa), Some(ContextMode::Map));
+    assert_eq!(cmap.level_of(pb), Some(ContextMode::Map));
+    assert!(cmap.skeleton(pa).is_none());
+    assert_eq!(cmap.level_of(tiny), Some(ContextMode::Full));
+    assert_eq!(cmap.total_tokens(), l1_a + l1_b + tiny_tokens);
+}
+
+#[tokio::test]
+async fn test_estimate_and_recommend_remeasure_modified_disk_file_over_stale_nonresident_costs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).expect("mkdir src");
+    let disk_file = tmp.path().join("src/evolving_target.rs");
+    let small_body = code_with_token_floor(40);
+    std::fs::write(&disk_file, &small_body).expect("write initial");
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(tmp.path());
+    let mut map = crate::tools::workspace_root::sync_scope(root.clone(), || {
+        ContextMap::new(10_000, 0.75, 0.20, 0.05)
+    });
+    let rel = Path::new("src/evolving_target.rs");
+    map.register_tree_entry(rel.to_path_buf(), small_body.len() as u64);
+    map.load_full(rel, small_body.clone());
+    let stale_small_tokens = estimate_content_tokens(&small_body);
+    map.evict_to_tree(rel);
+    assert_eq!(map.level_of(rel), Some(ContextMode::Map));
+
+    // Grow the file on disk after eviction so cached `costs.l3` is stale.
+    let grown_body = code_with_token_floor(360);
+    let grown_tokens = estimate_content_tokens(&grown_body);
+    assert!(grown_tokens > stale_small_tokens + 200);
+    std::fs::write(&disk_file, &grown_body).expect("write grown");
+
+    let estimate =
+        crate::tools::workspace_root::scope(root.clone(), map.can_load(rel, ContextMode::Full))
+            .await;
+    assert!(!estimate.used_fallback);
+    assert_eq!(
+        estimate.estimated_tokens, grown_tokens,
+        "non-resident can_load must re-measure grown disk file instead of returning stale costs.l3 ({stale_small_tokens})"
+    );
+
+    let rec = crate::tools::workspace_root::scope(
+        root,
+        map.recommend_context("inspect evolving_target.rs"),
+    )
+    .await;
+    let promoted_suggestion = rec
+        .promote
+        .iter()
+        .find(|s| s.path == rel)
+        .expect("expected promote suggestion for evolving_target.rs");
+    assert_eq!(
+        promoted_suggestion.estimated_tokens, grown_tokens,
+        "recommend_context must report fresh disk token estimate rather than stale costs.l3"
     );
 }

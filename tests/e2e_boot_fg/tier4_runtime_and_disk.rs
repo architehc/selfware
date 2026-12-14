@@ -71,12 +71,34 @@ async fn t4_scenario_corporate_proxy_and_401_recovery_redacts_secrets() {
     bad_task.abort();
 
     // Recovery: NO_PROXY bypasses localhost and local model server responds cleanly
-    let (good_url, good_task) = spawn_mock_http_response(
-        "200 OK",
-        "application/json",
-        r#"{"object":"list","data":[{"id":"lfm3-1.7b-gsq-1gb","owned_by":"llamacpp"}]}"#,
-    )
-    .await;
+    let (good_url, good_task) = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind good mock listener");
+        let addr = listener.local_addr().expect("good local addr");
+        let handle = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /health") {
+                    r#"{"status":"ok","slots_idle":1,"model":"lfm3-1.7b-gsq-1gb"}"#
+                } else {
+                    r#"{"object":"list","data":[{"id":"lfm3-1.7b-gsq-1gb","owned_by":"llamacpp"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    };
     let mut fixed_env_vars = BTreeMap::new();
     fixed_env_vars.insert(
         "HTTP_PROXY".to_string(),
@@ -655,24 +677,94 @@ fn t4_scenario8_cross_iteration_non_regression_disk_guard_and_worktree_safety() 
         assert!(res["errors"].as_array().is_some_and(Vec::is_empty), "{res}");
     }
 
-    // 2. `scripts/disk_guard.sh` enforces >= 200 GiB free and fails closed on impossible floor
+    // 2. `scripts/disk_guard.sh` enforces >= 200 GiB free (passing on >= 200 GiB hosts,
+    //    failing closed with STOP-THE-LINE on < 200 GiB CI runner VMs per R2-CI-2) and
+    //    fails closed on impossible floor without mutating live `target/`.
     let disk_guard = repo_root.join("scripts").join("disk_guard.sh");
-    let dg_ok = std::process::Command::new("bash")
+    let dg_probe = std::process::Command::new("bash")
         .arg(&disk_guard)
-        .args(["check", "--min-free-mb", "204800"])
+        .args([
+            "check",
+            "--min-free-mb",
+            "1",
+            "--proactive-sweep-mb",
+            "0",
+            "--json",
+        ])
+        .current_dir(&repo_root)
+        .output()
+        .expect("probe disk_guard.sh free_disk_mb");
+    assert!(
+        dg_probe.status.success(),
+        "disk_guard.sh probe failed: {}{}",
+        String::from_utf8_lossy(&dg_probe.stdout),
+        String::from_utf8_lossy(&dg_probe.stderr)
+    );
+    let dg_probe_json: serde_json::Value =
+        serde_json::from_slice(&dg_probe.stdout).expect("parse disk_guard.sh JSON");
+    let free_mb = dg_probe_json["free_disk_mb"]
+        .as_u64()
+        .expect("free_disk_mb u64");
+
+    let dg_200 = std::process::Command::new("bash")
+        .arg(&disk_guard)
+        .args([
+            "check",
+            "--min-free-mb",
+            "204800",
+            "--proactive-sweep-mb",
+            "0",
+        ])
         .current_dir(&repo_root)
         .output()
         .expect("run disk_guard.sh 204800");
-    assert!(
-        dg_ok.status.success(),
-        "disk_guard.sh --min-free-mb 204800 failed: {}{}",
-        String::from_utf8_lossy(&dg_ok.stdout),
-        String::from_utf8_lossy(&dg_ok.stderr)
-    );
+    if free_mb >= 204_800 {
+        assert!(
+            dg_200.status.success(),
+            "disk_guard.sh --min-free-mb 204800 failed: {}{}",
+            String::from_utf8_lossy(&dg_200.stdout),
+            String::from_utf8_lossy(&dg_200.stderr)
+        );
+    } else {
+        assert!(
+            !dg_200.status.success(),
+            "disk_guard.sh --min-free-mb 204800 must fail closed when free_mb={free_mb}"
+        );
+        let stderr_200 = String::from_utf8_lossy(&dg_200.stderr);
+        assert!(
+            stderr_200.contains("STOP-THE-LINE"),
+            "expected STOP-THE-LINE on <200 GiB runner, got: {stderr_200}"
+        );
+        let reachable_floor = (free_mb / 2).max(1).to_string();
+        let dg_reachable = std::process::Command::new("bash")
+            .arg(&disk_guard)
+            .args([
+                "check",
+                "--min-free-mb",
+                &reachable_floor,
+                "--proactive-sweep-mb",
+                "0",
+            ])
+            .current_dir(&repo_root)
+            .output()
+            .expect("run disk_guard.sh reachable floor");
+        assert!(
+            dg_reachable.status.success(),
+            "disk_guard.sh reachable floor {reachable_floor} failed: {}{}",
+            String::from_utf8_lossy(&dg_reachable.stdout),
+            String::from_utf8_lossy(&dg_reachable.stderr)
+        );
+    }
 
     let dg_fail = std::process::Command::new("bash")
         .arg(&disk_guard)
-        .args(["check", "--min-free-mb", "999999999"])
+        .args([
+            "check",
+            "--min-free-mb",
+            "999999999",
+            "--proactive-sweep-mb",
+            "0",
+        ])
         .current_dir(&repo_root)
         .output()
         .expect("run disk_guard.sh impossible floor");

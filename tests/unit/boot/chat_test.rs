@@ -1766,16 +1766,16 @@ fn detect_direct_boot_chat_command_ignores_multiline_pastes() {
 }
 
 #[test]
-fn desktop_boot_tool_schemas_and_parser_cover_all_19_tools_and_canonical_export() {
+fn desktop_boot_tool_schemas_and_parser_cover_all_26_tools_and_canonical_export() {
     use super::{
         functiongemma_canonical_schemas_json, functiongemma_desktop_tools_json,
         functiongemma_mobile_tools_json, parse_functiongemma_desktop_call, DesktopBootTool,
     };
 
-    assert_eq!(DesktopBootTool::ALL.len(), 19);
+    assert_eq!(DesktopBootTool::ALL.len(), 26);
     let desktop = functiongemma_desktop_tools_json();
     let desktop_arr = desktop.as_array().expect("desktop array");
-    assert_eq!(desktop_arr.len(), 19);
+    assert_eq!(desktop_arr.len(), 26);
 
     let mobile = functiongemma_mobile_tools_json();
     let mobile_arr = mobile.as_array().expect("mobile array");
@@ -1783,7 +1783,7 @@ fn desktop_boot_tool_schemas_and_parser_cover_all_19_tools_and_canonical_export(
 
     let canonical = functiongemma_canonical_schemas_json();
     let canonical_arr = canonical.as_array().expect("canonical array");
-    assert_eq!(canonical_arr.len(), 26);
+    assert_eq!(canonical_arr.len(), 33);
 
     // Parameterized desktop calls parse and preserve arguments
     let dl = parse_functiongemma_desktop_call(
@@ -3603,4 +3603,154 @@ async fn boot_tools_enforce_unmeasured_ram_write_errors_and_dry_run_honesty() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn boot_tool_access_check_and_access_set_respect_ctx_and_guardrails() {
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("selfware.toml");
+    std::fs::write(&cfg, "endpoint = \"http://127.0.0.1:8787/v1\"\n").unwrap();
+    let repo_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let adb = crate::cli::mobile_cmd::SystemAdbRunner;
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.cwd = Some(tmp.path().to_path_buf());
+    ctx.config_path = Some(cfg.clone());
+    ctx.allow_disk_write = false;
+
+    let chk = execute_boot_tool_call_async(
+        "access_check",
+        &serde_json::json!({"kind": "endpoint"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(chk.ok, "{chk:?}");
+
+    // Even with apply: true, allow_disk_write = false keeps it dry-run
+    let dry = execute_boot_tool_call_async(
+        "access_set",
+        &serde_json::json!({"kind": "folder", "target": repo_dir.display().to_string(), "apply": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(dry.ok, "{dry:?}");
+    assert_eq!(dry.data["status"], "dry_run_planned");
+
+    // Guardrail blocks unsafe path even before execution
+    let blocked = execute_boot_tool_call_async(
+        "access_set",
+        &serde_json::json!({"kind": "folder", "target": "~/.ssh", "apply": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(!blocked.ok);
+    assert!(blocked.safety_violation.is_some());
+}
+
+#[tokio::test]
+async fn boot_tool_schedule_run_due_task_mode_honest_failure() {
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let store_path = tmp.path().join("boot_task_schedules.json");
+
+    let adb = crate::cli::mobile_cmd::SystemAdbRunner;
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.cwd = Some(tmp.path().to_path_buf());
+    ctx.allow_disk_write = true;
+    ctx.allow_live_spawn = true;
+
+    let set_out = execute_boot_tool_call_async(
+        "schedule_set",
+        &serde_json::json!({
+            "name": "task-check",
+            "cron_expr": "0 * * * *",
+            "task": "summarize git status",
+            "workdir": repo_dir.display().to_string(),
+            "store_path": store_path.display().to_string(),
+        }),
+        &mut ctx,
+    )
+    .await;
+    assert!(set_out.ok, "{set_out:?}");
+
+    let due_out = execute_boot_tool_call_async(
+        "schedule_run_due",
+        &serde_json::json!({
+            "dry_run": false,
+            "now": "2026-12-13T17:00:00Z",
+            "store_path": store_path.display().to_string(),
+        }),
+        &mut ctx,
+    )
+    .await;
+    assert!(
+        !due_out.ok,
+        "boot schedule_run_due on unexecuted task-mode job must return ok == false: {due_out:?}"
+    );
+    assert_eq!(due_out.data["due"][0]["status"], "queued_for_agent");
+    assert_eq!(due_out.data["due"][0]["executed"], false);
 }

@@ -266,13 +266,28 @@ async fn test_unmeasured_usage_reports_unknown_pressure_not_idle_none() {
     assert!(!ResourcePressure::Unknown.requires_action());
     assert!(ResourcePressure::None.is_measured());
 
-    // After `update_usage()` measures host RAM/disk (even without NVML), pressure becomes measured.
+    // After `update_usage()` measures host RAM/disk, pressure is measured whenever
+    // host GPU VRAM is measured or discrete GPUs are confirmed absent; on CI VMs
+    // exposing an unmeasured PCI `0x03xxxx` virtual display adapter (e.g. Azure
+    // Hyper-V VGA without NVML), calm host RAM/disk must stay `Unknown` (`R2-CI-1`).
     manager.update_usage().await;
-    let measured_pressure = manager.get_resource_pressure().await;
+    let live_usage = manager.get_usage().await;
     assert!(
-        measured_pressure.is_measured(),
-        "expected measured pressure when host RAM/disk is present, got {measured_pressure:?}"
+        live_usage.memory_total_bytes > 0 && live_usage.disk_total_bytes > 0,
+        "expected live host RAM and disk totals after update_usage(), got {live_usage:?}"
     );
+    let measured_pressure = manager.get_resource_pressure().await;
+    if live_usage.gpu_memory_total_bytes > 0 || live_usage.gpu_absent {
+        assert!(
+            measured_pressure.is_measured(),
+            "expected measured pressure when host RAM/disk and GPU status are known, got {measured_pressure:?}"
+        );
+    } else {
+        assert!(
+            measured_pressure == ResourcePressure::Unknown || measured_pressure.requires_action(),
+            "expected Unknown (or active warning/high/critical) when unmeasured PCI display adapter is present, got {measured_pressure:?}"
+        );
+    }
 
     // Partial unmeasured RAM (memory_total_bytes == 0) with calm measured disk must report Unknown, not None.
     manager

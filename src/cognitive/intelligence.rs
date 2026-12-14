@@ -1475,179 +1475,32 @@ impl ProjectIntelligence {
         for (line_idx, (raw_line, masked_line)) in
             content.lines().zip(attr_masked.lines()).enumerate()
         {
+            if masked_line.trim().is_empty() {
+                continue;
+            }
             let line_num = line_idx + 1;
             let line_offset = line_starts.get(line_idx).copied().unwrap_or(0);
 
-            // Functions
-            if let Some(caps) = FN_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(4).is_some();
-                let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                if is_valid_rust_symbol_name(is_raw, name, false)
-                    && advance_past_optional_generics(&attr_masked, end_idx)
-                        .is_some_and(|cur| attr_masked.as_bytes().get(cur) == Some(&b'('))
-                {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Function,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            }
-            // Structs
-            else if let Some(caps) = STRUCT_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                if is_valid_rust_symbol_name(is_raw, name, false)
-                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
-                        matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b';'))
-                            || starts_with_keyword_at(&attr_masked, cur, "where")
-                    })
-                {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Struct,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            }
-            // Enums
-            else if let Some(caps) = ENUM_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                if is_valid_rust_symbol_name(is_raw, name, false)
-                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
-                        attr_masked.as_bytes().get(cur) == Some(&b'{')
-                            || starts_with_keyword_at(&attr_masked, cur, "where")
-                    })
-                {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Enum,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            }
-            // Traits (`trait`, `unsafe trait`, `auto trait`)
-            else if let Some(caps) = TRAIT_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                if is_valid_rust_symbol_name(is_raw, name, false)
-                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
-                        matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b':' | b'='))
-                            || starts_with_keyword_at(&attr_masked, cur, "where")
-                    })
-                {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Trait,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            }
-            // Impls (`impl<...>`, `unsafe impl<...>`, `default impl<...>` with balanced `<>`)
-            else if IMPL_HEADER_REGEX.is_match(masked_line) {
-                let target = if impl_header_has_open_brace(&attr_masked, line_offset) {
-                    crate::tools::introspect::parser::parse_rust_impl_targets(
-                        &attr_masked,
-                        line_offset,
-                    )
-                } else {
-                    None
-                };
-                if let Some((_, target_name)) = target {
-                    extracted.push(
-                        Symbol::new(target_name, SymbolKind::Impl, file.to_path_buf(), line_num)
-                            .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            }
-            // Constants (`const`, `default const`, including `const _: ...`)
-            else if let Some(caps) = CONST_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                if is_valid_rust_symbol_name(is_raw, name, true)
-                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
-                        attr_masked.as_bytes().get(cur) == Some(&b':')
-                            && has_balanced_semicolon_end(&attr_masked, cur + 1)
-                    })
-                {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Const,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            }
-            // Statics (`static`, `default static`, `unsafe static`, `safe static`, `static mut`)
-            else if let Some(caps) = STATIC_REGEX.captures(masked_line) {
-                let vis_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let quals_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                let is_raw = caps.get(4).is_some();
-                let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                let cur = skip_ascii_ws(&attr_masked, end_idx);
-                let is_static_move_closure = vis_raw.trim().is_empty()
-                    && quals_raw.trim().is_empty()
-                    && !is_raw
-                    && name == "move"
-                    && attr_masked.as_bytes().get(cur) == Some(&b'|');
-                if !is_static_move_closure {
+            for (clause_offset, clause) in split_rust_masked_line_clauses(masked_line) {
+                let clause_abs_offset = line_offset + clause_offset;
+                let mut trailing_scan_offset: Option<usize> = None;
+
+                // Functions
+                if let Some(caps) = FN_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(4).is_some();
+                    let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
                     if is_valid_rust_symbol_name(is_raw, name, false)
-                        && attr_masked.as_bytes().get(cur) == Some(&b':')
-                        && has_balanced_semicolon_end(&attr_masked, cur + 1)
+                        && advance_past_optional_generics(&attr_masked, end_idx)
+                            .is_some_and(|cur| attr_masked.as_bytes().get(cur) == Some(&b'('))
                     {
-                        let vis = Visibility::parse(vis_raw);
                         extracted.push(
                             Symbol::new(
                                 name.to_string(),
-                                SymbolKind::Static,
+                                SymbolKind::Function,
                                 file.to_path_buf(),
                                 line_num,
                             )
@@ -1658,88 +1511,293 @@ impl ProjectIntelligence {
                         partial = true;
                     }
                 }
-            }
-            // Type aliases and associated types (`type`, `default type`)
-            else if let Some(caps) = TYPE_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                if is_valid_rust_symbol_name(is_raw, name, false)
-                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
-                        (matches!(attr_masked.as_bytes().get(cur), Some(b'=' | b':' | b';'))
-                            || starts_with_keyword_at(&attr_masked, cur, "where"))
-                            && has_balanced_semicolon_end(&attr_masked, cur)
-                    })
+                // Structs
+                else if let Some(caps) = STRUCT_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    if is_valid_rust_symbol_name(is_raw, name, false)
+                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
+                            |cur| {
+                                matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b';'))
+                                    || starts_with_keyword_at(&attr_masked, cur, "where")
+                            },
+                        )
+                    {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Struct,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Enums
+                else if let Some(caps) = ENUM_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    if is_valid_rust_symbol_name(is_raw, name, false)
+                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
+                            |cur| {
+                                attr_masked.as_bytes().get(cur) == Some(&b'{')
+                                    || starts_with_keyword_at(&attr_masked, cur, "where")
+                            },
+                        )
+                    {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Enum,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Traits (`trait`, `unsafe trait`, `auto trait`)
+                else if let Some(caps) = TRAIT_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    if is_valid_rust_symbol_name(is_raw, name, false)
+                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
+                            |cur| {
+                                matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b':' | b'='))
+                                    || starts_with_keyword_at(&attr_masked, cur, "where")
+                            },
+                        )
+                    {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Trait,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Impls (`impl<...>`, `unsafe impl<...>`, `default impl<...>` with balanced `<>`)
+                else if let Some(m) = IMPL_HEADER_REGEX.find(clause) {
+                    trailing_scan_offset = Some(
+                        m.end()
+                            .saturating_sub(usize::from(m.as_str().ends_with('<'))),
+                    );
+                    let target = if impl_header_has_open_brace(&attr_masked, clause_abs_offset) {
+                        crate::tools::introspect::parser::parse_rust_impl_targets(
+                            &attr_masked,
+                            clause_abs_offset,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some((_, target_name)) = target {
+                        extracted.push(
+                            Symbol::new(
+                                target_name,
+                                SymbolKind::Impl,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Constants (`const`, `default const`, including `const _: ...`)
+                else if let Some(caps) = CONST_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    if is_valid_rust_symbol_name(is_raw, name, true)
+                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
+                            |cur| {
+                                attr_masked.as_bytes().get(cur) == Some(&b':')
+                                    && has_balanced_semicolon_end(&attr_masked, cur + 1)
+                            },
+                        )
+                    {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Const,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Statics (`static`, `default static`, `unsafe static`, `safe static`, `static mut`)
+                else if let Some(caps) = STATIC_REGEX.captures(clause) {
+                    let vis_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let quals_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                    let is_raw = caps.get(4).is_some();
+                    let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    let end_idx = clause_abs_offset + local_end;
+                    let cur = skip_ascii_ws(&attr_masked, end_idx);
+                    let is_static_move_closure = vis_raw.trim().is_empty()
+                        && quals_raw.trim().is_empty()
+                        && !is_raw
+                        && name == "move"
+                        && attr_masked.as_bytes().get(cur) == Some(&b'|');
+                    if !is_static_move_closure {
+                        trailing_scan_offset = Some(local_end);
+                        if is_valid_rust_symbol_name(is_raw, name, false)
+                            && attr_masked.as_bytes().get(cur) == Some(&b':')
+                            && has_balanced_semicolon_end(&attr_masked, cur + 1)
+                        {
+                            let vis = Visibility::parse(vis_raw);
+                            extracted.push(
+                                Symbol::new(
+                                    name.to_string(),
+                                    SymbolKind::Static,
+                                    file.to_path_buf(),
+                                    line_num,
+                                )
+                                .with_visibility(vis)
+                                .with_signature(raw_line.trim().to_string()),
+                            );
+                        } else {
+                            partial = true;
+                        }
+                    }
+                }
+                // Type aliases and associated types (`type`, `default type`)
+                else if let Some(caps) = TYPE_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    if is_valid_rust_symbol_name(is_raw, name, false)
+                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
+                            |cur| {
+                                (matches!(
+                                    attr_masked.as_bytes().get(cur),
+                                    Some(b'=' | b':' | b';')
+                                ) || starts_with_keyword_at(&attr_masked, cur, "where"))
+                                    && has_balanced_semicolon_end(&attr_masked, cur)
+                            },
+                        )
+                    {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Type,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Macros
+                else if let Some(caps) = MACRO_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    let cur = skip_ascii_ws(&attr_masked, end_idx);
+                    if is_valid_rust_symbol_name(is_raw, name, false)
+                        && matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b'['))
+                    {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Macro,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                }
+                // Modules (`mod name;` and `mod name { ... }`)
+                else if let Some(caps) = MOD_REGEX.captures(clause) {
+                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                    let is_raw = caps.get(3).is_some();
+                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    trailing_scan_offset = Some(local_end);
+                    let end_idx = clause_abs_offset + local_end;
+                    let cur = skip_ascii_ws(&attr_masked, end_idx);
+                    let valid_mod_body = match attr_masked.as_bytes().get(cur).copied() {
+                        Some(b';') => true,
+                        Some(b'{') => has_balanced_brace_block_end(&attr_masked, cur),
+                        _ => false,
+                    };
+                    if is_valid_rust_symbol_name(is_raw, name, false) && valid_mod_body {
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Module,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
+                } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(clause)
+                    || line_has_unparsed_non_fn_item(clause)
+                    || crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
+                        clause, 0,
+                    )
                 {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Type,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
                     partial = true;
                 }
-            }
-            // Macros
-            else if let Some(caps) = MACRO_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                let cur = skip_ascii_ws(&attr_masked, end_idx);
-                if is_valid_rust_symbol_name(is_raw, name, false)
-                    && matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b'['))
-                {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Macro,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
+
+                if let Some(scan_after) = trailing_scan_offset {
+                    if crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
+                        clause, scan_after,
+                    ) {
+                        partial = true;
+                    }
                 }
-            }
-            // Modules (`mod name;` and `mod name { ... }`)
-            else if let Some(caps) = MOD_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                let is_raw = caps.get(3).is_some();
-                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
-                let cur = skip_ascii_ws(&attr_masked, end_idx);
-                let valid_mod_body = match attr_masked.as_bytes().get(cur).copied() {
-                    Some(b';') => true,
-                    Some(b'{') => has_balanced_brace_block_end(&attr_masked, cur),
-                    _ => false,
-                };
-                if is_valid_rust_symbol_name(is_raw, name, false) && valid_mod_body {
-                    extracted.push(
-                        Symbol::new(
-                            name.to_string(),
-                            SymbolKind::Module,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
-                } else {
-                    partial = true;
-                }
-            } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(masked_line)
-                || line_has_unparsed_non_fn_item(masked_line)
-            {
-                partial = true;
             }
         }
         (extracted, partial)
@@ -1888,13 +1946,20 @@ fn is_valid_rust_symbol_name(is_raw: bool, name: &str, allow_underscore: bool) -
     is_raw || !is_rust_strict_keyword(name)
 }
 
+fn split_rust_masked_line_clauses(masked_line: &str) -> Vec<(usize, &str)> {
+    crate::tools::introspect::parser::split_rust_masked_line_clauses(masked_line)
+}
+
 fn starts_with_keyword_at(s: &str, idx: usize, kw: &str) -> bool {
     let bytes = s.as_bytes();
     if idx + kw.len() > bytes.len() || s.get(idx..idx + kw.len()) != Some(kw) {
         return false;
     }
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let prev_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+    let prev_is_raw_prefix =
+        bytes.get(idx.wrapping_sub(1)) == Some(&b'#') && idx >= 2 && bytes[idx - 2] == b'r';
+    let prev_is_lifetime = idx > 0 && bytes[idx - 1] == b'\'';
+    let prev_ok = idx == 0 || !(is_ident(bytes[idx - 1]) || prev_is_raw_prefix || prev_is_lifetime);
     let next_ok = idx + kw.len() == bytes.len() || !is_ident(bytes[idx + kw.len()]);
     prev_ok && next_ok
 }
@@ -1949,41 +2014,7 @@ fn impl_header_has_open_brace(masked: &str, start_offset: usize) -> bool {
 }
 
 fn has_balanced_semicolon_end(masked: &str, start_idx: usize) -> bool {
-    let bytes = masked.as_bytes();
-    let mut i = start_idx.min(bytes.len());
-    let mut brace_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => return true,
-            b'{' => brace_depth += 1,
-            b'}' => {
-                if brace_depth == 0 {
-                    return false;
-                }
-                brace_depth -= 1;
-            }
-            b'(' => paren_depth += 1,
-            b')' => {
-                if paren_depth == 0 {
-                    return false;
-                }
-                paren_depth -= 1;
-            }
-            b'[' => bracket_depth += 1,
-            b']' => {
-                if bracket_depth == 0 {
-                    return false;
-                }
-                bracket_depth -= 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
+    crate::tools::introspect::parser::find_balanced_rust_semicolon_end(masked, start_idx).is_some()
 }
 
 fn has_balanced_brace_block_end(masked: &str, open_brace_idx: usize) -> bool {
@@ -2076,10 +2107,18 @@ fn line_has_unparsed_non_fn_item(masked_line: &str) -> bool {
     }
     if starts_with_keyword_at(rest, 0, "union") {
         let after = &rest["union".len()..];
-        if !vis_str.is_empty()
-            || saw_qual
-            || (after.starts_with(char::is_whitespace)
-                && crate::tools::introspect::parser::take_rust_ident_str(after).is_some())
+        let after_trimmed = after.trim_start();
+        let is_field_or_expr = after_trimmed.starts_with(':')
+            || after_trimmed.starts_with('(')
+            || after_trimmed.starts_with('=')
+            || after_trimmed.starts_with('.')
+            || after_trimmed.starts_with(',')
+            || after_trimmed.starts_with(';');
+        if !is_field_or_expr
+            && (!vis_str.is_empty()
+                || saw_qual
+                || (after.starts_with(char::is_whitespace)
+                    && crate::tools::introspect::parser::take_rust_ident_str(after).is_some()))
         {
             return true;
         }
@@ -2135,3 +2174,116 @@ impl SearchResult {
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/intelligence/intelligence_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod multi_symbol_line_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn extract_rust_symbols_checked_handles_multiple_declarations_per_line() {
+        let content = concat!(
+            "impl Foo { fn bar(&self) {} }\n",
+            "impl MyTrait for TargetType { pub fn trait_method(&self) {} }\n",
+            "pub fn alpha_fn() {} pub fn beta_fn() {}\n",
+            "mod inline_mod { pub struct InnerStruct; }\n",
+            "struct UnitA; pub const LIMIT_X: i32 = 1;\n",
+            "pub fn make_iter(buf: &[u8; 4]) -> impl Iterator<Item = u8> { let _ = (buf, const { 1 + 1 }); std::iter::empty() }\n",
+        );
+
+        let (symbols, partial) =
+            ProjectIntelligence::extract_rust_symbols_checked(Path::new("same_line.rs"), content);
+        assert!(
+            !partial,
+            "complete same-line multi-item source must keep partial=false; got symbols={symbols:?}"
+        );
+
+        let found: Vec<(&str, SymbolKind, usize, Visibility)> = symbols
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.kind.clone(),
+                    s.line,
+                    s.visibility.clone(),
+                )
+            })
+            .collect();
+
+        for expected in [
+            ("Foo", SymbolKind::Impl, 1usize, Visibility::Private),
+            ("bar", SymbolKind::Function, 1usize, Visibility::Private),
+            ("TargetType", SymbolKind::Impl, 2usize, Visibility::Private),
+            (
+                "trait_method",
+                SymbolKind::Function,
+                2usize,
+                Visibility::Pub,
+            ),
+            ("alpha_fn", SymbolKind::Function, 3usize, Visibility::Pub),
+            ("beta_fn", SymbolKind::Function, 3usize, Visibility::Pub),
+            (
+                "inline_mod",
+                SymbolKind::Module,
+                4usize,
+                Visibility::Private,
+            ),
+            ("InnerStruct", SymbolKind::Struct, 4usize, Visibility::Pub),
+            ("UnitA", SymbolKind::Struct, 5usize, Visibility::Private),
+            ("LIMIT_X", SymbolKind::Const, 5usize, Visibility::Pub),
+            ("make_iter", SymbolKind::Function, 6usize, Visibility::Pub),
+        ] {
+            assert!(
+                found.contains(&expected),
+                "missing {expected:?} in extracted symbols: {found:?}"
+            );
+        }
+
+        // End-to-end workspace refresh finds second-on-line symbols with truncated=false.
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/lib.rs"), content).unwrap();
+        let mut intel = ProjectIntelligence::new(ws.path().to_path_buf());
+        intel.refresh().unwrap();
+        assert!(!intel.completeness().is_incomplete());
+        for query in ["bar", "beta_fn", "InnerStruct", "LIMIT_X"] {
+            let (hits, total, _, _, truncated) =
+                intel.search_symbols_with_limit(query, 10, |_| true);
+            assert!(
+                total >= 1 && hits.iter().any(|h| h.name == query),
+                "expected exact symbol hit for {query}: {hits:?}"
+            );
+            assert_eq!(hits[0].name, query);
+            assert!(!truncated, "expected truncated=false for {query}");
+        }
+    }
+
+    #[test]
+    fn extract_rust_symbols_checked_flags_trailing_incomplete_decl_after_open_brace() {
+        let src = "impl Foo { pub struct\nTrailingSplitStruct;\n}\n";
+        let (symbols, partial) =
+            ProjectIntelligence::extract_rust_symbols_checked(Path::new("trailing.rs"), src);
+        assert!(
+            partial,
+            "trailing incomplete declaration after `{{` must set partial=true; got symbols={symbols:?}"
+        );
+        assert!(symbols
+            .iter()
+            .any(|s| s.name == "Foo" && s.kind == SymbolKind::Impl));
+
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/lib.rs"), src).unwrap();
+        let mut intel = ProjectIntelligence::new(ws.path().to_path_buf());
+        intel.refresh().unwrap();
+        assert_eq!(intel.completeness().partial_symbol_files, 1);
+        assert!(intel.completeness().is_incomplete());
+        let (hits, _, _, _, truncated) =
+            intel.search_symbols_with_limit("MissingAfterIncomplete", 10, |_| true);
+        assert!(hits.is_empty());
+        assert!(
+            truncated,
+            "zero-hit symbol search over a file with a trailing incomplete declaration must set truncated=true"
+        );
+    }
+}

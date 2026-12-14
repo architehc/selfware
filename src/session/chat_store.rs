@@ -506,6 +506,7 @@ fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
     result
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn set_owner_only_file_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -522,6 +523,7 @@ fn set_owner_only_file_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn sync_chat_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {

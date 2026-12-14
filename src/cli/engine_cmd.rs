@@ -116,11 +116,16 @@ pub(crate) fn render_engine_status_report(
     if as_json {
         return Ok(serde_json::to_string_pretty(report)?);
     }
+    let backend_line = if report.neural_inference && !report.backend_measured {
+        "  Backend          : unknown (unreported by /health)".to_string()
+    } else {
+        format!("  Backend          : {}", report.backend.as_str())
+    };
     let mut lines = vec![
         "Selfware Local Engine Status".to_string(),
         format!("  Engine kind      : {}", report.kind.as_str()),
         format!("  Neural inference : {}", report.neural_inference),
-        format!("  Backend          : {}", report.backend.as_str()),
+        backend_line,
         format!(
             "  Endpoint         : {}",
             report

@@ -3145,8 +3145,8 @@ impl WorkflowExecutor {
     ) -> Result<()> {
         Self::reject_private_discovery_components(std::path::Path::new(cand), kind, raw_display)?;
         for frag in cand.split([
-            '"', '\'', '(', ')', '{', '}', '[', ']', ';', ',', ':', ' ', '\t', '\n', '\r', '<',
-            '>', '=',
+            '"', '\'', '`', '$', '(', ')', '{', '}', '[', ']', ';', ',', ':', ' ', '\t', '\n',
+            '\r', '<', '>', '=', '|', '&', '#', '%',
         ]) {
             if frag.is_empty() {
                 continue;
@@ -3293,6 +3293,9 @@ impl WorkflowExecutor {
                         )
                     })?;
                     Self::reject_private_discovery_components(&canon_cur, kind, raw_display)?;
+                    if meta.file_type().is_symlink() {
+                        cur = canon_cur;
+                    }
                 }
                 Err(err) if Self::is_missing_path_io_error(&err) => break,
                 Err(err) => {
@@ -3547,6 +3550,13 @@ impl WorkflowExecutor {
         anyhow::bail!("Unclosed ANSI-C $'...' quote in workflow shell command")
     }
 
+    fn skip_backslash_lf(bytes: &[u8], mut idx: usize) -> usize {
+        while idx + 1 < bytes.len() && bytes[idx] == b'\\' && bytes[idx + 1] == b'\n' {
+            idx += 2;
+        }
+        idx
+    }
+
     fn extract_balanced_parens_shell(input: &str) -> Result<(String, usize)> {
         // `input` begins immediately after `(`. Matches closing `)` while honoring shell quotes/escapes.
         let bytes = input.as_bytes();
@@ -3584,10 +3594,13 @@ impl WorkflowExecutor {
                     continue;
                 }
             }
-            if !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                let (_, used) = Self::decode_ansi_c_shell_quote(&input[i + 2..])?;
-                i += 2 + used;
-                continue;
+            if !in_double && b == b'$' {
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'\'' {
+                    let (_, used) = Self::decode_ansi_c_shell_quote(&input[next_idx + 1..])?;
+                    i = next_idx + 1 + used;
+                    continue;
+                }
             }
             if b == b'\'' && !in_double {
                 in_single = true;
@@ -3613,15 +3626,38 @@ impl WorkflowExecutor {
                         return Ok((input[..i].to_string(), i + 1));
                     }
                 }
-            } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                let (_, used) = Self::extract_balanced_parens_shell(&input[i + 2..])?;
-                i += 2 + used;
-                continue;
+            } else if b == b'$' {
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                    let (_, used) = Self::extract_balanced_parens_shell(&input[next_idx + 1..])?;
+                    i = next_idx + 1 + used;
+                    continue;
+                }
             }
             let ch = input[i..].chars().next().unwrap_or_default();
             i += ch.len_utf8();
         }
         anyhow::bail!("Unclosed '$(' or process substitution in workflow shell command")
+    }
+
+    fn extract_dollar_paren_shell(after_dollar_open: &str) -> Result<(bool, String, usize)> {
+        // `after_dollar_open` begins immediately after `$(`.
+        // Returns `(is_arithmetic, inner_text, bytes_consumed_after_dollar_open)`.
+        // Note: `$((cmd); other)` is a command substitution starting with a subshell,
+        // NOT `$(( ... ))` arithmetic expansion; arithmetic requires the inner `(` to
+        // close immediately before the outer `)`.
+        let bytes = after_dollar_open.as_bytes();
+        let first_idx = Self::skip_backslash_lf(bytes, 0);
+        if bytes.get(first_idx) == Some(&b'(') {
+            let (inner, used_inner) =
+                Self::extract_balanced_parens_shell(&after_dollar_open[first_idx + 1..])?;
+            let close_idx = Self::skip_backslash_lf(bytes, first_idx + 1 + used_inner);
+            if bytes.get(close_idx) == Some(&b')') {
+                return Ok((true, inner, close_idx + 1));
+            }
+        }
+        let (inner, used) = Self::extract_balanced_parens_shell(after_dollar_open)?;
+        Ok((false, inner, used))
     }
 
     fn extract_backtick_shell(input: &str) -> Result<(String, usize)> {
@@ -3693,17 +3729,19 @@ impl WorkflowExecutor {
                 i += 1;
                 continue;
             }
-            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
-                    let (arith, used) = Self::extract_balanced_parens_shell(&input[i + 2..])?;
-                    Self::collect_cmdsubs_from_text(&arith, nested_cmds)?;
-                    i += 2 + used;
-                } else {
-                    let (inner, used) = Self::extract_balanced_parens_shell(&input[i + 2..])?;
-                    nested_cmds.push(inner);
-                    i += 2 + used;
+            if b == b'$' {
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                    let (is_arith, inner, used) =
+                        Self::extract_dollar_paren_shell(&input[next_idx + 1..])?;
+                    if is_arith {
+                        Self::collect_cmdsubs_from_text(&inner, nested_cmds)?;
+                    } else {
+                        nested_cmds.push(inner);
+                    }
+                    i = next_idx + 1 + used;
+                    continue;
                 }
-                continue;
             }
             if b == b'`' {
                 let (inner, used) = Self::extract_backtick_shell(&input[i + 1..])?;
@@ -3753,17 +3791,25 @@ impl WorkflowExecutor {
                 i += 1;
                 continue;
             }
-            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
-                    let (arith, used) = Self::extract_balanced_parens_shell(&text[i + 2..])?;
-                    Self::collect_cmdsubs_from_text(&arith, nested_cmds)?;
-                    i += 2 + used;
-                } else {
-                    let (inner, used) = Self::extract_balanced_parens_shell(&text[i + 2..])?;
-                    nested_cmds.push(inner);
-                    i += 2 + used;
+            if b == b'$' {
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                    let (is_arith, inner, used) =
+                        Self::extract_dollar_paren_shell(&text[next_idx + 1..])?;
+                    if is_arith {
+                        Self::collect_cmdsubs_from_text(&inner, nested_cmds)?;
+                    } else {
+                        nested_cmds.push(inner);
+                    }
+                    i = next_idx + 1 + used;
+                    continue;
                 }
-                continue;
+                if next_idx < bytes.len() && bytes[next_idx] == b'{' {
+                    let (_, used) =
+                        Self::extract_braced_param_shell(&text[next_idx + 1..], nested_cmds)?;
+                    i = next_idx + 1 + used;
+                    continue;
+                }
             }
             if b == b'`' {
                 let (inner, used) = Self::extract_backtick_shell(&text[i + 1..])?;
@@ -3782,31 +3828,83 @@ impl WorkflowExecutor {
         canonical_dir: &std::path::Path,
         checker: &crate::safety::SafetyChecker,
     ) -> Result<()> {
-        Self::vet_literal_shell_command_inner(cmd, canonical_dir, checker, 0)
+        let initial = TrackedDir {
+            logical: canonical_dir.to_path_buf(),
+            physical: canonical_dir.to_path_buf(),
+        };
+        let _ = Self::vet_literal_shell_command_with_states(
+            cmd,
+            std::slice::from_ref(&initial),
+            canonical_dir,
+            checker,
+            0,
+        )?;
+        Ok(())
     }
 
-    fn vet_literal_shell_command_inner(
+    fn vet_literal_shell_command_with_states(
         cmd: &str,
-        canonical_dir: &std::path::Path,
+        initial_cwds: &[TrackedDir],
+        workflow_root: &std::path::Path,
         checker: &crate::safety::SafetyChecker,
         recursion_depth: usize,
-    ) -> Result<()> {
+    ) -> Result<Vec<ShellDirState>> {
         if recursion_depth > 16 {
             anyhow::bail!("Workflow shell command exceeded nested command depth limit");
+        }
+
+        #[derive(Clone, Debug)]
+        enum ExpansionKind {
+            Arithmetic,
+            CommandSub(String),
+            Parameter,
+        }
+
+        #[derive(Clone, Debug)]
+        struct WordExpansion {
+            kind: ExpansionKind,
+            quoted: bool,
         }
 
         #[derive(Clone, Debug, Default)]
         struct ShellWord {
             text: String,
+            raw_text: String,
+            chars: Vec<ShellChar>,
             was_quoted: bool,
-            has_cmd_sub: bool,
+            has_literal_chars: bool,
+            expansions: Vec<WordExpansion>,
+        }
+
+        impl ShellWord {
+            fn display(&self) -> &str {
+                if self.raw_text.is_empty() {
+                    &self.text
+                } else {
+                    &self.raw_text
+                }
+            }
+
+            fn has_dynamic_expansion(&self) -> bool {
+                !self.expansions.is_empty()
+            }
+
+            fn has_concatenated_expansion(&self) -> bool {
+                !self.expansions.is_empty() && (self.has_literal_chars || self.expansions.len() > 1)
+            }
+
+            fn has_unquoted_leading_tilde(&self) -> bool {
+                self.chars.first().is_some_and(|c| !c.quoted && c.ch == '~')
+            }
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum RedirKind {
             Input,
             Output,
-            Dup,
+            ReadWrite,
+            DupIn,
+            DupOut,
             HereDoc { strip_tabs: bool },
             HereString,
         }
@@ -3817,12 +3915,35 @@ impl WorkflowExecutor {
             target: ShellWord,
         }
 
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        enum SegTermOp {
+            #[default]
+            Seq,
+            And,
+            Or,
+            Pipe,
+            CaseArmEnd {
+                fallthrough: bool,
+            },
+        }
+
         #[derive(Clone, Debug, Default)]
         struct ShellSegment {
             words: Vec<ShellWord>,
             redirects: Vec<ShellRedirect>,
             heredoc_bodies: Vec<String>,
-            in_pipeline_or_subshell: bool,
+            nested_cmds: Vec<String>,
+            isolated_stage: bool,
+            starts_func_def: bool,
+            is_case_pattern: bool,
+            term_op: SegTermOp,
+        }
+
+        #[derive(Clone, Debug)]
+        enum ShellItem {
+            EnterSubshell,
+            ExitSubshell { term_op: SegTermOp },
+            Segment(ShellSegment),
         }
 
         fn read_one_shell_word(
@@ -3831,13 +3952,22 @@ impl WorkflowExecutor {
             nested_cmds: &mut Vec<String>,
         ) -> Result<Option<ShellWord>> {
             let bytes = input.as_bytes();
-            while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
-                *i += 1;
+            while *i < bytes.len() {
+                if matches!(bytes[*i], b' ' | b'\t') {
+                    *i += 1;
+                    continue;
+                }
+                if bytes[*i] == b'\\' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\n' {
+                    *i += 2;
+                    continue;
+                }
+                break;
             }
             if *i >= bytes.len() {
                 return Ok(None);
             }
 
+            let word_start = *i;
             let mut word = ShellWord::default();
             let mut active = false;
 
@@ -3864,20 +3994,31 @@ impl WorkflowExecutor {
                         }
                         active = true;
                         word.was_quoted = true;
+                        word.has_literal_chars = true;
                         let ch = input[*i..].chars().next().unwrap_or_default();
                         word.text.push(ch);
+                        word.chars.push(ShellChar { ch, quoted: true });
                         *i += ch.len_utf8();
                     }
                     continue;
                 }
-                if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\'' {
-                    active = true;
-                    word.was_quoted = true;
-                    let (decoded, used) =
-                        WorkflowExecutor::decode_ansi_c_shell_quote(&input[*i + 2..])?;
-                    word.text.push_str(&decoded);
-                    *i += 2 + used;
-                    continue;
+                if b == b'$' {
+                    let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
+                    if next_idx < bytes.len() && bytes[next_idx] == b'\'' {
+                        active = true;
+                        word.was_quoted = true;
+                        let (decoded, used) =
+                            WorkflowExecutor::decode_ansi_c_shell_quote(&input[next_idx + 1..])?;
+                        if !decoded.is_empty() {
+                            word.has_literal_chars = true;
+                        }
+                        word.text.push_str(&decoded);
+                        for ch in decoded.chars() {
+                            word.chars.push(ShellChar { ch, quoted: true });
+                        }
+                        *i = next_idx + 1 + used;
+                        continue;
+                    }
                 }
                 if b == b'\'' {
                     active = true;
@@ -3890,15 +4031,27 @@ impl WorkflowExecutor {
                     if *i >= bytes.len() {
                         anyhow::bail!("Unclosed single quote in workflow shell command");
                     }
-                    word.text.push_str(&input[start..*i]);
+                    if *i > start {
+                        word.has_literal_chars = true;
+                    }
+                    let slice = &input[start..*i];
+                    word.text.push_str(slice);
+                    for ch in slice.chars() {
+                        word.chars.push(ShellChar { ch, quoted: true });
+                    }
                     *i += 1;
                     continue;
                 }
-                if b == b'"' || (b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'"') {
+                let locale_quote_idx = (b == b'$')
+                    .then(|| WorkflowExecutor::skip_backslash_lf(bytes, *i + 1))
+                    .filter(|&idx| idx < bytes.len() && bytes[idx] == b'"');
+                if b == b'"' || locale_quote_idx.is_some() {
                     active = true;
                     word.was_quoted = true;
-                    if b == b'$' {
-                        *i += 2;
+                    let is_locale_quote = locale_quote_idx.is_some();
+                    let exp_is_quoted = !is_locale_quote;
+                    if let Some(q_idx) = locale_quote_idx {
+                        *i = q_idx + 1;
                     } else {
                         *i += 1;
                     }
@@ -3922,55 +4075,119 @@ impl WorkflowExecutor {
                             let ch = input[*i..].chars().next().unwrap_or_default();
                             if !matches!(ch, '"' | '\\' | '$' | '`') {
                                 word.text.push('\\');
+                                word.chars.push(ShellChar {
+                                    ch: '\\',
+                                    quoted: true,
+                                });
                             }
                             word.text.push(ch);
+                            word.chars.push(ShellChar { ch, quoted: true });
+                            word.has_literal_chars = true;
                             *i += ch.len_utf8();
                             continue;
                         }
-                        if db == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'(' {
-                            if *i + 2 < bytes.len() && bytes[*i + 2] == b'(' {
-                                let (arith, used) =
-                                    WorkflowExecutor::extract_balanced_parens_shell(
-                                        &input[*i + 2..],
+                        if db == b'$' {
+                            let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
+                            if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                                let (is_arith, inner, used) =
+                                    WorkflowExecutor::extract_dollar_paren_shell(
+                                        &input[next_idx + 1..],
                                     )?;
-                                WorkflowExecutor::collect_cmdsubs_from_text(&arith, nested_cmds)?;
-                                word.text.push_str(&arith);
-                                word.has_cmd_sub = true;
-                                *i += 2 + used;
-                            } else {
-                                let (inner, used) =
-                                    WorkflowExecutor::extract_balanced_parens_shell(
-                                        &input[*i + 2..],
+                                if is_arith {
+                                    WorkflowExecutor::collect_cmdsubs_from_text(
+                                        &inner,
+                                        nested_cmds,
                                     )?;
-                                nested_cmds.push(inner);
-                                word.text.push_str("__selfware_cmdsub__");
-                                word.has_cmd_sub = true;
-                                *i += 2 + used;
+                                    word.text.push_str(&inner);
+                                    word.expansions.push(WordExpansion {
+                                        kind: ExpansionKind::Arithmetic,
+                                        quoted: exp_is_quoted,
+                                    });
+                                } else {
+                                    nested_cmds.push(inner.clone());
+                                    word.text.push_str("__selfware_cmdsub__");
+                                    word.expansions.push(WordExpansion {
+                                        kind: ExpansionKind::CommandSub(inner),
+                                        quoted: exp_is_quoted,
+                                    });
+                                }
+                                *i = next_idx + 1 + used;
+                                continue;
                             }
-                            continue;
-                        }
-                        if db == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
-                            let (param, used) = WorkflowExecutor::extract_braced_param_shell(
-                                &input[*i + 2..],
-                                nested_cmds,
-                            )?;
-                            word.text.push_str("${");
-                            word.text.push_str(&param);
-                            word.text.push('}');
-                            *i += 2 + used;
-                            continue;
+                            if next_idx < bytes.len() && bytes[next_idx] == b'{' {
+                                let (param, used) = WorkflowExecutor::extract_braced_param_shell(
+                                    &input[next_idx + 1..],
+                                    nested_cmds,
+                                )?;
+                                word.text.push_str("${");
+                                word.text.push_str(&param);
+                                word.text.push('}');
+                                word.expansions.push(WordExpansion {
+                                    kind: ExpansionKind::Parameter,
+                                    quoted: exp_is_quoted,
+                                });
+                                *i = next_idx + 1 + used;
+                                continue;
+                            }
+                            if next_idx < bytes.len() {
+                                let next = bytes[next_idx];
+                                if next.is_ascii_alphabetic() || next == b'_' {
+                                    let mut end = next_idx + 1;
+                                    while end < bytes.len() {
+                                        if bytes[end] == b'\\'
+                                            && end + 1 < bytes.len()
+                                            && bytes[end + 1] == b'\n'
+                                        {
+                                            end += 2;
+                                            continue;
+                                        }
+                                        if bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_'
+                                        {
+                                            end += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    word.text.push_str(&input[*i..end]);
+                                    word.expansions.push(WordExpansion {
+                                        kind: ExpansionKind::Parameter,
+                                        quoted: exp_is_quoted,
+                                    });
+                                    *i = end;
+                                    continue;
+                                }
+                                if next.is_ascii_digit()
+                                    || matches!(
+                                        next,
+                                        b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'['
+                                    )
+                                {
+                                    word.text.push_str(&input[*i..next_idx + 1]);
+                                    word.expansions.push(WordExpansion {
+                                        kind: ExpansionKind::Parameter,
+                                        quoted: exp_is_quoted,
+                                    });
+                                    *i = next_idx + 1;
+                                    continue;
+                                }
+                            }
                         }
                         if db == b'`' {
                             let (inner, used) =
                                 WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
-                            nested_cmds.push(inner);
+                            nested_cmds.push(inner.clone());
                             word.text.push_str("__selfware_cmdsub__");
-                            word.has_cmd_sub = true;
+                            word.expansions.push(WordExpansion {
+                                kind: ExpansionKind::CommandSub(inner),
+                                quoted: exp_is_quoted,
+                            });
                             *i += 1 + used;
                             continue;
                         }
                         let ch = input[*i..].chars().next().unwrap_or_default();
                         word.text.push(ch);
+                        word.chars.push(ShellChar { ch, quoted: true });
+                        word.has_literal_chars = true;
                         *i += ch.len_utf8();
                     }
                     if !closed {
@@ -3978,43 +4195,96 @@ impl WorkflowExecutor {
                     }
                     continue;
                 }
-                if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'(' {
-                    active = true;
-                    if *i + 2 < bytes.len() && bytes[*i + 2] == b'(' {
-                        let (arith, used) =
-                            WorkflowExecutor::extract_balanced_parens_shell(&input[*i + 2..])?;
-                        WorkflowExecutor::collect_cmdsubs_from_text(&arith, nested_cmds)?;
-                        word.text.push_str(&arith);
-                        word.has_cmd_sub = true;
-                        *i += 2 + used;
-                    } else {
-                        let (inner, used) =
-                            WorkflowExecutor::extract_balanced_parens_shell(&input[*i + 2..])?;
-                        nested_cmds.push(inner);
-                        word.text.push_str("__selfware_cmdsub__");
-                        word.has_cmd_sub = true;
-                        *i += 2 + used;
+                if b == b'$' {
+                    let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
+                    if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                        active = true;
+                        let (is_arith, inner, used) =
+                            WorkflowExecutor::extract_dollar_paren_shell(&input[next_idx + 1..])?;
+                        if is_arith {
+                            WorkflowExecutor::collect_cmdsubs_from_text(&inner, nested_cmds)?;
+                            word.text.push_str(&inner);
+                            word.expansions.push(WordExpansion {
+                                kind: ExpansionKind::Arithmetic,
+                                quoted: false,
+                            });
+                        } else {
+                            nested_cmds.push(inner.clone());
+                            word.text.push_str("__selfware_cmdsub__");
+                            word.expansions.push(WordExpansion {
+                                kind: ExpansionKind::CommandSub(inner),
+                                quoted: false,
+                            });
+                        }
+                        *i = next_idx + 1 + used;
+                        continue;
                     }
-                    continue;
-                }
-                if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
-                    active = true;
-                    let (param, used) = WorkflowExecutor::extract_braced_param_shell(
-                        &input[*i + 2..],
-                        nested_cmds,
-                    )?;
-                    word.text.push_str("${");
-                    word.text.push_str(&param);
-                    word.text.push('}');
-                    *i += 2 + used;
-                    continue;
+                    if next_idx < bytes.len() && bytes[next_idx] == b'{' {
+                        active = true;
+                        let (param, used) = WorkflowExecutor::extract_braced_param_shell(
+                            &input[next_idx + 1..],
+                            nested_cmds,
+                        )?;
+                        word.text.push_str("${");
+                        word.text.push_str(&param);
+                        word.text.push('}');
+                        word.expansions.push(WordExpansion {
+                            kind: ExpansionKind::Parameter,
+                            quoted: false,
+                        });
+                        *i = next_idx + 1 + used;
+                        continue;
+                    }
+                    if next_idx < bytes.len() {
+                        let next = bytes[next_idx];
+                        if next.is_ascii_alphabetic() || next == b'_' {
+                            active = true;
+                            let mut end = next_idx + 1;
+                            while end < bytes.len() {
+                                if bytes[end] == b'\\'
+                                    && end + 1 < bytes.len()
+                                    && bytes[end + 1] == b'\n'
+                                {
+                                    end += 2;
+                                    continue;
+                                }
+                                if bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' {
+                                    end += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            word.text.push_str(&input[*i..end]);
+                            word.expansions.push(WordExpansion {
+                                kind: ExpansionKind::Parameter,
+                                quoted: false,
+                            });
+                            *i = end;
+                            continue;
+                        }
+                        if next.is_ascii_digit()
+                            || matches!(next, b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'[')
+                        {
+                            active = true;
+                            word.text.push_str(&input[*i..next_idx + 1]);
+                            word.expansions.push(WordExpansion {
+                                kind: ExpansionKind::Parameter,
+                                quoted: false,
+                            });
+                            *i = next_idx + 1;
+                            continue;
+                        }
+                    }
                 }
                 if b == b'`' {
                     active = true;
                     let (inner, used) = WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
-                    nested_cmds.push(inner);
+                    nested_cmds.push(inner.clone());
                     word.text.push_str("__selfware_cmdsub__");
-                    word.has_cmd_sub = true;
+                    word.expansions.push(WordExpansion {
+                        kind: ExpansionKind::CommandSub(inner),
+                        quoted: false,
+                    });
                     *i += 1 + used;
                     continue;
                 }
@@ -4022,10 +4292,13 @@ impl WorkflowExecutor {
                 active = true;
                 let ch = input[*i..].chars().next().unwrap_or_default();
                 word.text.push(ch);
+                word.chars.push(ShellChar { ch, quoted: false });
+                word.has_literal_chars = true;
                 *i += ch.len_utf8();
             }
 
             if active {
+                word.raw_text = input[word_start..*i].to_string();
                 Ok(Some(word))
             } else {
                 Ok(None)
@@ -4034,26 +4307,75 @@ impl WorkflowExecutor {
 
         let bytes = cmd.as_bytes();
         let mut i = 0;
-        let mut segments: Vec<ShellSegment> = Vec::new();
+        let mut items: Vec<ShellItem> = Vec::new();
         let mut cur_seg = ShellSegment::default();
-        let mut nested_cmds: Vec<String> = Vec::new();
-        let mut pending_heredocs: Vec<(String, bool, bool)> = Vec::new(); // (delim, strip_tabs, was_quoted)
-        let mut subshell_depth: usize = 0;
+        // `(target_item_idx, delim, strip_tabs, was_quoted)` — `None` means attached to `cur_seg`.
+        let mut pending_heredocs: Vec<(Option<usize>, String, bool, bool)> = Vec::new();
+        let mut next_in_pipeline = false;
+        let mut pending_func_def = false;
+        // Stack of nested `case ... esac` blocks; `true` means we are currently reading patterns before `)`.
+        let mut case_stack: Vec<bool> = Vec::new();
 
-        let flush_segment = |segments: &mut Vec<ShellSegment>, cur_seg: &mut ShellSegment| {
+        let flush_segment = |items: &mut Vec<ShellItem>,
+                             cur_seg: &mut ShellSegment,
+                             pending_heredocs: &mut Vec<(Option<usize>, String, bool, bool)>,
+                             next_in_pipeline: &mut bool,
+                             pending_func_def: &mut bool,
+                             term_op: SegTermOp| {
             if !cur_seg.words.is_empty()
                 || !cur_seg.redirects.is_empty()
                 || !cur_seg.heredoc_bodies.is_empty()
+                || !cur_seg.nested_cmds.is_empty()
+                || pending_heredocs
+                    .iter()
+                    .any(|(target_idx, ..)| target_idx.is_none())
             {
-                segments.push(std::mem::take(cur_seg));
+                if *next_in_pipeline {
+                    cur_seg.isolated_stage = true;
+                    *next_in_pipeline = false;
+                }
+                if *pending_func_def {
+                    cur_seg.starts_func_def = true;
+                    *pending_func_def = false;
+                }
+                cur_seg.term_op = term_op;
+                let idx = items.len();
+                items.push(ShellItem::Segment(std::mem::take(cur_seg)));
+                for (target_idx, ..) in pending_heredocs.iter_mut() {
+                    if target_idx.is_none() {
+                        *target_idx = Some(idx);
+                    }
+                }
             } else {
-                cur_seg.in_pipeline_or_subshell = false;
+                cur_seg.isolated_stage = false;
+                match items.last_mut() {
+                    Some(ShellItem::ExitSubshell { term_op: prev_op }) => {
+                        if *prev_op == SegTermOp::Seq && term_op != SegTermOp::Seq {
+                            *prev_op = term_op;
+                        }
+                    }
+                    _ if matches!(term_op, SegTermOp::CaseArmEnd { .. }) => {
+                        items.push(ShellItem::Segment(ShellSegment {
+                            term_op,
+                            ..ShellSegment::default()
+                        }));
+                    }
+                    _ => {}
+                }
             }
         };
 
         while i < bytes.len() {
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-                i += 1;
+            while i < bytes.len() {
+                if matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                    continue;
+                }
+                break;
             }
             if i >= bytes.len() {
                 break;
@@ -4070,8 +4392,20 @@ impl WorkflowExecutor {
                 if b == b'\r' && i < bytes.len() && bytes[i] == b'\n' {
                     i += 1;
                 }
+                if case_stack.last() != Some(&true) {
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::Seq,
+                    );
+                }
                 if !pending_heredocs.is_empty() {
-                    for (delim, strip_tabs, was_quoted) in std::mem::take(&mut pending_heredocs) {
+                    for (target_idx, delim, strip_tabs, was_quoted) in
+                        std::mem::take(&mut pending_heredocs)
+                    {
                         let body_start = i;
                         let mut body_end = bytes.len();
                         while i < bytes.len() {
@@ -4097,71 +4431,242 @@ impl WorkflowExecutor {
                             }
                         }
                         let body = cmd[body_start..body_end].to_string();
-                        if !was_quoted {
-                            Self::collect_cmdsubs_from_text(&body, &mut nested_cmds)?;
+                        if let Some(ShellItem::Segment(seg)) =
+                            target_idx.and_then(|idx| items.get_mut(idx))
+                        {
+                            if !was_quoted {
+                                Self::collect_cmdsubs_from_text(&body, &mut seg.nested_cmds)?;
+                            }
+                            seg.heredoc_bodies.push(body);
+                        } else {
+                            if !was_quoted {
+                                Self::collect_cmdsubs_from_text(&body, &mut cur_seg.nested_cmds)?;
+                            }
+                            cur_seg.heredoc_bodies.push(body);
                         }
-                        cur_seg.heredoc_bodies.push(body);
                     }
                 }
-                if subshell_depth > 0 {
-                    cur_seg.in_pipeline_or_subshell = true;
-                }
-                flush_segment(&mut segments, &mut cur_seg);
                 continue;
             }
             if b == b';' {
-                i += 1;
-                if subshell_depth > 0 {
-                    cur_seg.in_pipeline_or_subshell = true;
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if !case_stack.is_empty()
+                    && next_idx < bytes.len()
+                    && matches!(bytes[next_idx], b';' | b'&')
+                {
+                    let mut fallthrough = bytes[next_idx] == b'&';
+                    i = next_idx + 1;
+                    if bytes[next_idx] == b';' {
+                        let third_idx = Self::skip_backslash_lf(bytes, i);
+                        if third_idx < bytes.len() && bytes[third_idx] == b'&' {
+                            fallthrough = true;
+                            i = third_idx + 1;
+                        }
+                    }
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::CaseArmEnd { fallthrough },
+                    );
+                    if let Some(top) = case_stack.last_mut() {
+                        *top = true;
+                    }
+                    continue;
                 }
-                flush_segment(&mut segments, &mut cur_seg);
+                i += 1;
+                flush_segment(
+                    &mut items,
+                    &mut cur_seg,
+                    &mut pending_heredocs,
+                    &mut next_in_pipeline,
+                    &mut pending_func_def,
+                    SegTermOp::Seq,
+                );
                 continue;
             }
             if b == b'(' {
-                i += 1;
-                if subshell_depth > 0 {
-                    cur_seg.in_pipeline_or_subshell = true;
+                if case_stack.last() == Some(&true) {
+                    // Optional leading `(` on a `case` pattern, e.g. `(pat1|pat2)`.
+                    i += 1;
+                    continue;
                 }
-                flush_segment(&mut segments, &mut cur_seg);
-                subshell_depth += 1;
-                cur_seg.in_pipeline_or_subshell = true;
+                // Detect POSIX/bash function header `foo()` or `function foo()` so `()`
+                // is not misparsed as an empty subshell leaving `{ cd ...; }` unconditional.
+                let mut look = i + 1;
+                while look < bytes.len() {
+                    if matches!(bytes[look], b' ' | b'\t') {
+                        look += 1;
+                    } else if bytes[look] == b'\\'
+                        && look + 1 < bytes.len()
+                        && bytes[look + 1] == b'\n'
+                    {
+                        look += 2;
+                    } else {
+                        break;
+                    }
+                }
+                let is_func_header = look < bytes.len()
+                    && bytes[look] == b')'
+                    && cur_seg.redirects.is_empty()
+                    && (cur_seg.words.len() == 1
+                        || (cur_seg.words.len() == 2
+                            && !cur_seg.words[0].was_quoted
+                            && !cur_seg.words[0].has_dynamic_expansion()
+                            && cur_seg.words[0].text == "function"))
+                    && cur_seg.words.last().is_some_and(|w| {
+                        w.was_quoted
+                            || !matches!(
+                                w.text.as_str(),
+                                "if" | "then"
+                                    | "elif"
+                                    | "else"
+                                    | "fi"
+                                    | "while"
+                                    | "until"
+                                    | "for"
+                                    | "select"
+                                    | "do"
+                                    | "done"
+                                    | "case"
+                                    | "esac"
+                                    | "in"
+                                    | "{"
+                                    | "}"
+                                    | "!"
+                            )
+                    });
+                if is_func_header {
+                    let fn_word = cur_seg.words.last().expect("checked non-empty");
+                    if !fn_word.raw_text.is_empty() {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &fn_word.raw_text,
+                            "executable",
+                            fn_word.display(),
+                        )?;
+                    }
+                    if !fn_word.text.is_empty() {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &fn_word.text,
+                            "executable",
+                            fn_word.display(),
+                        )?;
+                    }
+                    if fn_word.has_dynamic_expansion()
+                        || Self::chars_have_unquoted_brace_or_glob(&fn_word.chars)
+                    {
+                        anyhow::bail!(
+                            "Workflow shell function name '{}' uses dynamic expansion or globbing (refused for private discovery safety)",
+                            fn_word.display()
+                        );
+                    }
+                    cur_seg.words.clear();
+                    pending_func_def = true;
+                    i = look + 1;
+                    continue;
+                }
+
+                i += 1;
+                pending_func_def = false;
+                flush_segment(
+                    &mut items,
+                    &mut cur_seg,
+                    &mut pending_heredocs,
+                    &mut next_in_pipeline,
+                    &mut pending_func_def,
+                    SegTermOp::Seq,
+                );
+                // A pipeline into `( ... )` isolates the subshell as a whole (modeled
+                // by `EnterSubshell` / `ExitSubshell`), while sequential commands
+                // INSIDE `( ... )` share that subshell's working directory.
+                next_in_pipeline = false;
+                items.push(ShellItem::EnterSubshell);
                 continue;
             }
             if b == b')' {
-                i += 1;
-                cur_seg.in_pipeline_or_subshell = true;
-                flush_segment(&mut segments, &mut cur_seg);
-                subshell_depth = subshell_depth.saturating_sub(1);
-                if subshell_depth > 0 {
-                    cur_seg.in_pipeline_or_subshell = true;
+                if case_stack.last() == Some(&true) {
+                    i += 1;
+                    if cur_seg
+                        .words
+                        .first()
+                        .is_none_or(|w| w.was_quoted || w.text != "case")
+                    {
+                        cur_seg.is_case_pattern = true;
+                    }
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::Seq,
+                    );
+                    if let Some(top) = case_stack.last_mut() {
+                        *top = false;
+                    }
+                    continue;
                 }
+                i += 1;
+                flush_segment(
+                    &mut items,
+                    &mut cur_seg,
+                    &mut pending_heredocs,
+                    &mut next_in_pipeline,
+                    &mut pending_func_def,
+                    SegTermOp::Seq,
+                );
+                next_in_pipeline = false;
+                items.push(ShellItem::ExitSubshell {
+                    term_op: SegTermOp::Seq,
+                });
                 continue;
             }
             if b == b'|' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
-                    i += 2;
-                    if subshell_depth > 0 {
-                        cur_seg.in_pipeline_or_subshell = true;
-                    }
-                    flush_segment(&mut segments, &mut cur_seg);
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'|' {
+                    i = next_idx + 1;
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::Or,
+                    );
+                } else if case_stack.last() == Some(&true) {
+                    // Alternation `pat1|pat2)` inside a `case` pattern list.
+                    i = next_idx;
                 } else {
-                    i += 1;
+                    i = next_idx;
                     if i < bytes.len() && bytes[i] == b'&' {
                         i += 1;
                     }
-                    cur_seg.in_pipeline_or_subshell = true;
-                    flush_segment(&mut segments, &mut cur_seg);
-                    cur_seg.in_pipeline_or_subshell = true;
+                    cur_seg.isolated_stage = true;
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::Pipe,
+                    );
+                    next_in_pipeline = true;
                 }
                 continue;
             }
             if b == b'&' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                    i += 2;
-                    if i < bytes.len() && bytes[i] == b'>' {
-                        i += 1;
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'>' {
+                    i = next_idx + 1;
+                    let after_gt = Self::skip_backslash_lf(bytes, i);
+                    if after_gt < bytes.len() && bytes[after_gt] == b'>' {
+                        i = after_gt + 1;
                     }
-                    if let Some(target) = read_one_shell_word(cmd, &mut i, &mut nested_cmds)? {
+                    if let Some(target) =
+                        read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)?
+                    {
                         cur_seg.redirects.push(ShellRedirect {
                             kind: RedirKind::Output,
                             target,
@@ -4169,60 +4674,80 @@ impl WorkflowExecutor {
                     }
                     continue;
                 }
-                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
-                    i += 2;
-                    if subshell_depth > 0 {
-                        cur_seg.in_pipeline_or_subshell = true;
-                    }
-                    flush_segment(&mut segments, &mut cur_seg);
+                if next_idx < bytes.len() && bytes[next_idx] == b'&' {
+                    i = next_idx + 1;
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::And,
+                    );
                 } else {
                     i += 1;
-                    cur_seg.in_pipeline_or_subshell = true;
-                    flush_segment(&mut segments, &mut cur_seg);
+                    cur_seg.isolated_stage = true;
+                    flush_segment(
+                        &mut items,
+                        &mut cur_seg,
+                        &mut pending_heredocs,
+                        &mut next_in_pipeline,
+                        &mut pending_func_def,
+                        SegTermOp::Seq,
+                    );
                 }
                 continue;
             }
             if b == b'<' || b == b'>' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                    let (inner, used) = Self::extract_balanced_parens_shell(&cmd[i + 2..])?;
-                    nested_cmds.push(inner);
-                    i += 2 + used;
+                let next_idx = Self::skip_backslash_lf(bytes, i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                    let (inner, used) = Self::extract_balanced_parens_shell(&cmd[next_idx + 1..])?;
+                    cur_seg.nested_cmds.push(inner);
+                    i = next_idx + 1 + used;
                     continue;
                 }
                 let redir_kind = if b == b'<' {
-                    if cmd[i..].starts_with("<<<") {
-                        i += 3;
-                        RedirKind::HereString
-                    } else if cmd[i..].starts_with("<<-") {
-                        i += 3;
-                        RedirKind::HereDoc { strip_tabs: true }
-                    } else if cmd[i..].starts_with("<<") {
-                        i += 2;
-                        RedirKind::HereDoc { strip_tabs: false }
-                    } else if cmd[i..].starts_with("<&") {
-                        i += 2;
-                        RedirKind::Dup
-                    } else if cmd[i..].starts_with("<>") {
-                        i += 2;
-                        RedirKind::Input
+                    if next_idx < bytes.len() && bytes[next_idx] == b'<' {
+                        let third_idx = Self::skip_backslash_lf(bytes, next_idx + 1);
+                        if third_idx < bytes.len() && bytes[third_idx] == b'<' {
+                            i = third_idx + 1;
+                            RedirKind::HereString
+                        } else if third_idx < bytes.len() && bytes[third_idx] == b'-' {
+                            i = third_idx + 1;
+                            RedirKind::HereDoc { strip_tabs: true }
+                        } else {
+                            i = next_idx + 1;
+                            RedirKind::HereDoc { strip_tabs: false }
+                        }
+                    } else if next_idx < bytes.len() && bytes[next_idx] == b'&' {
+                        i = next_idx + 1;
+                        RedirKind::DupIn
+                    } else if next_idx < bytes.len() && bytes[next_idx] == b'>' {
+                        i = next_idx + 1;
+                        RedirKind::ReadWrite
                     } else {
                         i += 1;
                         RedirKind::Input
                     }
-                } else if cmd[i..].starts_with(">>") || cmd[i..].starts_with(">|") {
-                    i += 2;
+                } else if next_idx < bytes.len() && matches!(bytes[next_idx], b'>' | b'|') {
+                    i = next_idx + 1;
                     RedirKind::Output
-                } else if cmd[i..].starts_with(">&") {
-                    i += 2;
-                    RedirKind::Dup
+                } else if next_idx < bytes.len() && bytes[next_idx] == b'&' {
+                    i = next_idx + 1;
+                    RedirKind::DupOut
                 } else {
                     i += 1;
                     RedirKind::Output
                 };
 
-                if let Some(target) = read_one_shell_word(cmd, &mut i, &mut nested_cmds)? {
+                if let Some(target) = read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)? {
                     if let RedirKind::HereDoc { strip_tabs } = redir_kind {
-                        pending_heredocs.push((target.text.clone(), strip_tabs, target.was_quoted));
+                        pending_heredocs.push((
+                            None,
+                            target.text.clone(),
+                            strip_tabs,
+                            target.was_quoted,
+                        ));
                     } else {
                         cur_seg.redirects.push(ShellRedirect {
                             kind: redir_kind,
@@ -4244,36 +4769,43 @@ impl WorkflowExecutor {
             }
             i = digit_start;
 
-            if let Some(word) = read_one_shell_word(cmd, &mut i, &mut nested_cmds)? {
+            if let Some(word) = read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)? {
+                if !word.was_quoted && !word.has_dynamic_expansion() {
+                    match word.text.as_str() {
+                        "case" => case_stack.push(false),
+                        "in" => {
+                            if let Some(top @ false) = case_stack.last_mut() {
+                                *top = true;
+                            }
+                        }
+                        "esac" => {
+                            case_stack.pop();
+                        }
+                        _ => {}
+                    }
+                }
                 cur_seg.words.push(word);
             }
         }
-        if subshell_depth > 0 {
-            cur_seg.in_pipeline_or_subshell = true;
-        }
-        flush_segment(&mut segments, &mut cur_seg);
+        flush_segment(
+            &mut items,
+            &mut cur_seg,
+            &mut pending_heredocs,
+            &mut next_in_pipeline,
+            &mut pending_func_def,
+            SegTermOp::Seq,
+        );
 
-        // Recursively vet all extracted command/process substitutions first.
-        for nested in &nested_cmds {
-            Self::vet_literal_shell_command_inner(
-                nested,
-                canonical_dir,
-                checker,
-                recursion_depth + 1,
-            )?;
-        }
-
-        fn is_env_assignment(s: &str) -> Option<&str> {
-            let (name, val) = s.split_once('=')?;
+        fn is_env_assignment(s: &str) -> bool {
+            let Some((name, _)) = s.split_once('=') else {
+                return false;
+            };
             let mut chars = name.chars();
-            let first = chars.next()?;
-            if (first.is_ascii_alphabetic() || first == '_')
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            (first.is_ascii_alphabetic() || first == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                Some(val)
-            } else {
-                None
-            }
         }
 
         let is_transparent_wrapper = |name: &str| -> bool {
@@ -4290,150 +4822,1100 @@ impl WorkflowExecutor {
             )
         };
 
-        let mut seg_cwd = canonical_dir.to_path_buf();
+        let is_non_file_value_verb = |name: &str| -> bool {
+            matches!(
+                name,
+                "echo"
+                    | "printf"
+                    | "test"
+                    | "["
+                    | "[["
+                    | "true"
+                    | "false"
+                    | "return"
+                    | "exit"
+                    | "case"
+            )
+        };
 
-        let vet_candidate = |cand: &str,
-                             has_cmd_sub: bool,
-                             kind: &str,
-                             raw_display: &str,
-                             cwd: &std::path::Path,
-                             check_policy_on_path: bool|
-         -> Result<()> {
-            if cand.is_empty() {
-                return Ok(());
-            }
-            Self::reject_private_discovery_in_token_fragments(cand, kind, raw_display)?;
-            if has_cmd_sub {
-                return Ok(());
-            }
-            if !cand.starts_with('-') && !cand.contains("://") {
-                if let Some((_, after_colon)) = cand.rsplit_once(':') {
-                    if !after_colon.is_empty() {
-                        let expanded_after = Self::expand_workflow_tilde(after_colon);
-                        Self::inspect_path_for_private_discovery(
-                            std::path::Path::new(&expanded_after),
-                            cwd,
-                            kind,
-                            raw_display,
-                            0,
-                        )?;
-                        if cwd != canonical_dir {
-                            Self::inspect_path_for_private_discovery(
-                                std::path::Path::new(&expanded_after),
-                                canonical_dir,
-                                kind,
-                                raw_display,
-                                0,
-                            )?;
-                        }
-                    }
-                }
-            }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum WholeWordExpansionPolicy {
+            Disallowed,
+            AllowedNonNumeric,
+            AllowedNumericTestSlot,
+        }
 
-            let expanded = Self::expand_workflow_tilde(cand);
-            let cand_path = std::path::Path::new(&expanded);
-            let mut exists_on_disk =
-                Self::inspect_path_for_private_discovery(cand_path, cwd, kind, raw_display, 0)?;
-            if cwd != canonical_dir && !cand_path.is_absolute() {
-                let exists_in_root = Self::inspect_path_for_private_discovery(
-                    cand_path,
-                    canonical_dir,
-                    kind,
-                    raw_display,
-                    0,
+        let vet_env_assignment_word = |word: &ShellWord, cwd: &TrackedDir| -> Result<()> {
+            let env = ShellVetEnv {
+                logical_cwd: &cwd.logical,
+                physical_cwd: &cwd.physical,
+                workflow_root,
+                checker,
+            };
+            let variants = Self::expand_brace_patterns(
+                &word.chars,
+                MAX_WORKFLOW_BRACE_EXPANSIONS,
+                word.display(),
+            )?;
+            for variant in &variants {
+                let v_str = Self::shell_chars_to_string(variant);
+                Self::reject_private_discovery_in_token_fragments(
+                    &v_str,
+                    "operand",
+                    word.display(),
                 )?;
-                exists_on_disk = exists_on_disk || exists_in_root;
-            }
-
-            if check_policy_on_path {
-                let probe = if cand_path.is_absolute() {
-                    cand_path.to_path_buf()
+                if let Some(eq_idx) = variant.iter().position(|c| c.ch == '=') {
+                    let val_slice = Self::trim_outer_quote_chars(&variant[eq_idx + 1..]);
+                    Self::vet_expanded_pattern_chars(
+                        val_slice,
+                        "operand",
+                        word.display(),
+                        &env,
+                        PathPolicyMode::OperandRead,
+                    )?;
                 } else {
-                    cwd.join(cand_path)
-                };
-                let looks_like_clean_slashed_path = (cand.contains('/') || cand.contains('\\'))
-                    && !cand.contains("://")
-                    && !cand.chars().any(|c| {
-                        c.is_whitespace()
-                            || matches!(
-                                c,
-                                '$' | '`'
-                                    | '('
-                                    | ')'
-                                    | '{'
-                                    | '}'
-                                    | '['
-                                    | ']'
-                                    | '|'
-                                    | ';'
-                                    | '*'
-                                    | '?'
-                            )
-                    });
-                if exists_on_disk || probe.exists() || looks_like_clean_slashed_path {
-                    checker.check_path(&probe.to_string_lossy())?;
+                    Self::vet_expanded_pattern_chars(
+                        variant,
+                        "operand",
+                        word.display(),
+                        &env,
+                        PathPolicyMode::OperandRead,
+                    )?;
                 }
             }
             Ok(())
         };
 
-        for seg in &segments {
-            // Find command word index after leading VAR=val assignments (and wrappers).
-            let mut idx = 0;
-            while idx < seg.words.len() {
-                if let Some(val) = is_env_assignment(&seg.words[idx].text) {
-                    let trimmed_val = val.trim_matches(['\'', '"']);
-                    vet_candidate(
-                        trimmed_val,
-                        seg.words[idx].has_cmd_sub,
-                        "operand",
-                        &seg.words[idx].text,
-                        &seg_cwd,
-                        true,
-                    )?;
-                    idx += 1;
+        let vet_flag_word = |word: &ShellWord, cwd: &TrackedDir| -> Result<()> {
+            let env = ShellVetEnv {
+                logical_cwd: &cwd.logical,
+                physical_cwd: &cwd.physical,
+                workflow_root,
+                checker,
+            };
+            let variants = Self::expand_brace_patterns(
+                &word.chars,
+                MAX_WORKFLOW_BRACE_EXPANSIONS,
+                word.display(),
+            )?;
+            for variant in &variants {
+                let v_str = Self::shell_chars_to_string(variant);
+                if v_str.starts_with('-') {
+                    Self::vet_short_flag_chars(variant, &env, word.display())?;
+                    if let Some(eq_idx) = variant.iter().position(|c| c.ch == '=') {
+                        let val_slice = Self::trim_outer_quote_chars(&variant[eq_idx + 1..]);
+                        Self::vet_expanded_pattern_chars(
+                            val_slice,
+                            "operand",
+                            word.display(),
+                            &env,
+                            PathPolicyMode::OperandRead,
+                        )?;
+                    }
                 } else {
+                    Self::vet_expanded_pattern_chars(
+                        variant,
+                        "operand",
+                        word.display(),
+                        &env,
+                        PathPolicyMode::OperandRead,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+        let vet_word_candidates = |word: &ShellWord,
+                                   is_exec: bool,
+                                   kind: &str,
+                                   cwd: &TrackedDir,
+                                   policy_mode: PathPolicyMode|
+         -> Result<()> {
+            if word.text.is_empty() && word.chars.is_empty() {
+                return Ok(());
+            }
+            if !word.text.is_empty() {
+                Self::reject_private_discovery_in_token_fragments(
+                    &word.text,
+                    kind,
+                    word.display(),
+                )?;
+            }
+            if word.has_dynamic_expansion() {
+                return Ok(());
+            }
+            if is_exec {
+                let is_shell_syntax_exec =
+                    !word.was_quoted && matches!(word.text.as_str(), "[" | "[[" | "{" | "}");
+                if !is_shell_syntax_exec && Self::chars_have_unquoted_brace_or_glob(&word.chars) {
+                    anyhow::bail!(
+                        "Workflow shell executable '{}' uses unquoted brace or globbing characters (refused for private discovery safety)",
+                        word.display()
+                    );
+                }
+            }
+            let env = ShellVetEnv {
+                logical_cwd: &cwd.logical,
+                physical_cwd: &cwd.physical,
+                workflow_root,
+                checker,
+            };
+            let variants = Self::expand_brace_patterns(
+                &word.chars,
+                MAX_WORKFLOW_BRACE_EXPANSIONS,
+                word.display(),
+            )?;
+            for variant in &variants {
+                Self::vet_expanded_pattern_chars(variant, kind, word.display(), &env, policy_mode)?;
+                if let Some(eq_idx) = (!is_exec)
+                    .then(|| variant.iter().position(|c| c.ch == '='))
+                    .flatten()
+                {
+                    let val_slice = Self::trim_outer_quote_chars(&variant[eq_idx + 1..]);
+                    Self::vet_expanded_pattern_chars(
+                        val_slice,
+                        kind,
+                        word.display(),
+                        &env,
+                        PathPolicyMode::OperandRead,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+        let is_safe_numeric_wc_cmdsub = |inner_cmd: &str, cwds: &[TrackedDir]| -> Result<bool> {
+            let inner_bytes = inner_cmd.as_bytes();
+            let mut k = 0usize;
+            let mut wc_words: Vec<ShellWord> = Vec::new();
+            let mut input_redirects = 0usize;
+            let mut sub_nested: Vec<String> = Vec::new();
+
+            while k < inner_bytes.len() {
+                while k < inner_bytes.len() && matches!(inner_bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                if k >= inner_bytes.len() {
                     break;
+                }
+                let b = inner_bytes[k];
+                if matches!(
+                    b,
+                    b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b')' | b'>' | b'#'
+                ) {
+                    return Ok(false);
+                }
+                if b == b'<' {
+                    let next_idx = Self::skip_backslash_lf(inner_bytes, k + 1);
+                    if next_idx < inner_bytes.len()
+                        && matches!(inner_bytes[next_idx], b'<' | b'&' | b'>' | b'(')
+                    {
+                        return Ok(false);
+                    }
+                    k += 1;
+                    let Ok(Some(target)) = read_one_shell_word(inner_cmd, &mut k, &mut sub_nested)
+                    else {
+                        return Ok(false);
+                    };
+                    if !sub_nested.is_empty()
+                        || target.has_dynamic_expansion()
+                        || target.text.is_empty()
+                        || Self::chars_have_unquoted_brace_or_glob(&target.chars)
+                    {
+                        return Ok(false);
+                    }
+                    for cwd in cwds {
+                        vet_word_candidates(
+                            &target,
+                            false,
+                            "redirection",
+                            cwd,
+                            PathPolicyMode::InputRedirect,
+                        )?;
+                    }
+                    input_redirects += 1;
+                    if input_redirects > 1 {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                let digit_start = k;
+                while k < inner_bytes.len() && inner_bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > digit_start && k < inner_bytes.len() && matches!(inner_bytes[k], b'<' | b'>')
+                {
+                    return Ok(false);
+                }
+                k = digit_start;
+
+                let Ok(Some(w)) = read_one_shell_word(inner_cmd, &mut k, &mut sub_nested) else {
+                    return Ok(false);
+                };
+                if !sub_nested.is_empty()
+                    || w.has_dynamic_expansion()
+                    || Self::chars_have_unquoted_brace_or_glob(&w.chars)
+                {
+                    return Ok(false);
+                }
+                wc_words.push(w);
+            }
+
+            if wc_words.len() < 2 || wc_words[0].text != "wc" {
+                return Ok(false);
+            }
+            let mut chosen_metric: Option<char> = None;
+            for flag in &wc_words[1..] {
+                let Some(rest) = flag.text.strip_prefix('-') else {
+                    return Ok(false);
+                };
+                if rest.is_empty() || rest.starts_with('-') {
+                    return Ok(false);
+                };
+                for ch in rest.chars() {
+                    if !matches!(ch, 'l' | 'c' | 'w' | 'm') {
+                        return Ok(false);
+                    }
+                    if let Some(prev) = chosen_metric {
+                        if prev != ch {
+                            return Ok(false);
+                        }
+                    } else {
+                        chosen_metric = Some(ch);
+                    }
+                }
+            }
+            Ok(chosen_metric.is_some())
+        };
+
+        let vet_word_expansion = |word: &ShellWord,
+                                  kind: &str,
+                                  policy: WholeWordExpansionPolicy,
+                                  cwds: &[TrackedDir]|
+         -> Result<()> {
+            let display = word.display();
+            if !word.raw_text.is_empty() {
+                Self::reject_private_discovery_in_token_fragments(&word.raw_text, kind, display)?;
+            }
+            if !word.text.is_empty() {
+                Self::reject_private_discovery_in_token_fragments(&word.text, kind, display)?;
+            }
+            if !word.has_dynamic_expansion() {
+                return Ok(());
+            }
+            if word.has_concatenated_expansion() {
+                anyhow::bail!(
+                    "Workflow shell {} '{}' concatenates literal text with dynamic shell expansion (refused for private discovery safety)",
+                    kind,
+                    display
+                );
+            }
+            if policy == WholeWordExpansionPolicy::Disallowed {
+                anyhow::bail!(
+                    "Workflow shell {} '{}' uses dynamic shell expansion where a path operand or operator may be formed (refused for private discovery safety)",
+                    kind,
+                    display
+                );
+            }
+            let exp = &word.expansions[0];
+            if exp.quoted {
+                return Ok(());
+            }
+            match &exp.kind {
+                ExpansionKind::Arithmetic => Ok(()),
+                ExpansionKind::CommandSub(inner)
+                    if policy == WholeWordExpansionPolicy::AllowedNumericTestSlot
+                        && is_safe_numeric_wc_cmdsub(inner, cwds)? =>
+                {
+                    Ok(())
+                }
+                _ => {
+                    anyhow::bail!(
+                        "Workflow shell {} '{}' uses unquoted dynamic shell expansion subject to pathname expansion (refused for private discovery safety)",
+                        kind,
+                        display
+                    );
+                }
+            }
+        };
+
+        let vet_env_assignment_all = |word: &ShellWord, cwds: &[TrackedDir]| -> Result<()> {
+            vet_word_expansion(word, "operand", WholeWordExpansionPolicy::Disallowed, cwds)?;
+            for cwd in cwds {
+                vet_env_assignment_word(word, cwd)?;
+            }
+            Ok(())
+        };
+
+        let vet_flag_all = |word: &ShellWord, cwds: &[TrackedDir]| -> Result<()> {
+            for cwd in cwds {
+                vet_flag_word(word, cwd)?;
+            }
+            Ok(())
+        };
+
+        let vet_candidates_all = |word: &ShellWord,
+                                  is_exec: bool,
+                                  kind: &str,
+                                  cwds: &[TrackedDir],
+                                  policy_mode: PathPolicyMode|
+         -> Result<()> {
+            for cwd in cwds {
+                vet_word_candidates(word, is_exec, kind, cwd, policy_mode)?;
+            }
+            Ok(())
+        };
+
+        const MAX_CANDIDATE_DIR_STATES: usize = 32;
+        fn merge_states(
+            dst: &mut Vec<ShellDirState>,
+            src: impl IntoIterator<Item = ShellDirState>,
+        ) -> Result<()> {
+            for st in src {
+                if !dst.contains(&st) {
+                    if dst.len() >= MAX_CANDIDATE_DIR_STATES {
+                        anyhow::bail!(
+                            "Workflow shell command exceeded candidate working-directory state limit ({}) (refused for private discovery safety)",
+                            MAX_CANDIDATE_DIR_STATES
+                        );
+                    }
+                    dst.push(st);
+                }
+            }
+            Ok(())
+        }
+
+        fn union_all(
+            a: &[ShellDirState],
+            b: &[ShellDirState],
+            c: &[ShellDirState],
+        ) -> Result<Vec<ShellDirState>> {
+            let mut out = Vec::with_capacity(a.len() + b.len() + c.len());
+            merge_states(&mut out, a.iter().cloned())?;
+            merge_states(&mut out, b.iter().cloned())?;
+            merge_states(&mut out, c.iter().cloned())?;
+            Ok(out)
+        }
+
+        fn collect_cwds(states: &[ShellDirState]) -> Vec<TrackedDir> {
+            let mut out = Vec::with_capacity(states.len());
+            for st in states {
+                let dir = st.cwd();
+                if !out.contains(dir) {
+                    out.push(dir.clone());
+                }
+            }
+            out
+        }
+
+        #[derive(Clone, Debug)]
+        enum CompoundFrame {
+            If {
+                pre_states: Vec<ShellDirState>,
+                post_cond_states: Vec<ShellDirState>,
+                branch_outcomes: Vec<ShellDirState>,
+                in_branch: bool,
+                has_else: bool,
+                isolated_outer: Option<Vec<ShellDirState>>,
+            },
+            Loop {
+                pre_states: Vec<ShellDirState>,
+                post_cond_states: Vec<ShellDirState>,
+                break_states: Vec<ShellDirState>,
+                in_body: bool,
+                isolated_outer: Option<Vec<ShellDirState>>,
+            },
+            Case {
+                pre_states: Vec<ShellDirState>,
+                arm_outcomes: Vec<ShellDirState>,
+                isolated_outer: Option<Vec<ShellDirState>>,
+            },
+            BraceGroup {
+                pre_states: Vec<ShellDirState>,
+                isolated_outer: Option<Vec<ShellDirState>>,
+            },
+            FuncBrace {
+                pre_states: Vec<ShellDirState>,
+                return_states: Vec<ShellDirState>,
+            },
+        }
+
+        #[derive(Clone, Debug)]
+        struct SavedSubshellState {
+            entry_states: Vec<ShellDirState>,
+            acc_zero: Vec<ShellDirState>,
+            acc_nonzero: Vec<ShellDirState>,
+            compound_stack: Vec<CompoundFrame>,
+            pending_func_body: bool,
+        }
+
+        let mut entry_states: Vec<ShellDirState> = if initial_cwds.is_empty() {
+            vec![ShellDirState::initial(TrackedDir {
+                logical: workflow_root.to_path_buf(),
+                physical: workflow_root.to_path_buf(),
+            })]
+        } else {
+            initial_cwds
+                .iter()
+                .cloned()
+                .map(ShellDirState::initial)
+                .collect()
+        };
+        let mut acc_zero: Vec<ShellDirState> = Vec::new();
+        let mut acc_nonzero: Vec<ShellDirState> = Vec::new();
+        let mut compound_stack: Vec<CompoundFrame> = Vec::new();
+        let mut subshell_stack: Vec<SavedSubshellState> = Vec::new();
+        let mut pending_func_body = false;
+
+        let apply_term_op = |term_op: SegTermOp,
+                             seg_zero: Vec<ShellDirState>,
+                             seg_nonzero: Vec<ShellDirState>,
+                             entry_states: &mut Vec<ShellDirState>,
+                             acc_zero: &mut Vec<ShellDirState>,
+                             acc_nonzero: &mut Vec<ShellDirState>,
+                             compound_stack: &mut Vec<CompoundFrame>|
+         -> Result<()> {
+            match term_op {
+                SegTermOp::Pipe => {
+                    // Pipeline stages run in subshells; preserve surrounding `&&`/`||` accumulators.
+                    let mut next_entry = Vec::new();
+                    merge_states(&mut next_entry, seg_zero)?;
+                    merge_states(&mut next_entry, seg_nonzero)?;
+                    if !next_entry.is_empty() {
+                        *entry_states = next_entry;
+                    }
+                }
+                SegTermOp::And => {
+                    let mut cur_zero = std::mem::take(acc_zero);
+                    merge_states(&mut cur_zero, seg_zero)?;
+                    merge_states(acc_nonzero, seg_nonzero)?;
+                    if !cur_zero.is_empty() {
+                        *entry_states = cur_zero;
+                    }
+                }
+                SegTermOp::Or => {
+                    merge_states(acc_zero, seg_zero)?;
+                    let mut cur_nonzero = std::mem::take(acc_nonzero);
+                    merge_states(&mut cur_nonzero, seg_nonzero)?;
+                    if !cur_nonzero.is_empty() {
+                        *entry_states = cur_nonzero;
+                    }
+                }
+                SegTermOp::Seq => {
+                    let mut next_entry = std::mem::take(acc_zero);
+                    merge_states(&mut next_entry, std::mem::take(acc_nonzero))?;
+                    merge_states(&mut next_entry, seg_zero)?;
+                    merge_states(&mut next_entry, seg_nonzero)?;
+                    if !next_entry.is_empty() {
+                        *entry_states = next_entry;
+                    }
+                }
+                SegTermOp::CaseArmEnd { fallthrough } => {
+                    let mut arm_end = std::mem::take(acc_zero);
+                    merge_states(&mut arm_end, std::mem::take(acc_nonzero))?;
+                    merge_states(&mut arm_end, seg_zero)?;
+                    merge_states(&mut arm_end, seg_nonzero)?;
+                    if let Some(CompoundFrame::Case {
+                        pre_states,
+                        arm_outcomes,
+                        ..
+                    }) = compound_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|f| matches!(f, CompoundFrame::Case { .. }))
+                    {
+                        merge_states(arm_outcomes, arm_end.iter().cloned())?;
+                        let mut next_arm_entry = pre_states.clone();
+                        if fallthrough {
+                            merge_states(&mut next_arm_entry, arm_end)?;
+                        }
+                        if !next_arm_entry.is_empty() {
+                            *entry_states = next_arm_entry;
+                        }
+                    } else if !arm_end.is_empty() {
+                        *entry_states = arm_end;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for item in &items {
+            let seg = match item {
+                ShellItem::EnterSubshell => {
+                    subshell_stack.push(SavedSubshellState {
+                        entry_states: entry_states.clone(),
+                        acc_zero: std::mem::take(&mut acc_zero),
+                        acc_nonzero: std::mem::take(&mut acc_nonzero),
+                        compound_stack: compound_stack.clone(),
+                        pending_func_body: false,
+                    });
+                    pending_func_body = false;
+                    continue;
+                }
+                ShellItem::ExitSubshell { term_op } => {
+                    if let Some(saved) = subshell_stack.pop() {
+                        let sub_zero = saved.entry_states.clone();
+                        let sub_nonzero = saved.entry_states.clone();
+                        entry_states = saved.entry_states;
+                        acc_zero = saved.acc_zero;
+                        acc_nonzero = saved.acc_nonzero;
+                        compound_stack = saved.compound_stack;
+                        pending_func_body = saved.pending_func_body;
+                        apply_term_op(
+                            *term_op,
+                            sub_zero,
+                            sub_nonzero,
+                            &mut entry_states,
+                            &mut acc_zero,
+                            &mut acc_nonzero,
+                            &mut compound_stack,
+                        )?;
+                    }
+                    continue;
+                }
+                ShellItem::Segment(seg) => seg,
+            };
+
+            if seg.is_case_pattern {
+                let pattern_cwds = collect_cwds(&entry_states);
+                for nested in &seg.nested_cmds {
+                    let _ = Self::vet_literal_shell_command_with_states(
+                        nested,
+                        &pattern_cwds,
+                        workflow_root,
+                        checker,
+                        recursion_depth + 1,
+                    )?;
+                }
+                for word in &seg.words {
+                    vet_word_expansion(
+                        word,
+                        "operand",
+                        WholeWordExpansionPolicy::AllowedNonNumeric,
+                        &pattern_cwds,
+                    )?;
+                    vet_candidates_all(
+                        word,
+                        false,
+                        "operand",
+                        &pattern_cwds,
+                        PathPolicyMode::OperandRead,
+                    )?;
+                }
+                continue;
+            }
+
+            // Process leading shell reserved control-flow keywords before vetting
+            // the segment's command words so `then` / `else` / `fi` / `do` / `done` /
+            // `esac` / `}` transition `entry_states` to the right branch state first.
+            let mut cmd_idx = 0usize;
+            let mut seg_has_bang = false;
+            if seg.starts_func_def {
+                pending_func_body = true;
+            }
+            let mut seg_is_isolated = seg.isolated_stage;
+            let mut closing_redirect_pre_states: Vec<ShellDirState> = Vec::new();
+            let mut saw_external_wrapper = false;
+            let mut saw_ambiguous_wrapper = false;
+
+            while cmd_idx < seg.words.len() {
+                let w = &seg.words[cmd_idx];
+                if w.was_quoted || w.has_dynamic_expansion() {
+                    break;
+                }
+                match w.text.as_str() {
+                    "!" => {
+                        seg_has_bang = !seg_has_bang;
+                        cmd_idx += 1;
+                    }
+                    "function" => {
+                        pending_func_body = true;
+                        cmd_idx += 1;
+                        if let Some(name_w) = seg
+                            .words
+                            .get(cmd_idx)
+                            .filter(|nw| nw.was_quoted || nw.text != "{")
+                        {
+                            if name_w.has_dynamic_expansion()
+                                || Self::chars_have_unquoted_brace_or_glob(&name_w.chars)
+                            {
+                                anyhow::bail!(
+                                    "Workflow shell function name '{}' uses dynamic expansion or globbing (refused for private discovery safety)",
+                                    name_w.display()
+                                );
+                            }
+                            let cur_cwds = collect_cwds(&entry_states);
+                            vet_candidates_all(
+                                name_w,
+                                true,
+                                "executable",
+                                &cur_cwds,
+                                PathPolicyMode::None,
+                            )?;
+                            cmd_idx += 1;
+                        }
+                    }
+                    "if" => {
+                        let pre = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        let isolated_outer = seg_is_isolated.then(|| {
+                            seg_is_isolated = false;
+                            pre.clone()
+                        });
+                        entry_states = pre.clone();
+                        compound_stack.push(CompoundFrame::If {
+                            pre_states: pre.clone(),
+                            post_cond_states: pre,
+                            branch_outcomes: Vec::new(),
+                            in_branch: false,
+                            has_else: false,
+                            isolated_outer,
+                        });
+                        cmd_idx += 1;
+                    }
+                    "then" => {
+                        let post_cond = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(CompoundFrame::If {
+                            post_cond_states,
+                            in_branch,
+                            ..
+                        }) = compound_stack
+                            .iter_mut()
+                            .rev()
+                            .find(|f| matches!(f, CompoundFrame::If { .. }))
+                        {
+                            if !*in_branch {
+                                *post_cond_states = post_cond.clone();
+                                *in_branch = true;
+                            }
+                            entry_states = post_cond_states.clone();
+                        } else {
+                            entry_states = post_cond;
+                        }
+                        cmd_idx += 1;
+                    }
+                    "elif" => {
+                        let branch_end = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(CompoundFrame::If {
+                            post_cond_states,
+                            branch_outcomes,
+                            in_branch,
+                            ..
+                        }) = compound_stack
+                            .iter_mut()
+                            .rev()
+                            .find(|f| matches!(f, CompoundFrame::If { .. }))
+                        {
+                            merge_states(branch_outcomes, branch_end)?;
+                            *in_branch = false;
+                            entry_states = post_cond_states.clone();
+                        } else {
+                            entry_states = branch_end;
+                        }
+                        cmd_idx += 1;
+                    }
+                    "else" => {
+                        let branch_end = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(CompoundFrame::If {
+                            post_cond_states,
+                            branch_outcomes,
+                            in_branch,
+                            has_else,
+                            ..
+                        }) = compound_stack
+                            .iter_mut()
+                            .rev()
+                            .find(|f| matches!(f, CompoundFrame::If { .. }))
+                        {
+                            merge_states(branch_outcomes, branch_end)?;
+                            *in_branch = true;
+                            *has_else = true;
+                            entry_states = post_cond_states.clone();
+                        } else {
+                            entry_states = branch_end;
+                        }
+                        cmd_idx += 1;
+                    }
+                    "fi" if cmd_idx + 1 >= seg.words.len() => {
+                        let last_branch = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(pos) = compound_stack
+                            .iter()
+                            .rposition(|f| matches!(f, CompoundFrame::If { .. }))
+                        {
+                            match compound_stack.remove(pos) {
+                                CompoundFrame::If {
+                                    pre_states,
+                                    post_cond_states,
+                                    mut branch_outcomes,
+                                    has_else,
+                                    isolated_outer,
+                                    ..
+                                } => {
+                                    merge_states(&mut closing_redirect_pre_states, pre_states)?;
+                                    if let Some(outer) = isolated_outer {
+                                        entry_states = outer;
+                                    } else {
+                                        merge_states(&mut branch_outcomes, last_branch)?;
+                                        if !has_else {
+                                            merge_states(&mut branch_outcomes, post_cond_states)?;
+                                        }
+                                        if !branch_outcomes.is_empty() {
+                                            entry_states = branch_outcomes;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    entry_states = last_branch;
+                                }
+                            }
+                        } else {
+                            entry_states = last_branch;
+                        }
+                        cmd_idx += 1;
+                        break;
+                    }
+                    "while" | "until" => {
+                        let pre = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        let isolated_outer = seg_is_isolated.then(|| {
+                            seg_is_isolated = false;
+                            pre.clone()
+                        });
+                        entry_states = pre.clone();
+                        compound_stack.push(CompoundFrame::Loop {
+                            pre_states: pre.clone(),
+                            post_cond_states: pre,
+                            break_states: Vec::new(),
+                            in_body: false,
+                            isolated_outer,
+                        });
+                        cmd_idx += 1;
+                    }
+                    "for" | "select" => {
+                        let pre = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        let isolated_outer = seg_is_isolated.then(|| {
+                            seg_is_isolated = false;
+                            pre.clone()
+                        });
+                        entry_states = pre.clone();
+                        compound_stack.push(CompoundFrame::Loop {
+                            pre_states: pre.clone(),
+                            post_cond_states: pre,
+                            break_states: Vec::new(),
+                            in_body: false,
+                            isolated_outer,
+                        });
+                        // Keep `cmd_idx` at `"for"` / `"select"` so header items (`for x in ...`) are vetted as operands.
+                        break;
+                    }
+                    "do" => {
+                        let post_cond = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(CompoundFrame::Loop {
+                            post_cond_states,
+                            in_body,
+                            ..
+                        }) = compound_stack
+                            .iter_mut()
+                            .rev()
+                            .find(|f| matches!(f, CompoundFrame::Loop { .. }))
+                        {
+                            if !*in_body {
+                                *post_cond_states = post_cond.clone();
+                                *in_body = true;
+                            }
+                            entry_states = post_cond_states.clone();
+                        } else {
+                            entry_states = post_cond;
+                        }
+                        cmd_idx += 1;
+                    }
+                    "done" if cmd_idx + 1 >= seg.words.len() => {
+                        let body_end = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(pos) = compound_stack
+                            .iter()
+                            .rposition(|f| matches!(f, CompoundFrame::Loop { .. }))
+                        {
+                            match compound_stack.remove(pos) {
+                                CompoundFrame::Loop {
+                                    pre_states,
+                                    post_cond_states,
+                                    break_states,
+                                    isolated_outer,
+                                    ..
+                                } => {
+                                    merge_states(
+                                        &mut closing_redirect_pre_states,
+                                        pre_states.iter().cloned(),
+                                    )?;
+                                    if let Some(outer) = isolated_outer {
+                                        entry_states = outer;
+                                    } else {
+                                        let mut merged = pre_states;
+                                        merge_states(&mut merged, post_cond_states)?;
+                                        merge_states(&mut merged, break_states)?;
+                                        merge_states(&mut merged, body_end)?;
+                                        if !merged.is_empty() {
+                                            entry_states = merged;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    entry_states = body_end;
+                                }
+                            }
+                        } else {
+                            entry_states = body_end;
+                        }
+                        cmd_idx += 1;
+                        break;
+                    }
+                    "case" => {
+                        let pre = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        let isolated_outer = seg_is_isolated.then(|| {
+                            seg_is_isolated = false;
+                            pre.clone()
+                        });
+                        entry_states = pre.clone();
+                        compound_stack.push(CompoundFrame::Case {
+                            pre_states: pre,
+                            arm_outcomes: Vec::new(),
+                            isolated_outer,
+                        });
+                        // Keep `cmd_idx` at `"case"` so `case WORD in PAT` tokens are vetted.
+                        break;
+                    }
+                    "esac" if cmd_idx + 1 >= seg.words.len() => {
+                        let last_arm = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(pos) = compound_stack
+                            .iter()
+                            .rposition(|f| matches!(f, CompoundFrame::Case { .. }))
+                        {
+                            match compound_stack.remove(pos) {
+                                CompoundFrame::Case {
+                                    pre_states,
+                                    mut arm_outcomes,
+                                    isolated_outer,
+                                } => {
+                                    merge_states(
+                                        &mut closing_redirect_pre_states,
+                                        pre_states.iter().cloned(),
+                                    )?;
+                                    if let Some(outer) = isolated_outer {
+                                        entry_states = outer;
+                                    } else {
+                                        merge_states(&mut arm_outcomes, pre_states)?;
+                                        merge_states(&mut arm_outcomes, last_arm)?;
+                                        if !arm_outcomes.is_empty() {
+                                            entry_states = arm_outcomes;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    entry_states = last_arm;
+                                }
+                            }
+                        } else {
+                            entry_states = last_arm;
+                        }
+                        cmd_idx += 1;
+                        break;
+                    }
+                    "{" => {
+                        let pre = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        entry_states = pre.clone();
+                        if pending_func_body {
+                            pending_func_body = false;
+                            compound_stack.push(CompoundFrame::FuncBrace {
+                                pre_states: pre,
+                                return_states: Vec::new(),
+                            });
+                        } else {
+                            let isolated_outer = seg_is_isolated.then(|| {
+                                seg_is_isolated = false;
+                                pre.clone()
+                            });
+                            compound_stack.push(CompoundFrame::BraceGroup {
+                                pre_states: pre,
+                                isolated_outer,
+                            });
+                        }
+                        cmd_idx += 1;
+                    }
+                    "}" if cmd_idx + 1 >= seg.words.len() => {
+                        let block_end = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
+                        acc_zero.clear();
+                        acc_nonzero.clear();
+                        if let Some(pos) = compound_stack.iter().rposition(|f| {
+                            matches!(
+                                f,
+                                CompoundFrame::FuncBrace { .. } | CompoundFrame::BraceGroup { .. }
+                            )
+                        }) {
+                            match compound_stack.remove(pos) {
+                                CompoundFrame::FuncBrace {
+                                    pre_states,
+                                    return_states,
+                                } => {
+                                    merge_states(
+                                        &mut closing_redirect_pre_states,
+                                        pre_states.iter().cloned(),
+                                    )?;
+                                    let mut merged = pre_states;
+                                    merge_states(&mut merged, return_states)?;
+                                    merge_states(&mut merged, block_end)?;
+                                    if !merged.is_empty() {
+                                        entry_states = merged;
+                                    }
+                                }
+                                CompoundFrame::BraceGroup {
+                                    pre_states,
+                                    isolated_outer,
+                                } => {
+                                    merge_states(&mut closing_redirect_pre_states, pre_states)?;
+                                    if let Some(outer) = isolated_outer {
+                                        entry_states = outer;
+                                    } else {
+                                        entry_states = block_end;
+                                    }
+                                }
+                                _ => {
+                                    entry_states = block_end;
+                                }
+                            }
+                        } else {
+                            entry_states = block_end;
+                        }
+                        cmd_idx += 1;
+                        break;
+                    }
+                    _ => break,
                 }
             }
 
-            let mut cmd_idx = idx;
-            while cmd_idx < seg.words.len() {
+            let entry_cwds = collect_cwds(&entry_states);
+            let redirect_cwds = if closing_redirect_pre_states.is_empty() {
+                entry_cwds.clone()
+            } else {
+                let mut combined = entry_states.clone();
+                merge_states(&mut combined, closing_redirect_pre_states)?;
+                collect_cwds(&combined)
+            };
+
+            // Vet every command/process substitution belonging to this segment against
+            // all active candidate `(logical, physical)` cwds + `workflow_root`.
+            for nested in &seg.nested_cmds {
+                let _ = Self::vet_literal_shell_command_with_states(
+                    nested,
+                    &redirect_cwds,
+                    workflow_root,
+                    checker,
+                    recursion_depth + 1,
+                )?;
+            }
+
+            // Find command word index after leading VAR=val assignments and transparent wrappers.
+            loop {
+                while cmd_idx < seg.words.len() && is_env_assignment(&seg.words[cmd_idx].text) {
+                    vet_env_assignment_all(&seg.words[cmd_idx], &entry_cwds)?;
+                    cmd_idx += 1;
+                }
+                if cmd_idx >= seg.words.len() {
+                    break;
+                }
                 let base_name = std::path::Path::new(&seg.words[cmd_idx].text)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(&seg.words[cmd_idx].text);
-                if is_transparent_wrapper(base_name) {
-                    vet_candidate(
-                        &seg.words[cmd_idx].text,
-                        seg.words[cmd_idx].has_cmd_sub,
+                if !seg.words[cmd_idx].has_dynamic_expansion()
+                    && !Self::chars_have_unquoted_brace_or_glob(&seg.words[cmd_idx].chars)
+                    && is_transparent_wrapper(base_name)
+                {
+                    if base_name == "command" {
+                        let has_query_flag = seg.words[cmd_idx + 1..]
+                            .iter()
+                            .take_while(|w| {
+                                w.text != "--" && w.text.starts_with('-') && w.text.len() > 1
+                            })
+                            .any(|w| w.text[1..].contains('v') || w.text[1..].contains('V'));
+                        if has_query_flag {
+                            break;
+                        }
+                    }
+                    if matches!(base_name, "env" | "nice" | "nohup" | "stdbuf" | "exec") {
+                        saw_external_wrapper = true;
+                    } else if base_name == "time" {
+                        saw_ambiguous_wrapper = true;
+                    }
+                    vet_word_expansion(
+                        &seg.words[cmd_idx],
                         "executable",
-                        &seg.words[cmd_idx].text,
-                        &seg_cwd,
-                        false,
+                        WholeWordExpansionPolicy::Disallowed,
+                        &entry_cwds,
+                    )?;
+                    vet_candidates_all(
+                        &seg.words[cmd_idx],
+                        true,
+                        "executable",
+                        &entry_cwds,
+                        PathPolicyMode::None,
                     )?;
                     cmd_idx += 1;
                     while cmd_idx < seg.words.len() {
                         let w = &seg.words[cmd_idx];
-                        if w.text == "--" {
+                        if !w.has_dynamic_expansion()
+                            && !Self::chars_have_unquoted_brace_or_glob(&w.chars)
+                            && w.text == "--"
+                        {
                             cmd_idx += 1;
                             break;
                         }
                         if w.text.starts_with('-') {
-                            Self::vet_short_flag_private_discovery(&w.text, &seg_cwd, &w.text)?;
+                            if base_name == "env"
+                                && (w.text == "-C"
+                                    || w.text.starts_with("-C")
+                                    || w.text == "--chdir"
+                                    || w.text.starts_with("--chdir="))
+                            {
+                                anyhow::bail!(
+                                    "Workflow shell env chdir option '{}' is refused for private discovery safety",
+                                    w.display()
+                                );
+                            }
+                            vet_word_expansion(
+                                w,
+                                "operand",
+                                WholeWordExpansionPolicy::Disallowed,
+                                &entry_cwds,
+                            )?;
+                            vet_flag_all(w, &entry_cwds)?;
                             cmd_idx += 1;
                             continue;
                         }
-                        if let Some(val) = is_env_assignment(&w.text) {
-                            let trimmed_val = val.trim_matches(['\'', '"']);
-                            vet_candidate(
-                                trimmed_val,
-                                w.has_cmd_sub,
-                                "operand",
-                                &w.text,
-                                &seg_cwd,
-                                true,
-                            )?;
+                        if is_env_assignment(&w.text) {
+                            vet_env_assignment_all(w, &entry_cwds)?;
                             cmd_idx += 1;
                             continue;
                         }
@@ -4456,46 +5938,116 @@ impl WorkflowExecutor {
                 })
                 .unwrap_or_default();
 
+            let test_slot_policies: Vec<WholeWordExpansionPolicy> =
+                if matches!(verb_basename.as_str(), "test" | "[" | "[[") {
+                    let total = seg.words.len();
+                    let mut policies = vec![WholeWordExpansionPolicy::Disallowed; total];
+                    let expr_range = if verb_basename == "[" {
+                        if total >= cmd_idx + 2 {
+                            let last = &seg.words[total - 1];
+                            (!last.has_dynamic_expansion() && last.text == "]")
+                                .then_some((cmd_idx + 1)..(total - 1))
+                        } else {
+                            None
+                        }
+                    } else if verb_basename == "[[" {
+                        if total >= cmd_idx + 2 {
+                            let last = &seg.words[total - 1];
+                            (!last.has_dynamic_expansion() && last.text == "]]")
+                                .then_some((cmd_idx + 1)..(total - 1))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((cmd_idx + 1)..total)
+                    };
+
+                    if let Some(range) = expr_range {
+                        let expr = &seg.words[range.clone()];
+                        let classify_binary_op =
+                            |op_word: &ShellWord| -> Option<WholeWordExpansionPolicy> {
+                                if op_word.has_dynamic_expansion()
+                                    || Self::chars_have_unquoted_brace_or_glob(&op_word.chars)
+                                {
+                                    return None;
+                                }
+                                match op_word.text.as_str() {
+                                    "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                                        Some(WholeWordExpansionPolicy::AllowedNumericTestSlot)
+                                    }
+                                    "=" | "==" | "!=" => {
+                                        Some(WholeWordExpansionPolicy::AllowedNonNumeric)
+                                    }
+                                    _ => None,
+                                }
+                            };
+
+                        if expr.len() == 3 {
+                            if let Some(op_policy) = classify_binary_op(&expr[1]) {
+                                policies[range.start] = op_policy;
+                                policies[range.start + 2] = op_policy;
+                            }
+                        } else if expr.len() == 4 {
+                            let bang = &expr[0];
+                            if !bang.has_dynamic_expansion()
+                                && !Self::chars_have_unquoted_brace_or_glob(&bang.chars)
+                                && bang.text == "!"
+                            {
+                                if let Some(op_policy) = classify_binary_op(&expr[2]) {
+                                    policies[range.start + 1] = op_policy;
+                                    policies[range.start + 3] = op_policy;
+                                }
+                            }
+                        }
+                    }
+                    policies
+                } else {
+                    Vec::new()
+                };
+
             for (w_idx, word) in seg.words.iter().enumerate().skip(cmd_idx) {
                 let is_exec = w_idx == cmd_idx;
                 let kind = if is_exec { "executable" } else { "operand" };
-                let eq_value = (!is_exec)
-                    .then(|| {
-                        word.text
-                            .split_once('=')
-                            .map(|(_, val)| val.trim_matches(['\'', '"']))
-                    })
-                    .flatten();
+                let expansion_policy = if is_exec
+                    || !is_non_file_value_verb(&verb_basename)
+                    || (!word.has_dynamic_expansion() && word.text.starts_with('-'))
+                {
+                    WholeWordExpansionPolicy::Disallowed
+                } else if verb_basename == "printf" {
+                    if seg.words[cmd_idx + 1..w_idx]
+                        .iter()
+                        .any(|pw| pw.text == "-v")
+                    {
+                        WholeWordExpansionPolicy::Disallowed
+                    } else {
+                        WholeWordExpansionPolicy::AllowedNonNumeric
+                    }
+                } else if matches!(verb_basename.as_str(), "test" | "[" | "[[") {
+                    test_slot_policies
+                        .get(w_idx)
+                        .copied()
+                        .unwrap_or(WholeWordExpansionPolicy::Disallowed)
+                } else {
+                    WholeWordExpansionPolicy::AllowedNonNumeric
+                };
 
-                if !is_exec && word.text.starts_with('-') {
-                    Self::vet_short_flag_private_discovery(&word.text, &seg_cwd, &word.text)?;
-                    if canonical_dir != seg_cwd {
-                        Self::vet_short_flag_private_discovery(
-                            &word.text,
-                            canonical_dir,
-                            &word.text,
-                        )?;
-                    }
-                    if let Some(val) = eq_value {
-                        vet_candidate(val, word.has_cmd_sub, kind, &word.text, &seg_cwd, true)?;
-                    }
+                vet_word_expansion(word, kind, expansion_policy, &entry_cwds)?;
+
+                if !is_exec && !word.has_dynamic_expansion() && word.text.starts_with('-') {
+                    vet_flag_all(word, &entry_cwds)?;
                     continue;
                 }
 
-                vet_candidate(
-                    &word.text,
-                    word.has_cmd_sub,
-                    kind,
-                    &word.text,
-                    &seg_cwd,
-                    !is_exec,
-                )?;
-                if let Some(val) = eq_value {
-                    vet_candidate(val, word.has_cmd_sub, kind, &word.text, &seg_cwd, true)?;
-                }
+                let word_policy = if is_exec {
+                    PathPolicyMode::None
+                } else {
+                    PathPolicyMode::OperandRead
+                };
+                vet_candidates_all(word, is_exec, kind, &entry_cwds, word_policy)?;
             }
 
             // Inspect nested `sh -c '...'` or `eval ...` payloads recursively.
+            let mut eval_out_states: Option<Vec<ShellDirState>> = None;
             if is_shell_binary(&verb_basename) {
                 let mut k = cmd_idx + 1;
                 while k < seg.words.len() {
@@ -4507,9 +6059,10 @@ impl WorkflowExecutor {
                             && tok[1..].contains('c'));
                     if is_c_flag {
                         if let Some(script_word) = seg.words.get(k + 1) {
-                            Self::vet_literal_shell_command_inner(
+                            let _ = Self::vet_literal_shell_command_with_states(
                                 &script_word.text,
-                                &seg_cwd,
+                                &entry_cwds,
+                                workflow_root,
                                 checker,
                                 recursion_depth + 1,
                             )?;
@@ -4524,58 +6077,100 @@ impl WorkflowExecutor {
                     .map(|w| w.text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                Self::vet_literal_shell_command_inner(
+                let post_eval = Self::vet_literal_shell_command_with_states(
                     &joined,
-                    &seg_cwd,
+                    &entry_cwds,
+                    workflow_root,
                     checker,
                     recursion_depth + 1,
                 )?;
+                if !seg_is_isolated && !saw_external_wrapper {
+                    eval_out_states = Some(post_eval);
+                }
             }
 
-            // Vet redirection operands.
+            // Vet redirection operands against all active candidate cwds, enforcing full
+            // symlink private-discovery inspection AND read/write path policy on every redirect.
             for redir in &seg.redirects {
                 match redir.kind {
-                    RedirKind::Dup => {
+                    RedirKind::DupIn | RedirKind::DupOut => {
                         if !redir.target.was_quoted
+                            && !redir.target.has_dynamic_expansion()
                             && (redir.target.text == "-"
                                 || redir.target.text.chars().all(|c| c.is_ascii_digit()))
                         {
                             continue;
                         }
-                        vet_candidate(
-                            &redir.target.text,
-                            redir.target.has_cmd_sub,
+                        vet_word_expansion(
+                            &redir.target,
                             "redirection",
-                            &redir.target.text,
-                            &seg_cwd,
+                            WholeWordExpansionPolicy::Disallowed,
+                            &redirect_cwds,
+                        )?;
+                        let dup_mode = if redir.kind == RedirKind::DupOut {
+                            PathPolicyMode::OutputRedirect
+                        } else {
+                            PathPolicyMode::InputRedirect
+                        };
+                        vet_candidates_all(
+                            &redir.target,
                             false,
+                            "redirection",
+                            &redirect_cwds,
+                            dup_mode,
                         )?;
                     }
                     RedirKind::Input => {
-                        vet_candidate(
-                            &redir.target.text,
-                            redir.target.has_cmd_sub,
+                        vet_word_expansion(
+                            &redir.target,
                             "redirection",
-                            &redir.target.text,
-                            &seg_cwd,
-                            true,
+                            WholeWordExpansionPolicy::Disallowed,
+                            &redirect_cwds,
+                        )?;
+                        vet_candidates_all(
+                            &redir.target,
+                            false,
+                            "redirection",
+                            &redirect_cwds,
+                            PathPolicyMode::InputRedirect,
                         )?;
                     }
                     RedirKind::Output => {
-                        vet_candidate(
-                            &redir.target.text,
-                            redir.target.has_cmd_sub,
+                        vet_word_expansion(
+                            &redir.target,
                             "redirection",
-                            &redir.target.text,
-                            &seg_cwd,
+                            WholeWordExpansionPolicy::Disallowed,
+                            &redirect_cwds,
+                        )?;
+                        vet_candidates_all(
+                            &redir.target,
                             false,
+                            "redirection",
+                            &redirect_cwds,
+                            PathPolicyMode::OutputRedirect,
+                        )?;
+                    }
+                    RedirKind::ReadWrite => {
+                        vet_word_expansion(
+                            &redir.target,
+                            "redirection",
+                            WholeWordExpansionPolicy::Disallowed,
+                            &redirect_cwds,
+                        )?;
+                        vet_candidates_all(
+                            &redir.target,
+                            false,
+                            "redirection",
+                            &redirect_cwds,
+                            PathPolicyMode::ReadWriteRedirect,
                         )?;
                     }
                     RedirKind::HereString => {
-                        Self::reject_private_discovery_in_token_fragments(
-                            &redir.target.text,
+                        vet_word_expansion(
+                            &redir.target,
                             "redirection",
-                            &redir.target.text,
+                            WholeWordExpansionPolicy::Disallowed,
+                            &redirect_cwds,
                         )?;
                     }
                     RedirKind::HereDoc { .. } => {}
@@ -4585,9 +6180,10 @@ impl WorkflowExecutor {
             // Vet heredoc bodies (recursively as shell if piped to a shell binary, and always for private-discovery fragments).
             for body in &seg.heredoc_bodies {
                 if is_shell_binary(&verb_basename) {
-                    Self::vet_literal_shell_command_inner(
+                    let _ = Self::vet_literal_shell_command_with_states(
                         body,
-                        &seg_cwd,
+                        &redirect_cwds,
+                        workflow_root,
                         checker,
                         recursion_depth + 1,
                     )?;
@@ -4600,42 +6196,278 @@ impl WorkflowExecutor {
                 }
             }
 
-            // Track `cd` / `pushd` across sequential list segments (`&&`, `||`, `;`, `\n`).
-            if !seg.in_pipeline_or_subshell && matches!(verb_basename.as_str(), "cd" | "pushd") {
+            // Record mid-block `break` / `return` exits so early exits before a trailing
+            // `cd ..` remain in the candidate cwd set after `done` / `}`.
+            match (!seg_is_isolated).then_some(verb_basename.as_str()) {
+                Some("break") => {
+                    if let Some(CompoundFrame::Loop { break_states, .. }) = compound_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|f| matches!(f, CompoundFrame::Loop { .. }))
+                    {
+                        merge_states(break_states, entry_states.iter().cloned())?;
+                    }
+                }
+                Some("return") => {
+                    if let Some(CompoundFrame::FuncBrace { return_states, .. }) = compound_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|f| matches!(f, CompoundFrame::FuncBrace { .. }))
+                    {
+                        merge_states(return_states, entry_states.iter().cloned())?;
+                    }
+                }
+                _ => {}
+            }
+
+            // Validate and track `cd` / `pushd` / `popd` with logical (`-L`) vs physical (`-P`)
+            // PWD resolution, fail-closed stack-index rejection (`+N`/`-N`), and full short-circuit /
+            // branching / function-body candidate state sets.
+            let mut seg_zero: Vec<ShellDirState> = Vec::new();
+            let seg_nonzero: Vec<ShellDirState>;
+
+            if matches!(verb_basename.as_str(), "cd" | "pushd" | "popd") {
+                for arg in seg.words.iter().skip(cmd_idx + 1) {
+                    if arg.has_dynamic_expansion() {
+                        anyhow::bail!(
+                            "Workflow shell working_dir '{}' uses dynamic shell expansion (refused for private discovery safety)",
+                            arg.display()
+                        );
+                    }
+                    if Self::chars_have_unquoted_brace_or_glob(&arg.chars) {
+                        anyhow::bail!(
+                            "Workflow shell working_dir '{}' uses unquoted brace or globbing characters (refused for private discovery safety)",
+                            arg.display()
+                        );
+                    }
+                }
+
                 let mut flags_done = false;
+                let mut physical_mode = false;
+                let mut has_no_move_flag = false;
+                let mut positional: Vec<&ShellWord> = Vec::new();
+
                 for arg in seg.words.iter().skip(cmd_idx + 1) {
                     if !flags_done && arg.text == "--" {
                         flags_done = true;
                         continue;
                     }
-                    if !flags_done && arg.text.starts_with('-') && arg.text.len() > 1 {
-                        continue;
+                    if matches!(verb_basename.as_str(), "pushd" | "popd")
+                        && matches!(arg.text.as_bytes().first(), Some(b'+' | b'-'))
+                        && arg.text.len() > 1
+                        && arg.text[1..].chars().all(|c| c.is_ascii_digit())
+                    {
+                        anyhow::bail!(
+                            "Workflow shell {} stack-index argument '{}' is refused for private discovery safety",
+                            verb_basename,
+                            arg.display()
+                        );
                     }
-                    if !arg.has_cmd_sub && !arg.text.is_empty() {
-                        let expanded = Self::expand_workflow_tilde(&arg.text);
-                        let p = std::path::Path::new(&expanded);
-                        let next_dir = if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            seg_cwd.join(p)
-                        };
-                        if let Ok(canon_next) = next_dir.canonicalize() {
-                            Self::reject_private_discovery_components(
-                                &canon_next,
-                                "working_dir",
-                                &arg.text,
-                            )?;
-                            if canon_next.is_dir() {
-                                seg_cwd = canon_next;
+                    if !flags_done && arg.text.starts_with('-') && arg.text.len() > 1 {
+                        if verb_basename == "cd" {
+                            for ch in arg.text[1..].chars() {
+                                match ch {
+                                    'L' => physical_mode = false,
+                                    'P' => physical_mode = true,
+                                    'e' | '@' => {}
+                                    _ => {
+                                        anyhow::bail!(
+                                            "Workflow shell cd option '{}' is unsupported (refused for private discovery safety)",
+                                            arg.display()
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(verb_basename.as_str(), "pushd" | "popd")
+                            && arg.text[1..].chars().all(|c| c == 'n')
+                        {
+                            has_no_move_flag = true;
+                            continue;
+                        }
+                        anyhow::bail!(
+                            "Workflow shell {} option '{}' is unsupported (refused for private discovery safety)",
+                            verb_basename,
+                            arg.display()
+                        );
+                    }
+                    positional.push(arg);
+                }
+
+                if verb_basename == "popd" && !positional.is_empty() {
+                    anyhow::bail!(
+                        "Workflow shell popd argument '{}' is unsupported (refused for private discovery safety)",
+                        positional[0].display()
+                    );
+                }
+                if positional.len() > 1 {
+                    anyhow::bail!(
+                        "Workflow shell {} with multiple operands is unsupported (refused for private discovery safety)",
+                        verb_basename
+                    );
+                }
+
+                let target_arg = positional.first().copied();
+                let mut moved_states: Vec<ShellDirState> = Vec::new();
+                let mut fallible_states: Vec<ShellDirState> = Vec::new();
+
+                for st in &entry_states {
+                    let cur_dir = st.cwd();
+                    let env = ShellVetEnv {
+                        logical_cwd: &cur_dir.logical,
+                        physical_cwd: &cur_dir.physical,
+                        workflow_root,
+                        checker,
+                    };
+                    match (verb_basename.as_str(), target_arg) {
+                        ("cd", Some(arg)) if arg.text == "-" => {
+                            if let Some(prev) = &st.oldpwd {
+                                let next_dir = if physical_mode {
+                                    TrackedDir {
+                                        logical: prev.physical.clone(),
+                                        physical: prev.physical.clone(),
+                                    }
+                                } else {
+                                    prev.clone()
+                                };
+                                Self::reject_private_discovery_components(
+                                    &next_dir.logical,
+                                    "working_dir",
+                                    arg.display(),
+                                )?;
+                                Self::reject_private_discovery_components(
+                                    &next_dir.physical,
+                                    "working_dir",
+                                    arg.display(),
+                                )?;
+                                checker.check_path(&next_dir.logical.to_string_lossy())?;
+                                checker.check_path(&next_dir.physical.to_string_lossy())?;
+                                let mut next_st = st.clone();
+                                next_st.oldpwd = Some(cur_dir.clone());
+                                next_st.dirstack[0] = next_dir;
+                                merge_states(&mut moved_states, [next_st])?;
+                            } else {
+                                merge_states(&mut fallible_states, [st.clone()])?;
                             }
                         }
+                        ("cd", None) => {
+                            let (resolved, certain) = Self::resolve_and_vet_cd_target(
+                                &env,
+                                "~",
+                                true,
+                                "~",
+                                physical_mode,
+                            )?;
+                            if let Some(next_dir) = resolved {
+                                let mut next_st = st.clone();
+                                next_st.oldpwd = Some(cur_dir.clone());
+                                next_st.dirstack[0] = next_dir;
+                                merge_states(&mut moved_states, [next_st])?;
+                                if !certain {
+                                    merge_states(&mut fallible_states, [st.clone()])?;
+                                }
+                            } else {
+                                merge_states(&mut fallible_states, [st.clone()])?;
+                            }
+                        }
+                        ("cd" | "pushd", Some(arg)) => {
+                            if arg.text.is_empty() {
+                                merge_states(&mut moved_states, [st.clone()])?;
+                                merge_states(&mut fallible_states, [st.clone()])?;
+                            } else {
+                                let (resolved, certain) = Self::resolve_and_vet_cd_target(
+                                    &env,
+                                    &arg.text,
+                                    arg.has_unquoted_leading_tilde(),
+                                    arg.display(),
+                                    physical_mode,
+                                )?;
+                                if let Some(next_dir) = resolved {
+                                    let mut next_st = st.clone();
+                                    if verb_basename == "pushd" {
+                                        if has_no_move_flag {
+                                            next_st.dirstack.insert(1, next_dir);
+                                        } else {
+                                            next_st.oldpwd = Some(cur_dir.clone());
+                                            next_st.dirstack.insert(0, next_dir);
+                                        }
+                                    } else {
+                                        next_st.oldpwd = Some(cur_dir.clone());
+                                        next_st.dirstack[0] = next_dir;
+                                    }
+                                    merge_states(&mut moved_states, [next_st])?;
+                                    if !certain {
+                                        merge_states(&mut fallible_states, [st.clone()])?;
+                                    }
+                                } else {
+                                    merge_states(&mut fallible_states, [st.clone()])?;
+                                }
+                            }
+                        }
+                        ("pushd", None) => {
+                            if st.dirstack.len() >= 2 {
+                                let mut next_st = st.clone();
+                                if !has_no_move_flag {
+                                    next_st.oldpwd = Some(cur_dir.clone());
+                                    next_st.dirstack.swap(0, 1);
+                                }
+                                merge_states(&mut moved_states, [next_st])?;
+                            } else {
+                                merge_states(&mut fallible_states, [st.clone()])?;
+                            }
+                        }
+                        ("popd", None) if st.dirstack.len() >= 2 => {
+                            let mut next_st = st.clone();
+                            if has_no_move_flag {
+                                next_st.dirstack.remove(1);
+                            } else {
+                                let prev = next_st.dirstack.remove(0);
+                                next_st.oldpwd = Some(prev);
+                            }
+                            merge_states(&mut moved_states, [next_st])?;
+                        }
+                        _ => {
+                            merge_states(&mut fallible_states, [st.clone()])?;
+                        }
                     }
-                    break;
                 }
+
+                if seg_is_isolated || saw_external_wrapper {
+                    seg_zero = entry_states.clone();
+                    seg_nonzero = entry_states.clone();
+                } else if saw_ambiguous_wrapper || pending_func_body {
+                    merge_states(&mut seg_zero, entry_states.iter().cloned())?;
+                    merge_states(&mut seg_zero, moved_states)?;
+                    seg_nonzero = seg_zero.clone();
+                } else if seg_has_bang {
+                    seg_zero = fallible_states;
+                    seg_nonzero = moved_states;
+                } else {
+                    seg_zero = moved_states;
+                    seg_nonzero = fallible_states;
+                }
+            } else if let Some(post_eval) = eval_out_states {
+                merge_states(&mut seg_zero, entry_states.iter().cloned())?;
+                merge_states(&mut seg_zero, post_eval)?;
+                seg_nonzero = seg_zero.clone();
+            } else {
+                seg_zero = entry_states.clone();
+                seg_nonzero = entry_states.clone();
             }
+
+            apply_term_op(
+                seg.term_op,
+                seg_zero,
+                seg_nonzero,
+                &mut entry_states,
+                &mut acc_zero,
+                &mut acc_nonzero,
+                &mut compound_stack,
+            )?;
         }
 
-        Ok(())
+        union_all(&entry_states, &acc_zero, &acc_nonzero)
     }
 
     fn has_unquoted_shell_control(cmd: &str) -> bool {
@@ -4652,6 +6484,10 @@ impl WorkflowExecutor {
                 continue;
             }
             if b == b'\\' && !in_single {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                    continue;
+                }
                 escaped = true;
                 i += 1;
                 continue;
@@ -4660,8 +6496,15 @@ impl WorkflowExecutor {
                 b'\'' if !in_double => in_single = !in_single,
                 b'"' if !in_single => in_double = !in_double,
                 b'`' if !in_single => return true,
-                b'$' if !in_single && i + 1 < bytes.len() && bytes[i + 1] == b'(' => return true,
-                b';' | b'|' | b'&' | b'>' | b'<' | b'\n' | b'\r' if !in_single && !in_double => {
+                b'$' if !in_single => {
+                    let next = Self::skip_backslash_lf(bytes, i + 1);
+                    if next < bytes.len() && bytes[next] == b'(' {
+                        return true;
+                    }
+                }
+                b';' | b'|' | b'&' | b'>' | b'<' | b'\n' | b'\r' | b'(' | b')'
+                    if !in_single && !in_double =>
+                {
                     return true;
                 }
                 _ => {}
@@ -6658,6 +8501,1445 @@ impl WorkflowExecutor {
         guard.0.clear();
         results.sort_by_key(|(idx, _, _)| *idx);
         results
+    }
+}
+
+const MAX_WORKFLOW_BRACE_EXPANSIONS: usize = 64;
+const MAX_WORKFLOW_GLOB_MATCHES: usize = 1024;
+const WORKFLOW_PRIVATE_DISCOVERY_DIRS: &[&str] = &[
+    ".git",
+    ".selfware",
+    ".claude",
+    ".codex",
+    ".agents",
+    ".qwen",
+    ".superpowers",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShellChar {
+    ch: char,
+    quoted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathPolicyMode {
+    None,
+    OperandRead,
+    InputRedirect,
+    OutputRedirect,
+    ReadWriteRedirect,
+}
+
+impl PathPolicyMode {
+    fn is_enabled(self) -> bool {
+        self != Self::None
+    }
+
+    fn is_redirect(self) -> bool {
+        matches!(
+            self,
+            Self::InputRedirect | Self::OutputRedirect | Self::ReadWriteRedirect
+        )
+    }
+
+    fn check(
+        self,
+        checker: &crate::safety::SafetyChecker,
+        probe: &Path,
+        allow_dev_null_write: bool,
+    ) -> Result<()> {
+        let probe_str = probe.to_string_lossy();
+        match self {
+            Self::None => Ok(()),
+            Self::OperandRead | Self::InputRedirect => {
+                checker.check_path(&probe_str)?;
+                Ok(())
+            }
+            Self::OutputRedirect => {
+                if !allow_dev_null_write {
+                    checker.check_path_for_write(&probe_str)?;
+                }
+                Ok(())
+            }
+            Self::ReadWriteRedirect => {
+                checker.check_path(&probe_str)?;
+                checker.check_path_for_write(&probe_str)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TrackedDir {
+    logical: PathBuf,
+    physical: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ShellDirState {
+    /// Directory stack where `dirstack[0]` is always the active working directory.
+    dirstack: Vec<TrackedDir>,
+    oldpwd: Option<TrackedDir>,
+}
+
+impl ShellDirState {
+    fn initial(dir: TrackedDir) -> Self {
+        Self {
+            dirstack: vec![dir],
+            oldpwd: None,
+        }
+    }
+
+    fn cwd(&self) -> &TrackedDir {
+        &self.dirstack[0]
+    }
+}
+
+struct ShellVetEnv<'a> {
+    logical_cwd: &'a Path,
+    physical_cwd: &'a Path,
+    workflow_root: &'a Path,
+    checker: &'a crate::safety::SafetyChecker,
+}
+
+struct GlobWalkCtx<'a> {
+    orig_has_url_scheme: bool,
+    kind: &'a str,
+    raw_display: &'a str,
+    checker: &'a crate::safety::SafetyChecker,
+    policy_mode: PathPolicyMode,
+}
+
+enum GlobClassItem {
+    Single(char),
+    Range(char, char),
+    PosixClass(String),
+}
+
+enum GlobAtom {
+    Star,
+    AnyChar,
+    Literal(char),
+    Bracket {
+        negated: bool,
+        items: Vec<GlobClassItem>,
+    },
+}
+
+impl GlobAtom {
+    fn matches_exact_char(&self, target: char, allow_alpha_case_range: bool) -> Result<bool> {
+        match self {
+            Self::Star | Self::AnyChar => Ok(true),
+            Self::Literal(c) => Ok(*c == target),
+            Self::Bracket { negated, items } => {
+                let mut matched = false;
+                for item in items {
+                    let hit = match item {
+                        GlobClassItem::Single(c) => *c == target,
+                        GlobClassItem::Range(c1, c2) => {
+                            let raw_hit = (*c1..=*c2).contains(&target);
+                            let fold_hit = allow_alpha_case_range
+                                && !*negated
+                                && c1.is_ascii_alphabetic()
+                                && c2.is_ascii_alphabetic()
+                                && (c1.to_ascii_lowercase()..=c2.to_ascii_lowercase())
+                                    .contains(&target.to_ascii_lowercase());
+                            raw_hit || fold_hit
+                        }
+                        GlobClassItem::PosixClass(name) => match name.as_str() {
+                            "alpha" => target.is_alphabetic(),
+                            "lower" => target.is_lowercase(),
+                            "upper" => target.is_uppercase(),
+                            "alnum" => target.is_alphanumeric(),
+                            "word" => target.is_alphanumeric() || target == '_',
+                            "digit" => target.is_ascii_digit(),
+                            "xdigit" => target.is_ascii_hexdigit(),
+                            "space" => target.is_ascii_whitespace(),
+                            "blank" => matches!(target, ' ' | '\t'),
+                            "punct" => target.is_ascii_punctuation(),
+                            "graph" => target.is_ascii_graphic(),
+                            "print" => target == ' ' || target.is_ascii_graphic(),
+                            "cntrl" => target.is_ascii_control(),
+                            "ascii" => target.is_ascii(),
+                            _ => {
+                                anyhow::bail!(
+                                    "Workflow shell glob uses unknown POSIX character class '[:{}:]' (refused for private discovery safety)",
+                                    name
+                                );
+                            }
+                        },
+                    };
+                    if hit {
+                        matched = true;
+                        break;
+                    }
+                }
+                Ok(if *negated { !matched } else { matched })
+            }
+        }
+    }
+
+    fn matches_char(&self, target: char, case_insensitive: bool) -> Result<bool> {
+        if !case_insensitive {
+            return self.matches_exact_char(target, false);
+        }
+        if self.matches_exact_char(target, true)? {
+            return Ok(true);
+        }
+        let lo = target.to_ascii_lowercase();
+        if lo != target && self.matches_exact_char(lo, true)? {
+            return Ok(true);
+        }
+        let up = target.to_ascii_uppercase();
+        if up != target && up != lo && self.matches_exact_char(up, true)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl WorkflowExecutor {
+    fn shell_chars_to_string(chars: &[ShellChar]) -> String {
+        chars.iter().map(|c| c.ch).collect()
+    }
+
+    fn chars_have_unquoted_brace_or_glob(chars: &[ShellChar]) -> bool {
+        chars
+            .iter()
+            .any(|c| !c.quoted && matches!(c.ch, '{' | '}' | '*' | '?' | '[' | ']'))
+    }
+
+    fn chars_have_unquoted_glob(chars: &[ShellChar]) -> bool {
+        chars
+            .iter()
+            .any(|c| !c.quoted && matches!(c.ch, '*' | '?' | '['))
+    }
+
+    fn trim_outer_quote_chars(mut chars: &[ShellChar]) -> &[ShellChar] {
+        while let Some(first) = chars.first() {
+            if matches!(first.ch, '\'' | '"') {
+                chars = &chars[1..];
+            } else {
+                break;
+            }
+        }
+        while let Some(last) = chars.last() {
+            if matches!(last.ch, '\'' | '"') {
+                chars = &chars[..chars.len() - 1];
+            } else {
+                break;
+            }
+        }
+        chars
+    }
+
+    fn expand_tilde_shell_chars(chars: &[ShellChar]) -> Vec<ShellChar> {
+        let home = || {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .filter(|h| !h.is_empty())
+        };
+        if chars.len() == 1 && !chars[0].quoted && chars[0].ch == '~' {
+            if let Some(h) = home() {
+                return h.chars().map(|ch| ShellChar { ch, quoted: true }).collect();
+            }
+        }
+        if chars.len() >= 2
+            && !chars[0].quoted
+            && chars[0].ch == '~'
+            && !chars[1].quoted
+            && matches!(chars[1].ch, '/' | '\\')
+        {
+            if let Some(h) = home() {
+                let mut out: Vec<ShellChar> =
+                    h.chars().map(|ch| ShellChar { ch, quoted: true }).collect();
+                if !out.last().is_some_and(|c| matches!(c.ch, '/' | '\\')) {
+                    out.push(ShellChar {
+                        ch: std::path::MAIN_SEPARATOR,
+                        quoted: true,
+                    });
+                }
+                out.extend_from_slice(&chars[2..]);
+                return out;
+            }
+        }
+        chars.to_vec()
+    }
+
+    fn last_colon_outside_unquoted_brackets(chars: &[ShellChar]) -> Option<usize> {
+        let mut last_colon = None;
+        let mut i = 0;
+        while i < chars.len() {
+            if !chars[i].quoted && chars[i].ch == '[' {
+                let mut j = i + 1;
+                if j < chars.len() && !chars[j].quoted && matches!(chars[j].ch, '!' | '^') {
+                    j += 1;
+                }
+                let first_item = j;
+                let mut closed = None;
+                while j < chars.len() {
+                    if !chars[j].quoted && chars[j].ch == ']' && j > first_item {
+                        closed = Some(j);
+                        break;
+                    }
+                    if !chars[j].quoted
+                        && chars[j].ch == '['
+                        && j + 1 < chars.len()
+                        && !chars[j + 1].quoted
+                        && matches!(chars[j + 1].ch, ':' | '=' | '.')
+                    {
+                        let sub_kind = chars[j + 1].ch;
+                        let mut k = j + 2;
+                        let mut sub_closed = None;
+                        while k + 1 < chars.len() {
+                            if !chars[k].quoted
+                                && chars[k].ch == sub_kind
+                                && !chars[k + 1].quoted
+                                && chars[k + 1].ch == ']'
+                            {
+                                sub_closed = Some(k + 2);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if let Some(next_j) = sub_closed {
+                            j = next_j;
+                            continue;
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(close_idx) = closed {
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+            if chars[i].ch == ':' {
+                last_colon = Some(i);
+            }
+            i += 1;
+        }
+        last_colon
+    }
+
+    fn try_expand_brace_sequence(
+        inner_str: &str,
+        cap: usize,
+        raw_display: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let parts: Vec<&str> = inner_str.split("..").collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Ok(None);
+        }
+        let step: u64 = if parts.len() == 3 {
+            let Ok(raw_step) = parts[2].parse::<i64>() else {
+                return Ok(None);
+            };
+            raw_step.unsigned_abs().max(1)
+        } else {
+            1
+        };
+
+        if let (Ok(start), Ok(end)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+            let diff = start.abs_diff(end);
+            let count = (diff / step).saturating_add(1);
+            if count > cap as u64 {
+                anyhow::bail!(
+                    "Workflow shell token '{}' brace sequence exceeds expansion limit of {} (refused for private discovery safety)",
+                    raw_display,
+                    cap
+                );
+            }
+            let s0_digits = parts[0].strip_prefix(['-', '+']).unwrap_or(parts[0]);
+            let s1_digits = parts[1].strip_prefix(['-', '+']).unwrap_or(parts[1]);
+            let has_zero_pad = (s0_digits.len() > 1 && s0_digits.starts_with('0'))
+                || (s1_digits.len() > 1 && s1_digits.starts_with('0'));
+            let pad_width = parts[0].len().max(parts[1].len());
+
+            let mut out = Vec::with_capacity(count as usize);
+            let mut cur = start;
+            loop {
+                let plain = cur.to_string();
+                if has_zero_pad {
+                    let padded = if cur < 0 {
+                        format!(
+                            "-{:0width$}",
+                            cur.unsigned_abs(),
+                            width = pad_width.saturating_sub(1)
+                        )
+                    } else {
+                        format!("{:0width$}", cur, width = pad_width)
+                    };
+                    if padded != plain {
+                        if out.len() + 2 > cap {
+                            anyhow::bail!(
+                                "Workflow shell token '{}' brace sequence exceeds expansion limit of {} (refused for private discovery safety)",
+                                raw_display,
+                                cap
+                            );
+                        }
+                        out.push(padded);
+                    }
+                }
+                out.push(plain);
+                if start <= end {
+                    match cur.checked_add_unsigned(step) {
+                        Some(next) if next <= end => cur = next,
+                        _ => break,
+                    }
+                } else {
+                    match cur.checked_sub_unsigned(step) {
+                        Some(next) if next >= end => cur = next,
+                        _ => break,
+                    }
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        if parts[0].len() == 1 && parts[1].len() == 1 && parts[0].is_ascii() && parts[1].is_ascii()
+        {
+            let b0 = parts[0].as_bytes()[0];
+            let b1 = parts[1].as_bytes()[0];
+            let diff = b0.abs_diff(b1) as u64;
+            let count = (diff / step).saturating_add(1);
+            if count > cap as u64 {
+                anyhow::bail!(
+                    "Workflow shell token '{}' brace sequence exceeds expansion limit of {} (refused for private discovery safety)",
+                    raw_display,
+                    cap
+                );
+            }
+            let step_u8 = u8::try_from(step).unwrap_or(u8::MAX);
+            let mut out = Vec::with_capacity(count as usize);
+            let mut cur = b0;
+            loop {
+                out.push((cur as char).to_string());
+                if b0 <= b1 {
+                    match cur.checked_add(step_u8) {
+                        Some(next) if next <= b1 => cur = next,
+                        _ => break,
+                    }
+                } else {
+                    match cur.checked_sub(step_u8) {
+                        Some(next) if next >= b1 => cur = next,
+                        _ => break,
+                    }
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        Ok(None)
+    }
+
+    fn expand_brace_patterns(
+        chars: &[ShellChar],
+        cap: usize,
+        raw_display: &str,
+    ) -> Result<Vec<Vec<ShellChar>>> {
+        if chars.len() == 1 && !chars[0].quoted && matches!(chars[0].ch, '{' | '}') {
+            return Ok(vec![chars.to_vec()]);
+        }
+        if !chars.iter().any(|c| !c.quoted && matches!(c.ch, '{' | '}')) {
+            return Ok(vec![chars.to_vec()]);
+        }
+
+        let mut depth: i32 = 0;
+        for c in chars {
+            if !c.quoted {
+                if c.ch == '{' {
+                    depth += 1;
+                } else if c.ch == '}' {
+                    depth -= 1;
+                    if depth < 0 {
+                        anyhow::bail!(
+                            "Workflow shell token '{}' contains unmatched unquoted '}}' (refused for private discovery safety)",
+                            raw_display
+                        );
+                    }
+                }
+            }
+        }
+        if depth != 0 {
+            anyhow::bail!(
+                "Workflow shell token '{}' contains unclosed unquoted '{{' (refused for private discovery safety)",
+                raw_display
+            );
+        }
+
+        let mut queue: VecDeque<Vec<ShellChar>> = VecDeque::new();
+        queue.push_back(chars.to_vec());
+        let mut results: Vec<Vec<ShellChar>> = Vec::new();
+        let mut iterations: usize = 0;
+        let max_iterations = cap.saturating_mul(16).max(64);
+
+        while let Some(mut cur) = queue.pop_front() {
+            iterations += 1;
+            if iterations > max_iterations {
+                anyhow::bail!(
+                    "Workflow shell token '{}' exceeded brace expansion step limit (refused for private discovery safety)",
+                    raw_display
+                );
+            }
+
+            let Some(open_idx) = cur.iter().position(|c| !c.quoted && c.ch == '{') else {
+                if results.len() >= cap {
+                    anyhow::bail!(
+                        "Workflow shell token '{}' exceeds brace expansion limit of {} (refused for private discovery safety)",
+                        raw_display,
+                        cap
+                    );
+                }
+                results.push(cur);
+                continue;
+            };
+
+            let mut d: usize = 0;
+            let mut close_opt: Option<usize> = None;
+            let mut top_commas: Vec<usize> = Vec::new();
+            let mut has_nested_open = false;
+            for (idx, c) in cur.iter().enumerate().skip(open_idx) {
+                if !c.quoted {
+                    if c.ch == '{' {
+                        if idx > open_idx {
+                            has_nested_open = true;
+                        }
+                        d += 1;
+                    } else if c.ch == '}' {
+                        d -= 1;
+                        if d == 0 {
+                            close_opt = Some(idx);
+                            break;
+                        }
+                    } else if c.ch == ',' && d == 1 {
+                        top_commas.push(idx);
+                    }
+                }
+            }
+
+            let Some(close_idx) = close_opt else {
+                anyhow::bail!(
+                    "Workflow shell token '{}' contains unclosed unquoted '{{' (refused for private discovery safety)",
+                    raw_display
+                );
+            };
+
+            if !top_commas.is_empty() {
+                let alt_count = top_commas.len() + 1;
+                if results.len() + queue.len() + alt_count > cap {
+                    anyhow::bail!(
+                        "Workflow shell token '{}' exceeds brace expansion limit of {} (refused for private discovery safety)",
+                        raw_display,
+                        cap
+                    );
+                }
+                let prefix = &cur[..open_idx];
+                let suffix = &cur[close_idx + 1..];
+                let mut seg_start = open_idx + 1;
+                for &comma_idx in &top_commas {
+                    let mut next_word =
+                        Vec::with_capacity(prefix.len() + (comma_idx - seg_start) + suffix.len());
+                    next_word.extend_from_slice(prefix);
+                    next_word.extend_from_slice(&cur[seg_start..comma_idx]);
+                    next_word.extend_from_slice(suffix);
+                    queue.push_back(next_word);
+                    seg_start = comma_idx + 1;
+                }
+                let mut last_word =
+                    Vec::with_capacity(prefix.len() + (close_idx - seg_start) + suffix.len());
+                last_word.extend_from_slice(prefix);
+                last_word.extend_from_slice(&cur[seg_start..close_idx]);
+                last_word.extend_from_slice(suffix);
+                queue.push_back(last_word);
+                continue;
+            }
+
+            let inner = &cur[open_idx + 1..close_idx];
+            if !has_nested_open && !inner.is_empty() && inner.iter().all(|c| !c.quoted) {
+                let inner_str = Self::shell_chars_to_string(inner);
+                if let Some(seq_items) =
+                    Self::try_expand_brace_sequence(&inner_str, cap, raw_display)?
+                {
+                    if results.len() + queue.len() + seq_items.len() > cap {
+                        anyhow::bail!(
+                            "Workflow shell token '{}' exceeds brace expansion limit of {} (refused for private discovery safety)",
+                            raw_display,
+                            cap
+                        );
+                    }
+                    let prefix = &cur[..open_idx];
+                    let suffix = &cur[close_idx + 1..];
+                    for item in seq_items {
+                        let mut next_word =
+                            Vec::with_capacity(prefix.len() + item.len() + suffix.len());
+                        next_word.extend_from_slice(prefix);
+                        for ch in item.chars() {
+                            next_word.push(ShellChar { ch, quoted: false });
+                        }
+                        next_word.extend_from_slice(suffix);
+                        queue.push_back(next_word);
+                    }
+                    continue;
+                }
+            } else if !has_nested_open
+                && inner
+                    .windows(2)
+                    .any(|w| !w[0].quoted && w[0].ch == '.' && !w[1].quoted && w[1].ch == '.')
+            {
+                anyhow::bail!(
+                    "Workflow shell token '{}' contains ambiguous quoted brace range (refused for private discovery safety)",
+                    raw_display
+                );
+            }
+
+            cur[open_idx].quoted = true;
+            cur[close_idx].quoted = true;
+            queue.push_front(cur);
+        }
+
+        Ok(results)
+    }
+
+    fn shell_glob_component_matches(
+        pat: &[ShellChar],
+        candidate: &str,
+        case_insensitive: bool,
+    ) -> Result<bool> {
+        let mut atoms: Vec<GlobAtom> = Vec::new();
+        let mut p = 0;
+        while p < pat.len() {
+            let sc = pat[p];
+            if sc.quoted {
+                atoms.push(GlobAtom::Literal(sc.ch));
+                p += 1;
+                continue;
+            }
+            match sc.ch {
+                '*' => {
+                    if !matches!(atoms.last(), Some(GlobAtom::Star)) {
+                        atoms.push(GlobAtom::Star);
+                    }
+                    p += 1;
+                }
+                '?' => {
+                    atoms.push(GlobAtom::AnyChar);
+                    p += 1;
+                }
+                '[' => {
+                    let mut j = p + 1;
+                    let mut negated = false;
+                    if j < pat.len() && !pat[j].quoted && matches!(pat[j].ch, '!' | '^') {
+                        negated = true;
+                        j += 1;
+                    }
+                    let first_item_idx = j;
+                    let mut items: Vec<GlobClassItem> = Vec::new();
+                    let mut found_close: Option<usize> = None;
+
+                    while j < pat.len() {
+                        if !pat[j].quoted && pat[j].ch == ']' && j > first_item_idx {
+                            found_close = Some(j);
+                            break;
+                        }
+                        if !pat[j].quoted
+                            && pat[j].ch == '['
+                            && j + 1 < pat.len()
+                            && !pat[j + 1].quoted
+                            && matches!(pat[j + 1].ch, ':' | '=' | '.')
+                        {
+                            let sub_kind = pat[j + 1].ch;
+                            let mut k = j + 2;
+                            let mut sub_end = None;
+                            while k + 1 < pat.len() {
+                                if !pat[k].quoted
+                                    && pat[k].ch == sub_kind
+                                    && !pat[k + 1].quoted
+                                    && pat[k + 1].ch == ']'
+                                {
+                                    sub_end = Some(k);
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            if let Some(end_idx) = sub_end {
+                                let sub = Self::shell_chars_to_string(&pat[j + 2..end_idx]);
+                                if sub_kind == ':' {
+                                    items.push(GlobClassItem::PosixClass(sub));
+                                } else {
+                                    let mut sub_chars = sub.chars();
+                                    if let (Some(only_ch), None) =
+                                        (sub_chars.next(), sub_chars.next())
+                                    {
+                                        items.push(GlobClassItem::Single(only_ch));
+                                    } else {
+                                        anyhow::bail!(
+                                            "Workflow shell glob uses unsupported multi-character collating/equivalence class (refused for private discovery safety)"
+                                        );
+                                    }
+                                }
+                                j = end_idx + 2;
+                                continue;
+                            }
+                        }
+                        let start_ch = pat[j].ch;
+                        if j + 2 < pat.len()
+                            && !pat[j + 1].quoted
+                            && pat[j + 1].ch == '-'
+                            && (pat[j + 2].quoted || pat[j + 2].ch != ']')
+                        {
+                            if !pat[j + 2].quoted
+                                && pat[j + 2].ch == '['
+                                && j + 3 < pat.len()
+                                && !pat[j + 3].quoted
+                                && matches!(pat[j + 3].ch, ':' | '=' | '.')
+                            {
+                                anyhow::bail!(
+                                    "Workflow shell glob uses ambiguous POSIX class endpoint in character range (refused for private discovery safety)"
+                                );
+                            }
+                            items.push(GlobClassItem::Range(start_ch, pat[j + 2].ch));
+                            j += 3;
+                            continue;
+                        }
+                        items.push(GlobClassItem::Single(start_ch));
+                        j += 1;
+                    }
+
+                    if let Some(close_idx) = found_close {
+                        atoms.push(GlobAtom::Bracket { negated, items });
+                        p = close_idx + 1;
+                    } else {
+                        atoms.push(GlobAtom::Literal('['));
+                        p += 1;
+                    }
+                }
+                other => {
+                    atoms.push(GlobAtom::Literal(other));
+                    p += 1;
+                }
+            }
+        }
+
+        let cand_chars: Vec<char> = candidate.chars().collect();
+        let n = cand_chars.len();
+        let mut dp = vec![false; n + 1];
+        dp[0] = true;
+        for atom in &atoms {
+            if matches!(atom, GlobAtom::Star) {
+                if let Some(first) = dp.iter().position(|&b| b) {
+                    dp[first..].fill(true);
+                }
+            } else {
+                let mut next_dp = vec![false; n + 1];
+                for (idx, &ch) in cand_chars.iter().enumerate() {
+                    if dp[idx] && atom.matches_char(ch, case_insensitive)? {
+                        next_dp[idx + 1] = true;
+                    }
+                }
+                dp = next_dp;
+            }
+        }
+        Ok(dp[n])
+    }
+
+    fn walk_and_vet_glob_from_base(
+        base_dir: &Path,
+        is_abs: bool,
+        components: &[&[ShellChar]],
+        ctx: &GlobWalkCtx<'_>,
+    ) -> Result<()> {
+        let mut non_glob_prefix = if is_abs {
+            PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+        } else {
+            PathBuf::new()
+        };
+        let mut non_glob_count = 0usize;
+        for comp in components {
+            if Self::chars_have_unquoted_glob(comp) {
+                break;
+            }
+            non_glob_prefix.push(Self::shell_chars_to_string(comp));
+            non_glob_count += 1;
+        }
+        if is_abs || non_glob_count > 0 {
+            Self::inspect_path_for_private_discovery(
+                &non_glob_prefix,
+                base_dir,
+                ctx.kind,
+                ctx.raw_display,
+                0,
+            )?;
+        }
+
+        let mut current_paths: Vec<PathBuf> = vec![if is_abs {
+            PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+        } else {
+            base_dir.to_path_buf()
+        }];
+
+        for comp in components {
+            let mut next_paths: Vec<PathBuf> = Vec::new();
+            if !Self::chars_have_unquoted_glob(comp) {
+                let comp_str = Self::shell_chars_to_string(comp);
+                for dir_path in &current_paths {
+                    let candidate_path = dir_path.join(&comp_str);
+                    Self::inspect_path_for_private_discovery(
+                        &candidate_path,
+                        base_dir,
+                        ctx.kind,
+                        ctx.raw_display,
+                        0,
+                    )?;
+                    match std::fs::symlink_metadata(&candidate_path) {
+                        Ok(meta) => {
+                            if ctx.policy_mode.is_enabled() && meta.file_type().is_symlink() {
+                                ctx.policy_mode.check(ctx.checker, &candidate_path, false)?;
+                            }
+                            next_paths.push(candidate_path);
+                        }
+                        Err(err) if Self::is_missing_path_io_error(&err) => {}
+                        Err(err) => {
+                            anyhow::bail!(
+                                "Workflow shell {} '{}' cannot inspect path '{}' (refused for private discovery safety): {}",
+                                ctx.kind,
+                                ctx.raw_display,
+                                candidate_path.display(),
+                                err
+                            );
+                        }
+                    }
+                }
+            } else {
+                for dir_path in &current_paths {
+                    match std::fs::read_dir(dir_path) {
+                        Ok(entries) => {
+                            for entry_res in entries {
+                                let entry = entry_res.map_err(|e| {
+                                    anyhow!(
+                                        "Workflow shell {} '{}' cannot read directory '{}' while vetting glob (refused for private discovery safety): {}",
+                                        ctx.kind,
+                                        ctx.raw_display,
+                                        dir_path.display(),
+                                        e
+                                    )
+                                })?;
+                                let file_name = entry.file_name();
+                                let file_name_str = file_name.to_string_lossy();
+                                if Self::shell_glob_component_matches(comp, &file_name_str, true)? {
+                                    let entry_path = dir_path.join(&file_name);
+                                    Self::inspect_path_for_private_discovery(
+                                        &entry_path,
+                                        base_dir,
+                                        ctx.kind,
+                                        ctx.raw_display,
+                                        0,
+                                    )?;
+                                    if ctx.policy_mode.is_enabled()
+                                        && std::fs::symlink_metadata(&entry_path)
+                                            .is_ok_and(|m| m.file_type().is_symlink())
+                                    {
+                                        ctx.policy_mode.check(ctx.checker, &entry_path, false)?;
+                                    }
+                                    if next_paths.len() >= MAX_WORKFLOW_GLOB_MATCHES {
+                                        anyhow::bail!(
+                                            "Workflow shell {} '{}' glob matched more than {} paths (refused for private discovery safety)",
+                                            ctx.kind,
+                                            ctx.raw_display,
+                                            MAX_WORKFLOW_GLOB_MATCHES
+                                        );
+                                    }
+                                    next_paths.push(entry_path);
+                                }
+                            }
+                        }
+                        Err(err) if Self::is_missing_path_io_error(&err) => {}
+                        Err(err) => {
+                            anyhow::bail!(
+                                "Workflow shell {} '{}' cannot read directory '{}' while vetting glob (refused for private discovery safety): {}",
+                                ctx.kind,
+                                ctx.raw_display,
+                                dir_path.display(),
+                                err
+                            );
+                        }
+                    }
+                }
+            }
+            current_paths = next_paths;
+            if current_paths.is_empty() {
+                break;
+            }
+        }
+
+        if !current_paths.is_empty() {
+            for matched in &current_paths {
+                Self::inspect_path_for_private_discovery(
+                    matched,
+                    base_dir,
+                    ctx.kind,
+                    ctx.raw_display,
+                    0,
+                )?;
+                if ctx.policy_mode.is_enabled() {
+                    ctx.policy_mode.check(ctx.checker, matched, false)?;
+                }
+            }
+        } else if ctx.policy_mode.is_enabled()
+            && !ctx.orig_has_url_scheme
+            && (is_abs || non_glob_count > 0 || ctx.policy_mode.is_redirect())
+        {
+            let prefix_probe = if is_abs {
+                non_glob_prefix
+            } else {
+                base_dir.join(&non_glob_prefix)
+            };
+            ctx.policy_mode.check(ctx.checker, &prefix_probe, false)?;
+        }
+
+        Ok(())
+    }
+
+    fn normalize_logical_path(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+                std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    let can_pop = matches!(
+                        out.components().next_back(),
+                        Some(std::path::Component::Normal(_))
+                    );
+                    if can_pop {
+                        out.pop();
+                    }
+                }
+                std::path::Component::Normal(part) => out.push(part),
+            }
+        }
+        if out.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            out
+        }
+    }
+
+    /// Resolve and vet a `cd` / `pushd` target directory under POSIX `-L` (logical `.` / `..`
+    /// collapse against `env.logical_cwd`) or `-P` (physical resolution against `env.physical_cwd`),
+    /// enforcing private-discovery and path-policy checks on BOTH the logical PWD and its
+    /// physical canonicalization. Returns `(Some(next_dir), is_certain_on_disk)` or `(None, false)`
+    /// when the target is an existing non-directory file.
+    fn resolve_and_vet_cd_target(
+        env: &ShellVetEnv<'_>,
+        raw_arg: &str,
+        arg_has_unquoted_tilde: bool,
+        raw_display: &str,
+        physical_mode: bool,
+    ) -> Result<(Option<TrackedDir>, bool)> {
+        if arg_has_unquoted_tilde
+            && raw_arg != "~"
+            && !raw_arg.starts_with("~/")
+            && !raw_arg.starts_with("~\\")
+        {
+            anyhow::bail!(
+                "Workflow shell working_dir '{}' uses unsupported tilde expansion (refused for private discovery safety)",
+                raw_display
+            );
+        }
+        let expanded = if arg_has_unquoted_tilde {
+            Self::expand_workflow_tilde(raw_arg)
+        } else {
+            raw_arg.to_string()
+        };
+        let p = Path::new(&expanded);
+        Self::reject_private_discovery_components(p, "working_dir", raw_display)?;
+
+        // Inspect uncollapsed `p` against logical, physical, and root bases so traversing
+        // through `.git/..` or `git_alias/..` is caught before lexical `..` collapse.
+        Self::inspect_path_for_private_discovery(
+            p,
+            env.logical_cwd,
+            "working_dir",
+            raw_display,
+            0,
+        )?;
+        if !p.is_absolute() && env.physical_cwd != env.logical_cwd {
+            Self::inspect_path_for_private_discovery(
+                p,
+                env.physical_cwd,
+                "working_dir",
+                raw_display,
+                0,
+            )?;
+        }
+        if !p.is_absolute()
+            && env.workflow_root != env.logical_cwd
+            && env.workflow_root != env.physical_cwd
+        {
+            Self::inspect_path_for_private_discovery(
+                p,
+                env.workflow_root,
+                "working_dir",
+                raw_display,
+                0,
+            )?;
+        }
+
+        if physical_mode {
+            let raw_phys = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                env.physical_cwd.join(p)
+            };
+            let collapsed_phys = Self::normalize_logical_path(&raw_phys);
+            Self::reject_private_discovery_components(&collapsed_phys, "working_dir", raw_display)?;
+            env.checker.check_path(&raw_phys.to_string_lossy())?;
+            env.checker.check_path(&collapsed_phys.to_string_lossy())?;
+            match raw_phys.canonicalize() {
+                Ok(canon) => {
+                    Self::reject_private_discovery_components(&canon, "working_dir", raw_display)?;
+                    env.checker.check_path(&canon.to_string_lossy())?;
+                    if canon.is_dir() {
+                        let readable = std::fs::read_dir(&canon).is_ok();
+                        Ok((
+                            Some(TrackedDir {
+                                logical: canon.clone(),
+                                physical: canon,
+                            }),
+                            readable,
+                        ))
+                    } else {
+                        Ok((None, false))
+                    }
+                }
+                Err(err) if Self::is_missing_path_io_error(&err) => {
+                    if std::fs::symlink_metadata(&raw_phys)
+                        .is_ok_and(|m| !m.is_dir() && !m.file_type().is_symlink())
+                    {
+                        return Ok((None, false));
+                    }
+                    let mut prospective_phys = collapsed_phys.clone();
+                    for anc in collapsed_phys.ancestors().skip(1) {
+                        if let Ok(canon_anc) = anc.canonicalize() {
+                            if let Ok(rem) = collapsed_phys.strip_prefix(anc) {
+                                prospective_phys =
+                                    Self::normalize_logical_path(&canon_anc.join(rem));
+                            }
+                            break;
+                        }
+                    }
+                    Self::reject_private_discovery_components(
+                        &prospective_phys,
+                        "working_dir",
+                        raw_display,
+                    )?;
+                    env.checker
+                        .check_path(&prospective_phys.to_string_lossy())?;
+                    Ok((
+                        Some(TrackedDir {
+                            logical: prospective_phys.clone(),
+                            physical: prospective_phys,
+                        }),
+                        false,
+                    ))
+                }
+                Err(err) => {
+                    anyhow::bail!(
+                        "Workflow shell working_dir '{}' cannot canonicalize '{}' (refused for private discovery safety): {}",
+                        raw_display,
+                        raw_phys.display(),
+                        err
+                    );
+                }
+            }
+        } else {
+            let joined_logical = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                env.logical_cwd.join(p)
+            };
+            let collapsed_logical = Self::normalize_logical_path(&joined_logical);
+            Self::reject_private_discovery_components(
+                &collapsed_logical,
+                "working_dir",
+                raw_display,
+            )?;
+            Self::inspect_path_for_private_discovery(
+                &collapsed_logical,
+                env.workflow_root,
+                "working_dir",
+                raw_display,
+                0,
+            )?;
+            env.checker
+                .check_path(&collapsed_logical.to_string_lossy())?;
+            match collapsed_logical.canonicalize() {
+                Ok(canon_phys) => {
+                    Self::reject_private_discovery_components(
+                        &canon_phys,
+                        "working_dir",
+                        raw_display,
+                    )?;
+                    env.checker.check_path(&canon_phys.to_string_lossy())?;
+                    if canon_phys.is_dir() {
+                        let readable = std::fs::read_dir(&canon_phys).is_ok();
+                        Ok((
+                            Some(TrackedDir {
+                                logical: collapsed_logical,
+                                physical: canon_phys,
+                            }),
+                            readable,
+                        ))
+                    } else {
+                        Ok((None, false))
+                    }
+                }
+                Err(err) if Self::is_missing_path_io_error(&err) => {
+                    if std::fs::symlink_metadata(&collapsed_logical)
+                        .is_ok_and(|m| !m.is_dir() && !m.file_type().is_symlink())
+                    {
+                        return Ok((None, false));
+                    }
+                    let mut prospective_phys = collapsed_logical.clone();
+                    for anc in collapsed_logical.ancestors().skip(1) {
+                        if let Ok(canon_anc) = anc.canonicalize() {
+                            if let Ok(rem) = collapsed_logical.strip_prefix(anc) {
+                                prospective_phys =
+                                    Self::normalize_logical_path(&canon_anc.join(rem));
+                            }
+                            break;
+                        }
+                    }
+                    Self::reject_private_discovery_components(
+                        &prospective_phys,
+                        "working_dir",
+                        raw_display,
+                    )?;
+                    env.checker
+                        .check_path(&prospective_phys.to_string_lossy())?;
+                    Ok((
+                        Some(TrackedDir {
+                            logical: collapsed_logical,
+                            physical: prospective_phys,
+                        }),
+                        false,
+                    ))
+                }
+                Err(err) => {
+                    anyhow::bail!(
+                        "Workflow shell working_dir '{}' cannot canonicalize '{}' (refused for private discovery safety): {}",
+                        raw_display,
+                        collapsed_logical.display(),
+                        err
+                    );
+                }
+            }
+        }
+    }
+
+    fn vet_single_path_pattern(
+        pat_chars: &[ShellChar],
+        kind: &str,
+        raw_display: &str,
+        env: &ShellVetEnv<'_>,
+        policy_mode: PathPolicyMode,
+    ) -> Result<()> {
+        if pat_chars.is_empty() {
+            return Ok(());
+        }
+        let orig_cand = Self::shell_chars_to_string(pat_chars);
+        Self::reject_private_discovery_in_token_fragments(&orig_cand, kind, raw_display)?;
+
+        let tilde_expanded = Self::expand_tilde_shell_chars(pat_chars);
+        let expanded_str = Self::shell_chars_to_string(&tilde_expanded);
+
+        if !Self::chars_have_unquoted_glob(&tilde_expanded) {
+            let cand_path = Path::new(&expanded_str);
+            let mut exists_on_disk = Self::inspect_path_for_private_discovery(
+                cand_path,
+                env.physical_cwd,
+                kind,
+                raw_display,
+                0,
+            )?;
+            let mut lex_logical_probe: Option<PathBuf> = None;
+            if !cand_path.is_absolute() && env.logical_cwd != env.physical_cwd {
+                let exists_in_logical = Self::inspect_path_for_private_discovery(
+                    cand_path,
+                    env.logical_cwd,
+                    kind,
+                    raw_display,
+                    0,
+                )?;
+                exists_on_disk = exists_on_disk || exists_in_logical;
+
+                let raw_logical_join = env.logical_cwd.join(cand_path);
+                let collapsed = Self::normalize_logical_path(&raw_logical_join);
+                if collapsed != raw_logical_join {
+                    let exists_collapsed = Self::inspect_path_for_private_discovery(
+                        &collapsed,
+                        env.workflow_root,
+                        kind,
+                        raw_display,
+                        0,
+                    )?;
+                    exists_on_disk = exists_on_disk || exists_collapsed;
+                    lex_logical_probe = Some(collapsed);
+                }
+            }
+            if !cand_path.is_absolute()
+                && env.workflow_root != env.physical_cwd
+                && env.workflow_root != env.logical_cwd
+            {
+                let exists_in_root = Self::inspect_path_for_private_discovery(
+                    cand_path,
+                    env.workflow_root,
+                    kind,
+                    raw_display,
+                    0,
+                )?;
+                exists_on_disk = exists_on_disk || exists_in_root;
+            }
+            if policy_mode.is_enabled() {
+                let phys_probe = if cand_path.is_absolute() {
+                    cand_path.to_path_buf()
+                } else {
+                    env.physical_cwd.join(cand_path)
+                };
+                let is_real_dev_null = expanded_str == "/dev/null"
+                    && std::fs::symlink_metadata("/dev/null")
+                        .is_ok_and(|m| !m.file_type().is_symlink());
+                let looks_like_clean_slashed_path = (orig_cand.contains('/')
+                    || orig_cand.contains('\\'))
+                    && !orig_cand.contains("://")
+                    && !orig_cand.chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '$' | '`'
+                                    | '('
+                                    | ')'
+                                    | '{'
+                                    | '}'
+                                    | '['
+                                    | ']'
+                                    | '|'
+                                    | ';'
+                                    | '*'
+                                    | '?'
+                            )
+                    });
+                let logical_probe = (!cand_path.is_absolute()
+                    && env.logical_cwd != env.physical_cwd)
+                    .then(|| env.logical_cwd.join(cand_path));
+                let any_probe_exists = phys_probe.exists()
+                    || logical_probe.as_ref().is_some_and(|p| p.exists())
+                    || lex_logical_probe.as_ref().is_some_and(|p| p.exists());
+                if policy_mode.is_redirect()
+                    || exists_on_disk
+                    || any_probe_exists
+                    || looks_like_clean_slashed_path
+                {
+                    policy_mode.check(env.checker, &phys_probe, is_real_dev_null)?;
+                    if let Some(lp) = &logical_probe {
+                        policy_mode.check(env.checker, lp, is_real_dev_null)?;
+                    }
+                    if let Some(clp) = &lex_logical_probe {
+                        policy_mode.check(env.checker, clp, is_real_dev_null)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let is_abs = tilde_expanded
+            .first()
+            .is_some_and(|c| c.ch == '/' || (cfg!(windows) && c.ch == '\\'));
+        let mut components: Vec<&[ShellChar]> = Vec::new();
+        let mut seg_start: Option<usize> = None;
+        for (idx, sc) in tilde_expanded.iter().enumerate() {
+            if matches!(sc.ch, '/' | '\\') {
+                if let Some(start) = seg_start.take() {
+                    components.push(&tilde_expanded[start..idx]);
+                }
+            } else if seg_start.is_none() {
+                seg_start = Some(idx);
+            }
+        }
+        if let Some(start) = seg_start {
+            components.push(&tilde_expanded[start..]);
+        }
+
+        for comp in &components {
+            let comp_str = Self::shell_chars_to_string(comp);
+            if Self::chars_have_unquoted_glob(comp) {
+                for &priv_name in WORKFLOW_PRIVATE_DISCOVERY_DIRS {
+                    if Self::shell_glob_component_matches(comp, priv_name, true)? {
+                        anyhow::bail!(
+                            "Workflow shell {} '{}' glob component '{}' can match forbidden private discovery directory '{}'",
+                            kind,
+                            raw_display,
+                            comp_str,
+                            priv_name
+                        );
+                    }
+                }
+            } else if crate::safety::source_context::is_private_discovery_dir_name(
+                std::ffi::OsStr::new(&comp_str),
+            ) {
+                anyhow::bail!(
+                    "Workflow shell {} '{}' targets forbidden private discovery directory '{}'",
+                    kind,
+                    raw_display,
+                    comp_str
+                );
+            }
+        }
+
+        let walk_ctx = GlobWalkCtx {
+            orig_has_url_scheme: orig_cand.contains("://"),
+            kind,
+            raw_display,
+            checker: env.checker,
+            policy_mode,
+        };
+        Self::walk_and_vet_glob_from_base(env.physical_cwd, is_abs, &components, &walk_ctx)?;
+        if !is_abs && env.logical_cwd != env.physical_cwd {
+            Self::walk_and_vet_glob_from_base(env.logical_cwd, is_abs, &components, &walk_ctx)?;
+            // Also collapse leading `.` / `..` components lexically against `env.logical_cwd`.
+            let mut lex_base = env.logical_cwd.to_path_buf();
+            let mut consumed = 0usize;
+            while consumed < components.len()
+                && !Self::chars_have_unquoted_glob(components[consumed])
+            {
+                let s = Self::shell_chars_to_string(components[consumed]);
+                if s == "." {
+                    consumed += 1;
+                } else if s == ".." {
+                    lex_base = Self::normalize_logical_path(&lex_base.join(".."));
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            if consumed > 0 {
+                Self::walk_and_vet_glob_from_base(
+                    &lex_base,
+                    false,
+                    &components[consumed..],
+                    &walk_ctx,
+                )?;
+            }
+        }
+        if !is_abs && env.workflow_root != env.physical_cwd && env.workflow_root != env.logical_cwd
+        {
+            let root_priv_ctx = GlobWalkCtx {
+                policy_mode: PathPolicyMode::None,
+                ..walk_ctx
+            };
+            Self::walk_and_vet_glob_from_base(
+                env.workflow_root,
+                is_abs,
+                &components,
+                &root_priv_ctx,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn vet_expanded_pattern_chars(
+        variant: &[ShellChar],
+        kind: &str,
+        raw_display: &str,
+        env: &ShellVetEnv<'_>,
+        policy_mode: PathPolicyMode,
+    ) -> Result<()> {
+        if variant.is_empty() {
+            return Ok(());
+        }
+        let cand = Self::shell_chars_to_string(variant);
+        Self::reject_private_discovery_in_token_fragments(&cand, kind, raw_display)?;
+
+        if !cand.starts_with('-') && !cand.contains("://") {
+            if let Some(colon_idx) = Self::last_colon_outside_unquoted_brackets(variant) {
+                let after_colon = &variant[colon_idx + 1..];
+                if !after_colon.is_empty() {
+                    Self::vet_single_path_pattern(
+                        after_colon,
+                        kind,
+                        raw_display,
+                        env,
+                        PathPolicyMode::None,
+                    )?;
+                }
+            }
+        }
+
+        Self::vet_single_path_pattern(variant, kind, raw_display, env, policy_mode)
+    }
+
+    fn vet_short_flag_chars(
+        flag_chars: &[ShellChar],
+        env: &ShellVetEnv<'_>,
+        raw_display: &str,
+    ) -> Result<()> {
+        let flag_tok = Self::shell_chars_to_string(flag_chars);
+        Self::reject_private_discovery_in_token_fragments(&flag_tok, "operand", raw_display)?;
+        if !flag_tok.starts_with('-') || flag_tok.starts_with("--") || flag_tok.contains('=') {
+            return Ok(());
+        }
+        let mut k = 1;
+        while k < flag_chars.len() && flag_chars[k].ch.is_ascii_alphanumeric() {
+            k += 1;
+            if k >= flag_chars.len() {
+                continue;
+            }
+            let suffix_chars = &flag_chars[k..];
+            let suffix = Self::shell_chars_to_string(suffix_chars);
+            Self::reject_private_discovery_in_token_fragments(&suffix, "operand", raw_display)?;
+            let looks_path_like = suffix.contains('/')
+                || suffix.contains('\\')
+                || suffix.starts_with('.')
+                || suffix.starts_with('~')
+                || Self::chars_have_unquoted_brace_or_glob(suffix_chars);
+            if looks_path_like {
+                Self::vet_single_path_pattern(
+                    suffix_chars,
+                    "operand",
+                    raw_display,
+                    env,
+                    PathPolicyMode::None,
+                )?;
+            } else if k == 2 {
+                for base_dir in [
+                    Some(env.physical_cwd),
+                    (env.logical_cwd != env.physical_cwd).then_some(env.logical_cwd),
+                    (env.workflow_root != env.physical_cwd && env.workflow_root != env.logical_cwd)
+                        .then_some(env.workflow_root),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let direct = base_dir.join(&suffix);
+                    if std::fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        Self::inspect_path_for_private_discovery(
+                            Path::new(&suffix),
+                            base_dir,
+                            "operand",
+                            raw_display,
+                            0,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -509,7 +509,7 @@ class TestMockAndLiveCliIntegration(unittest.TestCase):
             self.assertTrue(manifest["executed_in_sandbox"])
             self.assertEqual(manifest["quarantined_rows"], 0)
             self.assertGreaterEqual(manifest["catalog_counts"]["tools"], 106)
-            self.assertEqual(manifest["catalog_counts"]["boot_tools"], 26)
+            self.assertEqual(manifest["catalog_counts"]["boot_tools"], 33)
 
 
 class TestSymlinkSafeOutputWriter(unittest.TestCase):

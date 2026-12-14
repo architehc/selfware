@@ -1209,6 +1209,175 @@ class Day0InstallersTests(unittest.TestCase):
         self.assertIn("selfware boot", doc_text)
         self.assertIn("selfware guide", doc_text)
 
+    def test_install_sh_refuses_archive_symlink_without_chmodding_target_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+            victim_file = tmp_path / "victim_secret_0600"
+            victim_file.write_text("SECRET_CONTENT\n", encoding="utf-8")
+            victim_file.chmod(0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(victim_file).st_mode), 0o600)
+
+            def _build_symlink_archive(link_member: str) -> tuple[bytes, str]:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    if link_member != "selfware":
+                        exe_bytes = b"#!/bin/sh\necho ok\n"
+                        exe_info = tarfile.TarInfo(name="selfware")
+                        exe_info.size = len(exe_bytes)
+                        exe_info.mode = 0o755
+                        tf.addfile(exe_info, io.BytesIO(exe_bytes))
+                    sym_info = tarfile.TarInfo(name=link_member)
+                    sym_info.type = tarfile.SYMTYPE
+                    sym_info.linkname = str(victim_file)
+                    tf.addfile(sym_info)
+                raw = buf.getvalue()
+                return raw, hashlib.sha256(raw).hexdigest()
+
+            for member_name in ("selfware", "bin/llama-server"):
+                tar_bytes, tar_sha = _build_symlink_archive(member_name)
+                routes = {
+                    "/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip"),
+                }
+                with _MockReleaseServer(routes) as srv:
+                    install_dir = tmp_path / f"install_{member_name.replace('/', '_')}"
+                    bin_dir = tmp_path / f"bin_{member_name.replace('/', '_')}"
+                    env = os.environ.copy()
+                    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                    res = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--base-url",
+                            srv.base_url,
+                            "--sha256",
+                            tar_sha,
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"member={member_name}: {res.stdout}\n{res.stderr}")
+                    self.assertNotIn("Installed Selfware", res.stdout)
+                    self.assertEqual(
+                        stat.S_IMODE(os.lstat(victim_file).st_mode),
+                        0o600,
+                        f"Symlink archive member {member_name!r} must never chmod victim target!",
+                    )
+
+    def test_install_sh_wrapper_failure_restores_previous_bundle_and_suppresses_banner(self) -> None:
+        tar_bytes = _build_mock_tar_gz("new-uncommitted-version")
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        routes = {
+            "/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip"),
+        }
+        with _MockReleaseServer(routes) as srv:
+            # Test both: (1) --bin-dir blocked by a regular file (mkdir -p fails even as root),
+            # and (2) read-only 0555 --bin-dir where wrapper creation fails after mkdir -p.
+            for mode_case in ("file_collision", "readonly_bin_dir"):
+                if mode_case == "readonly_bin_dir" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    install_dir = tmp_path / "install"
+                    (install_dir / "bin").mkdir(parents=True, exist_ok=True)
+                    (install_dir / "models").mkdir(parents=True, exist_ok=True)
+                    _write_exec(install_dir / "selfware", "#!/bin/sh\necho previous-selfware\n")
+                    _write_exec(install_dir / "bin" / "llama-server", "#!/bin/sh\necho previous-llama\n")
+                    (install_dir / "models" / MODEL_FILENAME).write_bytes(b"PREVIOUS-GGUF-WEIGHTS")
+
+                    if mode_case == "file_collision":
+                        blocker = tmp_path / "not_a_dir"
+                        blocker.write_text("regular-file\n", encoding="utf-8")
+                        bad_bin_dir = blocker / "bin"
+                    else:
+                        bad_bin_dir = tmp_path / "ro_bin"
+                        bad_bin_dir.mkdir(parents=True, exist_ok=True)
+                        _write_exec(bad_bin_dir / "selfware", "#!/bin/sh\necho previous-wrapper\n")
+                        bad_bin_dir.chmod(0o555)
+
+                    try:
+                        env = os.environ.copy()
+                        env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                        res = subprocess.run(
+                            [
+                                "bash",
+                                str(INSTALL_SH),
+                                "--base-url",
+                                srv.base_url,
+                                "--sha256",
+                                tar_sha,
+                                "--install-dir",
+                                str(install_dir),
+                                "--bin-dir",
+                                str(bad_bin_dir),
+                            ],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    finally:
+                        if mode_case == "readonly_bin_dir":
+                            bad_bin_dir.chmod(0o755)
+
+                    self.assertNotEqual(res.returncode, 0, f"case={mode_case}: {res.stdout}\n{res.stderr}")
+                    self.assertNotIn("Installed Selfware", res.stdout)
+                    self.assertIn(
+                        "previous-selfware",
+                        (install_dir / "selfware").read_text(encoding="utf-8"),
+                    )
+                    self.assertIn(
+                        "previous-llama",
+                        (install_dir / "bin" / "llama-server").read_text(encoding="utf-8"),
+                    )
+                    self.assertEqual(
+                        (install_dir / "models" / MODEL_FILENAME).read_bytes(),
+                        b"PREVIOUS-GGUF-WEIGHTS",
+                    )
+                    self.assertEqual(list(install_dir.glob(".selfware-install-backup.*")), [])
+                    if mode_case == "readonly_bin_dir":
+                        self.assertIn(
+                            "previous-wrapper",
+                            (bad_bin_dir / "selfware").read_text(encoding="utf-8"),
+                        )
+
+    def test_install_ps1_commits_and_deletes_backup_only_after_path_update(self) -> None:
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        copy_idx = ps1_text.find(
+            "Copy-Item -LiteralPath $stagedEntry.FullName -Destination $InstallDir -Recurse -Force"
+        )
+        set_env_idx = ps1_text.find('[Environment]::SetEnvironmentVariable("Path"', copy_idx)
+        commit_idx = ps1_text.find("$installCommitted = $true", copy_idx)
+        remove_backup_idx = ps1_text.find("Remove-InstallEntrySafe -LiteralPath $backupDir", copy_idx)
+        clear_backup_idx = ps1_text.find("$backupDir = $null", copy_idx)
+        finally_idx = ps1_text.find("} finally {", copy_idx)
+
+        self.assertNotEqual(copy_idx, -1)
+        self.assertNotEqual(set_env_idx, -1)
+        self.assertNotEqual(commit_idx, -1)
+        self.assertNotEqual(remove_backup_idx, -1)
+        self.assertNotEqual(clear_backup_idx, -1)
+        self.assertNotEqual(finally_idx, -1)
+        self.assertLess(
+            set_env_idx,
+            commit_idx,
+            "$installCommitted = $true must occur AFTER SetEnvironmentVariable so PATH update failure triggers rollback",
+        )
+        self.assertLess(
+            commit_idx,
+            remove_backup_idx,
+            "Post-copy backup removal must occur after $installCommitted = $true (and after SetEnvironmentVariable)",
+        )
+        self.assertLess(remove_backup_idx, clear_backup_idx)
+        self.assertLess(clear_backup_idx, finally_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

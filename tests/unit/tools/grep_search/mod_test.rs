@@ -401,3 +401,270 @@ async fn test_grep_search_exact_boundary_not_truncated_and_oversized_file_marks_
     assert_eq!(with_large["incomplete_corpus"], true);
     assert_eq!(with_large["truncated"], true);
 }
+
+#[tokio::test]
+async fn test_grep_search_marks_truncated_on_omitted_symlinks_hardlinks_and_non_utf8_paths() {
+    // 1. `record_grep_file_read_error` must count broad-discovery refusals (`nlink != 1`, etc.).
+    let mut skipped_large = 0usize;
+    let mut unreadable = 0usize;
+    let broad_err = anyhow::Error::from(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "broad discovery refuses files with multiple hard links",
+    ));
+    record_grep_file_read_error(&broad_err, false, &mut skipped_large, &mut unreadable);
+    assert_eq!(skipped_large, 0);
+    assert_eq!(unreadable, 1);
+
+    // 2. Ripgrep JSON non-UTF-8 `"bytes"` path object is rejected strictly without `U+FFFD`.
+    assert_eq!(
+        extract_rg_json_match_path(&serde_json::json!({"text": "src/clean.rs"})),
+        Ok(Some("src/clean.rs"))
+    );
+    assert_eq!(
+        extract_rg_json_match_path(&serde_json::json!({"bytes": "YmFkX/8ucnM="})),
+        Err(Some("YmFkX/8ucnM="))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tool = GrepSearch::with_safety_config(permissive_safety_config());
+
+        // 3. Omitted symlinks set `truncated == true` and `incomplete_corpus == true` in both backends.
+        let sym_root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(sym_root.path().join("visible.txt"), "sym_check_needle\n").unwrap();
+        fs::write(outside.path().join("ext.txt"), "sym_check_needle\n").unwrap();
+        symlink(
+            outside.path().join("ext.txt"),
+            sym_root.path().join("sym.txt"),
+        )
+        .unwrap();
+
+        for recursive in [true, false] {
+            let out = tool
+                .execute(serde_json::json!({
+                    "pattern": "sym_check_needle",
+                    "path": sym_root.path().to_str().unwrap(),
+                    "recursive": recursive
+                }))
+                .await
+                .unwrap();
+            assert_eq!(out["count"], 1, "recursive={recursive}: {out}");
+            assert_eq!(out["truncated"], true, "recursive={recursive}: {out}");
+            assert_eq!(
+                out["incomplete_corpus"], true,
+                "recursive={recursive}: {out}"
+            );
+            assert!(
+                out["walk_errors"].as_u64().unwrap_or(0) >= 1,
+                "recursive={recursive}: {out}"
+            );
+        }
+
+        // 4. Omitted hard links set `truncated == true` and `incomplete_corpus == true` in both backends.
+        let hl_root = TempDir::new().unwrap();
+        fs::write(hl_root.path().join("visible.txt"), "hl_check_needle\n").unwrap();
+        let hl_secret = outside.path().join("hl_secret.txt");
+        fs::write(&hl_secret, "hl_check_needle\n").unwrap();
+        fs::hard_link(&hl_secret, hl_root.path().join("linked.txt")).unwrap();
+
+        for recursive in [true, false] {
+            let out = tool
+                .execute(serde_json::json!({
+                    "pattern": "hl_check_needle",
+                    "path": hl_root.path().to_str().unwrap(),
+                    "recursive": recursive
+                }))
+                .await
+                .unwrap();
+            assert_eq!(out["count"], 1, "recursive={recursive}: {out}");
+            assert_eq!(out["truncated"], true, "recursive={recursive}: {out}");
+            assert_eq!(
+                out["incomplete_corpus"], true,
+                "recursive={recursive}: {out}"
+            );
+            assert!(
+                out["unreadable_files"].as_u64().unwrap_or(0) >= 1,
+                "recursive={recursive}: {out}"
+            );
+        }
+
+        // 5. Strict non-UTF-8 path check (APFS & ext4) + end-to-end walk on filesystems allowing raw bytes.
+        let raw_name = OsStr::from_bytes(b"bad_\xff.txt");
+        let raw_dir = TempDir::new().unwrap();
+        fs::write(raw_dir.path().join("ok.txt"), "utf8_needle\n").unwrap();
+        let raw_bad = raw_dir.path().join(raw_name);
+        assert!(strict_builtin_entry_utf8(raw_name, &raw_bad).is_none());
+
+        if fs::write(&raw_bad, "utf8_needle\n").is_ok() {
+            for recursive in [true, false] {
+                let out = tool
+                    .execute(serde_json::json!({
+                        "pattern": "utf8_needle",
+                        "path": raw_dir.path().to_str().unwrap(),
+                        "recursive": recursive
+                    }))
+                    .await
+                    .unwrap();
+                assert_eq!(out["truncated"], true, "recursive={recursive}: {out}");
+                assert_eq!(
+                    out["incomplete_corpus"], true,
+                    "recursive={recursive}: {out}"
+                );
+                assert!(out["matches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|m| !m["file"].as_str().unwrap().contains('\u{fffd}')));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_grep_search_searches_safe_hidden_files_enforces_exact_file_globs_and_paginates_verified_matches(
+) {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join(".gitignore"), "hidden_safe_needle\n").unwrap();
+    fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+    fs::write(
+        dir.path().join(".github/workflows/ci.yml"),
+        "hidden_safe_needle\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join(".selfware")).unwrap();
+    fs::write(
+        dir.path().join(".selfware/secret.txt"),
+        "hidden_safe_needle\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".env"), "hidden_safe_needle\n").unwrap();
+    let exact_rs = dir.path().join("note.rs");
+    fs::write(&exact_rs, "exact_glob_needle\n").unwrap();
+
+    let safety = SafetyConfig {
+        allowed_paths: vec!["/**".to_string()],
+        denied_paths: vec![".env".to_string(), "**/.env".to_string()],
+        ..SafetyConfig::default()
+    };
+    let tool = GrepSearch::with_safety_config(safety.clone());
+
+    // 1. Both GrepSearch::execute and run_builtin_grep find safe hidden files while omitting `.selfware` and `.env`.
+    let exec_hidden = tool
+        .execute(serde_json::json!({
+            "pattern": "hidden_safe_needle",
+            "path": dir.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(exec_hidden["total_matches"], 2, "{exec_hidden}");
+    for m in exec_hidden["matches"].as_array().unwrap() {
+        let f = m["file"].as_str().unwrap();
+        assert!(!f.contains(".selfware") && !f.ends_with("/.env"), "{f}");
+    }
+
+    let builtin_hidden = run_builtin_grep(
+        "hidden_safe_needle",
+        dir.path().to_str().unwrap(),
+        true,
+        false,
+        0,
+        50,
+        0,
+        None,
+        None,
+        Some(&safety),
+    )
+    .unwrap();
+    assert_eq!(builtin_hidden.total_matches, 2);
+    assert!(builtin_hidden
+        .matches
+        .iter()
+        .any(|m| m.file.ends_with(".gitignore")));
+    assert!(builtin_hidden
+        .matches
+        .iter()
+        .any(|m| m.file.ends_with("ci.yml")));
+
+    // 2. Exact-file searches honor `include` and `exclude` globs consistently across both backends.
+    let mismatch_inc = tool
+        .execute(serde_json::json!({
+            "pattern": "exact_glob_needle",
+            "path": exact_rs.to_str().unwrap(),
+            "include": "*.py"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(mismatch_inc["total_matches"], 0, "{mismatch_inc}");
+    assert_eq!(
+        run_builtin_grep(
+            "exact_glob_needle",
+            exact_rs.to_str().unwrap(),
+            true,
+            false,
+            0,
+            50,
+            0,
+            Some("*.py"),
+            None,
+            Some(&safety),
+        )
+        .unwrap()
+        .total_matches,
+        0
+    );
+
+    let match_inc = tool
+        .execute(serde_json::json!({
+            "pattern": "exact_glob_needle",
+            "path": exact_rs.to_str().unwrap(),
+            "include": "*.rs"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(match_inc["total_matches"], 1, "{match_inc}");
+
+    let excluded = tool
+        .execute(serde_json::json!({
+            "pattern": "exact_glob_needle",
+            "path": exact_rs.to_str().unwrap(),
+            "exclude": "*.rs"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(excluded["total_matches"], 0, "{excluded}");
+
+    // 3. Dropped unverified matches (hard-linked file) never inflate `total_matches` or starve pagination.
+    #[cfg(unix)]
+    {
+        let page_dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let ext_hl = outside.path().join("ext.txt");
+        fs::write(&ext_hl, "page_needle\npage_needle\n").unwrap();
+        fs::hard_link(&ext_hl, page_dir.path().join("00_hardlinked.txt")).unwrap();
+        fs::write(
+            page_dir.path().join("99_regular.txt"),
+            "page_needle one\npage_needle two\n",
+        )
+        .unwrap();
+
+        let paged = tool
+            .execute(serde_json::json!({
+                "pattern": "page_needle",
+                "path": page_dir.path().to_str().unwrap(),
+                "max_matches": 2,
+                "offset": 0
+            }))
+            .await
+            .unwrap();
+        assert_eq!(paged["count"], 2, "{paged}");
+        assert_eq!(paged["total_matches"], 2, "{paged}");
+        assert!(paged["unreadable_files"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(paged["incomplete_corpus"], true);
+        assert_eq!(paged["truncated"], true);
+    }
+}

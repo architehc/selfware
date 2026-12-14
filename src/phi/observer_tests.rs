@@ -59,6 +59,9 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "tool_search",
         "mobile_capability_matrix",
         "mobile_app_compat_audit",
+        "access_check",
+        "schedule_list",
+        "schedule_check",
         "code_introspect",
         "code_map",
         "code_metrics",
@@ -133,6 +136,9 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "hot_reload",
         "enter_worktree",
         "exit_worktree",
+        "access_set",
+        "schedule_set",
+        "schedule_remove",
     ];
     // Emptied: every formerly uncovered workspace-capable mutation tool
     // (`container_run`, `container_exec`, `compose_up`, `process_start`,

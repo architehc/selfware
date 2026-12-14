@@ -946,6 +946,30 @@ async fn test_localize_issue_marks_git_history_truncated_on_nonzero_and_commit_c
 }
 
 #[test]
+fn test_parse_recent_git_nul_output_rejects_invalid_utf8_and_sets_truncated() {
+    let (parsed, truncated) = parse_recent_git_nul_output(b"COMMIT\0src/ok.rs\0src/bad_\xff.rs\0");
+    assert!(
+        truncated,
+        "invalid UTF-8 record must mark git history truncated"
+    );
+    assert!(parsed.contains("src/ok.rs"), "{parsed:?}");
+    assert!(
+        parsed
+            .iter()
+            .all(|entry| !entry.contains('\u{fffd}') && !entry.contains("bad_")),
+        "lossy replacement paths must never enter recency set: {parsed:?}"
+    );
+
+    let mut framed = Vec::new();
+    framed.push(0u8);
+    framed.extend_from_slice(GIT_COMMIT_SENTINEL.as_bytes());
+    framed.extend_from_slice(b"\0\nsrc/bad_\xff.rs\0src/ok.rs\0");
+    let (framed_parsed, framed_truncated) = parse_recent_git_nul_output(&framed);
+    assert!(framed_truncated);
+    assert_eq!(framed_parsed, HashSet::from(["src/ok.rs".to_string()]));
+}
+
+#[test]
 fn test_localize_issue_allows_ancestor_target_build_dist_directories() {
     let outer = TempDir::new().unwrap();
     for ancestor in ["target", "build", "dist", "node_modules"] {

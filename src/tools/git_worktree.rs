@@ -764,6 +764,7 @@ impl Tool for ExitWorktreeTool {
 
         // If remove is requested, run git worktree remove
         let mut removed = false;
+        let mut remove_error: Option<String> = None;
         if remove {
             if let Some(ref worktree_path) = removed_path {
                 // Canonical form while it still exists (matches the registry).
@@ -774,30 +775,42 @@ impl Tool for ExitWorktreeTool {
                     &restored_path,
                     crate::safety::git_exec::GitScope::UserOperation,
                 );
-                cmd.current_dir(&restored_path).args([
-                    "worktree",
-                    "remove",
-                    &worktree_path.to_string_lossy(),
-                ]);
-                let output = crate::tools::process_guard::run_command_bounded(
+                cmd.current_dir(&restored_path)
+                    .arg("worktree")
+                    .arg("remove")
+                    .arg(worktree_path);
+                match crate::tools::process_guard::run_command_bounded(
                     cmd,
                     WORKTREE_OP_TIMEOUT,
                     MAX_WORKTREE_GIT_OUTPUT_BYTES,
                 )
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to execute git worktree remove: {e}"))?;
-
-                if output.status.success() {
-                    removed = true;
-                    crate::resources::release_worktree(&registered_path);
-                    info!("Removed worktree: {}", worktree_path.display());
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!(
-                        "Failed to remove worktree: {}",
-                        crate::safety::redact::redact_secrets(&stderr)
-                    );
-                    // Don't fail - the workspace root is already restored
+                {
+                    Ok(output) if output.status.success() => {
+                        removed = true;
+                        crate::resources::release_worktree(&registered_path);
+                        info!("Removed worktree: {}", worktree_path.display());
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let raw_reason = if !stderr.trim().is_empty() {
+                            stderr.trim().to_string()
+                        } else if !stdout.trim().is_empty() {
+                            stdout.trim().to_string()
+                        } else {
+                            format!("git worktree remove exited with status {}", output.status)
+                        };
+                        let redacted = crate::safety::redact::redact_secrets(&raw_reason);
+                        warn!("Failed to remove worktree: {}", redacted);
+                        remove_error = Some(redacted.into_owned());
+                    }
+                    Err(e) => {
+                        let raw_err = format!("Failed to execute git worktree remove: {e}");
+                        let redacted = crate::safety::redact::redact_secrets(&raw_err);
+                        warn!("Failed to remove worktree: {}", redacted);
+                        remove_error = Some(redacted.into_owned());
+                    }
                 }
             }
         }
@@ -806,12 +819,17 @@ impl Tool for ExitWorktreeTool {
 
         let prune_summary = prune_best_effort(&restored_path).await;
 
+        let success = !remove || removed;
         let mut response = serde_json::json!({
-            "success": true,
+            "success": success,
             "previous_path": left_path.to_string_lossy().to_string(),
             "current_path": restored_path.to_string_lossy().to_string(),
             "removed": removed,
         });
+        if let Some(err) = remove_error {
+            response["remove_error"] = serde_json::json!(err.clone());
+            response["error"] = serde_json::json!(err);
+        }
         prune_summary.write_into(&mut response);
         Ok(response)
     }

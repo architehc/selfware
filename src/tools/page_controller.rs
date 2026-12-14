@@ -40,6 +40,35 @@ const EMBEDDED_BRIDGE_JS: &str = include_str!("../../scripts/playwright-bridge.j
 /// Default per-action timeout in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// Maximum `file://` document size served from a checked descriptor (10 MiB).
+const MAX_FILE_URL_BYTES: u64 = crate::tools::file::MAX_SOURCE_READ_SIZE;
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileDescriptorIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileDescriptorIdentity {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileDescriptorIdentity;
+
+#[derive(Debug, Clone)]
+struct PreparedFileNavigation {
+    normalized_url: String,
+    mime: String,
+    body_base64: String,
+    identity: FileDescriptorIdentity,
+}
+
 /// All valid actions for the page_control tool.
 const VALID_ACTIONS: &[&str] = &[
     // Navigation
@@ -272,6 +301,11 @@ struct PlaywrightBridge {
     /// Connection-time SSRF enforcement for browser navigations, redirects,
     /// subresources, evaluated fetches and WebSocket CONNECT requests.
     proxy: Option<GuardedProxy>,
+    /// Verified `(dev, ino)` / file-index identities for `file://` URLs loaded
+    /// from a checked Rust descriptor in this session, keyed by normalized URL.
+    verified_file_descriptors: std::sync::Mutex<HashMap<String, FileDescriptorIdentity>>,
+    /// Normalized `file://` URL currently loaded in the active tab, if any.
+    current_file_url: std::sync::Mutex<Option<String>>,
 }
 
 impl PlaywrightBridge {
@@ -631,7 +665,60 @@ impl PlaywrightBridge {
             pgid,
             registry_entry,
             proxy,
+            verified_file_descriptors: std::sync::Mutex::new(HashMap::new()),
+            current_file_url: std::sync::Mutex::new(None),
         })
+    }
+
+    fn record_verified_file_descriptor(
+        &self,
+        normalized_url: &str,
+        identity: FileDescriptorIdentity,
+    ) {
+        self.verified_file_descriptors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(normalized_url.to_string(), identity);
+        *self
+            .current_file_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(normalized_url.to_string());
+    }
+
+    fn verified_file_identity(&self, normalized_url: &str) -> Option<FileDescriptorIdentity> {
+        self.verified_file_descriptors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(normalized_url)
+            .copied()
+    }
+
+    fn active_file_url(&self) -> Option<String> {
+        self.current_file_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set_active_file_url(&self, normalized_url: Option<String>) {
+        *self
+            .current_file_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = normalized_url;
+    }
+
+    fn invalidate_file_url(&self, normalized_url: &str) {
+        self.verified_file_descriptors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(normalized_url);
+        let mut cur = self
+            .current_file_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cur.as_deref() == Some(normalized_url) {
+            *cur = None;
+        }
     }
 
     /// Send a command to the bridge and wait for a response.
@@ -1072,7 +1159,117 @@ where
     Ok(allowed_ips)
 }
 
-fn validate_file_url(parsed: &url::Url) -> Result<()> {
+fn file_descriptor_identity(file: &std::fs::File) -> Result<FileDescriptorIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .context("Failed to stat file:// descriptor")?;
+        Ok(FileDescriptorIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::MaybeUninit;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: `file` owns a live OS handle and `info` points to writable storage.
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr())
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("GetFileInformationByHandle failed for file:// descriptor");
+        }
+        // SAFETY: nonzero return initialized `info`.
+        let info = unsafe { info.assume_init() };
+        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok(FileDescriptorIdentity {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        bail!("file:// descriptor identity verification is unsupported on this platform")
+    }
+}
+
+fn normalize_file_url_key(parsed: &url::Url) -> String {
+    let mut normalized = parsed.clone();
+    normalized.set_fragment(None);
+    normalized.into()
+}
+
+fn infer_file_url_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm") => return "text/html; charset=utf-8",
+        Some("xhtml") => return "application/xhtml+xml; charset=utf-8",
+        Some("svg") => return "image/svg+xml",
+        Some("xml") => return "application/xml; charset=utf-8",
+        Some("json") => return "application/json; charset=utf-8",
+        Some("css") => return "text/css; charset=utf-8",
+        Some("js" | "mjs" | "cjs") => return "text/javascript; charset=utf-8",
+        Some("png") => return "image/png",
+        Some("jpg" | "jpeg") => return "image/jpeg",
+        Some("gif") => return "image/gif",
+        Some("webp") => return "image/webp",
+        Some("pdf") => return "application/pdf",
+        Some("txt" | "md" | "markdown" | "rs" | "py" | "toml" | "yaml" | "yml" | "csv" | "log") => {
+            return "text/plain; charset=utf-8"
+        }
+        _ => {}
+    }
+
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        let lower_prefix: String = trimmed
+            .chars()
+            .take(32)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if lower_prefix.starts_with("<?xml") {
+            return "application/xml; charset=utf-8";
+        }
+        if lower_prefix.starts_with("<svg") {
+            return "image/svg+xml";
+        }
+        if lower_prefix.starts_with('<') {
+            return "text/html; charset=utf-8";
+        }
+        return "text/plain; charset=utf-8";
+    }
+    "application/octet-stream"
+}
+
+fn open_validated_file_url_handle(
+    parsed: &url::Url,
+) -> Result<(std::fs::File, PathBuf, FileDescriptorIdentity)> {
     let path = parsed
         .to_file_path()
         .map_err(|_| anyhow::anyhow!("file:// URL must point to a local absolute path"))?;
@@ -1088,37 +1285,120 @@ fn validate_file_url(parsed: &url::Url) -> Result<()> {
         .canonicalize()
         .context("Failed to canonicalize current workspace directory")?;
 
-    let target = canonicalize_existing_path(&path)?;
-
-    if !target.starts_with(&workspace_root) {
-        bail!(
-            "Blocked file:// URL outside workspace: {}",
-            target.display()
-        );
-    }
-    if crate::safety::source_context::path_contains_private_discovery_state(&target) {
-        bail!(
-            "Blocked file:// URL resolving into private discovery directory: {}",
-            target.display()
-        );
-    }
-
-    let meta = std::fs::metadata(&target)
-        .with_context(|| format!("Failed to stat file:// target {}", target.display()))?;
+    let handle = crate::safety::source_context::open_broad_discovery_regular(&path)
+        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", path.display(), e))?;
+    let meta = crate::safety::source_context::validate_broad_discovery_file_handle(&handle)
+        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", path.display(), e))?;
     if meta.is_dir() || !meta.is_file() {
         bail!(
             "Blocked file:// URL targeting directory or non-regular file: {}",
-            target.display()
+            path.display()
         );
     }
-    let handle = crate::safety::source_context::open_broad_discovery_regular(&target)
-        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", target.display(), e))?;
-    crate::safety::source_context::validate_broad_discovery_file_handle(&handle)
-        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", target.display(), e))?;
 
+    let real_path =
+        crate::safety::path_validator::fd_real_path(&handle, &path).with_context(|| {
+            format!(
+                "Failed to resolve descriptor real path for {}",
+                path.display()
+            )
+        })?;
+    if !real_path.starts_with(&workspace_root) {
+        bail!(
+            "Blocked file:// URL outside workspace: {}",
+            real_path.display()
+        );
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(&real_path) {
+        bail!(
+            "Blocked file:// URL resolving into private discovery directory: {}",
+            real_path.display()
+        );
+    }
+
+    let real_str = real_path.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Blocked file:// URL targeting non-UTF-8 path: {}",
+            real_path.display()
+        )
+    })?;
     let safety = crate::tools::file::resolve_safety_config(None);
-    crate::tools::file::validate_tool_path_for_write(&target.to_string_lossy(), &safety)?;
+    crate::tools::file::validate_tool_path_for_write(real_str, &safety)?;
 
+    let identity = file_descriptor_identity(&handle)?;
+    Ok((handle, real_path, identity))
+}
+
+fn read_bytes_from_validated_file_handle(
+    mut handle: std::fs::File,
+    real_path: &Path,
+) -> Result<(&'static str, String)> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    let size = handle
+        .metadata()
+        .context("Failed to inspect file:// descriptor size")?
+        .len();
+    if size > MAX_FILE_URL_BYTES {
+        bail!(
+            "Blocked file:// URL {}: file size {} exceeds {} byte limit",
+            real_path.display(),
+            size,
+            MAX_FILE_URL_BYTES
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    handle
+        .by_ref()
+        .take(MAX_FILE_URL_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read file:// descriptor {}", real_path.display()))?;
+    if (bytes.len() as u64) > MAX_FILE_URL_BYTES {
+        bail!(
+            "Blocked file:// URL {}: file grew past {} byte limit during read",
+            real_path.display(),
+            MAX_FILE_URL_BYTES
+        );
+    }
+    crate::safety::source_context::validate_broad_discovery_file_handle(&handle)
+        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", real_path.display(), e))?;
+    let mime = infer_file_url_mime(real_path, &bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok((mime, b64))
+}
+
+fn prepare_validated_file_navigation(parsed: &url::Url) -> Result<PreparedFileNavigation> {
+    let (handle, real_path, identity) = open_validated_file_url_handle(parsed)?;
+    let (mime, body_base64) = read_bytes_from_validated_file_handle(handle, &real_path)?;
+    Ok(PreparedFileNavigation {
+        normalized_url: normalize_file_url_key(parsed),
+        mime: mime.to_string(),
+        body_base64,
+        identity,
+    })
+}
+
+fn verify_live_file_url_matches_identity(
+    raw_url: &str,
+    expected: FileDescriptorIdentity,
+) -> Result<(std::fs::File, PathBuf)> {
+    let parsed = url::Url::parse(raw_url).context("Invalid file:// URL")?;
+    if parsed.scheme() != "file" {
+        bail!("Expected file:// URL, got {}", raw_url);
+    }
+    let (handle, real_path, live_identity) = open_validated_file_url_handle(&parsed)?;
+    if live_identity != expected {
+        bail!(
+            "Blocked file:// URL {}: file descriptor identity changed since goto (inode swap detected)",
+            real_path.display()
+        );
+    }
+    Ok((handle, real_path))
+}
+
+fn validate_file_url(parsed: &url::Url) -> Result<()> {
+    let _ = open_validated_file_url_handle(parsed)?;
     Ok(())
 }
 
@@ -1175,8 +1455,25 @@ impl PageController {
     async fn send_command(&self, command: Value, timeout_ms: u64) -> Result<Value> {
         let allow_private =
             std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
-        self.send_command_with_allow_private(command, timeout_ms, allow_private)
+        self.send_command_with_allow_private_and_file(command, timeout_ms, allow_private, None)
             .await
+    }
+
+    async fn send_command_with_prepared_file(
+        &self,
+        command: Value,
+        timeout_ms: u64,
+        prepared_file: Option<PreparedFileNavigation>,
+    ) -> Result<Value> {
+        let allow_private =
+            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+        self.send_command_with_allow_private_and_file(
+            command,
+            timeout_ms,
+            allow_private,
+            prepared_file,
+        )
+        .await
     }
 
     async fn enforce_reset_blank_or_terminate(
@@ -1185,6 +1482,7 @@ impl PageController {
     ) -> Result<()> {
         let reset_result = match bridge_slot.as_ref() {
             Some(bridge) => {
+                bridge.set_active_file_url(None);
                 bridge
                     .send(
                         json!({
@@ -1223,22 +1521,36 @@ impl PageController {
 
     async fn send_command_with_allow_private(
         &self,
+        command: Value,
+        timeout_ms: u64,
+        allow_private: bool,
+    ) -> Result<Value> {
+        self.send_command_with_allow_private_and_file(command, timeout_ms, allow_private, None)
+            .await
+    }
+
+    async fn send_command_with_allow_private_and_file(
+        &self,
         mut command: Value,
         timeout_ms: u64,
         allow_private: bool,
+        mut prepared_file: Option<PreparedFileNavigation>,
     ) -> Result<Value> {
         self.ensure_bridge().await?;
         let mut bridge_guard = self.bridge.lock().await;
 
         // These fields are bridge-internal and must never be accepted from a
         // model-authored tool call. Derive them only from Rust's validated
-        // URL and active workspace root.
+        // URL / checked file descriptor and active workspace root.
         let ws_root_str = crate::tools::workspace_root::current_path()
             .to_string_lossy()
             .into_owned();
         if let Some(object) = command.as_object_mut() {
             object.remove("selfware_allowed_local_origin");
             object.remove("selfware_resolved_ips");
+            object.remove("file_descriptor_body_base64");
+            object.remove("file_descriptor_mime");
+            object.remove("file_descriptor_url");
             object.insert(
                 "selfware_workspace_root".to_string(),
                 Value::String(ws_root_str.clone()),
@@ -1249,41 +1561,130 @@ impl PageController {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut explicit_local_origin: Option<String> = None;
+        let mut pending_file_nav: Option<PreparedFileNavigation> = None;
+
         if matches!(action.as_deref(), Some("goto" | "new_tab")) {
             if let Some(object) = command.as_object_mut() {
                 object.insert("selfware_allowed_local_origin".to_string(), Value::Null);
             }
-            if let Some(raw_url) = command.get("url").and_then(Value::as_str) {
-                let resolved_ips =
-                    validate_and_resolve_url_with_allow_private(raw_url, allow_private)?;
-                let parsed = url::Url::parse(raw_url).context("Invalid URL")?;
-                if matches!(parsed.scheme(), "http" | "https") {
-                    let policy = net_policy::validate_url_target(&parsed, allow_private)?;
-                    let origin = if policy.allow_localhost && !policy.allow_private {
-                        if let Some(bridge) = bridge_guard.as_ref() {
-                            bridge.allow_local_url(&parsed);
-                        }
-                        Some(parsed.origin().ascii_serialization())
-                    } else {
-                        None
+            if let Some(raw_url) = command
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let parsed = url::Url::parse(&raw_url).context("Invalid URL")?;
+                if parsed.scheme() == "file" {
+                    let file_nav = match prepared_file.take() {
+                        Some(nav) => nav,
+                        None => prepare_validated_file_navigation(&parsed)?,
                     };
-                    explicit_local_origin.clone_from(&origin);
                     if let Some(object) = command.as_object_mut() {
                         object.insert(
-                            "selfware_allowed_local_origin".to_string(),
-                            origin.map_or(Value::Null, Value::String),
+                            "file_descriptor_url".to_string(),
+                            Value::String(file_nav.normalized_url.clone()),
                         );
                         object.insert(
-                            "selfware_resolved_ips".to_string(),
-                            json!(resolved_ips
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()),
+                            "file_descriptor_mime".to_string(),
+                            Value::String(file_nav.mime.clone()),
                         );
+                        object.insert(
+                            "file_descriptor_body_base64".to_string(),
+                            Value::String(file_nav.body_base64.clone()),
+                        );
+                    }
+                    pending_file_nav = Some(file_nav);
+                } else {
+                    let resolved_ips =
+                        validate_and_resolve_url_with_allow_private(&raw_url, allow_private)?;
+                    if matches!(parsed.scheme(), "http" | "https") {
+                        let policy = net_policy::validate_url_target(&parsed, allow_private)?;
+                        let origin = if policy.allow_localhost && !policy.allow_private {
+                            if let Some(bridge) = bridge_guard.as_ref() {
+                                bridge.allow_local_url(&parsed);
+                            }
+                            Some(parsed.origin().ascii_serialization())
+                        } else {
+                            None
+                        };
+                        explicit_local_origin.clone_from(&origin);
+                        if let Some(object) = command.as_object_mut() {
+                            object.insert(
+                                "selfware_allowed_local_origin".to_string(),
+                                origin.map_or(Value::Null, Value::String),
+                            );
+                            object.insert(
+                                "selfware_resolved_ips".to_string(),
+                                json!(resolved_ips
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()),
+                            );
+                        }
+                    }
+                }
+            }
+        } else if !matches!(
+            action.as_deref(),
+            Some("switch_tab" | "close_tab" | "list_tabs" | "shutdown" | "reset_blank")
+        ) {
+            // While on a `file://` URL, every subsequent action (`html`, `text`,
+            // `screenshot`, `pdf`, `evaluate`, interaction, `reload`, etc.) must
+            // re-open the path with `open_broad_discovery_regular` and verify its
+            // live `(dev, ino)` / file-index identity still matches the descriptor
+            // served at `goto` time, failing closed and resetting the tab if swapped.
+            let active_file_check = bridge_guard.as_ref().and_then(|b| {
+                b.active_file_url()
+                    .map(|u| (u.clone(), b.verified_file_identity(&u)))
+            });
+            if let Some((active_url, expected_opt)) = active_file_check {
+                let verify_res = match expected_opt {
+                    Some(expected_id) => {
+                        verify_live_file_url_matches_identity(&active_url, expected_id)
+                    }
+                    None => Err(anyhow::anyhow!(
+                        "Blocked page_control action on unverified file:// session URL '{}'",
+                        active_url
+                    )),
+                };
+                match verify_res {
+                    Ok((handle, real_path)) => {
+                        if action.as_deref() == Some("reload") {
+                            let (mime, body_base64) =
+                                read_bytes_from_validated_file_handle(handle, &real_path)?;
+                            if let Some(object) = command.as_object_mut() {
+                                object.insert(
+                                    "file_descriptor_url".to_string(),
+                                    Value::String(active_url.clone()),
+                                );
+                                object.insert(
+                                    "file_descriptor_mime".to_string(),
+                                    Value::String(mime.to_string()),
+                                );
+                                object.insert(
+                                    "file_descriptor_body_base64".to_string(),
+                                    Value::String(body_base64),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(bridge) = bridge_guard.as_ref() {
+                            bridge.invalidate_file_url(&active_url);
+                        }
+                        if let Err(reset_err) =
+                            Self::enforce_reset_blank_or_terminate(&mut bridge_guard, &ws_root_str)
+                                .await
+                        {
+                            return Err(anyhow::anyhow!(
+                                "{err:#}; reset_blank also failed: {reset_err:#}"
+                            ));
+                        }
+                        return Err(err);
                     }
                 }
             }
         }
+
         let send_outcome = {
             let bridge = bridge_guard
                 .as_ref()
@@ -1310,20 +1711,50 @@ impl PageController {
                 return Err(send_err);
             }
         };
-        if !matches!(action.as_deref(), Some("shutdown" | "reset_blank")) {
-            if let Some(final_url) = response.get("url").and_then(Value::as_str) {
-                if !matches!(final_url, "" | "about:blank" | "about:srcdoc") {
-                    let matches_allowed_local = !allow_private
-                        && url::Url::parse(final_url)
-                            .ok()
-                            .zip(explicit_local_origin.as_deref())
-                            .is_some_and(|(u, allowed)| {
-                                matches!(u.scheme(), "http" | "https")
-                                    && u.origin().ascii_serialization() == allowed
-                            });
-                    if !matches_allowed_local {
-                        if let Err(err) = validate_url_with_allow_private(final_url, allow_private)
-                        {
+        if matches!(action.as_deref(), Some("shutdown" | "reset_blank")) {
+            if let Some(bridge) = bridge_guard.as_ref() {
+                bridge.set_active_file_url(None);
+            }
+        } else if let Some(final_url) = response.get("url").and_then(Value::as_str) {
+            if matches!(final_url, "" | "about:blank" | "about:srcdoc") {
+                if let Some(bridge) = bridge_guard.as_ref() {
+                    bridge.set_active_file_url(None);
+                }
+            } else {
+                let parsed_final = url::Url::parse(final_url);
+                if let Ok(ref pf) = parsed_final {
+                    if pf.scheme() == "file" {
+                        let norm_final = normalize_file_url_key(pf);
+                        if let Some(ref nav) = pending_file_nav {
+                            if nav.normalized_url == norm_final {
+                                if let Some(bridge) = bridge_guard.as_ref() {
+                                    bridge
+                                        .record_verified_file_descriptor(&norm_final, nav.identity);
+                                }
+                            }
+                        }
+                        let expected_id = bridge_guard
+                            .as_ref()
+                            .and_then(|b| b.verified_file_identity(&norm_final));
+                        let post_file_check = match expected_id {
+                            Some(id) => {
+                                verify_live_file_url_matches_identity(final_url, id).map(|_| ())
+                            }
+                            None => {
+                                validate_url_with_allow_private(final_url, allow_private).and_then(
+                                    |()| {
+                                        bail!(
+                                            "file:// URL '{}' was not loaded from a verified Rust descriptor",
+                                            final_url
+                                        )
+                                    },
+                                )
+                            }
+                        };
+                        if let Err(err) = post_file_check {
+                            if let Some(bridge) = bridge_guard.as_ref() {
+                                bridge.invalidate_file_url(&norm_final);
+                            }
                             if let Err(reset_err) = Self::enforce_reset_blank_or_terminate(
                                 &mut bridge_guard,
                                 &ws_root_str,
@@ -1342,6 +1773,41 @@ impl PageController {
                                 final_url
                             )));
                         }
+                        if let Some(bridge) = bridge_guard.as_ref() {
+                            bridge.set_active_file_url(Some(norm_final));
+                        }
+                        return Ok(response);
+                    }
+                }
+
+                if let Some(bridge) = bridge_guard.as_ref() {
+                    bridge.set_active_file_url(None);
+                }
+                let matches_allowed_local = !allow_private
+                    && parsed_final
+                        .ok()
+                        .zip(explicit_local_origin.as_deref())
+                        .is_some_and(|(u, allowed)| {
+                            matches!(u.scheme(), "http" | "https")
+                                && u.origin().ascii_serialization() == allowed
+                        });
+                if !matches_allowed_local {
+                    if let Err(err) = validate_url_with_allow_private(final_url, allow_private) {
+                        if let Err(reset_err) =
+                            Self::enforce_reset_blank_or_terminate(&mut bridge_guard, &ws_root_str)
+                                .await
+                        {
+                            return Err(anyhow::anyhow!(
+                                "Post-action URL '{}' violated network/file policy ({:#}); reset_blank also failed: {:#}",
+                                final_url,
+                                err,
+                                reset_err
+                            ));
+                        }
+                        return Err(err.context(format!(
+                            "Post-action URL '{}' violated network/file policy",
+                            final_url
+                        )));
                     }
                 }
             }
@@ -1539,10 +2005,19 @@ impl Tool for PageControlTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(DEFAULT_TIMEOUT_MS);
 
-        // Validate URL if present (Rust-side pre-check before sending to bridge)
+        // Validate URL if present (Rust-side pre-check before sending to bridge).
+        // For `file://` URLs, read the verified bytes and `(dev, ino)` identity from
+        // the single checked `std::fs::File` descriptor right here so the browser
+        // serves that exact descriptor rather than opening the path a second time.
+        let mut prepared_file: Option<PreparedFileNavigation> = None;
         if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
             if action == "goto" || action == "new_tab" {
-                validate_url(url)?;
+                let parsed = url::Url::parse(url).context("Invalid URL")?;
+                if parsed.scheme() == "file" {
+                    prepared_file = Some(prepare_validated_file_navigation(&parsed)?);
+                } else {
+                    validate_url(url)?;
+                }
             }
         }
 
@@ -1563,7 +2038,10 @@ impl Tool for PageControlTool {
 
         // Send to bridge and get result
         let requested_path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
-        let result = self.controller.send_command(command, timeout_ms).await;
+        let result = self
+            .controller
+            .send_command_with_prepared_file(command, timeout_ms, prepared_file)
+            .await;
 
         match result {
             Ok(value) => {
@@ -1581,7 +2059,7 @@ impl Tool for PageControlTool {
                     return Ok(json!({
                         "success": false,
                         "action": action,
-                        "error": e.to_string()
+                        "error": format!("{e:#}")
                     }));
                 }
                 Ok(json!({
@@ -1596,7 +2074,7 @@ impl Tool for PageControlTool {
                 Ok(json!({
                     "success": false,
                     "action": action,
-                    "error": e.to_string()
+                    "error": format!("{e:#}")
                 }))
             }
         }
@@ -1857,5 +2335,324 @@ rl.on('line', (line) => {{
         assert_eq!(lines[1]["action"].as_str(), Some("reset_blank"));
 
         controller.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn playwright_bridge_js_fulfills_file_navigation_from_rust_descriptor_and_aborts_unverified_file_requests(
+    ) {
+        let bridge_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts")
+            .join("playwright-bridge.js");
+        let script = format!(
+            r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {{ pathToFileURL }} = require('node:url');
+const bridge = require({bridge_path:?});
+
+(async () => {{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-desc-bind-'));
+  process.env.SELFWARE_WORKSPACE_ROOT = tmp;
+  const pageFile = path.join(tmp, 'page.html');
+  const otherFile = path.join(tmp, 'other.html');
+  fs.writeFileSync(pageFile, '<b>DISK_BYTES_MUST_NOT_BE_READ</b>');
+  fs.writeFileSync(otherFile, '<b>UNVERIFIED_SUBRESOURCE</b>');
+  const pageUrl = pathToFileURL(pageFile).href;
+  const otherUrl = pathToFileURL(otherFile).href;
+
+  let curUrl = 'about:blank';
+  const routeEvents = [];
+  const mockPage = {{}};
+  const mainFrame = {{ page: () => mockPage, url: () => curUrl }};
+  const childFrame = {{ page: () => mockPage, url: () => 'about:blank' }};
+  mockPage.mainFrame = () => mainFrame;
+  mockPage.url = () => curUrl;
+  mockPage.frames = () => [mainFrame];
+  mockPage.goto = async (target) => {{
+    if (target === 'about:blank') {{
+      curUrl = 'about:blank';
+      return {{ status: () => 200, ok: () => true }};
+    }}
+    const route = {{
+      request: () => ({{
+        url: () => target,
+        frame: () => mainFrame,
+        isNavigationRequest: () => true,
+      }}),
+      abort: async (reason) => {{ routeEvents.push(['abort', reason]); throw new Error('aborted: ' + reason); }},
+      continue: async () => {{ routeEvents.push(['continue']); }},
+      fulfill: async (resp) => {{
+        routeEvents.push(['fulfill', resp.status, resp.contentType, resp.body.toString('utf8')]);
+        curUrl = target;
+      }},
+    }};
+    await bridge.enforceRequestPolicy(route);
+    return {{ status: () => 200, ok: () => true }};
+  }};
+
+  bridge._setTestPages([mockPage], 0, null);
+
+  // 1. file:// goto without Rust descriptor fields must fail closed.
+  await assert.rejects(
+    () => bridge.handlers.goto({{ url: pageUrl }}),
+    /Refusing file:\/\/ navigation without verified Rust file descriptor/,
+  );
+
+  // 2. file:// goto with Rust descriptor fulfills from the supplied buffer, never route.continue().
+  const verifiedBody = '<h1>RUST_DESCRIPTOR_BYTES</h1>';
+  const navRes = await bridge.handlers.goto({{
+    url: pageUrl,
+    file_descriptor_url: pageUrl,
+    file_descriptor_mime: 'text/html; charset=utf-8',
+    file_descriptor_body_base64: Buffer.from(verifiedBody, 'utf8').toString('base64'),
+  }});
+  assert.equal(navRes.url, pageUrl);
+  assert.deepEqual(routeEvents, [['fulfill', 200, 'text/html; charset=utf-8', verifiedBody]]);
+
+  // 3. Unverified file:// subresources, child frames, and repeat requests without a new Rust
+  //    descriptor are all aborted via route.abort('blockedbyclient').
+  for (const [frameObj, isNav, reqUrl] of [
+    [mainFrame, false, otherUrl],
+    [mainFrame, false, pageUrl],
+    [childFrame, true, otherUrl],
+    [mainFrame, true, pageUrl],
+  ]) {{
+    const subEvents = [];
+    await bridge.enforceRequestPolicy({{
+      request: () => ({{
+        url: () => reqUrl,
+        frame: () => frameObj,
+        isNavigationRequest: () => isNav,
+      }}),
+      abort: async (reason) => {{ subEvents.push(['abort', reason]); }},
+      continue: async () => {{ subEvents.push(['continue']); }},
+      fulfill: async () => {{ subEvents.push(['fulfill']); }},
+    }});
+    assert.deepEqual(subEvents, [['abort', 'blockedbyclient']]);
+  }}
+
+  fs.rmSync(tmp, {{ recursive: true, force: true }});
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+            bridge_path = bridge_js.to_string_lossy()
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output();
+        match out {
+            Ok(o) => assert!(
+                o.status.success(),
+                "node descriptor-fulfill bridge test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("failed to invoke node: {e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_url_navigation_binds_to_checked_descriptor_and_rejects_post_navigation_inode_swap(
+    ) {
+        crate::tools::file::reset_safety_config_for_tests();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws_canon = ws_tmp.path().canonicalize().unwrap();
+        let log_file = ws_canon.join("descriptor_cmds.jsonl");
+        let page_file = ws_canon.join("doc.html");
+        std::fs::write(&page_file, "<h1>Checked Descriptor V1</h1>").unwrap();
+        let page_url = url::Url::from_file_path(&page_file).unwrap().to_string();
+
+        let bridge_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts")
+            .join("playwright-bridge.js");
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        let stub_script = ws_canon.join("stub_descriptor_bridge.js");
+        std::fs::write(
+            &stub_script,
+            format!(
+                r#"
+const fs = require('node:fs');
+const readline = require('node:readline');
+const bridge = require({bridge_path:?});
+
+let curUrl = 'about:blank';
+let servedDom = '';
+const pngBuf = Buffer.from({png_arr:?});
+const mockPage = {{}};
+const mainFrame = {{ page: () => mockPage, url: () => curUrl }};
+mockPage.mainFrame = () => mainFrame;
+mockPage.url = () => curUrl;
+mockPage.frames = () => [mainFrame];
+mockPage.goto = async (target) => {{
+  if (target === 'about:blank') {{
+    curUrl = 'about:blank';
+    servedDom = '';
+    return {{ status: () => 200, ok: () => true }};
+  }}
+  await bridge.enforceRequestPolicy({{
+    request: () => ({{
+      url: () => target,
+      frame: () => mainFrame,
+      isNavigationRequest: () => true,
+    }}),
+    abort: async (reason) => {{ throw new Error('route aborted: ' + reason); }},
+    continue: async () => {{ throw new Error('route.continue must never run for file://'); }},
+    fulfill: async (resp) => {{
+      curUrl = target;
+      servedDom = resp.body.toString('utf8');
+    }},
+  }});
+  return {{ status: () => 200, ok: () => true }};
+}};
+mockPage.innerHTML = async () => servedDom;
+mockPage.textContent = async () => servedDom.replace(/<[^>]+>/g, '');
+mockPage.evaluate = async () => servedDom;
+mockPage.screenshot = async () => pngBuf;
+mockPage.pdf = async () => Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n');
+
+bridge._setTestPages([mockPage], 0, null);
+
+const rl = readline.createInterface({{ input: process.stdin, terminal: false }});
+rl.on('line', async (line) => {{
+  fs.appendFileSync({log_path:?}, line + '\n');
+  const cmd = JSON.parse(line);
+  if (cmd.action === 'shutdown') {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result: {{ shutdown: true }}, error: null }}) + '\n');
+    process.exit(0);
+  }}
+  try {{
+    bridge.applyCommandWorkspaceRoot(cmd);
+    const result = await bridge.handlers[cmd.action](cmd);
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result, error: null }}) + '\n');
+  }} catch (e) {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: false, result: null, error: e.message || String(e) }}) + '\n');
+  }}
+}});
+"#,
+                bridge_path = bridge_js.to_string_lossy(),
+                png_arr = png_bytes,
+                log_path = log_file.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let bridge = PlaywrightBridge::spawn_with_script(&stub_script, &[])
+            .await
+            .expect("spawn descriptor bridge");
+        let tool = PageControlTool {
+            controller: PageController {
+                bridge: Arc::new(Mutex::new(Some(bridge))),
+            },
+        };
+        let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone());
+
+        // 1. Navigate to `file://`: spoofed caller `file_descriptor_*` fields are stripped and
+        //    replaced by the single checked Rust descriptor's real bytes.
+        let goto_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            tool.execute(json!({
+                "action": "goto",
+                "url": page_url,
+                "file_descriptor_body_base64": "U1BPT0ZFRF9CWVRFUw==",
+                "file_descriptor_mime": "text/plain",
+                "file_descriptor_url": "file:///etc/passwd"
+            }))
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(goto_res["success"], true, "goto failed: {goto_res}");
+
+        // 2. While `(dev, ino)` still matches, `html`, `text`, `evaluate`, and `screenshot` succeed
+        //    and reflect the descriptor-served DOM.
+        let html_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            tool.execute(json!({ "action": "html", "selector": "body" }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(html_res["success"], true, "{html_res}");
+        assert_eq!(html_res["result"]["html"], "<h1>Checked Descriptor V1</h1>");
+
+        let text_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            tool.execute(json!({ "action": "text", "selector": "body" }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(text_res["success"], true, "{text_res}");
+        assert_eq!(text_res["result"]["text"], "Checked Descriptor V1");
+
+        let eval_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            tool.execute(json!({ "action": "evaluate", "expression": "document.body.innerHTML" }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(eval_res["success"], true, "{eval_res}");
+        assert_eq!(
+            eval_res["result"]["result"],
+            "<h1>Checked Descriptor V1</h1>"
+        );
+
+        let shot_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            tool.execute(json!({ "action": "screenshot" }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(shot_res["success"], true, "{shot_res}");
+
+        // 3. Swap `doc.html` atomically for ANOTHER allowed, single-link (`nlink == 1`) regular
+        //    in-workspace file (new inode!). Subsequent `html` / `text` / `screenshot` / `pdf` /
+        //    `evaluate` actions must fail closed on the `(dev, ino)` mismatch and reset the tab.
+        let replacement = ws_canon.join("replacement_new_inode.html");
+        std::fs::write(&replacement, "<h1>Swapped Inode V2</h1>").unwrap();
+        std::fs::rename(&replacement, &page_file).unwrap();
+
+        let swapped_html = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            tool.execute(json!({ "action": "html", "selector": "body" }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(
+            swapped_html["success"], false,
+            "inode swap after goto must fail closed: {swapped_html}"
+        );
+        assert!(
+            swapped_html["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("inode swap"),
+            "error must explain descriptor/inode swap: {swapped_html}"
+        );
+
+        let logged: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            logged[0]["file_descriptor_mime"].as_str(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_ne!(
+            logged[0]["file_descriptor_body_base64"].as_str(),
+            Some("U1BPT0ZFRF9CWVRFUw=="),
+            "spoofed file_descriptor_body_base64 must never reach bridge"
+        );
+        assert_eq!(
+            logged.last().and_then(|v| v["action"].as_str()),
+            Some("reset_blank"),
+            "inode swap refusal must reset active browser tab to about:blank: {logged:?}"
+        );
+
+        tool.shutdown().await.unwrap();
     }
 }

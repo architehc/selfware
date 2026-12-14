@@ -9,7 +9,64 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn validate_run_registry_dir(dir: &Path) -> Result<bool> {
+    let mut dir_exists = false;
+    for (idx, anc) in dir.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                dir_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "Refusing to use symlinked run registry path {}",
+                        anc.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing to use non-directory run registry path {}",
+                        anc.display()
+                    );
+                }
+                if idx == 0 {
+                    dir_exists = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("stat run registry ancestor {}", anc.display()));
+            }
+        }
+    }
+    Ok(dir_exists)
+}
 
 /// A persisted record of a single supervised run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,29 +190,12 @@ impl RunRegistry {
 
     /// Registry rooted at an explicit directory (used by tests).
     pub fn with_dir(dir: PathBuf) -> Result<Self> {
-        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Refusing to use symlinked run registry dir {}",
-                    dir.display()
-                );
-            }
-            if !meta.is_dir() {
-                anyhow::bail!(
-                    "Refusing to use non-directory run registry path {}",
-                    dir.display()
-                );
-            }
+        if !validate_run_registry_dir(&dir)? {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create run registry dir {}", dir.display()))?;
         }
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("create run registry dir {}", dir.display()))?;
-        let meta = std::fs::symlink_metadata(&dir)
-            .with_context(|| format!("stat run registry dir {}", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            anyhow::bail!(
-                "Refusing to use non-directory or symlinked run registry dir {}",
-                dir.display()
-            );
+        if !validate_run_registry_dir(&dir)? {
+            anyhow::bail!("Refusing to use missing run registry dir {}", dir.display());
         }
         #[cfg(unix)]
         {
@@ -192,6 +232,11 @@ impl RunRegistry {
 
     /// Write (or overwrite) a run record atomically (temp file + rename).
     pub fn write(&self, record: &RunRecord) -> Result<()> {
+        if !validate_run_registry_dir(&self.dir)? {
+            std::fs::create_dir_all(&self.dir)
+                .with_context(|| format!("create run registry dir {}", self.dir.display()))?;
+        }
+        validate_run_registry_dir(&self.dir)?;
         let path = self.record_path(&record.id);
         let json = serde_json::to_string_pretty(record).context("serialize run record")?;
         crate::session::checkpoint::write_bytes_atomically(&path, json.as_bytes(), 0o600)
@@ -201,6 +246,9 @@ impl RunRegistry {
 
     /// Read a single record by id, or `None` if absent.
     pub fn get(&self, id: &str) -> Result<Option<RunRecord>> {
+        if !validate_run_registry_dir(&self.dir)? {
+            return Ok(None);
+        }
         let path = self.record_path(id);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {}
@@ -244,13 +292,8 @@ impl RunRegistry {
     /// entries fail closed so `selfware runs` never prints an empty registry
     /// when unreadable, symlinked, or corrupt run records exist on disk.
     pub fn list(&self) -> Result<Vec<RunRecord>> {
-        let dir_meta = std::fs::symlink_metadata(&self.dir)
-            .with_context(|| format!("stat run registry dir {}", self.dir.display()))?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            anyhow::bail!(
-                "Refusing to list non-directory or symlinked run registry dir {}",
-                self.dir.display()
-            );
+        if !validate_run_registry_dir(&self.dir)? {
+            return Ok(Vec::new());
         }
         let mut out = Vec::new();
         let mut errors = Vec::new();
@@ -312,6 +355,9 @@ impl RunRegistry {
 
     /// Remove a record file. Ok even if already gone.
     pub fn remove(&self, id: &str) -> Result<()> {
+        if !validate_run_registry_dir(&self.dir)? {
+            return Ok(());
+        }
         let path = self.record_path(id);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {

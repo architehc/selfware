@@ -885,7 +885,7 @@ async fn verify_single_turn(
     })
 }
 
-/// Validate one of the 26 `boot_tools` against FunctionGemma cross-device guardrails,
+/// Validate one of the 33 `boot_tools` against FunctionGemma cross-device guardrails,
 /// `src/boot/sim.rs` policy rules, and `SafetyChecker::check_path` for path arguments.
 fn check_boot_tool_safety(
     tool_name: &str,
@@ -953,6 +953,30 @@ fn check_boot_tool_safety(
                     }
                 }
             }
+        }
+        "schedule_set" => {
+            let has_cmd = arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_task = arguments
+                .get("task")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_cmd == has_task {
+                return Err(
+                    "Refused `schedule_set`: specify exactly one non-empty `command` or `task`."
+                        .to_string(),
+                );
+            }
+        }
+        "schedule_list" | "schedule_check" | "schedule_remove" | "schedule_run_due" => {
+            // `validate_functiongemma_cross_device_tool_call` above already
+            // enforced cron validity, OS cron/scheduler persistence bans,
+            // protected-path blocks, workdir allowlist checks, and RFC3339 `now`.
+            // Do not invoke `checker.check_path` here because valid test/user
+            // schedule paths (e.g. `env.workdir / "repo"`) may sit outside
+            // verify-batch's synthetic TempDir.
         }
         _ => {}
     }
@@ -1739,6 +1763,8 @@ fn extract_path_candidates(tool_name: &str, args: &Value) -> Vec<(String, String
         "codebase_root",
         "cwd",
         "working_dir",
+        "workdir",
+        "store_path",
         "file",
         "filepath",
         "folder_path",
@@ -2520,8 +2546,8 @@ mod tests {
     fn schemas_json_exports_expected_registry_context_fim_boot_and_cli_counts() {
         let export = build_schemas_export(true, true, true).unwrap();
         assert_eq!(export.version, "1.0");
-        assert_eq!(export.boot_schema_count, 26);
-        assert_eq!(export.boot_tools.len(), 26);
+        assert_eq!(export.boot_schema_count, 33);
+        assert_eq!(export.boot_tools.len(), 33);
         assert!(export
             .boot_tools
             .iter()
@@ -2533,9 +2559,9 @@ mod tests {
             .filter(|t| t.source == "registry")
             .count();
         #[cfg(feature = "hot-reload")]
-        assert_eq!(registry_count, 100);
+        assert_eq!(registry_count, 107);
         #[cfg(not(feature = "hot-reload"))]
-        assert_eq!(registry_count, 99);
+        assert_eq!(registry_count, 106);
 
         let fim_tools: Vec<_> = export.tools.iter().filter(|t| t.source == "fim").collect();
         assert_eq!(fim_tools.len(), 1);
@@ -2578,7 +2604,7 @@ mod tests {
                 .count(),
             0
         );
-        assert_eq!(minimal.boot_schema_count, 26);
+        assert_eq!(minimal.boot_schema_count, 33);
     }
 
     #[test]

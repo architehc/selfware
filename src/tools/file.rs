@@ -1625,12 +1625,24 @@ struct TreeNode {
     children: Vec<TreeNode>,
 }
 
+/// Return strict UTF-8 slices for a walked directory_tree entry's filename and full path,
+/// returning `None` if either contains non-UTF-8 bytes (never lossy-decoding).
+fn strict_tree_entry_utf8<'a>(
+    file_name: &'a std::ffi::OsStr,
+    path: &'a Path,
+) -> Option<(&'a str, &'a str)> {
+    Some((file_name.to_str()?, path.to_str()?))
+}
+
 /// Insert a walked entry into the nested tree based on its relative path.
 fn insert_tree_entry(root: &mut TreeNode, relative: &Path, type_: &str, size: u64) {
-    let mut components: Vec<String> = relative
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
+    let mut components: Vec<String> = Vec::new();
+    for component in relative.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            return;
+        };
+        components.push(name.to_string());
+    }
     if components.is_empty() {
         return;
     }
@@ -1760,30 +1772,129 @@ impl Tool for DirectoryTree {
                     "cmake-build-debug",
                 ];
 
+                let walk_root = Path::new(&walk_path);
                 let root_refused =
-                    crate::safety::source_context::discovery_root_is_private(Path::new(&walk_path));
-                let is_visible_entry = |e: &walkdir::DirEntry| -> bool {
-                    if e.depth() == 0 {
-                        return !root_refused;
+                    crate::safety::source_context::discovery_root_is_private(walk_root);
+
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum TreeEntryAction {
+                    PruneQuietly,
+                    OmitWithWalkError,
+                    EmitSymlinkDirectory { size: u64 },
+                    EmitFile { size: u64 },
+                    EmitDirectory,
+                }
+
+                let classify_entry = |e: &walkdir::DirEntry| -> TreeEntryAction {
+                    let Some((name, path_str)) = strict_tree_entry_utf8(e.file_name(), e.path())
+                    else {
+                        return TreeEntryAction::OmitWithWalkError;
+                    };
+                    let ft = e.file_type();
+                    let is_symlink = ft.is_symlink() || e.path_is_symlink();
+
+                    if ft.is_dir()
+                        && !is_symlink
+                        && (crate::evolve::graph::is_excluded_repository_directory(e.file_name())
+                            || e.path().join("pyvenv.cfg").is_file())
+                    {
+                        return TreeEntryAction::PruneQuietly;
                     }
-                    if !crate::evolve::graph::retain_repository_entry(e) {
-                        return false;
+
+                    if !include_hidden && (name.starts_with('.') || SKIP_DIRS.contains(&name)) {
+                        return TreeEntryAction::PruneQuietly;
                     }
-                    if validate_tool_path(&e.path().to_string_lossy(), &safety).is_err() {
-                        return false;
+
+                    if is_symlink {
+                        if validate_tool_path(path_str, &safety).is_err() {
+                            return TreeEntryAction::OmitWithWalkError;
+                        }
+                        let Ok(target_meta) = std::fs::metadata(e.path()) else {
+                            return TreeEntryAction::OmitWithWalkError;
+                        };
+                        if target_meta.is_dir() {
+                            return TreeEntryAction::EmitSymlinkDirectory {
+                                size: target_meta.len(),
+                            };
+                        }
+                        if target_meta.is_file() {
+                            let target_safe = std::fs::File::open(e.path())
+                                .and_then(|f| {
+                                    crate::safety::source_context::validate_broad_discovery_file_handle(&f)
+                                })
+                                .is_ok();
+                            if target_safe {
+                                return TreeEntryAction::EmitFile {
+                                    size: target_meta.len(),
+                                };
+                            }
+                        }
+                        return TreeEntryAction::OmitWithWalkError;
                     }
-                    if include_hidden {
-                        return true;
+
+                    if let Err(err) = validate_tool_path(path_str, &safety) {
+                        let is_io_failure = err
+                            .downcast_ref::<crate::errors::SelfwareError>()
+                            .is_some_and(|se| {
+                                matches!(
+                                    se,
+                                    crate::errors::SelfwareError::Safety(
+                                        crate::errors::SafetyError::PathCanonicalizationFailed { .. }
+                                    )
+                                )
+                            });
+                        return if is_io_failure {
+                            TreeEntryAction::OmitWithWalkError
+                        } else {
+                            TreeEntryAction::PruneQuietly
+                        };
                     }
-                    let name = e.file_name().to_str().unwrap_or("");
-                    // Skip hidden entries and known-large directories
-                    !name.starts_with('.') && !SKIP_DIRS.contains(&name)
+
+                    if ft.is_dir() {
+                        return TreeEntryAction::EmitDirectory;
+                    }
+
+                    if ft.is_file() {
+                        match crate::safety::source_context::open_broad_discovery_regular_in_root(
+                            walk_root,
+                            e.path(),
+                        ) {
+                            Ok(file) => match file.metadata() {
+                                Ok(meta) => TreeEntryAction::EmitFile { size: meta.len() },
+                                Err(_) => TreeEntryAction::OmitWithWalkError,
+                            },
+                            Err(_) => TreeEntryAction::OmitWithWalkError,
+                        }
+                    } else {
+                        TreeEntryAction::OmitWithWalkError
+                    }
                 };
 
+                let filter_walk_errors = std::cell::Cell::new(0usize);
                 let walker = walkdir::WalkDir::new(&walk_path)
+                    .follow_links(false)
                     .max_depth(max_depth)
                     .into_iter()
-                    .filter_entry(is_visible_entry);
+                    .filter_entry(|e| {
+                        if e.depth() == 0 {
+                            return !root_refused;
+                        }
+                        if e.file_type().is_dir() && !e.path_is_symlink() {
+                            match classify_entry(e) {
+                                TreeEntryAction::EmitDirectory => true,
+                                TreeEntryAction::PruneQuietly => false,
+                                TreeEntryAction::OmitWithWalkError
+                                | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                | TreeEntryAction::EmitFile { .. } => {
+                                    filter_walk_errors
+                                        .set(filter_walk_errors.get().saturating_add(1));
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                    });
 
                 #[derive(Serialize)]
                 struct EntryInfo {
@@ -1805,48 +1916,137 @@ impl Tool for DirectoryTree {
                         }
                     };
                     let path = entry.path();
-                    let metadata = match entry.metadata() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            walk_errors += 1;
-                            continue;
-                        }
-                    };
 
-                    if metadata.is_dir() && entry.depth() == max_depth {
-                        let mut has_visible_child = false;
-                        for child_res in walkdir::WalkDir::new(path).min_depth(1).max_depth(1) {
-                            match child_res {
-                                Ok(child) => {
-                                    if is_visible_entry(&child) {
-                                        has_visible_child = true;
-                                        break;
-                                    }
+                    if entry.depth() == 0 {
+                        if entry.file_type().is_symlink() || entry.path_is_symlink() {
+                            match std::fs::metadata(path) {
+                                Ok(m) if m.is_dir() => {
+                                    omitted_subdirs += 1;
                                 }
-                                Err(_) => {
+                                _ => {
                                     walk_errors += 1;
                                 }
                             }
+                            continue;
                         }
-                        if has_visible_child {
-                            omitted_subdirs += 1;
+                        let metadata = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                walk_errors += 1;
+                                continue;
+                            }
+                        };
+                        if metadata.is_dir() && max_depth == 0 {
+                            let mut has_visible_child = false;
+                            for child_res in walkdir::WalkDir::new(path)
+                                .follow_links(false)
+                                .min_depth(1)
+                                .max_depth(1)
+                            {
+                                match child_res {
+                                    Ok(child) => match classify_entry(&child) {
+                                        TreeEntryAction::PruneQuietly => {}
+                                        TreeEntryAction::OmitWithWalkError => {
+                                            walk_errors += 1;
+                                        }
+                                        TreeEntryAction::EmitDirectory
+                                        | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                        | TreeEntryAction::EmitFile { .. } => {
+                                            has_visible_child = true;
+                                            break;
+                                        }
+                                    },
+                                    Err(_) => {
+                                        walk_errors += 1;
+                                    }
+                                }
+                            }
+                            if has_visible_child {
+                                omitted_subdirs += 1;
+                            }
+                        } else if metadata.is_file()
+                            && crate::safety::source_context::open_broad_discovery_regular(path)
+                                .is_err()
+                        {
+                            walk_errors += 1;
                         }
+                        continue;
                     }
 
-                    entries.push(EntryInfo {
-                        path: path.to_path_buf(),
-                        type_: if metadata.is_dir() {
-                            "directory"
-                        } else {
-                            "file"
-                        },
-                        size: metadata.len(),
-                    });
+                    if entry.file_type().is_dir() && !entry.path_is_symlink() {
+                        let metadata = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                walk_errors += 1;
+                                continue;
+                            }
+                        };
+                        if entry.depth() == max_depth {
+                            let mut has_visible_child = false;
+                            for child_res in walkdir::WalkDir::new(path)
+                                .follow_links(false)
+                                .min_depth(1)
+                                .max_depth(1)
+                            {
+                                match child_res {
+                                    Ok(child) => match classify_entry(&child) {
+                                        TreeEntryAction::PruneQuietly => {}
+                                        TreeEntryAction::OmitWithWalkError => {
+                                            walk_errors += 1;
+                                        }
+                                        TreeEntryAction::EmitDirectory
+                                        | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                        | TreeEntryAction::EmitFile { .. } => {
+                                            has_visible_child = true;
+                                            break;
+                                        }
+                                    },
+                                    Err(_) => {
+                                        walk_errors += 1;
+                                    }
+                                }
+                            }
+                            if has_visible_child {
+                                omitted_subdirs += 1;
+                            }
+                        }
+                        entries.push(EntryInfo {
+                            path: path.to_path_buf(),
+                            type_: "directory",
+                            size: metadata.len(),
+                        });
+                        continue;
+                    }
+
+                    match classify_entry(&entry) {
+                        TreeEntryAction::PruneQuietly => {}
+                        TreeEntryAction::OmitWithWalkError => {
+                            walk_errors += 1;
+                        }
+                        TreeEntryAction::EmitSymlinkDirectory { size } => {
+                            omitted_subdirs += 1;
+                            entries.push(EntryInfo {
+                                path: path.to_path_buf(),
+                                type_: "directory",
+                                size,
+                            });
+                        }
+                        TreeEntryAction::EmitFile { size } => {
+                            entries.push(EntryInfo {
+                                path: path.to_path_buf(),
+                                type_: "file",
+                                size,
+                            });
+                        }
+                        TreeEntryAction::EmitDirectory => {}
+                    }
                 }
+                walk_errors = walk_errors.saturating_add(filter_walk_errors.get());
 
                 let root_name = Path::new(&walk_path)
                     .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
                     .unwrap_or_else(|| walk_path.clone());
 
                 let mut root = TreeNode {

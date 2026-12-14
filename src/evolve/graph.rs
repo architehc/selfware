@@ -37,7 +37,7 @@ pub(crate) struct RepositorySourceFile {
 /// Completeness omissions observed while building the evolve repository source
 /// inventory or graph index.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct GraphScanOmissions {
+pub struct GraphScanOmissions {
     #[serde(default)]
     pub walk_errors: usize,
     #[serde(default)]
@@ -50,16 +50,33 @@ pub(crate) struct GraphScanOmissions {
     pub private_root_refused: bool,
     #[serde(default)]
     pub git_probe_failed: bool,
+    #[serde(default)]
+    pub gitignore_bypassed_for_ignored_root: bool,
 }
 
 impl GraphScanOmissions {
-    pub(crate) fn has_omissions(&self) -> bool {
+    pub fn has_omissions(&self) -> bool {
         self.walk_errors > 0
             || self.unsafe_or_hardlink_skipped > 0
             || self.unreadable_files > 0
             || self.invalid_utf8_files > 0
             || self.private_root_refused
             || self.git_probe_failed
+            || self.gitignore_bypassed_for_ignored_root
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.walk_errors = self.walk_errors.saturating_add(other.walk_errors);
+        self.unsafe_or_hardlink_skipped = self
+            .unsafe_or_hardlink_skipped
+            .saturating_add(other.unsafe_or_hardlink_skipped);
+        self.unreadable_files = self.unreadable_files.saturating_add(other.unreadable_files);
+        self.invalid_utf8_files = self
+            .invalid_utf8_files
+            .saturating_add(other.invalid_utf8_files);
+        self.private_root_refused |= other.private_root_refused;
+        self.git_probe_failed |= other.git_probe_failed;
+        self.gitignore_bypassed_for_ignored_root |= other.gitignore_bypassed_for_ignored_root;
     }
 }
 
@@ -69,13 +86,17 @@ pub(crate) struct RepositorySourceInventory {
     pub omissions: GraphScanOmissions,
 }
 
+/// Result of an inventory-oriented repository file walk, including omission and truncation flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RepositoryCensusWalk {
+pub struct RepositoryCensusWalk {
     pub paths: Vec<PathBuf>,
     pub walk_errors: usize,
     pub skipped_symlinks: usize,
     pub symlink_paths: Vec<PathBuf>,
     pub private_root_refused: bool,
+    pub git_probe_failed: bool,
+    pub gitignore_bypassed_for_ignored_root: bool,
+    pub truncated: bool,
 }
 
 pub(crate) const SCAN_OMISSIONS_STRUCTURE_ID: &str = "structure::scan_omissions";
@@ -481,15 +502,6 @@ impl GraphBuilder {
     }
 }
 
-/// Enumerate the repository text files that the graph and IDE are allowed to
-/// expose. The allowlist is intentionally format-based and prunes generated,
-/// dependency, private-state, and credential locations before descent.
-pub(crate) fn repository_source_inventory(
-    project_root: &Path,
-) -> Result<Vec<RepositorySourceFile>> {
-    Ok(repository_source_inventory_with_omissions(project_root)?.files)
-}
-
 fn classify_root_access(project_root: &Path) -> (bool, usize) {
     if crate::safety::source_context::path_contains_private_discovery_state(project_root) {
         return (true, 0);
@@ -531,8 +543,10 @@ pub(crate) fn repository_source_inventory_with_omissions(
         });
     }
 
-    let (visibility, git_probe_failed) = GitVisibleRepository::for_root(project_root);
+    let (visibility, git_probe_failed, ignored_root_bypassed) =
+        GitVisibleRepository::for_root(project_root);
     omissions.git_probe_failed = git_probe_failed;
+    omissions.gitignore_bypassed_for_ignored_root = ignored_root_bypassed;
     let mut paths = Vec::new();
     let mut walk_non_utf8 = 0usize;
     let walker = walkdir::WalkDir::new(project_root)
@@ -663,7 +677,7 @@ pub(crate) fn repository_file_walk(project_root: &Path) -> Result<Vec<PathBuf>> 
 /// candidates so the caller can report incomplete coverage without consuming
 /// their bytes. Directory pruning and private-file exclusions remain the same
 /// as the ordinary repository walk.
-pub(crate) fn repository_file_census_walk(project_root: &Path) -> Result<RepositoryCensusWalk> {
+pub fn repository_file_census_walk(project_root: &Path) -> Result<RepositoryCensusWalk> {
     repository_file_walk_impl(project_root, true)
 }
 
@@ -683,13 +697,20 @@ fn repository_file_walk_impl(
             skipped_symlinks: 0,
             symlink_paths: Vec::new(),
             private_root_refused,
+            git_probe_failed: false,
+            gitignore_bypassed_for_ignored_root: false,
+            truncated: true,
         });
     }
-    let (visibility, _git_probe_failed) = GitVisibleRepository::for_root(project_root);
+    let (visibility, git_probe_failed, gitignore_bypassed_for_ignored_root) =
+        GitVisibleRepository::for_root(project_root);
     let mut paths = Vec::new();
     let mut walk_errors = 0usize;
     let mut skipped_symlinks = 0usize;
     let mut symlink_paths = Vec::new();
+    let mut non_utf8_seen = visibility
+        .as_ref()
+        .is_some_and(|visible| visible.invalid_utf8_paths > 0);
     let walker = walkdir::WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
@@ -714,6 +735,14 @@ fn repository_file_walk_impl(
         if entry.depth() == 0 || entry.file_type().is_dir() {
             continue;
         }
+        if entry
+            .path()
+            .strip_prefix(project_root)
+            .is_ok_and(|rel| crate::analysis::repo_inventory::strict_slash_path(rel).is_err())
+            && !crate::safety::source_context::path_contains_private_discovery_state(entry.path())
+        {
+            non_utf8_seen = true;
+        }
         let file_name = entry.file_name().to_str().unwrap_or_default();
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
             if !is_excluded_repository_directory(entry.file_name())
@@ -734,12 +763,20 @@ fn repository_file_walk_impl(
     }
     paths.sort();
     symlink_paths.sort();
+    let truncated = walk_errors > 0
+        || skipped_symlinks > 0
+        || git_probe_failed
+        || gitignore_bypassed_for_ignored_root
+        || non_utf8_seen;
     Ok(RepositoryCensusWalk {
         paths,
         walk_errors,
         skipped_symlinks,
         symlink_paths,
         private_root_refused: false,
+        git_probe_failed,
+        gitignore_bypassed_for_ignored_root,
+        truncated,
     })
 }
 
@@ -876,8 +913,42 @@ struct GitVisibleRepository {
     invalid_utf8_paths: usize,
 }
 
+fn root_is_explicit_gitignored_subdir(root: &Path) -> bool {
+    use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+
+    if std::fs::symlink_metadata(root.join(".git")).is_ok() {
+        return false;
+    }
+    if let Some(worktree_root) = root
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
+    {
+        match crate::analysis::repo_inventory::probe_git_visible_files(worktree_root) {
+            crate::analysis::repo_inventory::GitVisibleProbe::Visible {
+                files,
+                invalid_utf8_paths,
+            } if files.is_empty() && invalid_utf8_paths.is_empty() => {
+                return false;
+            }
+            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(_) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    std::process::Command::new("git")
+        .sanitized_git(root, GitScope::Internal)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["check-ignore", "--no-index", "-q", "."])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 impl GitVisibleRepository {
-    fn for_root(root: &Path) -> (Option<Self>, bool) {
+    fn for_root(root: &Path) -> (Option<Self>, bool, bool) {
         let (files, invalid_utf8_paths) =
             match crate::analysis::repo_inventory::probe_git_visible_files(root) {
                 crate::analysis::repo_inventory::GitVisibleProbe::Visible {
@@ -885,7 +956,7 @@ impl GitVisibleRepository {
                     invalid_utf8_paths,
                 } => (files, invalid_utf8_paths.len()),
                 crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => {
-                    return (None, false)
+                    return (None, false, false)
                 }
                 crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
                     tracing::warn!(
@@ -893,14 +964,11 @@ impl GitVisibleRepository {
                         reason = %reason,
                         "git ls-files failed; falling back to repository exclusion policy without .gitignore filtering"
                     );
-                    return (None, true);
+                    return (None, true, false);
                 }
             };
-        // `git ls-files` is empty when `root` itself is an explicitly selected
-        // ignored subtree. Preserve the established explicit-root behavior in
-        // that case instead of hiding every child.
-        if files.is_empty() && invalid_utf8_paths == 0 {
-            return (None, false);
+        if files.is_empty() && invalid_utf8_paths == 0 && root_is_explicit_gitignored_subdir(root) {
+            return (None, false, true);
         }
         let mut directories = HashSet::new();
         for file in &files {
@@ -923,6 +991,7 @@ impl GitVisibleRepository {
                 directories,
                 invalid_utf8_paths,
             }),
+            false,
             false,
         )
     }
@@ -1921,5 +1990,66 @@ mod tests {
             assert!(persisted.git_probe_failed);
             assert!(persisted.has_omissions());
         }
+    }
+
+    #[test]
+    fn all_gitignored_work_tree_returns_zero_sources_without_omissions() {
+        let repo = tempfile::tempdir().unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        std::fs::write(repo.path().join(".gitignore"), "*\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/ignored.rs"),
+            "pub fn gitignored_leak() {}\n",
+        )
+        .unwrap();
+
+        let inv = super::repository_source_inventory_with_omissions(repo.path()).unwrap();
+        assert!(
+            inv.files.is_empty(),
+            "all-gitignored work tree must not publish ignored .rs files: {:?}",
+            inv.files
+        );
+        assert!(!inv.omissions.git_probe_failed);
+        assert!(!inv.omissions.has_omissions());
+
+        let census = super::repository_file_census_walk(repo.path()).unwrap();
+        assert!(census.paths.is_empty(), "{census:?}");
+
+        let graph = super::GraphBuilder::new(repo.path().join("src"))
+            .scan_src()
+            .unwrap();
+        assert!(
+            graph.nodes.iter().all(|n| n.path.is_none()),
+            "graph must contain zero file/symbol nodes on an all-gitignored repo: {:?}",
+            graph.nodes
+        );
+        assert!(!super::graph_scan_omissions(&graph).has_omissions());
+
+        // Subdirectory roots (`repo/src`) inside an all-gitignored worktree must ALSO
+        // refuse the explicit-gitignored-subdir bypass and return 0 files without omissions.
+        let subdir_root = repo.path().join("src");
+        let subdir_inv = super::repository_source_inventory_with_omissions(&subdir_root).unwrap();
+        assert!(subdir_inv.files.is_empty(), "{subdir_inv:?}");
+        assert!(!subdir_inv.omissions.gitignore_bypassed_for_ignored_root);
+        assert!(!subdir_inv.omissions.has_omissions());
+
+        let subdir_census = super::repository_file_census_walk(&subdir_root).unwrap();
+        assert!(subdir_census.paths.is_empty(), "{subdir_census:?}");
+        assert!(!subdir_census.gitignore_bypassed_for_ignored_root);
+        assert!(!subdir_census.truncated);
+
+        let subdir_ide = crate::evolve::ide::IdeEngine::new(&subdir_root);
+        let subdir_listing = subdir_ide.list_files_with_omissions().unwrap();
+        assert!(subdir_listing.files.is_empty(), "{subdir_listing:?}");
+        assert!(!subdir_listing.truncated);
+        assert!(!subdir_listing.omissions.gitignore_bypassed_for_ignored_root);
     }
 }

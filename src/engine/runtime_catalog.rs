@@ -2098,28 +2098,17 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                             .unwrap_or_default();
 
                         // Require the exact same neural proof as `verify_boot_server_ready`:
-                        // when `health.model` is present, it must match the `/v1/models` row
-                        // and either `/health` or the row must carry llama/native proof; when
-                        // `health.model` is absent, the accepted row itself must carry
-                        // `has_llama_model_entry_proof`.
-                        model_id =
+                        // `health.model` must be present and match the `/v1/models` row, and
+                        // either `/health` or the row must carry llama/native proof.
+                        model_id = health_model.as_deref().and_then(|hm| {
                             verified_entries
                                 .into_iter()
-                                .find_map(|(listed_id, entry_proof)| {
-                                    match health_model.as_deref() {
-                                        Some(hm)
-                                            if (health_engine_proof || entry_proof)
-                                                && health_model_matches_listed_id(
-                                                    hm, &listed_id,
-                                                ) =>
-                                        {
-                                            Some(hm.to_string())
-                                        }
-                                        Some(_) => None,
-                                        None if entry_proof => Some(listed_id),
-                                        None => None,
-                                    }
-                                });
+                                .any(|(listed_id, entry_proof)| {
+                                    (health_engine_proof || entry_proof)
+                                        && health_model_matches_listed_id(hm, &listed_id)
+                                })
+                                .then(|| hm.to_string())
+                        });
                     }
                 }
                 Err(_) => {
@@ -2263,6 +2252,8 @@ pub fn probe_local_engine_status(
                     kind: EngineKind::StubHarness,
                     neural_inference: false,
                     backend,
+                    backend_measured: false,
+                    live_backend: None,
                     endpoint,
                     model_id: live.model_id,
                     detail: format!(
@@ -2290,7 +2281,7 @@ pub fn probe_local_engine_status(
                     }
                 }
             };
-            let detail = if kind == EngineKind::InProcessRust {
+            let base_detail = if kind == EngineKind::InProcessRust {
                 format!(
                     "Verified live in-process pure-Rust neural inference server on 127.0.0.1:{} serving `{}`",
                     live.port, confirmed_model_id
@@ -2301,11 +2292,24 @@ pub fn probe_local_engine_status(
                     live.port, confirmed_model_id
                 )
             };
-            let live_backend = live.accelerator_backend.unwrap_or(backend);
+            let (reported_backend, backend_measured, live_backend, detail) =
+                match live.accelerator_backend {
+                    Some(measured) => (measured, true, Some(measured), base_detail),
+                    None => (
+                        super::AcceleratorBackend::CpuPortable,
+                        false,
+                        None,
+                        format!(
+                            "{base_detail} (accelerator unmeasured: `/health` did not report a parseable `compute_backend`)"
+                        ),
+                    ),
+                };
             return EngineStatusReport {
                 kind,
                 neural_inference: true,
-                backend: live_backend,
+                backend: reported_backend,
+                backend_measured,
+                live_backend,
                 endpoint,
                 model_id: Some(confirmed_model_id),
                 detail,
@@ -2343,6 +2347,8 @@ pub fn probe_local_engine_status(
         kind: EngineKind::StandbyNoServer,
         neural_inference: false,
         backend,
+        backend_measured: false,
+        live_backend: None,
         endpoint: None,
         model_id: None,
         detail,
@@ -2813,8 +2819,10 @@ mod tests {
             proven_chunk_payload.len(),
             proven_chunk_payload
         );
-        let (chunk_port, srv) =
-            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), proven_chunked_models);
+        let (chunk_port, srv) = spawn_two_request_mock(
+            json_200(r#"{"status":"ok","model":"boot-assistant"}"#),
+            proven_chunked_models,
+        );
         let chunk_rep =
             probe_local_engine_status(&hw, [chunk_port], None, None, Duration::from_millis(250));
         srv.join().unwrap();

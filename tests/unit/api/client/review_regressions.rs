@@ -846,4 +846,54 @@ async fn corrected_below_floor_stream_chunk_and_retried_degraded_side_chat_fail_
 
         task.await.unwrap();
     }
+
+    // (c) Above-floor chunk (3000) followed by trailing 0/5/5 or 0/0/0 chunk on the same attempt
+    //     must flip the UsageLedger attempt's `prompt_floor_verified` to `Some(false)` (no sticky
+    //     `Some(true)` divergence between `UsageLedger` and `collect()`).
+    {
+        const SSE_HIGH_THEN_ZERO_PROMPT: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":1,\"total_tokens\":3001}}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":5,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+        const SSE_HIGH_THEN_ALL_ZERO: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":1,\"total_tokens\":3001}}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: [DONE]\n\n";
+
+        let large_messages = vec![Message::user(
+            (0..1_200)
+                .map(|i| format!("token_segment_{i} "))
+                .collect::<String>(),
+        )];
+        let (endpoint, _, task) = server(vec![
+            (200, SSE_HIGH_THEN_ZERO_PROMPT),
+            (200, SSE_HIGH_THEN_ALL_ZERO),
+        ])
+        .await;
+        let mut cfg = config(endpoint);
+        cfg.context_length = 65_536;
+        let client = ApiClient::new(&cfg).unwrap();
+
+        for label in ["0/5/5", "0/0/0"] {
+            let err = client
+                .chat_stream(large_messages.clone(), None, ThinkingMode::Disabled)
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .expect_err("trailing zero prompt claim must fail stream collect()");
+            assert!(
+                matches!(
+                    err.downcast_ref::<ApiError>(),
+                    Some(ApiError::PromptFloorViolation {
+                        effective_prompt_tokens: 0,
+                        ..
+                    })
+                ),
+                "expected PromptFloorViolation(0) on {label}, got: {err:?}"
+            );
+            let last_attempt = client.usage_attempts().into_iter().last().unwrap();
+            assert_eq!(
+                last_attempt.prompt_floor_verified,
+                Some(false),
+                "ledger prompt_floor_verified must not stay sticky Some(true) on trailing {label}"
+            );
+        }
+
+        task.await.unwrap();
+    }
 }

@@ -15259,7 +15259,7 @@ cc = "1.0"
                                     let body = if req.starts_with("GET /v1/models") {
                                         r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
                                     } else {
-                                        r#"{"status":"ok","slots_idle":1}"#
+                                        r#"{"status":"ok","slots_idle":1,"model":"boot-assistant"}"#
                                     };
                                     let resp = format!(
                                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

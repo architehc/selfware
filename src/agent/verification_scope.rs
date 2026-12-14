@@ -457,7 +457,9 @@ impl VerificationRecord {
 /// which is the whole point, since that walk is what reaches outside the task.
 /// Everything else is attributed to the working directory.
 pub fn scope_for_command(tool: &str, command: &str, working_dir: &Path) -> VerificationScope {
-    let is_cargo = tool.starts_with("cargo_") || command.trim_start().starts_with("cargo ");
+    let is_cargo = tool.starts_with("cargo_")
+        || command.trim_start().starts_with("cargo ")
+        || (!command.trim().is_empty() && check_id_for(tool, command).starts_with("cargo "));
     let project_root = if is_cargo {
         cargo_project_root(working_dir)
     } else {
@@ -2123,6 +2125,256 @@ mod tests {
             "skip-flagged pass must not clear unrestricted pytest failure"
         );
     }
+
+    #[test]
+    fn compound_compile_info_and_skipped_prechecks_book_authoritative_runner_and_block_clearance() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // 1. `cargo check && cargo test`: books `cargo test`; a later `cargo check`
+        //    pass never clears the failed compound, while `cargo test` does.
+        assert_eq!(
+            check_id_for("shell_exec", "cargo check && cargo test"),
+            "cargo test"
+        );
+        assert!(
+            !pass("cargo check").clears(&fail("cargo check && cargo test")),
+            "`cargo check` pass must NOT clear failed `cargo check && cargo test`"
+        );
+        assert!(pass("cargo test").clears(&fail("cargo check && cargo test")));
+        let mut ledger = VerificationLedger::default();
+        ledger.record(fail("cargo check && cargo test"));
+        ledger.record(pass("cargo check"));
+        assert!(ledger.blocking(&parent, 1).is_some());
+        ledger.record(pass("cargo test"));
+        assert!(ledger.is_empty());
+
+        // 2. `python3 -m py_compile app.py && pytest` and newline-separated
+        //    `python3 -m py_compile app.py\npytest`: book `pytest`; a later
+        //    `python3 -m py_compile app.py` pass never clears either failure.
+        for compound in [
+            "python3 -m py_compile app.py && pytest",
+            "python3 -m py_compile app.py\npytest",
+        ] {
+            assert_eq!(check_id_for("shell_exec", compound), "pytest", "{compound}");
+            assert!(
+                !pass("python3 -m py_compile app.py").clears(&fail(compound)),
+                "`py_compile` pass must NOT clear failed `{compound}`"
+            );
+            assert!(pass("pytest").clears(&fail(compound)));
+            let mut ledger = VerificationLedger::default();
+            ledger.record(fail(compound));
+            ledger.record(pass("python3 -m py_compile app.py"));
+            assert!(ledger.blocking(&parent, 1).is_some(), "{compound}");
+            ledger.record(pass("pytest"));
+            assert!(ledger.is_empty(), "{compound}");
+        }
+
+        // 3. Info-only prechecks (`pytest --version && cargo test`,
+        //    `pytest --help && cargo test`, `cargo --version && cargo test`):
+        //    book `cargo test`; `pytest --version && cargo check` books
+        //    `cargo check` and never clears `pytest --version && cargo test`.
+        for compound in [
+            "pytest --version && cargo test",
+            "pytest --help && cargo test",
+            "pytest -V && cargo test",
+            "cargo --version && cargo test",
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                "cargo test",
+                "{compound}"
+            );
+            assert!(
+                !pass("pytest --version && cargo check").clears(&fail(compound)),
+                "`pytest --version && cargo check` must NOT clear `{compound}`"
+            );
+            assert!(
+                !pass("cargo check").clears(&fail(compound)),
+                "`cargo check` must NOT clear `{compound}`"
+            );
+            assert!(pass("cargo test").clears(&fail(compound)));
+        }
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --version && cargo check"),
+            "cargo check"
+        );
+        assert!(!super::super::tool_dispatch::shell_command_is_verification(
+            "pytest --version"
+        ));
+        assert!(!super::super::tool_dispatch::shell_command_is_verification(
+            "pytest --help"
+        ));
+
+        // 4. Skip/noop prechecks followed by an unrestricted runner
+        //    (`pytest --ignore=e2e && pytest`, `pytest --collect-only && cargo test`):
+        //    book the unrestricted runner and block skip-flagged clearance.
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --ignore=e2e && pytest"),
+            "pytest"
+        );
+        assert!(!check_id_skips_requested_tests(&check_id_for(
+            "shell_exec",
+            "pytest --ignore=e2e && pytest"
+        )));
+        assert!(
+            !pass("pytest --ignore=e2e").clears(&fail("pytest --ignore=e2e && pytest")),
+            "`pytest --ignore=e2e` pass must NOT clear failed `pytest --ignore=e2e && pytest`"
+        );
+        let mut skip_ledger = VerificationLedger::default();
+        skip_ledger.record(fail("pytest --ignore=e2e && pytest"));
+        skip_ledger.record(pass("pytest --ignore=e2e"));
+        assert!(skip_ledger.blocking(&parent, 1).is_some());
+        skip_ledger.record(pass("pytest"));
+        assert!(skip_ledger.is_empty());
+
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --collect-only && cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test 2>&1 | tee log.txt"),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn escaped_cr_before_lf_is_not_a_line_continuation_and_splits_check_segments() {
+        assert_eq!(
+            split_unquoted_check_segments("echo hi\\\r\npython3 fix.py"),
+            vec!["echo hi\\\r", "python3 fix.py"]
+        );
+        assert_eq!(
+            split_unquoted_check_segments("cargo check\\\r\npytest"),
+            vec!["cargo check\\\r", "pytest"]
+        );
+        assert_eq!(
+            split_shell_words("echo hi\\\r\npython3 fix.py"),
+            vec![
+                ("echo".to_string(), false),
+                ("hi\r".to_string(), true),
+                ("python3".to_string(), false),
+                ("fix.py".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo check\\\r\npytest"),
+            "pytest"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "echo hi\\\r\ncargo check"),
+            "cargo check"
+        );
+
+        // Genuine POSIX `\` + `\n` line continuation remains a single command.
+        assert_eq!(
+            split_unquoted_check_segments("cargo \\\ncheck"),
+            vec!["cargo \\\ncheck"]
+        );
+        assert_eq!(check_id_for("shell_exec", "cargo \\\ncheck"), "cargo check");
+    }
+
+    #[test]
+    fn skip_and_noop_segments_rank_below_real_compile_syntax_and_typecheck_runners() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        for (compound, expected_id, skip_cmd) in [
+            (
+                "pytest --collect-only && cargo check",
+                "cargo check",
+                "pytest --collect-only",
+            ),
+            ("pytest --co && cargo check", "cargo check", "pytest --co"),
+            (
+                "pytest --collect-only && python3 -m py_compile app.py",
+                "python3 -m py_compile app.py",
+                "pytest --collect-only",
+            ),
+            (
+                "cargo test --no-run && mypy src",
+                "mypy src",
+                "cargo test --no-run",
+            ),
+            (
+                "npm test -- --dry-run && cargo check",
+                "cargo check",
+                "npm test -- --dry-run",
+            ),
+            (
+                "pytest --collect-only && npx tsc --noEmit",
+                "npx tsc --noEmit",
+                "pytest --collect-only",
+            ),
+            ("go test -c && go vet ./...", "go vet ./...", "go test -c"),
+            (
+                "mvn test -DskipTests && cargo clippy",
+                "cargo clippy",
+                "mvn test -DskipTests",
+            ),
+            (
+                "pytest --collect-only && bash -n s.sh",
+                "bash -n s.sh",
+                "pytest --collect-only",
+            ),
+            (
+                "pytest --collect-only && node --check app.js",
+                "node --check app.js",
+                "pytest --collect-only",
+            ),
+            (
+                "cargo check && pytest --collect-only",
+                "cargo check",
+                "pytest --collect-only",
+            ),
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                expected_id,
+                "`{compound}` must book real runner `{expected_id}`, not skip id"
+            );
+            assert!(
+                !pass(skip_cmd).clears(&fail(compound)),
+                "skip pass `{skip_cmd}` must NOT clear failed `{compound}`"
+            );
+            assert!(
+                pass(expected_id).clears(&fail(compound)),
+                "real runner pass `{expected_id}` must clear failed `{compound}`"
+            );
+            let mut ledger = VerificationLedger::default();
+            ledger.record(fail(compound));
+            ledger.record(pass(skip_cmd));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "ledger must remain blocked on `{compound}` after `{skip_cmd}` pass"
+            );
+            ledger.record(pass(expected_id));
+            assert!(
+                ledger.is_empty(),
+                "ledger must clear `{compound}` once `{expected_id}` passes"
+            );
+        }
+
+        // Preserve info+compile, skip+suite, compile+suite, and standalone skip check ids.
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --version && cargo check"),
+            "cargo check"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --collect-only && cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo check && cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --collect-only"),
+            "pytest --collect-only"
+        );
+    }
 }
 
 /// Is `word` a bare redirection operator whose TARGET is the next word
@@ -2132,6 +2384,30 @@ fn is_bare_redirect_operator(word: &str) -> bool {
         && word
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '&' | '>' | '<'))
+}
+
+fn trim_unescaped_check_segment(s: &str) -> &str {
+    let s = s.trim_start();
+    let mut end = s.len();
+    while end > 0 {
+        let Some(ch) = s[..end].chars().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        let ch_start = end - ch.len_utf8();
+        let backslashes = s[..ch_start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if !backslashes.is_multiple_of(2) {
+            break;
+        }
+        end = ch_start;
+    }
+    &s[..end]
 }
 
 /// Split a shell command into top-level segments separated by unquoted
@@ -2150,15 +2426,13 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
         let b = bytes[i];
         match b {
             b'\\' if !in_single => {
-                if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                    i += 3;
-                } else {
-                    let step = text
-                        .get(i + 1..)
-                        .and_then(|rest| rest.chars().next())
-                        .map_or(0, char::len_utf8);
-                    i = (i + 1 + step).min(bytes.len());
-                }
+                // Only `\` + `\n` continues a line in POSIX sh / bash.
+                // `\` + `\r\n` escapes only `\r`, leaving `\n` to split below.
+                let step = text
+                    .get(i + 1..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(0, char::len_utf8);
+                i = (i + 1 + step).min(bytes.len());
                 continue;
             }
             b'\'' if !in_double => {
@@ -2170,7 +2444,7 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
                 i += 1;
             }
             b';' | b'\n' if !in_single && !in_double => {
-                let seg = text[start..i].trim();
+                let seg = trim_unescaped_check_segment(&text[start..i]);
                 if !seg.is_empty() {
                     segments.push(seg);
                 }
@@ -2178,7 +2452,7 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
                 start = i;
             }
             b'|' if !in_single && !in_double => {
-                let seg = text[start..i].trim();
+                let seg = trim_unescaped_check_segment(&text[start..i]);
                 if !seg.is_empty() {
                     segments.push(seg);
                 }
@@ -2191,7 +2465,7 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
             }
             b'&' if !in_single && !in_double => {
                 if bytes.get(i + 1) == Some(&b'&') {
-                    let seg = text[start..i].trim();
+                    let seg = trim_unescaped_check_segment(&text[start..i]);
                     if !seg.is_empty() {
                         segments.push(seg);
                     }
@@ -2211,7 +2485,7 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
                     if preceded_by_unescaped_redir || bytes.get(i + 1) == Some(&b'>') {
                         i += 1;
                     } else {
-                        let seg = text[start..i].trim();
+                        let seg = trim_unescaped_check_segment(&text[start..i]);
                         if !seg.is_empty() {
                             segments.push(seg);
                         }
@@ -2225,7 +2499,7 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
             }
         }
     }
-    let tail = text[start..].trim();
+    let tail = trim_unescaped_check_segment(&text[start..]);
     if !tail.is_empty() {
         segments.push(tail);
     }
@@ -2307,14 +2581,6 @@ fn split_shell_words(seg: &str) -> Vec<(String, bool)> {
                 if let Some(&next_c) = chars.peek() {
                     if next_c == '\n' {
                         chars.next();
-                    } else if next_c == '\r' {
-                        chars.next();
-                        if chars.peek() == Some(&'\n') {
-                            chars.next();
-                        } else {
-                            cur.push('\\');
-                            cur.push('\r');
-                        }
                     } else if matches!(next_c, '"' | '\\' | '$' | '`') {
                         cur.push(chars.next().unwrap());
                     } else {
@@ -2345,10 +2611,6 @@ fn split_shell_words(seg: &str) -> Vec<(String, bool)> {
                     continue;
                 }
                 if let Some(next_c) = chars.next() {
-                    if next_c == '\r' && chars.peek() == Some(&'\n') {
-                        chars.next();
-                        continue;
-                    }
                     in_word = true;
                     was_quoted = true;
                     cur.push(next_c);
@@ -2628,6 +2890,335 @@ fn strip_segment_wrappers_and_redirects(
     words
 }
 
+fn apply_export_or_unset_segment(seg: &[(String, bool)], assignments: &mut Vec<String>) {
+    let first = seg.first().map(|(w, _)| w.as_str()).unwrap_or("");
+    if first == "export" {
+        let unexport = seg.get(1).map(|(w, _)| w.as_str()) == Some("-n");
+        for (word, _) in &seg[1..] {
+            if word.starts_with('-') {
+                continue;
+            }
+            if unexport {
+                let name = word.split('=').next().unwrap_or(word.as_str());
+                remove_env_assignment(assignments, name);
+            } else if let Some((name, val)) = word.split_once('=') {
+                if is_valid_env_name(name) {
+                    upsert_env_assignment(assignments, name, val);
+                }
+            }
+        }
+    } else if first == "unset" {
+        for (word, _) in &seg[1..] {
+            if !word.starts_with('-') {
+                remove_env_assignment(assignments, word);
+            }
+        }
+    }
+}
+
+fn is_info_only_segment(words: &[&str]) -> bool {
+    let Some(&prog) = words.first() else {
+        return false;
+    };
+    let rest = &words[1..];
+    if rest
+        .first()
+        .is_some_and(|&sub| matches!(sub, "version" | "help"))
+    {
+        return true;
+    }
+    let dash_v_is_version = !matches!(prog, "mvn" | "mvnw");
+    let dash_h_is_help = !matches!(prog, "javac" | "bash" | "sh" | "zsh" | "dash");
+    rest.iter().any(|&tok| match tok {
+        "--version" | "--help" | "--markers" | "--fixtures" => true,
+        "-V" => dash_v_is_version,
+        "-h" => dash_h_is_help,
+        _ => false,
+    })
+}
+
+fn is_non_runner_filter_or_utility(words: &[&str]) -> bool {
+    let Some(&prog) = words.first() else {
+        return true;
+    };
+    matches!(
+        prog,
+        "tee"
+            | "cat"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "nl"
+            | "tac"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "sed"
+            | "awk"
+            | "jq"
+            | "xargs"
+            | "sleep"
+            | "date"
+            | "pwd"
+            | "ls"
+            | "stat"
+            | "file"
+            | "which"
+            | "type"
+            | "env"
+            | "printenv"
+            | "false"
+            | "exit"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "diff"
+            | "cmp"
+            | "comm"
+            | "test"
+            | "["
+            | "[["
+    )
+}
+
+fn is_syntax_or_compile_precheck_words(words: &[&str], assignments: &[&str]) -> bool {
+    match words {
+        [shell, rest @ ..] if matches!(*shell, "bash" | "sh" | "zsh" | "dash") => {
+            let (syntax_only, _) = parse_bourne_shell_options(rest);
+            syntax_only
+                || (rest.get(1) == Some(&"echo") && words.iter().any(|w| w.contains("syntax")))
+        }
+        ["node", rest @ ..] => {
+            let (syntax_check, _) = parse_node_syntax_check_options(rest);
+            syntax_check
+        }
+        [interp, rest @ ..] if interp.starts_with("python") => rest
+            .iter()
+            .position(|w| *w == "-m")
+            .filter(|&pos| rest[..pos].iter().all(|w| w.starts_with('-')))
+            .and_then(|pos| rest.get(pos + 1))
+            .is_some_and(|m| {
+                matches!(
+                    *m,
+                    "py_compile"
+                        | "compileall"
+                        | "mypy"
+                        | "pyright"
+                        | "basedpyright"
+                        | "ruff"
+                        | "flake8"
+                        | "pylint"
+                )
+            }),
+        ["cargo", rest @ ..] => CargoCheckShape::parse(rest, assignments)
+            .is_some_and(|shape| !matches!(shape.sub.as_str(), "test" | "nextest" | "bench")),
+        ["npx", sub, ..] => {
+            matches!(
+                *sub,
+                "tsc" | "eslint" | "prettier" | "pyright" | "basedpyright"
+            )
+        }
+        ["go" | "dotnet" | "swift" | "lake", sub, ..] => matches!(*sub, "build" | "vet"),
+        ["mvn" | "mvnw", rest @ ..] => {
+            rest.iter()
+                .any(|w| matches!(*w, "compile" | "test-compile"))
+                && !rest
+                    .iter()
+                    .any(|w| matches!(*w, "test" | "verify" | "integration-test"))
+        }
+        ["gradle" | "gradlew", rest @ ..] => {
+            rest.iter()
+                .any(|w| matches!(*w, "assemble" | "compileJava" | "compileTestJava"))
+                && !rest.iter().any(|w| matches!(*w, "test" | "check"))
+        }
+        [prog, ..] => matches!(
+            *prog,
+            "mypy"
+                | "pyright"
+                | "basedpyright"
+                | "ruff"
+                | "flake8"
+                | "pylint"
+                | "eslint"
+                | "prettier"
+                | "sqlfluff"
+                | "tsc"
+                | "rustc"
+                | "javac"
+                | "coqc"
+                | "cmake"
+        ),
+        [] => false,
+    }
+}
+
+fn is_recognized_non_cargo_test_suite_runner(words: &[&str]) -> bool {
+    match words {
+        [prog, ..]
+            if matches!(
+                *prog,
+                "pytest" | "jest" | "mocha" | "vitest" | "ava" | "ctest"
+            ) =>
+        {
+            true
+        }
+        ["npx", sub, ..] => matches!(*sub, "jest" | "mocha" | "vitest" | "ava" | "playwright"),
+        [interp, rest @ ..] if interp.starts_with("python") => rest
+            .iter()
+            .position(|w| *w == "-m")
+            .filter(|&pos| rest[..pos].iter().all(|w| w.starts_with('-')))
+            .and_then(|pos| rest.get(pos + 1))
+            .is_some_and(|m| m.starts_with("pytest") || m.starts_with("unittest") || *m == "test"),
+        ["node", rest @ ..] => rest.contains(&"--test"),
+        ["lake", rest @ ..] => rest.first().copied() != Some("exe") && rest.contains(&"test"),
+        ["npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "dotnet" | "swift", rest @ ..] => {
+            rest.contains(&"test")
+        }
+        ["mvn" | "mvnw", rest @ ..] => rest
+            .iter()
+            .any(|w| matches!(*w, "test" | "verify" | "integration-test")),
+        ["gradle" | "gradlew" | "make" | "gmake", rest @ ..] => {
+            rest.iter().any(|w| matches!(*w, "test" | "check"))
+        }
+        _ => false,
+    }
+}
+
+fn segment_has_noop_or_dry_run_flag(words: &[&str]) -> bool {
+    if matches!(words, ["cargo", "nextest", "list", ..]) {
+        return true;
+    }
+    let is_ctest = words.first().is_some_and(|&p| {
+        p.rsplit('/')
+            .next()
+            .unwrap_or(p)
+            .eq_ignore_ascii_case("ctest")
+    });
+    for (idx, &raw) in words.iter().enumerate() {
+        if raw == "--" {
+            break;
+        }
+        if is_ctest
+            && idx > 0
+            && (raw == "-N"
+                || (raw.starts_with('-')
+                    && !raw.starts_with("--")
+                    && raw.len() > 1
+                    && raw[1..].chars().all(|c| matches!(c, 'N' | 'V' | 'Q'))
+                    && raw[1..].contains('N')))
+            && !matches!(
+                words.get(idx - 1).copied(),
+                Some(
+                    "-C" | "-R"
+                        | "-E"
+                        | "-L"
+                        | "-LE"
+                        | "-I"
+                        | "-D"
+                        | "-M"
+                        | "-T"
+                        | "-S"
+                        | "-SP"
+                        | "-O"
+                        | "-A"
+                        | "-j"
+                )
+            )
+        {
+            return true;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let w = lower.as_str();
+        if matches!(
+            w,
+            "--no-run"
+                | "--collect-only"
+                | "--collectonly"
+                | "--co"
+                | "--dry-run"
+                | "--show-only"
+                | "-run=^$"
+        ) || w.starts_with("--show-only=")
+            || w.ends_with("=--co")
+            || w.ends_with("=--collect-only")
+            || w.ends_with("=--collectonly")
+            || w.ends_with("=--dry-run")
+            || w.ends_with("=--no-run")
+        {
+            return true;
+        }
+        if w == "-run"
+            && words
+                .get(idx + 1)
+                .is_some_and(|next| next.trim_matches(['\'', '"']) == "^$")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rank a single candidate segment so compound commands book on their most
+/// authoritative check rather than a leading banner, info probe, skip/noop
+/// dry-run, or compile precheck:
+/// - `0`: empty, `--version` / `--help` info probe, or non-runner filter/utility
+/// - `1`: skip- or noop-flagged runner (`--collect-only`, `--co`, `--no-run`,
+///   `--dry-run`, `-DskipTests`, `go test -c`, `--ignore=…`, …)
+/// - `2`: real syntax / compile / typecheck / lint runner (`cargo check`,
+///   `cargo clippy`, `rustc`, `py_compile`, `mypy`, `pyright`, `tsc`,
+///   `go vet`, `bash -n`, `node --check`, …)
+/// - `3`: general executable / deliverable script runner (`./s.sh`, `node app.js`, …)
+/// - `4`: narrowed test-suite runner (`cargo test --lib`, `pytest -k …`, …)
+/// - `5`: unrestricted test-suite runner (`cargo test`, `pytest`, `npm test`, …)
+fn single_segment_authority_rank(words: &[String], assignments: &[String]) -> u8 {
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let assign_refs: Vec<&str> = assignments.iter().map(String::as_str).collect();
+    if word_refs.is_empty()
+        || is_info_only_segment(&word_refs)
+        || is_non_runner_filter_or_utility(&word_refs)
+    {
+        return 0;
+    }
+    if let Some((&"cargo", rest)) = word_refs.split_first() {
+        let Some(shape) = CargoCheckShape::parse(rest, &assign_refs) else {
+            return 0;
+        };
+        let rendered = shape.render();
+        if check_id_skips_requested_tests(&rendered) || segment_has_noop_or_dry_run_flag(&word_refs)
+        {
+            return 1;
+        }
+        if is_syntax_or_compile_precheck_words(&word_refs, &assign_refs) {
+            return 2;
+        }
+        return if shape.narrowing.is_empty() && shape.filters.is_empty() {
+            5
+        } else {
+            4
+        };
+    }
+    let seg_id = render_non_cargo_segment_check_id("shell_exec", words, assignments);
+    if check_id_skips_requested_tests(&seg_id) || segment_has_noop_or_dry_run_flag(&word_refs) {
+        return 1;
+    }
+    if is_syntax_or_compile_precheck_words(&word_refs, &assign_refs) {
+        return 2;
+    }
+    if is_recognized_non_cargo_test_suite_runner(&word_refs) {
+        let (_, flags) = split_non_cargo_id(&seg_id);
+        return if flags.iter().any(|tok| is_known_narrowing_token(tok)) {
+            4
+        } else {
+            5
+        };
+    }
+    3
+}
+
 fn check_segment_words(text: &str) -> (Vec<String>, Vec<String>) {
     let raw_segments: Vec<Vec<(String, bool)>> = split_unquoted_check_segments(text)
         .into_iter()
@@ -2657,62 +3248,39 @@ fn check_segment_words(text: &str) -> (Vec<String>, Vec<String>) {
                 | "printf"
         )
     };
-    let is_shell_syntax_precheck = |segment: &[(String, bool)]| -> bool {
-        let mut scratch_env = Vec::new();
-        let stripped = strip_segment_wrappers_and_redirects(segment, &mut scratch_env);
-        let word_refs: Vec<&str> = stripped.iter().map(String::as_str).collect();
-        match word_refs.as_slice() {
-            [shell, rest @ ..] if matches!(*shell, "bash" | "sh" | "zsh" | "dash") => {
-                let (syntax_only, _) = parse_bourne_shell_options(rest);
-                syntax_only
-                    || (rest.get(1) == Some(&"echo")
-                        && word_refs.iter().any(|w| w.contains("syntax")))
-            }
-            ["node", rest @ ..] => {
-                let (syntax_check, _) = parse_node_syntax_check_options(rest);
-                syntax_check
-            }
-            _ => false,
+
+    let mut running_assignments = Vec::new();
+    let mut ranked_candidates: Vec<(usize, u8)> = Vec::new();
+    for (idx, seg) in raw_segments.iter().enumerate() {
+        if is_setup_or_banner(seg) {
+            apply_export_or_unset_segment(seg, &mut running_assignments);
+            continue;
         }
-    };
-    let candidate_indices: Vec<usize> = raw_segments
+        let mut seg_assignments = running_assignments.clone();
+        let seg_words = strip_segment_wrappers_and_redirects(seg, &mut seg_assignments);
+        let rank = single_segment_authority_rank(&seg_words, &seg_assignments);
+        ranked_candidates.push((idx, rank));
+    }
+
+    let max_rank = ranked_candidates
         .iter()
-        .enumerate()
-        .filter(|(_, seg)| !is_setup_or_banner(seg))
-        .map(|(idx, _)| idx)
-        .collect();
-    let chosen_idx = candidate_indices
-        .iter()
-        .copied()
-        .find(|&idx| !is_shell_syntax_precheck(&raw_segments[idx]))
-        .or_else(|| candidate_indices.first().copied())
+        .map(|&(_, rank)| rank)
+        .max()
         .unwrap_or(0);
+    let chosen_idx = if max_rank == 0 {
+        ranked_candidates.first().map(|&(idx, _)| idx).unwrap_or(0)
+    } else {
+        ranked_candidates
+            .iter()
+            .rev()
+            .find(|&&(_, rank)| rank == max_rank)
+            .map(|&(idx, _)| idx)
+            .unwrap_or(0)
+    };
 
     let mut assignments = Vec::new();
     for seg in &raw_segments[..chosen_idx] {
-        let first = seg.first().map(|(w, _)| w.as_str()).unwrap_or("");
-        if first == "export" {
-            let unexport = seg.get(1).map(|(w, _)| w.as_str()) == Some("-n");
-            for (word, _) in &seg[1..] {
-                if word.starts_with('-') {
-                    continue;
-                }
-                if unexport {
-                    let name = word.split('=').next().unwrap_or(word.as_str());
-                    remove_env_assignment(&mut assignments, name);
-                } else if let Some((name, val)) = word.split_once('=') {
-                    if is_valid_env_name(name) {
-                        upsert_env_assignment(&mut assignments, name, val);
-                    }
-                }
-            }
-        } else if first == "unset" {
-            for (word, _) in &seg[1..] {
-                if !word.starts_with('-') {
-                    remove_env_assignment(&mut assignments, word);
-                }
-            }
-        }
+        apply_export_or_unset_segment(seg, &mut assignments);
     }
 
     let words = strip_segment_wrappers_and_redirects(&raw_segments[chosen_idx], &mut assignments);
@@ -2982,7 +3550,7 @@ impl CargoCheckShape {
 
 /// Parse a check identity (or command) as a cargo invocation.
 fn cargo_shape(check: &str) -> Option<CargoCheckShape> {
-    let (words, assignments) = check_segment_words(check.trim());
+    let (words, assignments) = check_segment_words(trim_unescaped_check_segment(check));
     let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let assign_refs: Vec<&str> = assignments.iter().map(String::as_str).collect();
     match word_refs.split_first() {
@@ -3044,7 +3612,7 @@ fn comparable_id(id: &str) -> std::borrow::Cow<'_, str> {
 /// one identity's pass covers another's failure is decided by
 /// [`VerificationRecord::clears`].
 pub fn check_id_for(tool: &str, command: &str) -> String {
-    let text = command.trim();
+    let text = trim_unescaped_check_segment(command);
     if text.is_empty() {
         return match tool {
             "cargo_test" => "cargo test".to_string(),
@@ -3054,12 +3622,24 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
             other => other.to_string(),
         };
     }
-    if let Some(shape) = cargo_shape(text) {
-        return shape.render();
-    }
     let (segment_words_owned, assignments) = check_segment_words(text);
+    let word_refs: Vec<&str> = segment_words_owned.iter().map(String::as_str).collect();
+    let assign_refs: Vec<&str> = assignments.iter().map(String::as_str).collect();
+    if let Some((&"cargo", rest)) = word_refs.split_first() {
+        if let Some(shape) = CargoCheckShape::parse(rest, &assign_refs) {
+            return shape.render();
+        }
+    }
+    render_non_cargo_segment_check_id(tool, &segment_words_owned, &assignments)
+}
+
+fn render_non_cargo_segment_check_id(
+    tool: &str,
+    segment_words_owned: &[String],
+    assignments: &[String],
+) -> String {
     let segment_words: Vec<&str> = segment_words_owned.iter().map(String::as_str).collect();
-    let mut env_flags = folded_non_cargo_env_flags(&assignments);
+    let mut env_flags = folded_non_cargo_env_flags(assignments);
     env_flags.sort();
     env_flags.dedup();
     match segment_words.as_slice() {
@@ -3526,6 +4106,7 @@ fn token_skips_requested_tests(runner: &str, tok: &str, depth: usize) -> bool {
         && (tok == "-c"
             || (tok.starts_with("-c=") && !tok.eq_ignore_ascii_case("-c=false"))
             || tok == "-n"
+            || tok == "-run=^$"
             || tok.starts_with("-list="))
     {
         return true;
@@ -3536,6 +4117,16 @@ fn token_skips_requested_tests(runner: &str, tok: &str, depth: usize) -> bool {
     if is_dotnet && tok == "-t" {
         return true;
     }
+    if runner.eq_ignore_ascii_case("ctest")
+        && (tok == "-N"
+            || (tok.starts_with('-')
+                && !tok.starts_with("--")
+                && tok.len() > 1
+                && tok[1..].chars().all(|c| matches!(c, 'N' | 'V' | 'Q'))
+                && tok[1..].contains('N')))
+    {
+        return true;
+    }
     if matches!(
         tok,
         "--no-run"
@@ -3543,11 +4134,13 @@ fn token_skips_requested_tests(runner: &str, tok: &str, depth: usize) -> bool {
             | "--collectonly"
             | "--co"
             | "--dry-run"
+            | "--show-only"
             | "--listTests"
             | "--list-tests"
             | "--list"
             | "--clearCache"
-    ) {
+    ) || tok.to_ascii_lowercase().starts_with("--show-only=")
+    {
         return true;
     }
     if tok
@@ -3591,9 +4184,59 @@ fn token_skips_requested_tests(runner: &str, tok: &str, depth: usize) -> bool {
 /// `pytest --collect-only`, `--no-run`, `--dry-run`).
 pub fn check_id_skips_requested_tests(check_id: &str) -> bool {
     let tokens = split_shell_words_unquoted(check_id);
-    let mut iter = tokens.iter().map(String::as_str);
-    let runner = iter.next().unwrap_or("");
-    iter.any(|tok| token_skips_requested_tests(runner, tok, 0))
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let runner = first.as_str();
+    let is_ctest = runner
+        .rsplit('/')
+        .next()
+        .unwrap_or(runner)
+        .eq_ignore_ascii_case("ctest");
+    let mut idx = 1usize;
+    while let Some(tok) = tokens.get(idx).map(String::as_str) {
+        if is_ctest && tok == "--" {
+            break;
+        }
+        if is_ctest {
+            let lower = tok.to_ascii_lowercase();
+            if matches!(
+                tok,
+                "-C" | "-R"
+                    | "-E"
+                    | "-L"
+                    | "-LE"
+                    | "-I"
+                    | "-D"
+                    | "-M"
+                    | "-T"
+                    | "-S"
+                    | "-SP"
+                    | "-O"
+                    | "-A"
+                    | "-j"
+            ) || matches!(
+                lower.as_str(),
+                "--build-config"
+                    | "--tests-regex"
+                    | "--exclude-regex"
+                    | "--label-regex"
+                    | "--label-exclude"
+                    | "--output-log"
+                    | "--parallel"
+                    | "--timeout"
+                    | "--test-dir"
+            ) {
+                idx += 2;
+                continue;
+            }
+        }
+        if token_skips_requested_tests(runner, tok, 0) {
+            return true;
+        }
+        idx += 1;
+    }
+    false
 }
 
 /// Partition non-cargo runner arguments into positional targets/subcommands and
@@ -3800,6 +4443,15 @@ fn collect_non_cargo_tokens(runner: &str, args: &[&str]) -> (Vec<String>, Vec<St
             "-list" | "--list" if effective_runner == "go" => {
                 let v = flag_value(inline_value, &mut iter);
                 kept_flags.push(format!("-list={v}"));
+            }
+            "-C" | "-R" | "-E" | "-L" | "-LE" | "-I" | "-D" | "-M" | "-T" | "-S" | "-SP" | "-O"
+            | "-A" | "-j" | "--build-config" | "--tests-regex" | "--exclude-regex"
+            | "--label-regex" | "--label-exclude" | "--output-log" | "--parallel" | "--timeout"
+            | "--test-dir"
+                if effective_runner.eq_ignore_ascii_case("ctest") =>
+            {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("{flag}={v}"));
             }
             "--lf" | "--last-failed" | "--ff" | "--failed-first" | "--sw" | "--stepwise"
             | "--stepwise-skip" | "-short" | "--onlychanged" | "--only-changed"

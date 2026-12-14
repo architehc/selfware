@@ -1569,6 +1569,9 @@ impl Agent {
         "port_check",
         "mobile_capability_matrix",
         "mobile_app_compat_audit",
+        "access_check",
+        "schedule_list",
+        "schedule_check",
     ];
 
     /// Returns true if the current task appears to be a non-Rust task that should

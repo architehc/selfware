@@ -349,6 +349,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
+          components: rustfmt
 
       - name: Cache build
         uses: Swatinem/rust-cache@v2

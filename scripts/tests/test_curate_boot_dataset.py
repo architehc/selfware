@@ -511,7 +511,7 @@ class TestCurateBootDataset(unittest.TestCase):
         if sw_bin is None:
             raise unittest.SkipTest("compiled selfware binary absent in bare CI")
         schemas = cbd.load_canonical_schemas(sw_bin)
-        self.assertEqual(len(schemas), 26)
+        self.assertEqual(len(schemas), 33)
 
         with tempfile.TemporaryDirectory() as td:
             manifest = cbd.curate_dataset(

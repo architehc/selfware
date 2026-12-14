@@ -3,9 +3,10 @@
 //! returned to the browser.
 
 use super::{
-    bad_request, document_read_error, internal_error, require_session, revalidate_document_hash,
-    review_error, unprocessable, validate_expected_document_hash, validate_graph, ApiResult,
-    EvolveServer,
+    bad_request, document_read_error, internal_error, pack_document_chunks_into_review_window,
+    require_session, revalidate_document_hash, review_error, review_messages_fit_window,
+    slice_single_chunk_to_review_window, trim_evidence_to_review_window, unprocessable,
+    validate_expected_document_hash, validate_graph, ApiResult, EvolveServer,
 };
 use crate::evolve::assistant::{
     evidence_from_document, gate_evidence_trust, redact_secrets, GroundedClaim,
@@ -34,7 +35,6 @@ const MAX_TOTAL: u64 = 4 * 1024 * 1024;
 const STALE_MS: u64 = 5 * 60 * 1000;
 const MAX_CHAT_MESSAGE_CHARS: usize = 4_000;
 const MAX_CHAT_HISTORY_TURNS: usize = 12;
-const MAX_CHAT_SELECTION_LINES: usize = 240;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -667,42 +667,129 @@ fn summarize_observed_signals(
     summary
 }
 
-fn build_selection_evidence(
+fn selection_overflow_probe_evidence(
     path: &str,
     content: &str,
     content_hash: &str,
     selection: Option<PhiLineSelection>,
-) -> (Vec<GroundingEvidence>, bool) {
+) -> Vec<GroundingEvidence> {
     if let Some(sel) = selection {
         let lines: Vec<&str> = content.lines().collect();
         if lines.is_empty() {
-            return (Vec::new(), true);
+            return Vec::new();
         }
         let first = sel.start_line.max(1).min(lines.len());
-        let capped_end = sel
-            .end_line
-            .max(first)
-            .min(first.saturating_add(MAX_CHAT_SELECTION_LINES - 1))
-            .min(lines.len());
-        let excerpt = (first..=capped_end)
+        let excerpt = format!("{:>6} | {}", first, lines[first - 1]);
+        return vec![GroundingEvidence {
+            id: "E1".to_string(),
+            path: path.to_string(),
+            start_line: first,
+            end_line: first,
+            excerpt,
+            content_hash: content_hash.to_string(),
+            source: "workspace_snapshot".to_string(),
+        }];
+    }
+    evidence_from_document(path, content, content_hash, 1).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_selection_evidence(
+    assistant: &crate::evolve::assistant::GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    path: &str,
+    content: &str,
+    content_hash: &str,
+    selection: Option<PhiLineSelection>,
+) -> (Vec<GroundingEvidence>, bool, bool) {
+    let prompt_window = assistant
+        .context_length()
+        .saturating_sub(assistant.effective_max_tokens());
+    let base_prompt_tokens =
+        crate::evolve::assistant::build_review_messages(question, &[], orientation)
+            .ok()
+            .map(|messages| {
+                crate::api::estimate_request_message_tokens(
+                    &messages,
+                    crate::api::ThinkingMode::Disabled,
+                )
+            })
+            .unwrap_or(prompt_window);
+    let available_evidence_budget = prompt_window.saturating_sub(base_prompt_tokens);
+
+    if let Some(sel) = selection {
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.is_empty() {
+            return (Vec::new(), false, false);
+        }
+        let first = sel.start_line.max(1).min(lines.len());
+        let requested_end = sel.end_line.max(first).min(lines.len());
+        let was_clamped = first != sel.start_line || requested_end != sel.end_line;
+        let excerpt = (first..=requested_end)
             .map(|line_no| format!("{:>6} | {}", line_no, lines[line_no - 1]))
             .collect::<Vec<_>>()
             .join("\n");
-        let complete = capped_end == sel.end_line.min(lines.len());
-        return (
-            vec![GroundingEvidence {
-                id: "E1".to_string(),
-                path: path.to_string(),
-                start_line: first,
-                end_line: capped_end,
-                excerpt,
-                content_hash: content_hash.to_string(),
-                source: "workspace_snapshot".to_string(),
-            }],
-            complete,
-        );
+        let full_chunk = GroundingEvidence {
+            id: "E1".to_string(),
+            path: path.to_string(),
+            start_line: first,
+            end_line: requested_end,
+            excerpt,
+            content_hash: content_hash.to_string(),
+            source: "workspace_snapshot".to_string(),
+        };
+        if review_messages_fit_window(
+            assistant,
+            question,
+            std::slice::from_ref(&full_chunk),
+            orientation,
+        ) {
+            return (vec![full_chunk], !was_clamped, false);
+        }
+        let sliced =
+            slice_single_chunk_to_review_window(assistant, question, orientation, full_chunk);
+        return match sliced {
+            Some(chunk) => {
+                let complete = !was_clamped
+                    && chunk.start_line == sel.start_line
+                    && chunk.end_line == sel.end_line;
+                (vec![chunk], complete, false)
+            }
+            None => (Vec::new(), false, true),
+        };
     }
-    evidence_from_document(path, content, content_hash, 120)
+
+    let (raw_chunks, chunk_complete) =
+        evidence_from_document(path, content, content_hash, usize::MAX);
+    if raw_chunks.is_empty() {
+        return (Vec::new(), chunk_complete, false);
+    }
+    let mut evidence = Vec::new();
+    let mut used_tokens = 0usize;
+    let pack = pack_document_chunks_into_review_window(
+        assistant,
+        question,
+        orientation,
+        prompt_window,
+        base_prompt_tokens,
+        available_evidence_budget,
+        &mut evidence,
+        &mut used_tokens,
+        raw_chunks,
+    );
+    let mut complete = chunk_complete && pack.budget_complete;
+    let mut omitted_files = Vec::new();
+    trim_evidence_to_review_window(
+        assistant,
+        question,
+        orientation,
+        &mut evidence,
+        &mut complete,
+        &mut omitted_files,
+    );
+    let window_overflow = evidence.is_empty();
+    (evidence, complete, window_overflow)
 }
 
 pub(crate) fn classify_signal_emotion(
@@ -940,9 +1027,16 @@ fn resolve_graph_mention(
                     lm.symbol.len() >= 5 && lm.symbol.eq_ignore_ascii_case(ident)
                 };
                 if is_match {
+                    let start_line = lm.line_no.max(1);
+                    let max_line = crate::evolve::graph::read_broad_discovery_utf8(
+                        &project_root.join(&lm.rel_path),
+                    )
+                    .ok()
+                    .map(|c| c.lines().count().max(start_line))
+                    .unwrap_or(start_line + 12);
                     let sel = Some(PhiLineSelection {
-                        start_line: lm.line_no.max(1),
-                        end_line: lm.line_no.max(1) + 12,
+                        start_line,
+                        end_line: (start_line + 12).min(max_line),
                     });
                     return Some((lm.rel_path.clone(), sel, Some(lm.symbol.clone())));
                 }
@@ -1281,24 +1375,57 @@ fn synthesize_local_bot_turn(
             }
             if let Some(path) = doc_path {
                 if let (Some(sym), Some(sel)) = (resolved_symbol, selection) {
-                    let first_sig = citations
-                        .first()
-                        .and_then(|c| c.excerpt.lines().next())
-                        .and_then(|l| l.split_once(" | ").map(|(_, code)| code.trim()))
-                        .unwrap_or(sym);
-                    parts.push(format!(
-                        "Resolved symbol `{sym}` in `{path}:{}-{}` (`{}`).",
-                        sel.start_line,
-                        sel.end_line,
-                        first_sig.chars().take(80).collect::<String>()
-                    ));
+                    if let Some(cite) = citations.first() {
+                        let first_sig = cite
+                            .excerpt
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_once(" | ").map(|(_, code)| code.trim()))
+                            .unwrap_or(sym);
+                        let sig_preview: String = first_sig.chars().take(80).collect();
+                        if cite.start_line != sel.start_line || cite.end_line != sel.end_line {
+                            parts.push(format!(
+                                "Resolved symbol `{sym}` in `{path}:{}-{}` (clamped/sliced from requested `{path}:{}-{}`; `{sig_preview}`).",
+                                cite.start_line,
+                                cite.end_line,
+                                sel.start_line,
+                                sel.end_line,
+                            ));
+                        } else {
+                            parts.push(format!(
+                                "Resolved symbol `{sym}` in `{path}:{}-{}` (`{sig_preview}`).",
+                                cite.start_line, cite.end_line,
+                            ));
+                        }
+                    } else {
+                        parts.push(format!(
+                            "Requested `{path}:{}-{}` for symbol `{sym}`, but no source lines could be shipped.",
+                            sel.start_line, sel.end_line,
+                        ));
+                    }
                 } else if let Some(sel) = selection {
-                    parts.push(format!(
-                        "Anchored to `{path}:{}-{}` for your question (\"{}\").",
-                        sel.start_line,
-                        sel.end_line,
-                        message.chars().take(80).collect::<String>()
-                    ));
+                    let q_preview: String = message.chars().take(80).collect();
+                    if let Some(cite) = citations.first() {
+                        if cite.start_line != sel.start_line || cite.end_line != sel.end_line {
+                            parts.push(format!(
+                                "Anchored to `{path}:{}-{}` (clamped/sliced from requested `{path}:{}-{}`) for your question (\"{q_preview}\").",
+                                cite.start_line,
+                                cite.end_line,
+                                sel.start_line,
+                                sel.end_line,
+                            ));
+                        } else {
+                            parts.push(format!(
+                                "Anchored to `{path}:{}-{}` for your question (\"{q_preview}\").",
+                                cite.start_line, cite.end_line,
+                            ));
+                        }
+                    } else {
+                        parts.push(format!(
+                            "Requested `{path}:{}-{}`, but no source lines could be shipped for your question (\"{q_preview}\").",
+                            sel.start_line, sel.end_line,
+                        ));
+                    }
                 } else if !declarations.is_empty() {
                     let names = declarations
                         .iter()
@@ -1352,14 +1479,22 @@ fn synthesize_local_bot_turn(
         });
     }
     if let Some(path) = doc_path {
+        let (prep_start, prep_end) = if selection.is_some() {
+            citations
+                .first()
+                .map(|c| (Some(c.start_line), Some(c.end_line)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         actions.push(PhiSuggestedAction {
             id: format!("prepare_reading:{path}"),
             label: format!("✧ Prepare grounded reading for {path}"),
             kind: "prepare_reading".to_string(),
             target: Some(path.to_string()),
             question: Some(message.to_string()),
-            start_line: selection.map(|s| s.start_line),
-            end_line: selection.map(|s| s.end_line),
+            start_line: prep_start,
+            end_line: prep_end,
         });
     }
     if signals.agent_count > 0 {
@@ -1374,8 +1509,13 @@ fn synthesize_local_bot_turn(
         });
     }
 
+    let selection_clamped_or_sliced = selection.is_some_and(|sel| {
+        citations
+            .first()
+            .is_none_or(|c| c.start_line != sel.start_line || c.end_line != sel.end_line)
+    });
     let emotion = derive_signal_emotion(signals, !citations.is_empty());
-    let trust_state = if !evidence_complete {
+    let trust_state = if !evidence_complete || selection_clamped_or_sliced {
         "degraded"
     } else if intent == "check_formal" {
         if formal_all_passed == Some(true) {
@@ -1474,6 +1614,7 @@ async fn chat(
     let mut doc_snapshot = None;
     let mut doc_evidence = Vec::new();
     let mut evidence_complete = true;
+    let mut doc_window_overflow = false;
     let mut effective_selection = body.selection;
     let mut resolved_symbol: Option<String> = None;
 
@@ -1486,15 +1627,6 @@ async fn chat(
             if let Some(expected_hash) = body.expected_hash.as_deref() {
                 validate_expected_document_hash(expected_hash, &doc.hash)?;
             }
-            let (ev, complete) =
-                build_selection_evidence(&doc.path, &doc.content, &doc.hash, effective_selection);
-            let doc_gate = gate_evidence_trust(&ev).map_err(|err| unprocessable(err.body()))?;
-            trust_gate.sources_scanned += doc_gate.sources_scanned;
-            trust_gate.findings += doc_gate.findings;
-            trust_gate.worst_risk_score =
-                trust_gate.worst_risk_score.max(doc_gate.worst_risk_score);
-            doc_evidence = ev;
-            evidence_complete = complete;
             doc_snapshot = Some(doc);
         }
     }
@@ -1507,36 +1639,6 @@ async fn chat(
         .unwrap_or_else(|_| empty(now, "capture_read_failed"));
 
     let graph = server.graph_snapshot().map_err(internal_error)?;
-
-    // Cross-repo natural-language file & symbol resolution when no explicit selection/hash pin
-    // locks us to a different slice, or when no path was passed.
-    if body.selection.is_none() {
-        if let Some((mentioned_path, mentioned_sel, mentioned_sym)) =
-            resolve_graph_mention(&graph, &server.project_root, trimmed_message)
-        {
-            let can_switch_file = body.expected_hash.is_none()
-                || doc_snapshot
-                    .as_ref()
-                    .is_some_and(|d| d.path == mentioned_path);
-            if can_switch_file {
-                if let Ok(doc) = server.ide.read_document(&mentioned_path) {
-                    let (ev, complete) =
-                        build_selection_evidence(&doc.path, &doc.content, &doc.hash, mentioned_sel);
-                    let doc_gate =
-                        gate_evidence_trust(&ev).map_err(|err| unprocessable(err.body()))?;
-                    trust_gate.sources_scanned += doc_gate.sources_scanned;
-                    trust_gate.findings += doc_gate.findings;
-                    trust_gate.worst_risk_score =
-                        trust_gate.worst_risk_score.max(doc_gate.worst_risk_score);
-                    doc_evidence = ev;
-                    evidence_complete = complete;
-                    doc_snapshot = Some(doc);
-                    effective_selection = mentioned_sel;
-                    resolved_symbol = mentioned_sym;
-                }
-            }
-        }
-    }
 
     let validation = validate_graph(&graph);
     let mut gate_findings = Vec::new();
@@ -1566,6 +1668,86 @@ async fn chat(
 
     let intent = body.intent.as_deref().unwrap_or("chat");
     let mode = body.mode.as_deref().unwrap_or("local_signals");
+    let history_context = if body.history.is_empty() {
+        String::new()
+    } else {
+        body.history
+            .iter()
+            .map(|t| format!("{}: {}", t.role, redact_secrets(&t.content)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let orientation = format!(
+        "Observed signals (non-citeable): activity_status={}, running_agents={}, failed_runs={}, unreviewed_lines={}, untested_lines={}, gates_passed={}.\n{}",
+        signals.activity_status,
+        signals.running_agents,
+        signals.failed_runs,
+        signals.unreviewed_lines,
+        signals.untested_lines,
+        signals.gate_passed,
+        history_context
+    );
+    let review_orientation = (mode == "grounded_model").then_some(orientation.as_str());
+
+    if let Some(ref doc) = doc_snapshot {
+        let (ev, complete, window_overflow) = build_selection_evidence(
+            &server.assistant,
+            trimmed_message,
+            review_orientation,
+            &doc.path,
+            &doc.content,
+            &doc.hash,
+            effective_selection,
+        );
+        let doc_gate = gate_evidence_trust(&ev).map_err(|err| unprocessable(err.body()))?;
+        trust_gate.sources_scanned += doc_gate.sources_scanned;
+        trust_gate.findings += doc_gate.findings;
+        trust_gate.worst_risk_score = trust_gate.worst_risk_score.max(doc_gate.worst_risk_score);
+        doc_evidence = ev;
+        evidence_complete = complete;
+        doc_window_overflow = window_overflow;
+    }
+
+    // Cross-repo natural-language file & symbol resolution when no explicit selection/hash pin
+    // locks us to a different slice, or when no path was passed.
+    let mut mentioned_read_failed: Option<String> = None;
+    if body.selection.is_none() {
+        if let Some((mentioned_path, mentioned_sel, mentioned_sym)) =
+            resolve_graph_mention(&graph, &server.project_root, trimmed_message)
+        {
+            let can_switch_file = body.expected_hash.is_none()
+                || doc_snapshot
+                    .as_ref()
+                    .is_some_and(|d| d.path == mentioned_path);
+            if can_switch_file {
+                if let Ok(doc) = server.ide.read_document(&mentioned_path) {
+                    let (ev, complete, window_overflow) = build_selection_evidence(
+                        &server.assistant,
+                        trimmed_message,
+                        review_orientation,
+                        &doc.path,
+                        &doc.content,
+                        &doc.hash,
+                        mentioned_sel,
+                    );
+                    let doc_gate =
+                        gate_evidence_trust(&ev).map_err(|err| unprocessable(err.body()))?;
+                    trust_gate.sources_scanned += doc_gate.sources_scanned;
+                    trust_gate.findings += doc_gate.findings;
+                    trust_gate.worst_risk_score =
+                        trust_gate.worst_risk_score.max(doc_gate.worst_risk_score);
+                    doc_evidence = ev;
+                    evidence_complete = complete;
+                    doc_window_overflow = window_overflow;
+                    doc_snapshot = Some(doc);
+                    effective_selection = mentioned_sel;
+                    resolved_symbol = mentioned_sym;
+                } else if doc_snapshot.is_none() {
+                    mentioned_read_failed = Some(mentioned_path);
+                }
+            }
+        }
+    }
 
     // Rule 4: Measured token accounting via estimate_content_tokens.
     let mut measured_prompt = redact_secrets(trimmed_message);
@@ -1581,6 +1763,60 @@ async fn chat(
 
     if mode == "grounded_model" {
         if doc_evidence.is_empty() {
+            if let Some(doc) = doc_snapshot
+                .as_ref()
+                .filter(|d| doc_window_overflow || d.content.lines().next().is_some())
+            {
+                let first_probe = selection_overflow_probe_evidence(
+                    &doc.path,
+                    &doc.content,
+                    &doc.hash,
+                    effective_selection,
+                );
+                if let Ok(messages) = crate::evolve::assistant::build_review_messages(
+                    trimmed_message,
+                    &first_probe,
+                    Some(&orientation),
+                ) {
+                    server
+                        .assistant
+                        .verify_prompt_fits_window(&messages)
+                        .map_err(|err| unprocessable(err.body()))?;
+                }
+                if doc_window_overflow {
+                    let prompt_tokens = crate::evolve::assistant::build_review_messages(
+                        trimmed_message,
+                        &first_probe,
+                        Some(&orientation),
+                    )
+                    .ok()
+                    .map(|m| {
+                        crate::api::estimate_request_message_tokens(
+                            &m,
+                            crate::api::ThinkingMode::Disabled,
+                        )
+                    })
+                    .unwrap_or_else(|| server.assistant.context_length().saturating_add(1));
+                    let overflow_err =
+                        crate::evolve::assistant::ReviewProtocolError::ContextOverflow {
+                            prompt_tokens,
+                            max_tokens: server.assistant.effective_max_tokens(),
+                            context_length: server.assistant.context_length(),
+                        };
+                    return Err(unprocessable(overflow_err.body()));
+                }
+            }
+            if let Some(ref doc) = doc_snapshot {
+                return Err(bad_request(format!(
+                    "workspace document `{}` is empty (0 lines) and produced no groundable evidence",
+                    doc.path
+                )));
+            }
+            if let Some(failed_path) = mentioned_read_failed {
+                return Err(bad_request(format!(
+                    "mentioned workspace document `{failed_path}` could not be read for grounded_model chat"
+                )));
+            }
             return Err(bad_request(
                 "grounded_model chat mode requires a readable workspace document path",
             ));
@@ -1591,25 +1827,6 @@ async fn chat(
         {
             revalidate_document_hash(&server, &doc.path, expected_hash)?;
         }
-        let history_context = if body.history.is_empty() {
-            String::new()
-        } else {
-            body.history
-                .iter()
-                .map(|t| format!("{}: {}", t.role, redact_secrets(&t.content)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let orientation = format!(
-            "Observed signals (non-citeable): activity_status={}, running_agents={}, failed_runs={}, unreviewed_lines={}, untested_lines={}, gates_passed={}.\n{}",
-            signals.activity_status,
-            signals.running_agents,
-            signals.failed_runs,
-            signals.unreviewed_lines,
-            signals.untested_lines,
-            signals.gate_passed,
-            history_context
-        );
         let review = server
             .assistant
             .review_with_orientation(
@@ -2697,8 +2914,9 @@ mod tests {
         assert_eq!(cites[0]["start_line"], 3);
         assert_eq!(cites[0]["content_hash"], arena_hash);
 
-        // Truncated document selection (> MAX_CHAT_SELECTION_LINES) sets evidence_complete=false -> degraded.
-        let cut_resp = server
+        // R2-F9-3: 300-line selection (and full-file attachment without selection) fits the
+        // default 1,048,576-token window in full without artificial 240/120-line clamps.
+        let full_sel_resp = server
             .router()
             .oneshot(
                 axum::http::Request::builder()
@@ -2719,13 +2937,426 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(full_sel_resp.status(), 200);
+        let full_sel_json: Value = serde_json::from_slice(
+            &to_bytes(full_sel_resp.into_body(), 256 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full_sel_json["trust_state"], "table_conformance_verified");
+        let full_sel_cites = full_sel_json["citations"].as_array().unwrap();
+        assert_eq!(full_sel_cites[0]["start_line"], 1);
+        assert_eq!(full_sel_cites[0]["end_line"], 300);
+
+        let full_doc_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "check lean 4 formal proofs",
+                            "intent": "check_formal",
+                            "path": "src/big.rs"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_doc_resp.status(), 200);
+        let full_doc_json: Value = serde_json::from_slice(
+            &to_bytes(full_doc_resp.into_body(), 256 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full_doc_json["trust_state"], "table_conformance_verified");
+
+        // Genuinely truncated document selection on a tight 2_048-token window keeps a fitting
+        // partial prefix and sets evidence_complete=false -> degraded.
+        let tight_cfg = crate::config::Config {
+            context_length: 2_048,
+            max_tokens: 512,
+            ..Default::default()
+        };
+        let tight_server = EvolveServer::with_config(
+            crate::evolve::Graph {
+                nodes: vec![crate::evolve::Node::code("src/big.rs", "src/big.rs")],
+                edges: vec![],
+            },
+            root.path(),
+            &tight_cfg,
+        )
+        .unwrap();
+        let cut_resp = tight_server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, tight_server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "check lean 4 formal proofs",
+                            "intent": "check_formal",
+                            "path": "src/big.rs",
+                            "selection": { "start_line": 1, "end_line": 300 }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(cut_resp.status(), 200);
         let cut_json: Value =
-            serde_json::from_slice(&to_bytes(cut_resp.into_body(), 64 * 1024).await.unwrap())
+            serde_json::from_slice(&to_bytes(cut_resp.into_body(), 256 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(
             cut_json["trust_state"], "degraded",
             "truncated document evidence must never emit table_conformance_verified"
+        );
+        let cut_cites = cut_json["citations"].as_array().unwrap();
+        assert_eq!(cut_cites[0]["start_line"], 1);
+        assert!(cut_cites[0]["end_line"].as_u64().unwrap() < 300);
+    }
+
+    #[tokio::test]
+    async fn grounded_model_chat_returns_422_when_later_selection_or_mention_overflows_window() {
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = root.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let mut lines = Vec::with_capacity(55);
+        lines.push("fn tiny() {}".to_string());
+        for idx in 2..50 {
+            lines.push(format!("// short line {idx}"));
+        }
+        lines.push(format!(
+            "pub fn huge_selected_target() {{ let payload = \"{}\"; }}",
+            "oversized_selection_token_block ".repeat(900)
+        ));
+        let mixed_src = format!("{}\n", lines.join("\n"));
+        std::fs::write(src_dir.join("mixed.rs"), &mixed_src).unwrap();
+
+        let tight_cfg = crate::config::Config {
+            context_length: 2_048,
+            max_tokens: 512,
+            ..Default::default()
+        };
+        let graph = crate::evolve::Graph {
+            nodes: vec![
+                crate::evolve::Node::code("src/mixed.rs", "src/mixed.rs"),
+                crate::evolve::Node::symbol(
+                    "src/mixed.rs::huge_selected_target",
+                    "src/mixed.rs",
+                    "fn",
+                    "src/mixed.rs",
+                    (50, 50),
+                    2_500,
+                ),
+            ],
+            edges: vec![],
+        };
+        let server = EvolveServer::with_config(graph, root.path(), &tight_cfg).unwrap();
+
+        // 1. Explicit selection past line 1 whose single line overflows the window must return
+        // 422 review_context_overflow even though line 1 ("fn tiny() {}") fits.
+        let sel_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "review line 50",
+                            "mode": "grounded_model",
+                            "path": "src/mixed.rs",
+                            "selection": { "start_line": 50, "end_line": 50 }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sel_resp.status(), 422);
+        let sel_json: Value =
+            serde_json::from_slice(&to_bytes(sel_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(sel_json["error"], "review_context_overflow");
+
+        // 2. Graph-mention symbol resolution landing on line 50 without an explicit selection
+        // must likewise return 422 review_context_overflow rather than 400 missing path.
+        let mention_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "review huge_selected_target invariants",
+                            "mode": "grounded_model"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mention_resp.status(), 422);
+        let mention_json: Value =
+            serde_json::from_slice(&to_bytes(mention_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(mention_json["error"], "review_context_overflow");
+
+        // 3. A request with no readable document path and no resolved mention still returns 400.
+        let missing_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "review nothing",
+                            "mode": "grounded_model"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), 400);
+    }
+
+    #[test]
+    fn build_selection_evidence_slices_non_first_boundary_chunk_instead_of_dropping_whole_chunk() {
+        let content = (1..=80)
+            .map(|i| format!("pub fn step_{i:03}(v: usize) -> usize {{ v.wrapping_add({i}) }}\n"))
+            .collect::<String>();
+        let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let (raw_chunks, raw_complete) =
+            evidence_from_document("src/steps.rs", &content, &hash, usize::MAX);
+        assert!(raw_complete);
+        assert_eq!(raw_chunks.len(), 2);
+
+        let question = "Check boundary chunk slicing.";
+        let one_chunk_tokens = crate::api::estimate_request_message_tokens(
+            &crate::evolve::assistant::build_review_messages(question, &raw_chunks[..1], None)
+                .unwrap(),
+            crate::api::ThinkingMode::Disabled,
+        );
+        let two_chunk_tokens = crate::api::estimate_request_message_tokens(
+            &crate::evolve::assistant::build_review_messages(question, &raw_chunks, None).unwrap(),
+            crate::api::ThinkingMode::Disabled,
+        );
+        let mid_window = (one_chunk_tokens + two_chunk_tokens) / 2;
+        assert!(
+            mid_window > one_chunk_tokens && mid_window < two_chunk_tokens,
+            "expected {one_chunk_tokens} < {mid_window} < {two_chunk_tokens}"
+        );
+
+        let cfg = crate::config::Config {
+            context_length: 2 * mid_window,
+            max_tokens: 256,
+            ..Default::default()
+        };
+        let assistant = crate::evolve::assistant::GroundedAssistant::new(&cfg).unwrap();
+        let (evidence, complete, overflow) = build_selection_evidence(
+            &assistant,
+            question,
+            None,
+            "src/steps.rs",
+            &content,
+            &hash,
+            None,
+        );
+        assert!(!complete);
+        assert!(!overflow);
+        assert_eq!(
+            evidence.len(),
+            2,
+            "second chunk must be sliced to remaining window instead of dropped whole"
+        );
+        assert_eq!(evidence[0].start_line, 1);
+        assert_eq!(evidence[0].end_line, 40);
+        assert_eq!(evidence[1].start_line, 41);
+        assert!(
+            evidence[1].end_line >= 41 && evidence[1].end_line < 80,
+            "unexpected sliced second chunk end_line: {}",
+            evidence[1].end_line
+        );
+        assert!(review_messages_fit_window(
+            &assistant, question, &evidence, None
+        ));
+    }
+
+    #[test]
+    fn build_selection_evidence_packs_later_chunk_after_oversized_line_in_earlier_chunk() {
+        let mut lines = Vec::with_capacity(60);
+        for i in 1..=10 {
+            lines.push(format!("pub fn prefix_{i}() {{}}"));
+        }
+        lines.push(format!(
+            "pub const HUGE_PAYLOAD: &str = \"{}\";",
+            "oversized_chunk_gap_token ".repeat(1_200)
+        ));
+        for i in 12..=40 {
+            lines.push(format!("pub fn skipped_chunk1_{i}() {{}}"));
+        }
+        for i in 41..=55 {
+            lines.push(format!("pub fn post_gap_{i}() {{}}"));
+        }
+        let content = format!("{}\n", lines.join("\n"));
+        let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let cfg = crate::config::Config {
+            context_length: 3_072,
+            max_tokens: 512,
+            ..Default::default()
+        };
+        let assistant = crate::evolve::assistant::GroundedAssistant::new(&cfg).unwrap();
+        let (evidence, complete, overflow) = build_selection_evidence(
+            &assistant,
+            "Review short functions around the constant.",
+            None,
+            "src/gap.rs",
+            &content,
+            &hash,
+            None,
+        );
+        assert!(!complete, "omitted line 11..40 must keep complete=false");
+        assert!(!overflow);
+        assert_eq!(
+            evidence.len(),
+            2,
+            "shorter lines in chunk 2 must be packed into remaining window slack"
+        );
+        assert_eq!(evidence[0].start_line, 1);
+        assert_eq!(evidence[0].end_line, 10);
+        assert_eq!(evidence[1].start_line, 41);
+        assert!(evidence[1].end_line >= 41);
+        assert!(review_messages_fit_window(
+            &assistant,
+            "Review short functions around the constant.",
+            &evidence,
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn phi_chat_clamped_selection_degrades_trust_and_empty_doc_returns_distinct_400() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/short.rs"),
+            "pub fn line_one() {}\npub fn line_two() {}\npub fn line_three() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("src/blank.rs"), "").unwrap();
+
+        let graph = crate::evolve::Graph {
+            nodes: vec![
+                crate::evolve::Node::code("crate::short", "src/short.rs"),
+                crate::evolve::Node::code("crate::blank", "src/blank.rs"),
+            ],
+            edges: vec![],
+        };
+        let cfg = crate::config::Config::default();
+        let server = EvolveServer::with_config(graph, root.path(), &cfg).unwrap();
+
+        // 1. Out-of-bounds selection (2..99 on a 3-line file) ships 2..3, marks trust_state degraded,
+        // names both shipped and requested spans in reply, and sets prepare_reading to 2..3.
+        let clamp_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "Check this span.",
+                            "path": "src/short.rs",
+                            "selection": { "start_line": 2, "end_line": 99 }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clamp_resp.status(), 200);
+        let clamp_json: Value =
+            serde_json::from_slice(&to_bytes(clamp_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(clamp_json["trust_state"], "degraded", "{clamp_json}");
+        assert_eq!(clamp_json["citations"][0]["start_line"], 2);
+        assert_eq!(clamp_json["citations"][0]["end_line"], 3);
+        let reply = clamp_json["reply"].as_str().unwrap_or("");
+        assert!(reply.contains("src/short.rs:2-3"), "{reply}");
+        assert!(
+            reply.contains("clamped/sliced from requested `src/short.rs:2-99`"),
+            "{reply}"
+        );
+        let prep_action = clamp_json["suggested_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "prepare_reading")
+            .expect("prepare_reading action");
+        assert_eq!(prep_action["start_line"], 2);
+        assert_eq!(prep_action["end_line"], 3);
+
+        // 2. Empty workspace document in `grounded_model` returns a distinct empty-document 400.
+        let blank_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "Review blank file.",
+                            "mode": "grounded_model",
+                            "path": "src/blank.rs"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank_resp.status(), 400);
+        let blank_body = String::from_utf8(
+            to_bytes(blank_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            blank_body.contains("is empty (0 lines) and produced no groundable evidence"),
+            "{blank_body}"
         );
     }
 }

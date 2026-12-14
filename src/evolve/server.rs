@@ -1359,22 +1359,43 @@ async fn context_dedup_handler(
     let ide = server.ide.clone();
 
     let report = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        const MAX_DEDUP_FILES: usize = 20;
         let selection = super::select_context(kind, &target, &graph, &root)?;
         let tok = crate::token_count::estimate_content_tokens;
+        let selected_files = selection.files.len();
         let mut original = 0usize;
         let mut reduced_files = Vec::new();
-        for file in selection.files.iter().take(20) {
+        let mut unreadable_paths = Vec::new();
+        for file in selection.files.iter().take(MAX_DEDUP_FILES) {
             let Ok(doc) = ide.read_document(&file.path) else {
+                unreadable_paths.push(file.path.clone());
                 continue;
             };
             original += tok(&doc.content);
             reduced_files.push((file.path.clone(), super::reduce_source(&doc.content)));
         }
+        let omitted_paths: Vec<String> = selection
+            .files
+            .iter()
+            .skip(MAX_DEDUP_FILES)
+            .map(|f| f.path.clone())
+            .collect();
+        let included_files = reduced_files.len();
+        let omitted_files = omitted_paths.len();
+        let unreadable_files = unreadable_paths.len();
+        let truncated = omitted_files > 0 || unreadable_files > 0;
         let after_reduce: usize = reduced_files.iter().map(|(_, c)| tok(c)).sum();
         let (deduped, elided) = super::dedup_context(&reduced_files);
         let after_dedup: usize = deduped.iter().map(|(_, c)| tok(c)).sum();
         Ok(json!({
-            "files": reduced_files.len(),
+            "files": included_files,
+            "selected_files": selected_files,
+            "included_files": included_files,
+            "omitted_files": omitted_files,
+            "unreadable_files": unreadable_files,
+            "omitted_paths": omitted_paths,
+            "unreadable_paths": unreadable_paths,
+            "truncated": truncated,
             "original_tokens": original,
             "after_reduce_tokens": after_reduce,
             "after_dedup_tokens": after_dedup,
@@ -1860,11 +1881,40 @@ async fn ontology_validate_handler(
     ))
 }
 
-async fn ide_files_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
-    Ok(Json(json!(server
+async fn ide_files_handler(
+    State(server): State<Arc<EvolveServer>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::HeaderValue;
+    use axum::response::IntoResponse;
+
+    let listing = server
         .ide
-        .list_files()
-        .map_err(internal_error)?)))
+        .list_files_with_omissions()
+        .map_err(internal_error)?;
+    let include_omissions = params
+        .get("include_omissions")
+        .is_some_and(|v| v == "true" || v == "1");
+    let payload = if include_omissions {
+        serde_json::to_value(&listing).map_err(internal_error)?
+    } else {
+        serde_json::to_value(&listing.files).map_err(internal_error)?
+    };
+    let mut response = Json(payload).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-selfware-truncated",
+        HeaderValue::from_static(if listing.truncated { "true" } else { "false" }),
+    );
+    headers.insert(
+        "x-selfware-gitignore-bypassed",
+        HeaderValue::from_static(if listing.omissions.gitignore_bypassed_for_ignored_root {
+            "true"
+        } else {
+            "false"
+        }),
+    );
+    Ok(response)
 }
 
 async fn ide_read_handler(
@@ -2115,6 +2165,8 @@ impl ReviewScope {
 struct EvidenceSelection {
     evidence: Vec<super::assistant::GroundingEvidence>,
     complete: bool,
+    window_overflow: bool,
+    overflow_probe: Option<super::assistant::GroundingEvidence>,
     candidate_files: usize,
     evidence_files: usize,
     omitted_files: Vec<String>,
@@ -2283,6 +2335,7 @@ async fn assistant_review_handler(
         .read_document(&body.path)
         .map_err(document_read_error)?;
     validate_expected_document_hash(&body.expected_hash, &selected.hash)?;
+    let selected_empty = selected.content.lines().next().is_none();
     let evidence_server = server.clone();
     let evidence_context = context.clone();
     let scope = body.scope;
@@ -2301,9 +2354,56 @@ async fn assistant_review_handler(
     .map_err(document_read_error)?;
     validate_requested_revision(body.graph_revision.as_deref(), &selection.graph_revision)?;
     if selection.evidence.is_empty() {
-        return Err(bad_request(
-            "active context produced no review evidence; select Full or Full Extended",
-        ));
+        if selection.window_overflow {
+            return Err(context_overflow_error(
+                &server.assistant,
+                &body.question,
+                None,
+                selection.overflow_probe,
+            ));
+        }
+        let message = match body.scope {
+            ReviewScope::SelectedDocument => {
+                if selected_empty {
+                    format!(
+                        "selected document `{}` is empty (0 lines) and produced no review evidence",
+                        body.path
+                    )
+                } else if selection.excluded_test_lines > 0 {
+                    format!(
+                        "selected document `{}` contains only #[cfg(test)] lines ({} line(s) excluded in Full mode); select Full Extended to include inline tests",
+                        body.path, selection.excluded_test_lines
+                    )
+                } else {
+                    format!(
+                        "selected document `{}` produced no review evidence",
+                        body.path
+                    )
+                }
+            }
+            ReviewScope::ActiveContext => {
+                if selection.excluded_test_lines > 0 && selection.read_failures.is_empty() {
+                    format!(
+                        "active context produced no review evidence because all {} line(s) were excluded as #[cfg(test)] in Full mode; select Full Extended to include inline tests",
+                        selection.excluded_test_lines
+                    )
+                } else if !selection.read_failures.is_empty() {
+                    format!(
+                        "active context produced no review evidence ({} document read failure(s))",
+                        selection.read_failures.len()
+                    )
+                } else if selected_empty {
+                    format!(
+                        "selected document `{}` and active context are empty (0 lines) and produced no review evidence",
+                        body.path
+                    )
+                } else {
+                    "active context produced no review evidence; select Full or Full Extended"
+                        .to_string()
+                }
+            }
+        };
+        return Err(bad_request(message));
     }
     revalidate_document_hash(&server, &body.path, &body.expected_hash)?;
 
@@ -2487,185 +2587,190 @@ async fn assistant_task_handler(
     let task_question = body.question.clone();
     let evidence_token_budget = server.evidence_token_budget;
 
-    let (selected, mut evidence, complete, orientation, effective_include_map) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let prompt_window = assistant
-                .context_length()
-                .saturating_sub(assistant.effective_max_tokens());
-            let base_without_orient = super::assistant::build_review_messages(&task_question, &[], None)?;
-            let base_without_orient_tokens = crate::api::estimate_request_message_tokens(
-                &base_without_orient,
-                crate::api::ThinkingMode::Disabled,
-            );
-            let question_adjusted_budget = prompt_window
-                .saturating_sub(base_without_orient_tokens)
-                .min(evidence_token_budget);
+    let (
+        selected,
+        mut evidence,
+        complete,
+        orientation,
+        effective_include_map,
+        window_overflow,
+        overflow_probe,
+        total_candidates,
+        read_ok_count,
+        read_err_count,
+        stripped_all_lines_count,
+    ) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let prompt_window = assistant
+            .context_length()
+            .saturating_sub(assistant.effective_max_tokens());
+        let base_without_orient =
+            super::assistant::build_review_messages(&task_question, &[], None)?;
+        let base_without_orient_tokens = crate::api::estimate_request_message_tokens(
+            &base_without_orient,
+            crate::api::ThinkingMode::Disabled,
+        );
+        let question_adjusted_budget = prompt_window
+            .saturating_sub(base_without_orient_tokens)
+            .min(evidence_token_budget);
 
-            // Whole-tree navigation context (taxonomy + optional component map),
-            // bounded against the measured window so a ~28K map never starves
-            // or overflows a smaller model context window.
-            let mut used_include_map = include_map;
-            let mut orientation =
-                orient.then(|| super::workspace_orientation(&graph, &root, include_map));
-            if let Some(ref text) = orientation {
-                if crate::token_count::estimate_content_tokens(text) > question_adjusted_budget / 2
-                    && include_map
-                {
-                    used_include_map = false;
-                    orientation = Some(super::workspace_orientation(&graph, &root, false));
-                }
+        // Whole-tree navigation context (taxonomy + optional component map),
+        // bounded against the measured window so a ~28K map never starves
+        // or overflows a smaller model context window.
+        let mut used_include_map = include_map;
+        let mut orientation =
+            orient.then(|| super::workspace_orientation(&graph, &root, include_map));
+        if let Some(ref text) = orientation {
+            if crate::token_count::estimate_content_tokens(text) > question_adjusted_budget / 2
+                && include_map
+            {
+                used_include_map = false;
+                orientation = Some(super::workspace_orientation(&graph, &root, false));
             }
-            if let Some(ref text) = orientation {
-                if crate::token_count::estimate_content_tokens(text) > question_adjusted_budget / 2
-                {
-                    orientation = None;
-                }
+        }
+        if let Some(ref text) = orientation {
+            if crate::token_count::estimate_content_tokens(text) > question_adjusted_budget / 2 {
+                orientation = None;
             }
-            let base_with_orient = super::assistant::build_review_messages(
-                &task_question,
-                &[],
-                orientation.as_deref(),
-            )?;
-            let base_with_orient_tokens = crate::api::estimate_request_message_tokens(
-                &base_with_orient,
-                crate::api::ThinkingMode::Disabled,
-            );
-            let remaining_budget = prompt_window.saturating_sub(base_with_orient_tokens);
+        }
+        let base_with_orient =
+            super::assistant::build_review_messages(&task_question, &[], orientation.as_deref())?;
+        let base_with_orient_tokens = crate::api::estimate_request_message_tokens(
+            &base_with_orient,
+            crate::api::ThinkingMode::Disabled,
+        );
+        let remaining_budget = prompt_window.saturating_sub(base_with_orient_tokens);
 
-            let selection = super::select_context(kind, &target, &graph, &root)?;
-            let mut files = selection.files;
-            // Seeds first, then findings, then dependents/dependencies.
-            files.sort_by_key(|file| match file.role.as_str() {
-                "seed" => 0,
-                "finding" => 1,
-                "dependent" => 2,
-                _ => 3,
-            });
-            let mut evidence = Vec::new();
-            let mut complete = files.len() <= max_files;
-            let mut candidate_used = Vec::new();
-            let mut used_tokens = 0usize;
-            for file in files.into_iter().take(max_files) {
-                let Ok(doc) = ide.read_document(&file.path) else {
-                    // A selected file that can't be read means the evidence is
-                    // partial — never report complete coverage (AGENTS.md §3).
-                    complete = false;
-                    tracing::warn!(path = %file.path, "task evidence file unreadable; marking evidence incomplete");
-                    continue;
-                };
-                // For smaller models, strip comments to cut the prompt (~18%).
-                let content = if compact {
-                    super::strip_comments(&doc.content)
-                } else {
-                    doc.content.clone()
-                };
-                let (ev, is_complete) = evidence_from_document(&doc.path, &content, &doc.hash, 120);
-                complete &= is_complete;
-                let mut file_included = false;
-                for mut chunk in ev {
-                    let cost = chunk_token_cost(&chunk);
-                    if prompt_window > base_with_orient_tokens
-                        && used_tokens.saturating_add(cost) <= remaining_budget
-                    {
-                        used_tokens += cost;
-                        evidence.push(chunk);
-                        file_included = true;
-                    } else if prompt_window > base_with_orient_tokens
-                        && used_tokens.saturating_add(cost) <= remaining_budget.saturating_add(64)
-                    {
-                        chunk.id = format!("E{}", evidence.len() + 1);
-                        evidence.push(chunk);
-                        if review_messages_fit_window(
-                            &assistant,
-                            &task_question,
-                            &evidence,
-                            orientation.as_deref(),
-                        ) {
-                            used_tokens += cost;
-                            file_included = true;
-                        } else {
-                            let overflow_chunk = evidence.pop().expect("pushed chunk");
-                            if evidence.is_empty() {
-                                if let Some(sliced) = slice_chunk_to_token_budget(
-                                    overflow_chunk.clone(),
-                                    remaining_budget.saturating_sub(used_tokens),
-                                )
-                                .or_else(|| {
-                                    slice_single_chunk_to_review_window(
-                                        &assistant,
-                                        &task_question,
-                                        orientation.as_deref(),
-                                        overflow_chunk,
-                                    )
-                                }) {
-                                    used_tokens += chunk_token_cost(&sliced);
-                                    evidence.push(sliced);
-                                    file_included = true;
-                                }
-                            }
-                            complete = false;
-                            break;
-                        }
-                    } else if evidence.is_empty() {
-                        if let Some(sliced) = slice_chunk_to_token_budget(
-                            chunk.clone(),
-                            remaining_budget.saturating_sub(used_tokens),
-                        )
-                        .or_else(|| {
-                            if prompt_window > base_with_orient_tokens {
-                                slice_single_chunk_to_review_window(
-                                    &assistant,
-                                    &task_question,
-                                    orientation.as_deref(),
-                                    chunk,
-                                )
-                            } else {
-                                None
-                            }
-                        }) {
-                            used_tokens += chunk_token_cost(&sliced);
-                            evidence.push(sliced);
-                            file_included = true;
-                        }
-                        complete = false;
-                        break;
-                    } else {
-                        complete = false;
-                        break;
-                    }
-                }
-                if file_included {
-                    candidate_used.push(file);
-                } else {
-                    complete = false;
-                }
+        let selection = super::select_context(kind, &target, &graph, &root)?;
+        let mut files = selection.files;
+        // Seeds first, then findings, then dependents/dependencies.
+        files.sort_by_key(|file| match file.role.as_str() {
+            "seed" => 0,
+            "finding" => 1,
+            "dependent" => 2,
+            _ => 3,
+        });
+        let total_candidates = files.len();
+        let mut evidence = Vec::new();
+        let mut complete = files.len() <= max_files;
+        let mut candidate_used = Vec::new();
+        let mut used_tokens = 0usize;
+        let mut overflow_probe = None;
+        let mut read_ok_count = 0usize;
+        let mut read_err_count = 0usize;
+        let mut stripped_all_lines_count = 0usize;
+        for file in files.into_iter().take(max_files) {
+            let Ok(doc) = ide.read_document(&file.path) else {
+                // A selected file that can't be read means the evidence is
+                // partial — never report complete coverage (AGENTS.md §3).
+                complete = false;
+                read_err_count += 1;
+                tracing::warn!(
+                    path = %file.path,
+                    "task evidence file unreadable; marking evidence incomplete"
+                );
+                continue;
+            };
+            read_ok_count += 1;
+            let had_lines_before_compact = doc.content.lines().next().is_some();
+            // For smaller models, strip comments to cut the prompt (~18%).
+            let content = if compact {
+                super::strip_comments(&doc.content)
+            } else {
+                doc.content.clone()
+            };
+            if had_lines_before_compact && content.lines().next().is_none() {
+                stripped_all_lines_count += 1;
             }
-            let mut omitted_paths = Vec::new();
-            trim_evidence_to_review_window(
+            let (ev, is_complete) =
+                evidence_from_document(&doc.path, &content, &doc.hash, usize::MAX);
+            complete &= is_complete;
+            let pack = pack_document_chunks_into_review_window(
                 &assistant,
                 &task_question,
                 orientation.as_deref(),
+                prompt_window,
+                base_with_orient_tokens,
+                remaining_budget,
                 &mut evidence,
-                &mut complete,
-                &mut omitted_paths,
+                &mut used_tokens,
+                ev,
             );
-            let retained_paths: HashSet<&str> =
-                evidence.iter().map(|item| item.path.as_str()).collect();
-            let prev_used_len = candidate_used.len();
-            candidate_used.retain(|file| retained_paths.contains(file.path.as_str()));
-            if candidate_used.len() < prev_used_len {
+            if overflow_probe.is_none() {
+                overflow_probe = pack.first_eligible_line;
+            }
+            if pack.included_any {
+                candidate_used.push(file);
+            } else {
                 complete = false;
             }
-            Ok((candidate_used, evidence, complete, orientation, used_include_map))
-        })
-        .await
-        .map_err(internal_error)?
-        .map_err(internal_error)?;
+            if !pack.budget_complete {
+                complete = false;
+                break;
+            }
+        }
+        let mut omitted_paths = Vec::new();
+        trim_evidence_to_review_window(
+            &assistant,
+            &task_question,
+            orientation.as_deref(),
+            &mut evidence,
+            &mut complete,
+            &mut omitted_paths,
+        );
+        let retained_paths: HashSet<&str> =
+            evidence.iter().map(|item| item.path.as_str()).collect();
+        let prev_used_len = candidate_used.len();
+        candidate_used.retain(|file| retained_paths.contains(file.path.as_str()));
+        if candidate_used.len() < prev_used_len {
+            complete = false;
+        }
+        let window_overflow = overflow_probe.is_some() && evidence.is_empty();
+        Ok((
+            candidate_used,
+            evidence,
+            complete,
+            orientation,
+            used_include_map,
+            window_overflow,
+            overflow_probe,
+            total_candidates,
+            read_ok_count,
+            read_err_count,
+            stripped_all_lines_count,
+        ))
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(internal_error)?;
 
     if evidence.is_empty() {
-        return Err(bad_request(
-            "task selection produced no readable source evidence",
-        ));
+        if window_overflow {
+            return Err(context_overflow_error(
+                &server.assistant,
+                &body.question,
+                orientation.as_deref(),
+                overflow_probe,
+            ));
+        }
+        let message = if total_candidates == 0 {
+            format!(
+                "task selection matched 0 files for kind `{}` and target `{}`",
+                body.kind, body.target
+            )
+        } else if read_ok_count == 0 {
+            "task selection produced no readable source evidence".to_string()
+        } else if stripped_all_lines_count > 0 {
+            "task selection documents contained only comments (0 lines remaining after compact stripping)"
+                .to_string()
+        } else if read_err_count > 0 {
+            format!(
+                "readable task document(s) are empty (0 lines) and {read_err_count} selected file(s) could not be read"
+            )
+        } else {
+            "selected task document(s) are empty (0 lines) and produced no review evidence"
+                .to_string()
+        };
+        return Err(bad_request(message));
     }
     renumber_evidence(&mut evidence);
     let evidence_tokens = serialized_evidence_tokens(&evidence);
@@ -3120,6 +3225,7 @@ fn serialized_evidence_tokens(evidence: &[super::assistant::GroundingEvidence]) 
     }
 }
 
+#[cfg(test)]
 fn slice_chunk_to_token_budget(
     chunk: super::assistant::GroundingEvidence,
     token_budget: usize,
@@ -3173,69 +3279,168 @@ fn review_messages_fit_window(
         .is_some_and(|messages| assistant.verify_prompt_fits_window(&messages).is_ok())
 }
 
-fn slice_single_chunk_to_review_window(
-    assistant: &GroundedAssistant,
-    question: &str,
-    orientation: Option<&str>,
-    mut chunk: super::assistant::GroundingEvidence,
+fn slice_chunk_lines(
+    chunk: &super::assistant::GroundingEvidence,
+    keep_lines: usize,
 ) -> Option<super::assistant::GroundingEvidence> {
-    chunk.id = "E1".to_string();
+    if keep_lines == 0 {
+        return None;
+    }
     let lines: Vec<&str> = chunk.excerpt.lines().collect();
     if lines.is_empty() {
         return None;
     }
-    if review_messages_fit_window(
-        assistant,
-        question,
-        std::slice::from_ref(&chunk),
-        orientation,
-    ) {
-        return Some(chunk);
+    let take = keep_lines.min(lines.len());
+    let parsed_end = lines[take - 1]
+        .split_once('|')
+        .and_then(|(prefix, _)| prefix.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| chunk.start_line + take - 1);
+    let mut sliced = chunk.clone();
+    sliced.end_line = parsed_end;
+    sliced.excerpt = lines[..take].join("\n");
+    Some(sliced)
+}
+
+fn slice_boundary_chunk_to_review_window(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    existing: &[super::assistant::GroundingEvidence],
+    mut chunk: super::assistant::GroundingEvidence,
+) -> Option<super::assistant::GroundingEvidence> {
+    chunk.id = format!("E{}", existing.len() + 1);
+    let total_lines = chunk.excerpt.lines().count();
+    if total_lines == 0 {
+        return None;
     }
-    let mut first_line_probe = chunk.clone();
-    first_line_probe.end_line = chunk.start_line;
-    first_line_probe.excerpt = lines[0].to_string();
-    if !review_messages_fit_window(
-        assistant,
-        question,
-        std::slice::from_ref(&first_line_probe),
-        orientation,
-    ) {
+    let mut trial = Vec::with_capacity(existing.len() + 1);
+    trial.extend_from_slice(existing);
+    trial.push(chunk.clone());
+    if review_messages_fit_window(assistant, question, &trial, orientation) {
+        return trial.pop();
+    }
+    let first_line_probe = slice_chunk_lines(&chunk, 1)?;
+    *trial.last_mut().expect("pushed chunk") = first_line_probe;
+    if !review_messages_fit_window(assistant, question, &trial, orientation) {
         return None;
     }
     let mut lo = 1usize;
-    let mut hi = lines.len().saturating_sub(1);
+    let mut hi = total_lines.saturating_sub(1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let mut candidate = chunk.clone();
-        candidate.end_line = chunk.start_line + mid - 1;
-        candidate.excerpt = lines[..mid].join("\n");
-        if review_messages_fit_window(
-            assistant,
-            question,
-            std::slice::from_ref(&candidate),
-            orientation,
-        ) {
+        let candidate = slice_chunk_lines(&chunk, mid)?;
+        *trial.last_mut().expect("pushed chunk") = candidate;
+        if review_messages_fit_window(assistant, question, &trial, orientation) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
     while lo > 0 {
-        let mut candidate = chunk.clone();
-        candidate.end_line = chunk.start_line + lo - 1;
-        candidate.excerpt = lines[..lo].join("\n");
-        if review_messages_fit_window(
-            assistant,
-            question,
-            std::slice::from_ref(&candidate),
-            orientation,
-        ) {
-            return Some(candidate);
+        let candidate = slice_chunk_lines(&chunk, lo)?;
+        *trial.last_mut().expect("pushed chunk") = candidate;
+        if review_messages_fit_window(assistant, question, &trial, orientation) {
+            return trial.pop();
         }
         lo -= 1;
     }
     None
+}
+
+fn slice_single_chunk_to_review_window(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    chunk: super::assistant::GroundingEvidence,
+) -> Option<super::assistant::GroundingEvidence> {
+    slice_boundary_chunk_to_review_window(assistant, question, orientation, &[], chunk)
+}
+
+pub(crate) struct DocumentPackOutcome {
+    pub(crate) budget_complete: bool,
+    pub(crate) included_any: bool,
+    pub(crate) first_eligible_line: Option<super::assistant::GroundingEvidence>,
+}
+
+fn can_fit_empty_chunk_shell(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    existing: &[super::assistant::GroundingEvidence],
+    template: &super::assistant::GroundingEvidence,
+) -> bool {
+    let mut shell = template.clone();
+    shell.id = format!("E{}", existing.len() + 1);
+    shell.end_line = shell.start_line;
+    shell.excerpt = String::new();
+    let mut trial = Vec::with_capacity(existing.len() + 1);
+    trial.extend_from_slice(existing);
+    trial.push(shell);
+    review_messages_fit_window(assistant, question, &trial, orientation)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_document_chunks_into_review_window(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    prompt_window: usize,
+    base_prompt_tokens: usize,
+    available_evidence_budget: usize,
+    evidence: &mut Vec<super::assistant::GroundingEvidence>,
+    used_tokens: &mut usize,
+    chunks: Vec<super::assistant::GroundingEvidence>,
+) -> DocumentPackOutcome {
+    let first_eligible_line = chunks.iter().find_map(|chunk| slice_chunk_lines(chunk, 1));
+    if chunks.is_empty() || first_eligible_line.is_none() {
+        return DocumentPackOutcome {
+            budget_complete: true,
+            included_any: false,
+            first_eligible_line: None,
+        };
+    }
+    if prompt_window <= base_prompt_tokens {
+        return DocumentPackOutcome {
+            budget_complete: false,
+            included_any: false,
+            first_eligible_line,
+        };
+    }
+    let mut budget_complete = true;
+    let mut included_any = false;
+    let mut chunks_iter = chunks.into_iter().peekable();
+    while let Some(chunk) = chunks_iter.next() {
+        let cost = chunk_token_cost(&chunk);
+        if budget_complete && used_tokens.saturating_add(cost) <= available_evidence_budget {
+            *used_tokens += cost;
+            evidence.push(chunk);
+            included_any = true;
+            continue;
+        }
+        let orig_end_line = chunk.end_line;
+        if let Some(sliced) =
+            slice_boundary_chunk_to_review_window(assistant, question, orientation, evidence, chunk)
+        {
+            let fitted_full = sliced.end_line == orig_end_line;
+            evidence.push(sliced);
+            included_any = true;
+            *used_tokens = serialized_evidence_tokens(evidence);
+            if fitted_full && budget_complete {
+                continue;
+            }
+        }
+        budget_complete = false;
+        if let Some(next_chunk) = chunks_iter.peek() {
+            if !can_fit_empty_chunk_shell(assistant, question, orientation, evidence, next_chunk) {
+                break;
+            }
+        }
+    }
+    DocumentPackOutcome {
+        budget_complete,
+        included_any,
+        first_eligible_line,
+    }
 }
 
 fn trim_evidence_to_review_window(
@@ -3251,20 +3456,19 @@ fn trim_evidence_to_review_window(
         return;
     }
     *complete = false;
-    while evidence.len() > 1
-        && !review_messages_fit_window(assistant, question, evidence, orientation)
-    {
-        if let Some(dropped) = evidence.pop() {
-            omitted_files.push(dropped.path);
+    let mut boundary_chunk = None;
+    while let Some(dropped) = evidence.pop() {
+        omitted_files.push(dropped.path.clone());
+        boundary_chunk = Some(dropped);
+        if evidence.is_empty()
+            || review_messages_fit_window(assistant, question, evidence, orientation)
+        {
+            break;
         }
     }
-    if evidence.len() == 1
-        && !review_messages_fit_window(assistant, question, evidence, orientation)
-    {
-        let chunk = evidence.pop().expect("single chunk present");
-        omitted_files.push(chunk.path.clone());
+    if let Some(chunk) = boundary_chunk {
         if let Some(sliced) =
-            slice_single_chunk_to_review_window(assistant, question, orientation, chunk)
+            slice_boundary_chunk_to_review_window(assistant, question, orientation, evidence, chunk)
         {
             evidence.push(sliced);
         }
@@ -3332,75 +3536,25 @@ fn select_review_evidence_with_question(
                 &selected.path,
                 &selected.content,
                 &selected.hash,
-                800,
+                usize::MAX,
                 &excluded_ranges,
             );
         let mut evidence = Vec::new();
         let mut used_tokens = 0usize;
-        let mut budget_complete = true;
-        for mut chunk in raw_chunks {
-            let cost = chunk_token_cost(&chunk);
-            if prompt_window > base_prompt_tokens
-                && used_tokens.saturating_add(cost) <= available_evidence_budget
-            {
-                used_tokens += cost;
-                evidence.push(chunk);
-            } else if prompt_window > base_prompt_tokens
-                && used_tokens.saturating_add(cost) <= available_evidence_budget.saturating_add(64)
-            {
-                chunk.id = format!("E{}", evidence.len() + 1);
-                evidence.push(chunk);
-                if review_messages_fit_window(&server.assistant, question, &evidence, None) {
-                    used_tokens += cost;
-                } else {
-                    let overflow_chunk = evidence.pop().expect("pushed chunk");
-                    if evidence.is_empty() {
-                        if let Some(sliced) = slice_chunk_to_token_budget(
-                            overflow_chunk.clone(),
-                            available_evidence_budget.saturating_sub(used_tokens),
-                        )
-                        .or_else(|| {
-                            slice_single_chunk_to_review_window(
-                                &server.assistant,
-                                question,
-                                None,
-                                overflow_chunk,
-                            )
-                        }) {
-                            evidence.push(sliced);
-                        }
-                    }
-                    budget_complete = false;
-                    break;
-                }
-            } else if evidence.is_empty() {
-                if let Some(sliced) = slice_chunk_to_token_budget(
-                    chunk.clone(),
-                    available_evidence_budget.saturating_sub(used_tokens),
-                )
-                .or_else(|| {
-                    if prompt_window > base_prompt_tokens {
-                        slice_single_chunk_to_review_window(
-                            &server.assistant,
-                            question,
-                            None,
-                            chunk,
-                        )
-                    } else {
-                        None
-                    }
-                }) {
-                    evidence.push(sliced);
-                }
-                budget_complete = false;
-                break;
-            } else {
-                budget_complete = false;
-                break;
-            }
-        }
-        let mut selection_complete = complete && chunk_complete && budget_complete;
-        let mut omitted_files = if !budget_complete {
+        let pack = pack_document_chunks_into_review_window(
+            &server.assistant,
+            question,
+            None,
+            prompt_window,
+            base_prompt_tokens,
+            available_evidence_budget,
+            &mut evidence,
+            &mut used_tokens,
+            raw_chunks,
+        );
+        let overflow_probe = pack.first_eligible_line;
+        let mut selection_complete = complete && chunk_complete && pack.budget_complete;
+        let mut omitted_files = if !pack.budget_complete {
             vec![selected.path.clone()]
         } else {
             Vec::new()
@@ -3415,10 +3569,13 @@ fn select_review_evidence_with_question(
         );
         omitted_files.sort();
         omitted_files.dedup();
+        let window_overflow = overflow_probe.is_some() && evidence.is_empty();
         let evidence_files = usize::from(!evidence.is_empty());
         return Ok(EvidenceSelection {
             evidence,
             complete: selection_complete,
+            window_overflow,
+            overflow_probe,
             candidate_files: 1,
             evidence_files,
             omitted_files,
@@ -3566,8 +3723,10 @@ fn select_review_evidence_with_question(
     let mut partition_failures = Vec::new();
     let mut excluded_test_ranges = 0usize;
     let mut excluded_test_lines = 0usize;
+    let mut overflow_probe = None;
 
-    for document in documents {
+    let mut doc_iter = documents.into_iter();
+    while let Some(document) = doc_iter.next() {
         let excluded_ranges =
             if matches!(context.mode, ContextMode::Full) && document.language == "rust" {
                 match server.ast.cfg_test_ranges(&document.content) {
@@ -3592,81 +3751,30 @@ fn select_review_evidence_with_question(
                 &excluded_ranges,
             );
         excluded_test_lines += document_excluded_lines;
-        let chunk_count = chunks.len();
-        let mut included_chunks = 0usize;
-        let mut sliced_partial = false;
-        for mut chunk in chunks {
-            let chunk_tokens = chunk_token_cost(&chunk);
-            if prompt_window > base_prompt_tokens
-                && used_tokens.saturating_add(chunk_tokens) <= available_evidence_budget
-            {
-                used_tokens += chunk_tokens;
-                included_chunks += 1;
-                evidence.push(chunk);
-            } else if prompt_window > base_prompt_tokens
-                && used_tokens.saturating_add(chunk_tokens)
-                    <= available_evidence_budget.saturating_add(64)
-            {
-                chunk.id = format!("E{}", evidence.len() + 1);
-                evidence.push(chunk);
-                if review_messages_fit_window(&server.assistant, question, &evidence, None) {
-                    used_tokens += chunk_tokens;
-                    included_chunks += 1;
-                } else {
-                    let overflow_chunk = evidence.pop().expect("pushed chunk");
-                    if evidence.is_empty() {
-                        if let Some(sliced) = slice_chunk_to_token_budget(
-                            overflow_chunk.clone(),
-                            available_evidence_budget.saturating_sub(used_tokens),
-                        )
-                        .or_else(|| {
-                            slice_single_chunk_to_review_window(
-                                &server.assistant,
-                                question,
-                                None,
-                                overflow_chunk,
-                            )
-                        }) {
-                            used_tokens += chunk_token_cost(&sliced);
-                            included_chunks += 1;
-                            sliced_partial = true;
-                            evidence.push(sliced);
-                        }
-                    }
-                    complete = false;
-                    break;
-                }
-            } else {
-                if evidence.is_empty() {
-                    if let Some(sliced) = slice_chunk_to_token_budget(
-                        chunk.clone(),
-                        available_evidence_budget.saturating_sub(used_tokens),
-                    )
-                    .or_else(|| {
-                        if prompt_window > base_prompt_tokens {
-                            slice_single_chunk_to_review_window(
-                                &server.assistant,
-                                question,
-                                None,
-                                chunk,
-                            )
-                        } else {
-                            None
-                        }
-                    }) {
-                        used_tokens += chunk_token_cost(&sliced);
-                        included_chunks += 1;
-                        sliced_partial = true;
-                        evidence.push(sliced);
-                    }
-                }
-                complete = false;
-                break;
-            }
+        let pack = pack_document_chunks_into_review_window(
+            &server.assistant,
+            question,
+            None,
+            prompt_window,
+            base_prompt_tokens,
+            available_evidence_budget,
+            &mut evidence,
+            &mut used_tokens,
+            chunks,
+        );
+        if overflow_probe.is_none() {
+            overflow_probe = pack.first_eligible_line;
         }
-        if !document_complete || included_chunks < chunk_count || sliced_partial {
+        if !document_complete || !pack.budget_complete {
             complete = false;
             omitted_files.push(document.path);
+        }
+        if !pack.budget_complete {
+            for rest in doc_iter {
+                complete = false;
+                omitted_files.push(rest.path);
+            }
+            break;
         }
     }
     trim_evidence_to_review_window(
@@ -3677,6 +3785,7 @@ fn select_review_evidence_with_question(
         &mut complete,
         &mut omitted_files,
     );
+    let window_overflow = overflow_probe.is_some() && evidence.is_empty();
     let evidence_files = evidence
         .iter()
         .map(|item| item.path.as_str())
@@ -3688,6 +3797,8 @@ fn select_review_evidence_with_question(
     Ok(EvidenceSelection {
         evidence,
         complete,
+        window_overflow,
+        overflow_probe,
         candidate_files,
         evidence_files,
         omitted_files,
@@ -3935,6 +4046,39 @@ fn review_error(error: anyhow::Error) -> ApiError {
         Some(protocol) => unprocessable(protocol.body()),
         None => internal_error(error),
     }
+}
+
+fn context_overflow_error(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    probe_line: Option<super::assistant::GroundingEvidence>,
+) -> ApiError {
+    let probe: Vec<super::assistant::GroundingEvidence> = probe_line.into_iter().collect();
+    if let Ok(messages) = super::assistant::build_review_messages(question, &probe, orientation) {
+        if let Err(err) = assistant.verify_prompt_fits_window(&messages) {
+            return review_error(anyhow::Error::new(err));
+        }
+    }
+    let min_overflow = assistant
+        .context_length()
+        .saturating_sub(assistant.effective_max_tokens())
+        .saturating_add(1);
+    let prompt_tokens = super::assistant::build_review_messages(question, &probe, orientation)
+        .ok()
+        .map(|messages| {
+            crate::api::estimate_request_message_tokens(
+                &messages,
+                crate::api::ThinkingMode::Disabled,
+            )
+        })
+        .unwrap_or(min_overflow)
+        .max(min_overflow);
+    review_error(anyhow::Error::new(ReviewProtocolError::ContextOverflow {
+        prompt_tokens,
+        max_tokens: assistant.effective_max_tokens(),
+        context_length: assistant.context_length(),
+    }))
 }
 
 fn conflict(message: impl Into<String>) -> ApiError {
@@ -4340,3 +4484,201 @@ async fn embedded_web(uri: axum::http::Uri) -> Response {
 #[cfg(test)]
 #[path = "../../tests/unit/evolve/server_web_test.rs"]
 mod server_web_test;
+
+#[cfg(test)]
+mod window_overflow_and_packing_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn post_authed(server: &EvolveServer, uri: &str, payload: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header(SESSION_HEADER, server.session_token())
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let resp = server.router().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn review_and_task_return_422_on_one_line_window_overflow_and_400_on_empty_eligible_file()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let huge_one_liner = format!(
+            "pub fn huge_one_line() {{ let s = \"{}\"; }}\n",
+            "window_overflow_token_block ".repeat(1_100)
+        );
+        std::fs::write(dir.path().join("src/overflow.rs"), &huge_one_liner).unwrap();
+        std::fs::write(dir.path().join("src/empty.rs"), "").unwrap();
+
+        let graph = Graph {
+            nodes: vec![
+                super::super::Node::code("crate::overflow", "src/overflow.rs"),
+                super::super::Node::code("crate::empty", "src/empty.rs"),
+            ],
+            edges: vec![],
+        };
+        let tight_cfg = Config {
+            context_length: 2_048,
+            max_tokens: 512,
+            ..Default::default()
+        };
+        let server = EvolveServer::with_config(graph, dir.path(), &tight_cfg).unwrap();
+        let overflow_doc = server.ide.read_document("src/overflow.rs").unwrap();
+        let empty_doc = server.ide.read_document("src/empty.rs").unwrap();
+
+        // 1. assistant_review_handler: 1-line overflow returns 422 review_context_overflow.
+        let (rev_status, rev_body) = post_authed(
+            &server,
+            "/api/assistant/review",
+            json!({
+                "path": "src/overflow.rs",
+                "expected_hash": overflow_doc.hash,
+                "question": "Review this one-line file",
+                "scope": "selected_document"
+            }),
+        )
+        .await;
+        assert_eq!(rev_status, StatusCode::UNPROCESSABLE_ENTITY, "{rev_body}");
+        assert_eq!(rev_body["error"], "review_context_overflow");
+        assert!(
+            rev_body["prompt_tokens"].as_u64().unwrap() + rev_body["max_tokens"].as_u64().unwrap()
+                > rev_body["context_length"].as_u64().unwrap(),
+            "422 payload must report overflowing token sum: {rev_body}"
+        );
+
+        // Truly empty document still returns 400.
+        let (empty_rev_status, empty_rev_body) = post_authed(
+            &server,
+            "/api/assistant/review",
+            json!({
+                "path": "src/empty.rs",
+                "expected_hash": empty_doc.hash,
+                "question": "Review empty file",
+                "scope": "selected_document"
+            }),
+        )
+        .await;
+        assert_eq!(
+            empty_rev_status,
+            StatusCode::BAD_REQUEST,
+            "{empty_rev_body}"
+        );
+
+        // 2. assistant_task_handler: 1-line overflow returns 422 review_context_overflow.
+        let (task_status, task_body) = post_authed(
+            &server,
+            "/api/assistant/task",
+            json!({
+                "kind": "understand",
+                "target": "src/overflow.rs",
+                "question": "Review this one-line file",
+                "orient": false
+            }),
+        )
+        .await;
+        assert_eq!(task_status, StatusCode::UNPROCESSABLE_ENTITY, "{task_body}");
+        assert_eq!(task_body["error"], "review_context_overflow");
+
+        // Truly empty task target still returns 400.
+        let (empty_task_status, empty_task_body) = post_authed(
+            &server,
+            "/api/assistant/task",
+            json!({
+                "kind": "understand",
+                "target": "src/empty.rs",
+                "question": "Review empty file",
+                "orient": false
+            }),
+        )
+        .await;
+        assert_eq!(
+            empty_task_status,
+            StatusCode::BAD_REQUEST,
+            "{empty_task_body}"
+        );
+    }
+
+    #[test]
+    fn active_context_packs_later_chunk_of_same_doc_and_blocks_later_file_after_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+
+        let mut primary_lines = Vec::with_capacity(55);
+        for i in 1..=8 {
+            primary_lines.push(format!("pub fn primary_head_{i}() {{}}"));
+        }
+        primary_lines.push(format!(
+            "pub const MONSTER: &str = \"{}\";",
+            "oversized_inline_literal ".repeat(1_200)
+        ));
+        for i in 10..=40 {
+            primary_lines.push(format!("pub fn primary_mid_{i}() {{}}"));
+        }
+        for i in 41..=52 {
+            primary_lines.push(format!("pub fn primary_tail_{i}() {{}}"));
+        }
+        let primary_src = format!("{}\n", primary_lines.join("\n"));
+        let neighbor_src = "pub fn neighbor_should_not_steal_slack() {}\n";
+        std::fs::write(dir.path().join("src/primary.rs"), &primary_src).unwrap();
+        std::fs::write(dir.path().join("src/neighbor.rs"), neighbor_src).unwrap();
+
+        let graph = Graph {
+            nodes: vec![
+                super::super::Node::code("crate::primary", "src/primary.rs"),
+                super::super::Node::code("crate::neighbor", "src/neighbor.rs"),
+            ],
+            edges: vec![super::super::Edge {
+                from: "crate::primary".to_string(),
+                to: "crate::neighbor".to_string(),
+                edge_type: super::super::EdgeType::DependsOn,
+            }],
+        };
+        let cfg = Config {
+            context_length: 3_072,
+            max_tokens: 512,
+            ..Default::default()
+        };
+        let server = EvolveServer::with_config(graph, dir.path(), &cfg).unwrap();
+        let selected = server.ide.read_document("src/primary.rs").unwrap();
+        let context = server.context_summary().unwrap();
+
+        let sel = select_review_evidence_with_question(
+            &server,
+            &context,
+            selected,
+            ReviewScope::ActiveContext,
+            "Review primary invariants.",
+        )
+        .unwrap();
+
+        assert!(!sel.complete, "omitted lines must keep complete=false");
+        assert!(!sel.window_overflow);
+        assert!(
+            sel.evidence.len() >= 2,
+            "chunk 2 of primary.rs must be packed after chunk 1's oversized line: {:?}",
+            sel.evidence
+        );
+        assert_eq!(sel.evidence[0].path, "src/primary.rs");
+        assert_eq!(sel.evidence[0].end_line, 8);
+        assert_eq!(sel.evidence[1].path, "src/primary.rs");
+        assert_eq!(sel.evidence[1].start_line, 41);
+        assert!(
+            sel.evidence.iter().all(|c| c.path == "src/primary.rs"),
+            "later neighbor.rs must not consume slack after primary.rs overflowed: {:?}",
+            sel.evidence
+        );
+        assert!(sel.omitted_files.contains(&"src/primary.rs".to_string()));
+        assert!(sel.omitted_files.contains(&"src/neighbor.rs".to_string()));
+    }
+}

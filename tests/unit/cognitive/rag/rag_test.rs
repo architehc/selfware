@@ -385,12 +385,33 @@ async fn load_scrubs_each_stale_path_class_and_update_reindexes_current_files() 
             .index_file(&legacy.collection_name, &visible)
             .await
             .unwrap();
-        legacy
-            .store
-            .index_file(&legacy.collection_name, &stale)
-            .await
-            .unwrap();
-        legacy.save().unwrap();
+        if case == "private" {
+            assert!(
+                legacy
+                    .store
+                    .index_file(&legacy.collection_name, &stale)
+                    .await
+                    .is_err(),
+                "direct index_file must now refuse private discovery state"
+            );
+            legacy
+                .store
+                .index_raw_content_for_test(
+                    &legacy.collection_name,
+                    &stale,
+                    "fn private_cache_sentinel() {}",
+                )
+                .await
+                .unwrap();
+            legacy.save().unwrap();
+        } else {
+            legacy
+                .store
+                .index_file(&legacy.collection_name, &stale)
+                .await
+                .unwrap();
+            legacy.save().unwrap();
+        }
 
         if case == "deleted" {
             std::fs::remove_file(&stale).unwrap();

@@ -606,3 +606,87 @@ fn test_discover_memory_file_truncates_oversized_regular_file() {
     assert!(files[0].content.ends_with("... [truncated]"));
     assert!(files[0].content.len() <= MAX_MEMORY_FILE_BYTES + 32);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_discover_refuses_guidance_and_memory_behind_symlinked_ancestor_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let temp_root = temp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| temp.path().to_path_buf());
+    let home = temp_root.join("home");
+    let external_target = temp_root.join("external_target");
+    let target_proj = external_target.join("proj");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&target_proj).unwrap();
+
+    // Regular files sit inside `external_target/proj`, NOT leaf symlinks.
+    std::fs::write(
+        target_proj.join("AGENTS.md"),
+        "ANCESTOR_SYMLINK_AGENTS_PAYLOAD",
+    )
+    .unwrap();
+    std::fs::write(
+        target_proj.join("CLAUDE.md"),
+        "ANCESTOR_SYMLINK_CLAUDE_PAYLOAD",
+    )
+    .unwrap();
+    std::fs::write(
+        target_proj.join(".selfware.md"),
+        "ANCESTOR_SYMLINK_MEMORY_PAYLOAD",
+    )
+    .unwrap();
+
+    // `home/linked_root` is an ancestor directory symlink pointing to `external_target`.
+    let linked_root = home.join("linked_root");
+    std::os::unix::fs::symlink(&external_target, &linked_root).unwrap();
+    let linked_proj = linked_root.join("proj");
+
+    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
+    env.set("HOME", &home);
+
+    // 1. Workspace guidance (`AGENTS.md`, `CLAUDE.md`) behind a symlinked ancestor directory
+    // must be refused with zero target bytes loaded.
+    let guidance_err = MemorySystem::discover_workspace_guidance_checked(&linked_proj).unwrap_err();
+    assert_eq!(guidance_err.refused.len(), 2);
+    assert!(guidance_err.to_string().contains("symlink"));
+
+    let guidance_report = MemorySystem::discover_workspace_guidance_report(&linked_proj);
+    assert!(guidance_report.files.is_empty());
+    assert_eq!(guidance_report.refused.len(), 2);
+
+    let guidance = MemorySystem::discover_workspace_guidance(&linked_proj);
+    assert_eq!(guidance.len(), 2);
+    assert!(guidance.iter().all(|g| g.is_refused()));
+    for entry in &guidance {
+        assert!(!entry.content.contains("ANCESTOR_SYMLINK_AGENTS_PAYLOAD"));
+        assert!(!entry.content.contains("ANCESTOR_SYMLINK_CLAUDE_PAYLOAD"));
+    }
+    let formatted_guidance =
+        MemorySystem::format_workspace_guidance_for_prompt(&guidance, &linked_proj);
+    assert!(!formatted_guidance.contains("ANCESTOR_SYMLINK_AGENTS_PAYLOAD"));
+    assert!(!formatted_guidance.contains("ANCESTOR_SYMLINK_CLAUDE_PAYLOAD"));
+    assert!(formatted_guidance.contains("Refused"));
+    assert!(formatted_guidance.contains("symlink"));
+
+    // 2. `.selfware.md` behind a symlinked ancestor directory must also be refused with zero target bytes.
+    let mem_err = MemorySystem::discover_checked(&linked_proj).unwrap_err();
+    assert_eq!(mem_err.refused.len(), 1);
+    assert!(mem_err.to_string().contains("symlink"));
+
+    let mem_report = MemorySystem::discover_report(&linked_proj);
+    assert!(mem_report.files.is_empty());
+    assert_eq!(mem_report.refused.len(), 1);
+
+    let mem_entries = MemorySystem::discover(&linked_proj);
+    assert_eq!(mem_entries.len(), 1);
+    assert!(mem_entries[0].is_refused());
+    assert!(!mem_entries[0]
+        .content
+        .contains("ANCESTOR_SYMLINK_MEMORY_PAYLOAD"));
+    let formatted_mem = MemorySystem::format_for_prompt(&mem_entries);
+    assert!(!formatted_mem.contains("ANCESTOR_SYMLINK_MEMORY_PAYLOAD"));
+    assert!(formatted_mem.contains("Refused"));
+    assert!(formatted_mem.contains("symlink"));
+}

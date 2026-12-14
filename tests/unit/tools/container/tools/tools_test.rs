@@ -1931,3 +1931,93 @@ async fn staged_build_context_fails_closed_on_unreadable_regular_file_while_omit
         );
     });
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn container_build_fails_closed_when_intermediate_directory_swaps_to_outside_tree() {
+    struct ClearHookOnDrop;
+    impl Drop for ClearHookOnDrop {
+        fn drop(&mut self) {
+            super::clear_before_build_context_file_open_hook();
+        }
+    }
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let outside_tmp = tempfile::tempdir().unwrap();
+    let outside = outside_tmp.path().canonicalize().unwrap();
+
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("sub/app.txt"), "inside\n").unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY sub /sub\n").unwrap();
+    // Single-link non-private file outside the workspace.
+    std::fs::write(outside.join("app.txt"), "OUTSIDE_SECRET\n").unwrap();
+
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+
+    // 1. Direct staging fails closed when `ws/sub` is swapped for a symlink to
+    //    `outside` right after path validation and before descriptor open.
+    {
+        let _guard = ClearHookOnDrop;
+        let ws_for_hook = ws.clone();
+        let outside_for_hook = outside.clone();
+        super::set_before_build_context_file_open_hook(Box::new(move |rel| {
+            if rel == std::path::Path::new("sub/app.txt") {
+                std::fs::rename(ws_for_hook.join("sub"), ws_for_hook.join("sub_orig")).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, ws_for_hook.join("sub")).unwrap();
+            }
+        }));
+        crate::tools::workspace_root::sync_scope(ws_root.clone(), || {
+            let err = stage_filtered_build_context(".", None)
+                .expect_err("swapped intermediate directory escaping workspace must fail closed");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("sub/app.txt"),
+                "expected relative entry name in error, got: {msg}"
+            );
+            assert!(
+                !msg.contains("OUTSIDE_SECRET"),
+                "error must not leak outside file contents: {msg}"
+            );
+        });
+    }
+
+    // Restore `ws/sub` and verify `ContainerBuild::execute` also fails closed
+    // (never spawning `docker build` and never reporting `"success": true`).
+    std::fs::remove_file(ws.join("sub")).unwrap();
+    std::fs::rename(ws.join("sub_orig"), ws.join("sub")).unwrap();
+
+    let stub = stub_docker(Some("abcdef0123456789"));
+    {
+        let _guard = ClearHookOnDrop;
+        let ws_for_hook = ws.clone();
+        let outside_for_hook = outside.clone();
+        super::set_before_build_context_file_open_hook(Box::new(move |rel| {
+            if rel == std::path::Path::new("sub/app.txt") {
+                std::fs::rename(ws_for_hook.join("sub"), ws_for_hook.join("sub_orig")).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, ws_for_hook.join("sub")).unwrap();
+            }
+        }));
+        let build_err = crate::tools::workspace_root::scope(ws_root, async {
+            ContainerBuild
+                .execute(json!({
+                    "tag": "test:swapped-sub",
+                    "path": ".",
+                    "runtime": "docker"
+                }))
+                .await
+        })
+        .await
+        .expect_err("ContainerBuild must fail closed on swapped intermediate directory");
+        let build_msg = format!("{build_err:#}");
+        assert!(
+            build_msg.contains("sub/app.txt"),
+            "expected 'sub/app.txt' in ContainerBuild error, got: {build_msg}"
+        );
+    }
+    let logged = std::fs::read_to_string(&stub.args_file).unwrap_or_default();
+    assert!(
+        !logged.lines().any(|l| l == "build"),
+        "docker build must not spawn when intermediate directory escapes workspace: {logged}"
+    );
+}

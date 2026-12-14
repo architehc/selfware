@@ -1443,13 +1443,58 @@ impl Agent {
         Some(format!("{path}\u{1f}{range}{mode}"))
     }
 
-    /// Load a successful `file_read` result into the context map. The map
-    /// holds file text (token costs, skeletons), so the tool's line-number
-    /// prefixes are removed first.
+    /// Load a successful whole-file `file_read` result into the context map.
+    /// Partial/ranged reads only touch an existing entry's LRU timestamp and
+    /// never mark a slice `ContextMode::Full` or overwrite a full body.
+    #[cfg(test)]
     pub(super) async fn track_file_read_result_in_context_map(&mut self, path: &str, result: &str) {
-        if let Some(content) = Self::file_read_result_content(result) {
+        self.track_file_read_call_in_context_map(path, None, result)
+            .await;
+    }
+
+    pub(super) async fn track_file_read_call_in_context_map(
+        &mut self,
+        path: &str,
+        args: Option<&Value>,
+        result: &str,
+    ) {
+        if let Some(content) = Self::whole_file_read_result_content(args, result) {
             self.track_file_read_in_context_map(path, &content).await;
+        } else if Self::file_read_result_content(result).is_some() {
+            self.touch_file_read_in_context_map(path);
         }
+    }
+
+    /// Whole-file text of a successful `file_read` result (`None` when `args`
+    /// requested a `line_range` or `result` reports `truncated`, `has_more`,
+    /// `line_range`, `shown_line_range`, compaction, or partial line counts).
+    fn whole_file_read_result_content(args: Option<&Value>, result: &str) -> Option<String> {
+        if args
+            .and_then(|a| a.get("line_range"))
+            .is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        let v: Value = serde_json::from_str(result).ok()?;
+        if v.get("error").is_some()
+            || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
+            || v.get(super::result_compaction::COMPACTED_RESULT_KEY)
+                .is_some()
+            || v.get("truncated").and_then(Value::as_bool) == Some(true)
+            || v.get("has_more").and_then(Value::as_bool) == Some(true)
+            || v.get("line_range").is_some_and(|r| !r.is_null())
+            || v.get("shown_line_range").is_some_and(|r| !r.is_null())
+        {
+            return None;
+        }
+        if let Some(lines_returned) = v.get("lines_returned").and_then(Value::as_u64) {
+            match v.get("total_lines") {
+                Some(Value::Null) => return None,
+                Some(tot) if tot.as_u64().is_some_and(|t| lines_returned < t) => return None,
+                _ => {}
+            }
+        }
+        crate::tools::line_numbers::raw_file_read_content(&v)
     }
 
     /// The file text of a successful `file_read` result: `content` without
@@ -3724,7 +3769,10 @@ impl Agent {
 
             // Track file operations for context management
             if effective_success {
-                if let Some(path) = vt.args.get("path").and_then(|v| v.as_str()) {
+                if let Some(path) = ["path", "file_path", "file", "filepath"]
+                    .iter()
+                    .find_map(|k| vt.args.get(*k).and_then(|v| v.as_str()))
+                {
                     let path_str = path.to_string();
                     if vt.name == "file_read" {
                         if self.file_tracker.context_files.len() < super::MAX_TRACKED_CONTEXT_FILES
@@ -3733,8 +3781,12 @@ impl Agent {
                             self.file_tracker.context_files.push(path_str.clone());
                         }
                         self.last_read_file = Some(path_str.clone());
-                        self.track_file_read_result_in_context_map(&path_str, &result_str)
-                            .await;
+                        self.track_file_read_call_in_context_map(
+                            &path_str,
+                            Some(&vt.args),
+                            &result_str,
+                        )
+                        .await;
                     }
                 }
             }
@@ -4227,7 +4279,10 @@ impl Agent {
 
         // Track file operations for context management
         if success {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+            if let Some(path) = ["path", "file_path", "file", "filepath"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+            {
                 let path_str = path.to_string();
                 match name.as_str() {
                     "file_read" if effective_success => {
@@ -4237,7 +4292,7 @@ impl Agent {
                         {
                             self.file_tracker.context_files.push(path_str.clone());
                         }
-                        self.track_file_read_result_in_context_map(&path_str, &result)
+                        self.track_file_read_call_in_context_map(&path_str, Some(&args), &result)
                             .await;
                     }
                     "file_delete" => {
@@ -4305,7 +4360,7 @@ impl Agent {
     }
 
     /// Execute context management, validating filesystem reads like direct tools.
-    async fn execute_context_tool_async(
+    pub(super) async fn execute_context_tool_async(
         &mut self,
         name: &str,
         args: &serde_json::Value,
@@ -4378,16 +4433,25 @@ impl Agent {
                 let max_files =
                     args.get("max_files").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
 
-                let to_promote = self.context_map.focus_on_query(query, max_files).await;
+                // Rank candidates non-destructively first: never evict resident
+                // Full/Lite entries from stale cached `costs.l3` before validating,
+                // reading, sanitizing, and measuring the actual file bytes.
+                let candidates = self.context_map.find_relevant_files(query);
 
-                // Actually load the files that need promoting.
                 let root = super::current_project_root();
                 let mut loaded = Vec::new();
-                for path in &to_promote {
-                    if self.validate_context_path(path).is_err() {
+                let mut pinned = Vec::new();
+                for (path, _score) in candidates.into_iter().take(max_files) {
+                    if self.validate_context_path(&path).is_err() {
                         continue;
                     }
-                    let full_path = root.join(path);
+                    let already_full =
+                        self.context_map.level_of(&path) == Some(crate::evolve::ContextMode::Full);
+                    if already_full {
+                        self.context_map.touch(&path);
+                        pinned.push(path.clone());
+                    }
+                    let full_path = root.join(&path);
                     // Focus promotes files the context map already discovered.
                     // Read the checked descriptor, not a second pathname open.
                     let loaded_content =
@@ -4414,8 +4478,19 @@ impl Agent {
                             .flatten()
                         };
                     if let Some(content) = loaded_content {
-                        let content = self.sanitize_context_data(path, &content);
-                        self.context_map.load_full(path, content);
+                        let content = self.sanitize_context_data(&path, &content);
+                        let token_cost = crate::token_count::estimate_content_tokens(&content);
+                        if !self.context_map.fits_replacement(&path, token_cost)
+                            && !self
+                                .context_map
+                                .ensure_room_for_excluding(&path, token_cost, &pinned)
+                        {
+                            continue;
+                        }
+                        self.context_map.load_full(&path, content);
+                        if !already_full {
+                            pinned.push(path.clone());
+                        }
                         loaded.push(path.to_string_lossy().to_string());
                     }
                 }
@@ -4478,12 +4553,17 @@ impl Agent {
                         let skeleton = super::context_map::extract_rust_skeleton(path, &content);
                         let rendered = skeleton.render();
                         let token_count = skeleton.token_count;
-                        self.context_map.load_skeleton(path, skeleton);
+                        let level = if self.context_map.ensure_room_for(path, token_count) {
+                            self.context_map.load_skeleton(path, skeleton);
+                            "L2"
+                        } else {
+                            "uncached_over_budget"
+                        };
                         serde_json::json!({
                             "path": path_str,
                             "skeleton": rendered,
                             "token_count": token_count,
-                            "level": "L2",
+                            "level": level,
                         })
                     }
                     Err(e) => {

@@ -965,14 +965,7 @@ impl ReviewSession {
         }
     }
 
-    /// The per-turn status note (reading or synthesis), within `budget`
-    /// tokens (measured).
-    pub(crate) fn turn_note(
-        &self,
-        phase: ReviewPhase,
-        wrap_up: Option<&str>,
-        budget: usize,
-    ) -> String {
+    fn turn_note_header_lines(&self, phase: ReviewPhase, wrap_up: Option<&str>) -> Vec<String> {
         let report = self.report();
         let mut out = vec!["<review_status>".to_string()];
         match phase {
@@ -1052,10 +1045,57 @@ impl ReviewSession {
                 );
             }
         }
+        out
+    }
+
+    /// Measured minimum token floor for an intact `<review_status>` note
+    /// (header + empty-findings line, or header + findings title + newest
+    /// finding + elision notice when multiple findings exist).
+    pub(crate) fn measured_turn_note_floor(
+        &self,
+        phase: ReviewPhase,
+        wrap_up: Option<&str>,
+    ) -> usize {
+        let header = self.turn_note_header_lines(phase, wrap_up).join("\n");
+        let open = "<review_status>";
+        let close = "</review_status>";
+        let header_inner = header.strip_prefix(open).unwrap_or(&header).trim_start();
+        if self.findings.is_empty() {
+            let full = format!("{open}\n{header_inner}\nFindings recorded so far: none.\n{close}");
+            return estimate_content_tokens(&full);
+        }
+        let total = self.findings.len();
+        let findings_title = format!("Findings recorded so far ({total}):");
+        let newest = self
+            .findings
+            .last()
+            .map(|f| format!("- {f}"))
+            .unwrap_or_default();
+        let sample = if total > 1 {
+            let elided = total - 1;
+            format!(
+                "{header}\n{findings_title}\n\
+                 - (+{elided} earlier findings omitted from this 99999-token status note — stored in review session record)\n\
+                 {newest}\n{close}"
+            )
+        } else {
+            format!("{header}\n{findings_title}\n{newest}\n{close}")
+        };
+        estimate_content_tokens(&sample).saturating_add(8)
+    }
+
+    /// The per-turn status note (reading or synthesis), within `budget`
+    /// tokens (measured).
+    pub(crate) fn turn_note(
+        &self,
+        phase: ReviewPhase,
+        wrap_up: Option<&str>,
+        budget: usize,
+    ) -> String {
         if budget == 0 {
             return String::new();
         }
-        let header = out.join("\n");
+        let header = self.turn_note_header_lines(phase, wrap_up).join("\n");
         let open = "<review_status>";
         let close = "</review_status>";
         let header_inner = header.strip_prefix(open).unwrap_or(&header).trim_start();
@@ -1519,10 +1559,7 @@ impl Agent {
             )
         };
         let used_without_note = crate::token_count::estimate_messages_tokens(&self.messages)
-            .saturating_add(super::context::work_ledger_token_cap(
-                self.max_context_tokens,
-            ))
-            .saturating_add(256);
+            .saturating_add(self.measured_attached_work_ledger_tokens(&self.messages));
         let note_msg_budget = self.max_context_tokens.saturating_sub(used_without_note);
         let msg_overhead = crate::token_count::estimate_message_tokens(&Message::user(""));
         let note_content_budget = note_msg_budget.saturating_sub(msg_overhead);
@@ -1643,6 +1680,112 @@ impl Agent {
         });
     }
 
+    /// Measured token cost of the work ledger that
+    /// [`Self::finish_request_with_tail_and_ledger`] will attach for `messages`
+    /// (`0` when no ledger will be attached, or the wrapped ledger tail's
+    /// message tokens + tail margin).
+    pub(super) fn measured_attached_work_ledger_tokens(&self, messages: &[Message]) -> usize {
+        const TAIL_MESSAGE_OVERHEAD: usize = 8;
+        let history_tokens = crate::token_count::estimate_messages_tokens(messages);
+        let room = self
+            .max_context_tokens
+            .saturating_sub(history_tokens)
+            .saturating_sub(TAIL_MESSAGE_OVERHEAD);
+        if room == 0 {
+            return 0;
+        }
+        self.compressor
+            .render_work_ledger_for(room, messages)
+            .and_then(|ledger| Self::build_request_tail(Vec::new(), Some(ledger), room))
+            .map(|tail| {
+                crate::token_count::estimate_message_tokens(&Message::user(tail))
+                    .saturating_add(TAIL_MESSAGE_OVERHEAD)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Measured reservation inside `inner_room` (`room - wrapper_fixed`) so
+    /// `WorkLedger::render_within` cannot consume the whole free tail with
+    /// optional symbol/hit digests before `<review_status>` is budgeted.
+    fn measured_review_note_reserve_for_inner_room(&self, inner_room: usize) -> usize {
+        if inner_room == 0 {
+            return 0;
+        }
+        let Some(phase) = self.review_phase() else {
+            return 0;
+        };
+        let limit = self.review_limit_reached();
+        self.with_review(|session| {
+            let floor = session
+                .measured_turn_note_floor(phase, limit.as_deref())
+                .min(inner_room);
+            if session.findings.len() <= 1 || inner_room / 2 <= floor {
+                floor
+            } else {
+                let demand = estimate_content_tokens(&session.turn_note(
+                    phase,
+                    limit.as_deref(),
+                    inner_room,
+                ));
+                demand.min(inner_room / 2).max(floor)
+            }
+        })
+        .unwrap_or(0)
+    }
+
+    /// Cap passed to `render_work_ledger_for` for total tail `room`, preserving
+    /// an active review session's measured `<review_status>` floor.
+    pub(super) fn work_ledger_cap_for_tail_room(&self, room: usize) -> usize {
+        const OPEN: &str = "<selfware_context_note kind=turn_context>";
+        const CLOSE: &str = "</selfware_context_note>";
+        if room == 0 || !self.review_session_active() {
+            return room;
+        }
+        let wrapper_fixed = estimate_content_tokens(OPEN)
+            .saturating_add(estimate_content_tokens(CLOSE))
+            .saturating_add(8);
+        let inner_room = room.saturating_sub(wrapper_fixed);
+        let reserve = self.measured_review_note_reserve_for_inner_room(inner_room);
+        inner_room.saturating_sub(reserve)
+    }
+
+    /// Measured free token budget for a `turn_hints` section inside
+    /// [`Self::finish_request_with_tail_and_ledger`] after accounting for
+    /// `messages`, the `<selfware_context_note kind=turn_context>` wrapper,
+    /// and the actual rendered work ledger (`0` when no ledger is attached),
+    /// reserving the measured `<review_status>` floor before `work_ledger`
+    /// expands symbol/hit digests.
+    fn measured_turn_hint_budget(&self, messages: &[Message]) -> usize {
+        const TAIL_MESSAGE_OVERHEAD: usize = 8;
+        const OPEN: &str = "<selfware_context_note kind=turn_context>";
+        const CLOSE: &str = "</selfware_context_note>";
+        let history_tokens = crate::token_count::estimate_messages_tokens(messages);
+        let room = self
+            .max_context_tokens
+            .saturating_sub(history_tokens)
+            .saturating_sub(TAIL_MESSAGE_OVERHEAD);
+        if room == 0 {
+            return 0;
+        }
+        let wrapper_fixed = estimate_content_tokens(OPEN)
+            .saturating_add(estimate_content_tokens(CLOSE))
+            .saturating_add(8);
+        let inner_room = room.saturating_sub(wrapper_fixed);
+        if inner_room == 0 {
+            return 0;
+        }
+        let ledger_cap = self.work_ledger_cap_for_tail_room(room);
+        let ledger_tokens = if ledger_cap > 0 {
+            self.compressor
+                .render_work_ledger_for(ledger_cap, messages)
+                .map(|l| estimate_content_tokens(&l))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        inner_room.saturating_sub(ledger_tokens)
+    }
+
     /// The turn note for a request about to carry `messages`: computed as
     /// if their reads were delivered (so it never sends the model back to a
     /// file it is being shown), without committing them — the ledger only
@@ -1654,7 +1797,7 @@ impl Agent {
         let pending = self.review_reads_delivered(messages);
         let saved = self.with_review(|session| session.coverage.clone());
         self.review_commit_reads(&pending);
-        let note = self.review_turn_note();
+        let note = self.review_turn_note_with_messages(messages);
         if let Some(saved) = saved {
             self.with_review(|session| session.coverage = saved);
         }
@@ -1707,17 +1850,15 @@ impl Agent {
 
     /// The per-turn review status for the request tail, `None` outside a
     /// review. Emits a `review_phase` progress event on each phase change.
+    #[cfg(test)]
     pub(super) fn review_turn_note(&self) -> Option<String> {
+        self.review_turn_note_with_messages(&self.messages)
+    }
+
+    fn review_turn_note_with_messages(&self, messages: &[Message]) -> Option<String> {
         let phase = self.review_phase()?;
         let limit = self.review_limit_reached();
-        let history_tokens = crate::token_count::estimate_messages_tokens(&self.messages);
-        let ledger_reserve = super::context::work_ledger_token_cap(self.max_context_tokens);
-        let free_room = self.max_context_tokens.saturating_sub(
-            history_tokens
-                .saturating_add(ledger_reserve)
-                .saturating_add(256),
-        );
-        let budget = free_room;
+        let budget = self.measured_turn_hint_budget(messages);
         let (note, changed) = self.with_review(|session| {
             let changed = session.announced_phase != Some(phase);
             session.announced_phase = Some(phase);
@@ -2665,6 +2806,190 @@ mod tests {
                 "empty-findings turn_note ({measured} tok) exceeded tight budget {tight_budget}: {note:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn review_notes_use_measured_work_ledger_instead_of_window_div_16_reserve() {
+        use crate::testing::mock_api::MockLlmServer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        // Create enough in-scope Rust files in at most two scans so the untruncated
+        // compact review inventory note measures ~12,000 tokens (above the old
+        // 9,744-token `128k - 110k - (128k/16 + 256)` cap, below the true ~17,400-token room).
+        let make_rel = |idx: usize| {
+            format!(
+                "src/subsystem_{:02}_module_{:02}_request_dispatcher_handler_{idx:04}.rs",
+                idx / 25,
+                (idx / 5) % 5
+            )
+        };
+        let mut file_idx = 0usize;
+        let write_batch = |count: usize, file_idx: &mut usize| {
+            for _ in 0..count {
+                let idx = *file_idx;
+                let rel = make_rel(idx);
+                std::fs::write(
+                    root.join(&rel),
+                    format!("pub fn handle_req_{idx}(v: usize) -> usize {{ v + {idx} }}\n"),
+                )
+                .unwrap();
+                *file_idx += 1;
+            }
+        };
+        write_batch(620, &mut file_idx);
+        let inv = crate::analysis::repo_inventory::RepoInventory::scan(root).unwrap();
+        let plan =
+            inv.review_plan(crate::analysis::repo_inventory::ReviewScope::whole_repository());
+        let compact_tok = estimate_content_tokens(&inv.render_compact(&plan, 30_000));
+        if compact_tok < 11_600 {
+            let per_file = (compact_tok / file_idx.max(1)).max(10);
+            let extra = ((12_100 - compact_tok) / per_file) + 25;
+            write_batch(extra, &mut file_idx);
+        }
+        let last_file = make_rel(file_idx - 1);
+
+        let _cwd = crate::test_support::CwdGuard::enter(root);
+        let server = MockLlmServer::builder().with_response("ok").build().await;
+        let mut config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        config.context_length = 128_000;
+        let mut agent = Agent::new(config).await.unwrap();
+        agent.max_context_tokens = 128_000;
+        agent.compressor.set_token_budget(128_000, 0.75);
+
+        // Seed a small (~500-token) work ledger on `agent.compressor`.
+        let mut seed_msgs = Vec::new();
+        for i in 0..8 {
+            let p = make_rel(i);
+            seed_msgs.push(Message::assistant(format!(
+                "<tool>\n<name>file_read</name>\n<arguments>{{\"path\":\"{p}\"}}</arguments>\n</tool>"
+            )));
+            seed_msgs.push(Message::user(format!(
+                "<tool_result>\n<name>file_read</name>\n<result>{{\"content\":\"1\\tpub fn handle_req_{i}(v: usize) -> usize {{ v + {i} }}\\n\",\"lines_returned\":1,\"total_lines\":1}}</result>\n</tool_result>"
+            )));
+        }
+        agent.compressor.observe_work(&seed_msgs);
+
+        // Build ~110,000 tokens of conversation history on the 128,000-token window
+        // as ~110 realistic ~1,000-token turns so debug builds avoid single-500KB BPE merges.
+        agent.messages.truncate(1);
+        let sys_tok = crate::token_count::estimate_messages_tokens(&agent.messages);
+        let target_hist = 110_000usize.saturating_sub(sys_tok);
+        let turn_body =
+            "prior analysis record alpha beta gamma delta epsilon zeta eta theta \n".repeat(80);
+        let one_turn = Message::user(&turn_body);
+        let one_turn_tok = crate::token_count::estimate_message_tokens(&one_turn).max(1);
+        let full_turns = target_hist / one_turn_tok;
+        for _ in 0..full_turns {
+            agent.messages.push(one_turn.clone());
+        }
+        let rem_tok = 110_000usize.saturating_sub(crate::token_count::estimate_messages_tokens(
+            &agent.messages,
+        ));
+        if rem_tok > 20 {
+            let line = "prior analysis record alpha beta gamma delta epsilon zeta eta theta \n";
+            let line_tok = estimate_content_tokens(line).max(1);
+            agent
+                .messages
+                .push(Message::user(line.repeat(rem_tok / line_tok)));
+        }
+        let history_tokens = crate::token_count::estimate_messages_tokens(&agent.messages);
+        assert!(
+            (109_700..=110_300).contains(&history_tokens),
+            "history_tokens={history_tokens}"
+        );
+
+        let measured_ledger = agent.measured_attached_work_ledger_tokens(&agent.messages);
+        assert!(
+            (150..=1_200).contains(&measured_ledger),
+            "expected small ~500-token measured ledger, got {measured_ledger}"
+        );
+
+        // 1. Inventory note (~12,000 tokens): must NOT be cut down to ~9,744 tokens.
+        agent.current_task_context = "review this repository for bugs, cite file:line".to_string();
+        agent.classify_task_policy();
+        agent.begin_review_session().await;
+
+        let inv_note = agent
+            .messages
+            .last()
+            .expect("inventory note pushed")
+            .content
+            .text()
+            .to_string();
+        assert!(inv_note.contains(REVIEW_INVENTORY_NOTE_MARKER));
+        let inv_note_tokens = estimate_content_tokens(&inv_note);
+        assert!(
+            inv_note_tokens > 11_500,
+            "~12k review inventory note was prematurely truncated to {inv_note_tokens} tokens: {inv_note}"
+        );
+        assert!(
+            inv_note.contains(&last_file),
+            "full ~12k inventory plan should include final planned file {last_file}"
+        );
+        assert!(
+            crate::token_count::estimate_messages_tokens(&agent.messages) + measured_ledger
+                <= agent.max_context_tokens,
+            "history + inventory note + measured ledger must stay within 128k window"
+        );
+
+        // 2. Per-turn review status (`turn_note`, ~12,000 tokens): reset messages back
+        //    to the 110k history and record ~12,000 tokens of detailed findings in one pass.
+        agent.messages.pop();
+        let first_path = make_rel(0);
+        let finding_detail = "unchecked arithmetic overflow in request dispatcher pipeline when \
+            combining batch payload lengths across framed transport segments under backpressure; \
+            verify checked_add before allocating downstream buffer capacity and reject oversized \
+            frames with a typed protocol error so partial state is never committed to session storage";
+        let sample_finding = format!("- {first_path}:1 — {finding_detail} (#1)");
+        let per_finding_tok = estimate_content_tokens(&sample_finding).max(20);
+        let needed_findings = (12_000 / per_finding_tok) + 2;
+        let mut finding_lines = String::new();
+        for idx in 1..=needed_findings {
+            finding_lines.push_str(&format!(
+                "FINDING: {first_path}:{idx} — {finding_detail} (case #{idx})\n"
+            ));
+        }
+        finding_lines.push_str(&format!(
+            "FINDING: {first_path}:99999 — TAIL_12K_TURN_NOTE_SENTINEL\n"
+        ));
+        agent.with_review(|s| s.absorb_text(&finding_lines, false));
+
+        let turn_note = agent.review_turn_note().expect("review_turn_note");
+        let turn_note_tokens = estimate_content_tokens(&turn_note);
+        assert!(
+            turn_note_tokens > 11_500,
+            "~12k review turn_note was prematurely truncated to {turn_note_tokens} tokens"
+        );
+        assert!(
+            turn_note.contains("TAIL_12K_TURN_NOTE_SENTINEL"),
+            "~12k turn_note must preserve all findings when ~17k measured room remains"
+        );
+
+        // 3. When findings genuinely exceed the ~17,400-token measured room,
+        //    named-omission trimming still bounds `turn_note` to measured room.
+        let second_path = make_rel(1);
+        let extra_findings = (10_000 / per_finding_tok) + 5;
+        let mut extra_lines = String::new();
+        for idx in 1..=extra_findings {
+            extra_lines.push_str(&format!(
+                "FINDING: {second_path}:{idx} — {finding_detail} (overflow case #{idx})\n"
+            ));
+        }
+        agent.with_review(|s| s.absorb_text(&extra_lines, false));
+        let over_note = agent.review_turn_note().expect("trimmed turn_note");
+        let hint_budget = agent.measured_turn_hint_budget(&agent.messages);
+        assert!(
+            estimate_content_tokens(&over_note) <= hint_budget,
+            "over-room turn_note must still trim to measured hint_budget ({hint_budget})"
+        );
+        assert!(
+            over_note.contains("earlier findings omitted"),
+            "over-room turn_note must explicitly name omitted earlier findings: {over_note}"
+        );
+        server.stop().await;
     }
 }
 

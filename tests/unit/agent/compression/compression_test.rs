@@ -1564,3 +1564,121 @@ async fn full_compact_sub_shell_budget_never_installs_unmeasured_over_budget_sum
         "must never install unmeasured summary shell on tiny budget: {tiny_combined}"
     );
 }
+
+#[tokio::test]
+async fn full_compact_keeps_larger_second_file_in_full_when_tiny_first_file_leaves_measured_room() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // File 1 (~100 tokens): most recently accessed, so processed first.
+    let mut tiny_body = String::new();
+    let mut idx = 0usize;
+    while crate::token_count::estimate_content_tokens(&tiny_body) < 95 {
+        tiny_body.push_str(&format!(
+            "pub fn tiny_first_helper_{idx:02}(v: usize) -> usize {{ v + {idx} }}\n"
+        ));
+        idx += 1;
+    }
+    let tiny_tokens = crate::token_count::estimate_content_tokens(&tiny_body);
+    assert!(
+        (90..=140).contains(&tiny_tokens),
+        "tiny_tokens={tiny_tokens}"
+    );
+
+    // File 2 (~800 tokens): larger than an equal-share `1200 / 2 = 600` cap, with
+    // a sentinel right in the middle that head/tail truncation at 600 tokens would cut.
+    let mut larger_head = String::new();
+    let mut h_idx = 0usize;
+    while crate::token_count::estimate_content_tokens(&larger_head) < 390 {
+        larger_head.push_str(&format!(
+            "pub fn second_head_fn_{h_idx:03}(x: usize) -> usize {{ x.wrapping_add({h_idx}) }}\n"
+        ));
+        h_idx += 1;
+    }
+    let mut larger_tail = String::new();
+    let mut t_idx = 0usize;
+    while crate::token_count::estimate_content_tokens(&larger_tail) < 390 {
+        larger_tail.push_str(&format!(
+            "pub fn second_tail_fn_{t_idx:03}(x: usize) -> usize {{ x.wrapping_mul({t_idx}) }}\n"
+        ));
+        t_idx += 1;
+    }
+    let larger_body = format!(
+        "{larger_head}pub const SECOND_FILE_MIDDLE_SENTINEL: &str = \"KEPT_IN_FULL_800\";\n{larger_tail}"
+    );
+    let larger_tokens = crate::token_count::estimate_content_tokens(&larger_body);
+    assert!(
+        (780..=900).contains(&larger_tokens),
+        "larger_tokens={larger_tokens}"
+    );
+
+    std::fs::write(dir.path().join("tiny_first.rs"), &tiny_body).unwrap();
+    std::fs::write(dir.path().join("larger_second.rs"), &larger_body).unwrap();
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_default_response(crate::testing::mock_api::MockResponse::Text(
+            "Summary of earlier work across turns.".to_string(),
+        ))
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let client = ApiClient::new(&config).unwrap();
+
+    let empty_tracker = FileAccessTracker::default();
+    let base_history = vec![
+        Message::system("System prompt"),
+        Message::user("Original task goal"),
+        Message::assistant("Earlier answer"),
+        Message::user("Another question"),
+        Message::assistant("Another answer"),
+        Message::user("Continue"),
+    ];
+    let mut probe_messages = base_history.clone();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    crate::tools::workspace_root::scope(
+        root.clone(),
+        full_compact(&client, &mut probe_messages, &empty_tracker, 50_000),
+    )
+    .await
+    .unwrap();
+    let base_tokens = crate::token_count::estimate_messages_tokens(&probe_messages);
+
+    // ~1,200-token file pool: equal-share (`pool / 2` ≈ 600) would truncate `larger_second.rs`
+    // (~800 tokens), whereas true remaining `avail` (~1,080 tokens) holds it verbatim.
+    let pool_budget = base_tokens + 1_200;
+    let mut tracker = FileAccessTracker::default();
+    tracker.record_access("larger_second.rs");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    tracker.record_access("tiny_first.rs");
+
+    let mut messages = base_history;
+    crate::tools::workspace_root::scope(
+        root,
+        full_compact(&client, &mut messages, &tracker, pool_budget),
+    )
+    .await
+    .unwrap();
+    server.stop().await;
+
+    let total_tokens = crate::token_count::estimate_messages_tokens(&messages);
+    assert!(
+        total_tokens <= pool_budget,
+        "compacted context ({total_tokens} tokens) must fit pool_budget ({pool_budget})"
+    );
+    let combined = messages
+        .iter()
+        .map(|m| m.content.text_all())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains("SECOND_FILE_MIDDLE_SENTINEL"),
+        "second file (~{larger_tokens} tokens) must be kept in full when remaining measured avail holds it: {combined}"
+    );
+    assert!(
+        !combined.contains("chars truncated"),
+        "neither file should be head/tail truncated inside a 1200-token pool: {combined}"
+    );
+    assert!(
+        !combined.contains("[Omitted "),
+        "neither file should be omitted inside a 1200-token pool: {combined}"
+    );
+}

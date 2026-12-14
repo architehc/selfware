@@ -11132,3 +11132,613 @@ async fn sequential_file_write_post_tool_hook_veto_logs_failed_session_jsonl_row
 
     server.stop().await;
 }
+
+#[test]
+fn unquoted_newlines_and_command_substitutions_stay_mutating() {
+    for command in [
+        "ls -la\npython3 fix.py",
+        "echo hi\npython3 fix.py",
+        "cd /tmp\npython3 fix.py",
+        "echo $(python3 fix.py)",
+        "ls `python3 fix.py`",
+        "echo \"$(python3 fix.py &)\"",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` must not classify as observational"
+        );
+        assert!(
+            tool_call_is_mutating("shell_exec", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for shell_exec"
+        );
+        assert!(
+            tool_call_is_mutating("pty_shell", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for pty_shell"
+        );
+    }
+
+    // Descriptor duplications and single-quoted literals stay observational.
+    for safe_cmd in [
+        "cargo test 2>&1",
+        "echo '$(python3 fix.py)'",
+        "echo '`python3 fix.py`'",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_cmd),
+            "`{safe_cmd}` should remain observational"
+        );
+        assert!(!tool_call_is_mutating(
+            "shell_exec",
+            &serde_json::json!({"command": safe_cmd})
+        ));
+    }
+}
+
+#[test]
+fn per_segment_noop_verification_keeps_standalone_noops_and_records_later_real_runners() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::check_id_for;
+
+    // Standalone noop invocations remain noop and never earn verification credit.
+    for noop_cmd in [
+        "pytest --collect-only",
+        "pytest --co",
+        "cargo test --no-run",
+        "npm test -- --dry-run",
+        "go test -run=^$ ./...",
+        "go test -run '^$' ./...",
+    ] {
+        assert!(
+            command_is_noop_verification(noop_cmd),
+            "`{noop_cmd}` must classify as noop verification"
+        );
+        assert!(
+            !shell_command_is_verification(noop_cmd),
+            "`{noop_cmd}` must not classify as real verification"
+        );
+        let args_str = serde_json::json!({"command": noop_cmd}).to_string();
+        assert!(
+            !tool_call_is_verification("shell_exec", &args_str),
+            "`{noop_cmd}` must not classify as tool verification"
+        );
+    }
+
+    // Non-runner commands printing noop flag names are neither noop runners nor verification.
+    assert!(!command_is_noop_verification("echo '--collect-only'"));
+    assert!(!shell_command_is_verification("echo '--collect-only'"));
+
+    // Compound commands whose authoritative later runner is real MUST be recorded
+    // under that real runner rather than dropped by an earlier noop/echo token.
+    for (compound, expected_id) in [
+        ("pytest --collect-only && cargo test", "cargo test"),
+        ("echo '--collect-only' && cargo test", "cargo test"),
+        ("cargo test --no-run && cargo test", "cargo test"),
+        ("printf '%s\\n' --dry-run && pytest", "pytest"),
+    ] {
+        assert!(
+            !command_is_noop_verification(compound),
+            "`{compound}` runs a real suite and must NOT be dropped as noop"
+        );
+        assert!(
+            shell_command_is_verification(compound),
+            "`{compound}` must be recognized as verification"
+        );
+        let args_str = serde_json::json!({"command": compound}).to_string();
+        assert!(
+            tool_call_is_verification("shell_exec", &args_str),
+            "`{compound}` must pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound),
+            Some(VerificationKind::TestExecution),
+            "`{compound}` must classify as TestExecution"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", compound),
+            expected_id,
+            "`{compound}` must book `{expected_id}`"
+        );
+    }
+
+    // Newline-separated compile precheck + test runner classifies as TestExecution
+    // (so zero-test output is caught by `verification_call_ran_no_tests`).
+    assert_eq!(
+        shell_command_verification_kind("python3 -m py_compile app.py\npytest"),
+        Some(VerificationKind::TestExecution)
+    );
+}
+
+#[test]
+fn escaped_crlf_and_process_substitutions_stay_mutating() {
+    use crate::agent::tool_dispatch::helpers::split_shell_segments;
+
+    assert_eq!(
+        split_shell_segments("echo hi\\\r\npython3 fix.py"),
+        vec!["echo hi\\\r".to_string(), "python3 fix.py".to_string()]
+    );
+    assert_eq!(
+        split_shell_segments("cargo check\\\r\npytest"),
+        vec!["cargo check\\\r".to_string(), "pytest".to_string()]
+    );
+    assert_eq!(
+        split_shell_segments("cat <(echo a; python3 fix.py)"),
+        vec!["cat <(echo a; python3 fix.py)".to_string()]
+    );
+
+    for command in [
+        "echo hi\\\r\npython3 fix.py",
+        "cat file\\\r\npython3 fix.py",
+        "cat <(python3 fix.py)",
+        "diff <(python3 fix.py) file",
+        "cat <(echo a; python3 fix.py)",
+        "cat >(python3 fix.py)",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` must not classify as observational"
+        );
+        assert!(
+            tool_call_is_mutating("shell_exec", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for shell_exec"
+        );
+        assert!(
+            tool_call_is_mutating("pty_shell", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for pty_shell"
+        );
+    }
+
+    // Quoted `<(` is literal text in bash (process substitution is unquoted only),
+    // and genuine POSIX `\` + `\n` continues the same observational command.
+    for safe_cmd in [
+        "echo '<(python3 fix.py)'",
+        "echo \"<(python3 fix.py)\"",
+        "grep \"<(\" src/lib.rs",
+        "echo hi \\\n  world",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_cmd),
+            "`{safe_cmd}` should remain observational"
+        );
+        assert!(!tool_call_is_mutating(
+            "shell_exec",
+            &serde_json::json!({"command": safe_cmd})
+        ));
+    }
+}
+
+#[test]
+fn skip_flagged_prechecks_with_compile_or_typecheck_runners_book_real_compile_id() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::check_id_for;
+
+    for (compound, expected_id) in [
+        ("pytest --collect-only && cargo check", "cargo check"),
+        (
+            "pytest --collect-only && python3 -m py_compile app.py",
+            "python3 -m py_compile app.py",
+        ),
+        ("cargo test --no-run && mypy src", "mypy src"),
+        ("npm test -- --dry-run && cargo check", "cargo check"),
+        ("pytest --version && cargo check", "cargo check"),
+    ] {
+        assert!(
+            !command_is_noop_verification(compound),
+            "`{compound}` runs a real compile/typecheck runner and must NOT be noop"
+        );
+        assert!(
+            shell_command_is_verification(compound),
+            "`{compound}` must classify as verification"
+        );
+        let args_str = serde_json::json!({"command": compound}).to_string();
+        assert!(
+            tool_call_is_verification("shell_exec", &args_str),
+            "`{compound}` must pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound),
+            Some(VerificationKind::CompileOrLint),
+            "`{compound}` must classify as CompileOrLint"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", compound),
+            expected_id,
+            "`{compound}` must book `{expected_id}`"
+        );
+    }
+
+    // Escaped CR before LF splits `cargo check\` + CRLF + `pytest` and books `pytest`.
+    assert!(shell_command_is_verification("cargo check\\\r\npytest"));
+    assert_eq!(
+        shell_command_verification_kind("cargo check\\\r\npytest"),
+        Some(VerificationKind::TestExecution)
+    );
+    assert_eq!(
+        check_id_for("shell_exec", "cargo check\\\r\npytest"),
+        "pytest"
+    );
+}
+
+#[tokio::test]
+async fn posix_backslash_lf_continuations_and_git_output_flags_refused_in_headless_and_classified_mutating(
+) {
+    use crate::agent::tool_dispatch::helpers::{
+        fold_posix_backslash_lf_continuations, shell_command_is_observational, split_shell_segments,
+    };
+
+    assert_eq!(
+        fold_posix_backslash_lf_continuations("echo \"$\\\n(python3 fix.py)\""),
+        "echo \"$(python3 fix.py)\""
+    );
+    assert_eq!(
+        fold_posix_backslash_lf_continuations("find . -\\\ndelete"),
+        "find . -delete"
+    );
+    assert_eq!(
+        split_shell_segments("echo hi \\\n  world"),
+        vec!["echo hi   world".to_string()]
+    );
+    assert_eq!(
+        split_shell_segments("echo hi\\\r\npython3 fix.py"),
+        vec!["echo hi\\\r".to_string(), "python3 fix.py".to_string()]
+    );
+
+    let mut normal_cfg = test_config("http://127.0.0.1:1".to_string());
+    normal_cfg.execution_mode = crate::config::ExecutionMode::Normal;
+    let normal_agent = Agent::new(normal_cfg).await.expect("normal agent");
+
+    let mut auto_cfg = test_config("http://127.0.0.1:1".to_string());
+    auto_cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+    let auto_agent = Agent::new(auto_cfg).await.expect("auto_edit agent");
+
+    for command in [
+        "echo \"$\\\n(python3 fix.py)\"",
+        "echo $\\\n(python3 fix.py)",
+        "cat <\\\n(python3 fix.py)",
+        "cat >\\\n(python3 fix.py)",
+        "find src/safety \\\n-delete",
+        "find src/safety -\\\ndelete",
+        "find src/safety \\\n-exec rm {} +",
+        "find src/safety \\\n-fprint out.txt",
+        "find . \\\n-delete",
+        "git diff --output=out",
+        "git diff --output out",
+        "git log --output=out",
+        "git show --output=out",
+        "git diff --ext-diff",
+        "git \\\ndiff --output=out",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` must not classify as observational"
+        );
+        let args = serde_json::json!({"command": command});
+        assert!(
+            tool_call_is_mutating("shell_exec", &args),
+            "`{command}` must classify as mutating for shell_exec"
+        );
+        assert!(
+            tool_call_is_mutating("pty_shell", &args),
+            "`{command}` must classify as mutating for pty_shell"
+        );
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{command}` must not be auto-approved in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{command}` must not be auto-approved in Headless AutoEdit"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("pty_shell", &args),
+            Some(false),
+            "`{command}` must not be auto-approved via pty_shell in Headless AutoEdit"
+        );
+    }
+
+    for safe_cmd in [
+        "echo hi \\\n  world",
+        "echo '$\\\n(python3 fix.py)'",
+        "find src/safety -maxdepth 1 \\\n  -name '*.rs'",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_cmd),
+            "`{safe_cmd}` should remain observational"
+        );
+        let args = serde_json::json!({"command": safe_cmd});
+        assert!(!tool_call_is_mutating("shell_exec", &args));
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(true),
+            "`{safe_cmd}` should remain auto-approved in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(true),
+            "`{safe_cmd}` should remain auto-approved in Headless AutoEdit"
+        );
+    }
+}
+
+#[test]
+fn go_test_c_and_mvn_skip_tests_compound_compile_runners_emit_opaque_run_and_compile_kind() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::check_id_for;
+    use crate::phi::{classify, ObservedEvent, ToolCallRecord};
+
+    for standalone_skip in [
+        "go test -c",
+        "go test -c ./...",
+        "GOFLAGS=-c go test",
+        "export GOFLAGS=-c && go test ./...",
+        "mvn test -DskipTests",
+        "mvn test -DskipTests=true",
+        "mvn test -Dmaven.test.skip=true",
+        "MAVEN_OPTS=-DskipTests mvn test",
+    ] {
+        assert!(
+            command_is_noop_verification(standalone_skip),
+            "`{standalone_skip}` must be noop verification"
+        );
+        assert!(
+            !shell_command_is_verification(standalone_skip),
+            "`{standalone_skip}` must not classify as verification"
+        );
+        let args_str = serde_json::json!({"command": standalone_skip}).to_string();
+        assert!(
+            !tool_call_is_verification("shell_exec", &args_str),
+            "`{standalone_skip}` must not pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(standalone_skip),
+            None,
+            "`{standalone_skip}` must return None from shell_command_verification_kind"
+        );
+    }
+
+    for real_test in ["go test -c=false ./...", "mvn test -DskipTests=false"] {
+        assert!(!command_is_noop_verification(real_test), "`{real_test}`");
+        assert!(shell_command_is_verification(real_test), "`{real_test}`");
+        assert_eq!(
+            shell_command_verification_kind(real_test),
+            Some(VerificationKind::TestExecution),
+            "`{real_test}` runs tests when skip property is explicitly false"
+        );
+    }
+
+    for (compound, expected_id) in [
+        ("go test -c && go vet ./...", "go vet ./..."),
+        ("mvn test -DskipTests && cargo clippy", "cargo clippy"),
+        (
+            "mvn test -Dmaven.test.skip=true && cargo check",
+            "cargo check",
+        ),
+    ] {
+        assert!(
+            !command_is_noop_verification(compound),
+            "`{compound}` runs a real compile/lint check"
+        );
+        assert!(
+            shell_command_is_verification(compound),
+            "`{compound}` must classify as verification"
+        );
+        let args_val = serde_json::json!({"command": compound});
+        let args_str = args_val.to_string();
+        assert!(
+            tool_call_is_verification("shell_exec", &args_str),
+            "`{compound}` must pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound),
+            Some(VerificationKind::CompileOrLint),
+            "`{compound}` must classify as CompileOrLint"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", compound),
+            expected_id,
+            "`{compound}` must book `{expected_id}`"
+        );
+
+        let events = classify(&ToolCallRecord {
+            tool: "shell_exec",
+            arguments: &args_val,
+            turn_index: 1,
+            succeeded: true,
+            output: Some(r#"{"exit_code":0,"stdout":"ok","stderr":""}"#),
+        });
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ObservedEvent::RunFinished { .. })),
+            "`{compound}` ran no tests and must NOT emit RunFinished in Phi observer: {events:?}"
+        );
+        assert!(
+            matches!(events.as_slice(), [ObservedEvent::OpaqueRun { .. }]),
+            "`{compound}` must emit OpaqueRun in Phi observer: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn observational_and_headless_auto_edit_reject_sed_write_uniq_output_less_log_xdotool_chains_and_env_dumpers(
+) {
+    use crate::safety::confirm_view::{classify_shell_risk, RiskTag};
+
+    let mut normal_cfg = test_config("http://127.0.0.1:1".to_string());
+    normal_cfg.execution_mode = crate::config::ExecutionMode::Normal;
+    let normal_agent = Agent::new(normal_cfg).await.expect("normal agent");
+
+    let mut auto_cfg = test_config("http://127.0.0.1:1".to_string());
+    auto_cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+    let auto_agent = Agent::new(auto_cfg).await.expect("auto_edit agent");
+
+    for mutating_cmd in [
+        "sed -n 'w out.txt' Cargo.toml",
+        "sed -n '1,3W out.txt' Cargo.toml",
+        "sed -n 's/a/b/w out.txt' Cargo.toml",
+        "sed -n 's/a/b/e' Cargo.toml",
+        "sed -n 'e id' Cargo.toml",
+        "sed -nf script.sed Cargo.toml",
+        "uniq Cargo.toml out.txt",
+        "uniq -f 1 Cargo.toml out.txt",
+        "less -o out.txt Cargo.toml",
+        "less -O out.txt Cargo.toml",
+        "less --log-file=out.txt Cargo.toml",
+        "less '+!id' Cargo.toml",
+        "more +10 Cargo.toml",
+        "xdotool search --name x windowkill",
+        "xdotool getactivewindow key Return",
+        "xdotool search --name x exec id",
+        "xdotool search --name x selectwindow",
+        "XDOTOOL SEARCH --name x WINDOWKILL",
+    ] {
+        assert!(
+            !shell_command_is_observational(mutating_cmd),
+            "`{mutating_cmd}` must not classify as observational"
+        );
+        let args = serde_json::json!({"command": mutating_cmd});
+        assert!(
+            tool_call_is_mutating("shell_exec", &args),
+            "`{mutating_cmd}` must classify as mutating"
+        );
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{mutating_cmd}` must not be auto-approved in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{mutating_cmd}` must not be auto-approved in Headless AutoEdit"
+        );
+    }
+
+    for env_or_non_runner in [
+        "printenv",
+        "env",
+        "ps eww",
+        "jq -n env",
+        "less -o out.txt Cargo.toml",
+        "xdotool search --name x windowkill",
+    ] {
+        let args = serde_json::json!({"command": env_or_non_runner});
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{env_or_non_runner}` must be refused in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{env_or_non_runner}` must be refused in Headless AutoEdit"
+        );
+    }
+
+    assert_eq!(
+        classify_shell_risk("less -o out.txt Cargo.toml"),
+        RiskTag::WritesWorkspace
+    );
+    assert_eq!(
+        classify_shell_risk("less '+!id' Cargo.toml"),
+        RiskTag::RunsCommand
+    );
+    assert_eq!(
+        classify_shell_risk("echo '$\\\n(python3 fix.py)'"),
+        RiskTag::Reads
+    );
+
+    for safe_obs in [
+        "sed -n '1,5p' Cargo.toml",
+        "sed -n -e 's/foo/bar/p' Cargo.toml",
+        "uniq -f 1 Cargo.toml",
+        "less Cargo.toml",
+        "xdotool getactivewindow",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_obs),
+            "`{safe_obs}` should remain observational"
+        );
+    }
+
+    for runner_cmd in ["cargo test --lib", "pytest -q", "tsc --noEmit"] {
+        let args = serde_json::json!({"command": runner_cmd});
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(true),
+            "`{runner_cmd}` should remain auto-approved in Headless AutoEdit"
+        );
+    }
+}
+
+#[test]
+fn coqc_lake_exe_and_ctest_show_only_classify_verification_honestly() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::{check_id_for, check_id_skips_requested_tests};
+
+    assert!(shell_command_is_verification("coqc -Q . Top Main.v"));
+    assert_eq!(
+        shell_command_verification_kind("coqc -Q . Top Main.v"),
+        Some(VerificationKind::CompileOrLint)
+    );
+
+    for smoke_cmd in ["lake exe myapp", "lake exe test"] {
+        assert!(
+            shell_command_is_verification(smoke_cmd),
+            "`{smoke_cmd}` should classify as verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(smoke_cmd),
+            Some(VerificationKind::SmokeRun),
+            "`{smoke_cmd}` must earn SmokeRun credit rather than TestExecution"
+        );
+    }
+    assert_eq!(
+        shell_command_verification_kind("lake test"),
+        Some(VerificationKind::TestExecution)
+    );
+
+    for noop_ctest in [
+        "ctest -N",
+        "ctest -NV",
+        "ctest --show-only",
+        "ctest --show-only=json-v1",
+    ] {
+        assert!(
+            command_is_noop_verification(noop_ctest),
+            "`{noop_ctest}` must be recognized as noop verification"
+        );
+        assert!(
+            !shell_command_is_verification(noop_ctest),
+            "`{noop_ctest}` must not earn verification credit"
+        );
+        assert_eq!(shell_command_verification_kind(noop_ctest), None);
+        let check_id = check_id_for("shell_exec", noop_ctest);
+        assert!(
+            check_id_skips_requested_tests(&check_id),
+            "`{noop_ctest}` check_id `{check_id}` must be marked as skipping tests"
+        );
+    }
+
+    assert_eq!(
+        shell_command_verification_kind("ctest -N && cargo check"),
+        Some(VerificationKind::CompileOrLint)
+    );
+    assert_eq!(
+        shell_command_verification_kind("ctest -R -N"),
+        Some(VerificationKind::TestExecution),
+        "`-N` as the regex operand to `-R` must still execute tests"
+    );
+}

@@ -27,6 +27,7 @@ let pages = [];
 let currentTabIndex = 0;
 let sessionTaintedReason = null;
 const allowedLocalOrigins = new WeakMap();
+const pendingFileDescriptors = new WeakMap();
 
 const MAX_PAGES = 5;
 const DEFAULT_TIMEOUT = 30000;
@@ -136,6 +137,10 @@ function isWorkspaceFileUrl(url) {
     // pathnames mishandles Windows drive/UNC forms.
     const targetPath = fs.realpathSync(fileURLToPath(parsed));
     const rawTarget = fileURLToPath(parsed);
+    const lstat = fs.lstatSync(rawTarget);
+    if (lstat.isSymbolicLink() || lstat.isDirectory() || !lstat.isFile()) {
+      return false;
+    }
     const stat = fs.statSync(targetPath);
     if (stat.isDirectory() || !stat.isFile()) {
       return false;
@@ -337,6 +342,25 @@ async function enforceRequestPolicy(route) {
       await route.abort('blockedbyclient');
       return;
     }
+    if (typeof route.fulfill === 'function') {
+      const desc = (page && isMainFrame && request.isNavigationRequest())
+        ? consumePendingFileDescriptor(page, parsed.href)
+        : null;
+      if (!desc) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: desc.contentType,
+        body: desc.body,
+      });
+      return;
+    }
+    if (!isMainFrame || !request.isNavigationRequest()) {
+      await route.abort('blockedbyclient');
+      return;
+    }
     await route.continue();
     return;
   }
@@ -448,6 +472,63 @@ function applyLocalAuthorization(page, cmd) {
   }
 }
 
+function normalizeFileDescriptorUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  parsed.hash = '';
+  return parsed.href;
+}
+
+function armPendingFileDescriptor(page, cmd, targetUrl) {
+  const parsed = new URL(targetUrl);
+  if (parsed.protocol !== 'file:') {
+    pendingFileDescriptors.delete(page);
+    return false;
+  }
+  if (
+    typeof cmd.file_descriptor_body_base64 !== 'string' ||
+    typeof cmd.file_descriptor_mime !== 'string' ||
+    !cmd.file_descriptor_mime ||
+    typeof cmd.file_descriptor_url !== 'string'
+  ) {
+    pendingFileDescriptors.delete(page);
+    throw new Error('Refusing file:// navigation without verified Rust file descriptor');
+  }
+  const expectedUrl = normalizeFileDescriptorUrl(targetUrl);
+  const descriptorUrl = normalizeFileDescriptorUrl(cmd.file_descriptor_url);
+  if (descriptorUrl !== expectedUrl) {
+    pendingFileDescriptors.delete(page);
+    throw new Error(
+      `Refusing file:// navigation: descriptor URL '${descriptorUrl}' does not match '${expectedUrl}'`
+    );
+  }
+  const body = Buffer.from(cmd.file_descriptor_body_base64, 'base64');
+  pendingFileDescriptors.set(page, {
+    url: expectedUrl,
+    contentType: cmd.file_descriptor_mime,
+    body,
+    consumed: false,
+  });
+  return true;
+}
+
+function consumePendingFileDescriptor(page, requestUrl) {
+  if (!page) return null;
+  const entry = pendingFileDescriptors.get(page);
+  if (!entry || entry.consumed) return null;
+  let normalizedReq;
+  try {
+    normalizedReq = normalizeFileDescriptorUrl(requestUrl);
+  } catch (_) {
+    return null;
+  }
+  if (entry.url !== normalizedReq) {
+    return null;
+  }
+  entry.consumed = true;
+  pendingFileDescriptors.delete(page);
+  return entry;
+}
+
 function isBlankPageUrl(rawUrl) {
   return rawUrl === 'about:blank';
 }
@@ -526,6 +607,7 @@ async function resetPageToBlank(page) {
     throw new Error('No active page to reset');
   }
   allowedLocalOrigins.delete(page);
+  pendingFileDescriptors.delete(page);
   let lastErr = null;
   if (typeof page.goto === 'function') {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -641,13 +723,19 @@ const handlers = {
     await enforceNavRateLimit();
     const page = currentPage();
     applyLocalAuthorization(page, cmd);
+    armPendingFileDescriptor(page, cmd, cmd.url);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    const response = await runGuardedPageAction(page, () =>
-      page.goto(cmd.url, {
-        timeout,
-        waitUntil: cmd.wait_until || 'load',
-      })
-    );
+    let response;
+    try {
+      response = await runGuardedPageAction(page, () =>
+        page.goto(cmd.url, {
+          timeout,
+          waitUntil: cmd.wait_until || 'load',
+        })
+      );
+    } finally {
+      pendingFileDescriptors.delete(page);
+    }
     return {
       url: currentPage().url(),
       status: response ? response.status() : null,
@@ -669,8 +757,18 @@ const handlers = {
 
   async reload(cmd) {
     const page = currentPage();
+    const curUrl = typeof page.url === 'function' ? page.url() : '';
+    if (curUrl.startsWith('file:')) {
+      armPendingFileDescriptor(page, cmd, curUrl);
+    } else {
+      pendingFileDescriptors.delete(page);
+    }
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await runGuardedPageAction(page, () => page.reload({ timeout }));
+    try {
+      await runGuardedPageAction(page, () => page.reload({ timeout }));
+    } finally {
+      pendingFileDescriptors.delete(page);
+    }
     return { url: currentPage().url() };
   },
 
@@ -934,15 +1032,21 @@ const handlers = {
     if (cmd.url) {
       try {
         validateUrl(cmd.url);
+        armPendingFileDescriptor(page, cmd, cmd.url);
       } catch (err) {
+        pendingFileDescriptors.delete(page);
         await resetPageToBlank(page);
         throw err;
       }
       applyLocalAuthorization(page, cmd);
       await enforceNavRateLimit();
-      await runGuardedPageAction(page, () =>
-        page.goto(cmd.url, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT })
-      );
+      try {
+        await runGuardedPageAction(page, () =>
+          page.goto(cmd.url, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT })
+        );
+      } finally {
+        pendingFileDescriptors.delete(page);
+      }
     }
     return { tab_index: currentTabIndex, total_tabs: pages.length, url: currentPage().url() };
   },

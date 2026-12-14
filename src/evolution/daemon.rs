@@ -352,8 +352,41 @@ fn redacted_tail_lines(text: &str, max_lines: usize) -> String {
     crate::safety::redact::redact_secrets(&tail_lines(text, max_lines)).into_owned()
 }
 
+fn every_test_result_line_has_numeric_passed_and_failed(output: &str) -> bool {
+    output.lines().all(|line| {
+        let Some(rest) = line.trim_start().strip_prefix("test result:") else {
+            return true;
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut has_passed = false;
+        let mut has_failed = false;
+        for (idx, raw) in words.iter().enumerate() {
+            match raw.trim_end_matches([';', ',', '.']) {
+                "passed" => {
+                    if idx == 0 || words[idx - 1].parse::<usize>().is_err() {
+                        return false;
+                    }
+                    has_passed = true;
+                }
+                "failed" => {
+                    if idx == 0 || words[idx - 1].parse::<usize>().is_err() {
+                        return false;
+                    }
+                    has_failed = true;
+                }
+                "ignored" if idx == 0 || words[idx - 1].parse::<usize>().is_err() => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        has_passed && has_failed
+    })
+}
+
 /// Require a zero exit status, at least one parsed libtest `test result:`
-/// summary line, and zero failing tests (`failed == 0`).
+/// summary line, every `test result:` line contributing a numeric summary,
+/// and zero failing tests (`failed == 0`).
 pub(crate) fn verified_passing_test_summary(
     output: &std::process::Output,
 ) -> Result<(usize, usize), String> {
@@ -364,9 +397,27 @@ pub(crate) fn verified_passing_test_summary(
         let tail = redacted_tail_lines(&combined, 50);
         return Err(format!("cargo test exited {}:\n{tail}", output.status));
     }
-    let Some(totals) = crate::tools::cargo::libtest_totals(&combined) else {
+    let summary_line_count = combined
+        .lines()
+        .filter(|line| line.trim_start().starts_with("test result:"))
+        .count();
+    if summary_line_count == 0 {
         return Err("cargo test exited 0 without a `test result:` summary line".to_string());
+    }
+    let Some(totals) = crate::tools::cargo::libtest_totals(&combined) else {
+        return Err(
+            "cargo test output contained a malformed non-numeric `test result:` summary line"
+                .to_string(),
+        );
     };
+    if totals.binaries < summary_line_count
+        || !every_test_result_line_has_numeric_passed_and_failed(&combined)
+    {
+        return Err(
+            "cargo test output contained a malformed non-numeric `test result:` summary line"
+                .to_string(),
+        );
+    }
     if totals.failed > 0 {
         return Err(format!(
             "cargo test summary reported failing tests (passed={}, failed={}, ignored={})",
@@ -374,6 +425,86 @@ pub(crate) fn verified_passing_test_summary(
         ));
     }
     Ok((totals.passed, totals.passed + totals.failed))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateTestFailureClassification {
+    pub status: AttemptStatus,
+    pub failure_class: FailureClass,
+    pub failure_reason: String,
+    pub is_infrastructure_failure: bool,
+    pub log_message: String,
+}
+
+pub(crate) fn classify_failed_candidate_test_output(
+    test_output: &std::process::Output,
+    hypothesis_id: &str,
+) -> CandidateTestFailureClassification {
+    let stdout = String::from_utf8_lossy(&test_output.stdout);
+    let stderr = String::from_utf8_lossy(&test_output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let summary_line_count = combined
+        .lines()
+        .filter(|line| line.trim_start().starts_with("test result:"))
+        .count();
+    let libtest = crate::tools::cargo::libtest_totals(&combined);
+    let has_test_summary = libtest.is_some();
+    let cand_failed = libtest.map_or(0, |t| t.failed);
+    let verify_err = verified_passing_test_summary(test_output).err();
+    let has_malformed_test_summary = summary_line_count > 0
+        && libtest.is_none_or(|t| {
+            t.binaries < summary_line_count
+                || !every_test_result_line_has_numeric_passed_and_failed(&combined)
+        });
+
+    let summary = libtest
+        .map(|t| {
+            format!(
+                "{} passed; {} failed; {} ignored across {} test binaries",
+                t.passed, t.failed, t.ignored, t.binaries
+            )
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let names = failing_test_names(&combined);
+    let failing = if names.is_empty() {
+        String::new()
+    } else {
+        format!("; failing: {}", names.join(", "))
+    };
+
+    if has_malformed_test_summary {
+        let detail = verify_err.unwrap_or_else(|| "malformed `test result:` summary".to_string());
+        CandidateTestFailureClassification {
+            status: AttemptStatus::TestFailed,
+            failure_class: FailureClass::RepairableTestFailure,
+            failure_reason: format!(
+                "Tests failed: malformed `test result:` summary ({summary}){failing}"
+            ),
+            is_infrastructure_failure: false,
+            log_message: format!(
+                "Tests failed (malformed `test result:` summary: {detail}; {summary}{failing}) — {hypothesis_id}"
+            ),
+        }
+    } else if has_test_summary && (!test_output.status.success() || cand_failed > 0) {
+        CandidateTestFailureClassification {
+            status: AttemptStatus::TestFailed,
+            failure_class: FailureClass::RepairableTestFailure,
+            failure_reason: format!("Tests failed: {summary}{failing}"),
+            is_infrastructure_failure: false,
+            log_message: format!("Tests failed: {summary}{failing} — {hypothesis_id}"),
+        }
+    } else {
+        CandidateTestFailureClassification {
+            status: AttemptStatus::InternalError,
+            failure_class: FailureClass::EnvironmentError,
+            failure_reason: "Tests failed without summary (harness/environment failure)"
+                .to_string(),
+            is_infrastructure_failure: true,
+            log_message: format!(
+                "Tests failed without summary (harness/environment failure): {hypothesis_id}"
+            ),
+        }
+    }
 }
 
 fn features_arg(features: &[&str]) -> String {
@@ -3202,63 +3333,24 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let stdout = String::from_utf8_lossy(&test_output.stdout);
             let stderr = String::from_utf8_lossy(&test_output.stderr);
             let combined = format!("{}\n{}", stdout, stderr);
-            let libtest = crate::tools::cargo::libtest_totals(&combined);
-            let has_test_summary = libtest.is_some();
-            let cand_failed = libtest.map_or(0, |t| t.failed);
             let test_passed = verified_passing_test_summary(&test_output).is_ok();
 
             if !test_passed {
-                // Summed over every test binary: the FIRST `test result:`
-                // line is often a passing lib binary ("ok. 10 passed") while
-                // the failure sits in a later one.
-                let summary = crate::tools::cargo::libtest_totals(&combined)
-                    .map(|t| {
-                        format!(
-                            "{} passed; {} failed; {} ignored across {} test binaries",
-                            t.passed, t.failed, t.ignored, t.binaries
-                        )
-                    })
-                    .unwrap_or_else(|| "unknown".to_string());
-                let names = failing_test_names(&combined);
                 let tail = redacted_tail_lines(&combined, 50);
-
-                let (status, failure_class, failure_reason) =
-                    if has_test_summary && (!test_output.status.success() || cand_failed > 0) {
-                        // Name the failing tests, not just the counts. The digest the
-                        // next generation sees cannot act on "2 failed": it needs to
-                        // know whether the patch broke something unrelated or missed
-                        // the target it was aiming at — the difference between a
-                        // repairable attempt and a hopeless one.
-                        let failing = if names.is_empty() {
-                            String::new()
-                        } else {
-                            format!("; failing: {}", names.join(", "))
-                        };
-                        log_frost(
-                            generation,
-                            &format!("Tests failed: {summary}{failing} — {}", hypothesis.id),
-                        );
-                        (
-                            AttemptStatus::TestFailed,
-                            Some(FailureClass::RepairableTestFailure),
-                            Some(format!("Tests failed: {summary}{failing}")),
-                        )
-                    } else {
-                        log_warning(&format!(
-                            "Tests failed without summary (harness/environment failure): {}",
-                            hypothesis.id
-                        ));
-                        total_infrastructure_failures += 1;
-                        total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
-                        (
-                            AttemptStatus::InternalError,
-                            Some(FailureClass::EnvironmentError),
-                            Some(
-                                "Tests failed without summary (harness/environment failure)"
-                                    .to_string(),
-                            ),
-                        )
-                    };
+                let classified =
+                    classify_failed_candidate_test_output(&test_output, &hypothesis.id);
+                if classified.is_infrastructure_failure {
+                    log_warning(&classified.log_message);
+                    total_infrastructure_failures += 1;
+                    total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
+                } else {
+                    log_frost(generation, &classified.log_message);
+                }
+                let (status, failure_class, failure_reason) = (
+                    classified.status,
+                    Some(classified.failure_class),
+                    Some(classified.failure_reason),
+                );
 
                 let node = AttemptNode {
                     id: attempt_id.clone(),

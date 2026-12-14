@@ -143,6 +143,39 @@ pub fn classify_endpoint_privacy_tier(endpoint: &str) -> PrivacyTier {
     }
 }
 
+/// Returns `true` whenever `endpoint` targets loopback or an unspecified local
+/// bind address (including IPv6 `[::]` and IPv4-mapped `[::ffff:127.0.0.1]` /
+/// `[::ffff:0.0.0.0]`) and therefore requires agreeing `/health` `model` +
+/// neural engine ownership proof (and direct `no_proxy()` probing).
+pub(crate) fn endpoint_requires_local_neural_proof(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    if classify_endpoint_privacy_tier(trimmed) == PrivacyTier::SovereignLoopback
+        || crate::config::is_local_endpoint(trimmed)
+    {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+        _ => false,
+    }
+}
+
 fn posix_single_quote(raw: &str) -> String {
     let clean: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
     format!("'{}'", clean.replace('\'', "'\\''"))
@@ -582,13 +615,14 @@ pub async fn probe_openai_endpoint(
             return None;
         }
     }
+    let is_local = endpoint_requires_local_neural_proof(&normalized_endpoint);
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
     if expected_url.scheme() == "https" {
         builder = builder.https_only(true);
     }
-    if crate::config::is_local_endpoint(&normalized_endpoint) {
+    if is_local {
         builder = builder.no_proxy();
     }
     let client = builder.build().ok()?;
@@ -626,31 +660,29 @@ pub async fn probe_openai_endpoint(
     let chosen_entry = if is_exact_hf_router_endpoint(endpoint) {
         // Never pick an arbitrary first catalog item on router.huggingface.co:
         // require the explicitly requested `preferred_model` (`SELFWARE_HF_MODEL`).
-        let pref = preferred_model?;
+        let pref = preferred_model.map(str::trim).filter(|s| !s.is_empty())?;
         models.iter().find(|m| {
             m.get("id")
                 .and_then(|v| v.as_str())
                 .is_some_and(|id| id.eq_ignore_ascii_case(pref))
         })?
-    } else {
-        preferred_model
-            .and_then(|pref| {
-                models
-                    .iter()
-                    .find(|m| {
-                        m.get("id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|id| id.eq_ignore_ascii_case(pref))
-                    })
-                    .or_else(|| {
-                        models.iter().find(|m| {
-                            m.get("id")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|id| boot_model_ids_agree(id, pref))
-                        })
-                    })
+    } else if let Some(pref) = preferred_model.map(str::trim).filter(|s| !s.is_empty()) {
+        models
+            .iter()
+            .find(|m| {
+                m.get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| id.eq_ignore_ascii_case(pref))
             })
-            .or_else(|| models.first())?
+            .or_else(|| {
+                models.iter().find(|m| {
+                    m.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| boot_model_ids_agree(id, pref))
+                })
+            })?
+    } else {
+        models.first()?
     };
 
     let model_id = chosen_entry.get("id")?.as_str()?.to_string();
@@ -667,8 +699,8 @@ pub async fn probe_openai_endpoint(
         .filter(|&n| n > 0)
         .map(|n| n as usize);
 
-    let is_loopback = classify_endpoint_privacy_tier(endpoint) == PrivacyTier::SovereignLoopback;
-    if is_loopback {
+    let requires_local_neural_proof = endpoint_requires_local_neural_proof(endpoint) || is_local;
+    if requires_local_neural_proof {
         let entry_has_llama_proof = crate::boot::model::has_llama_model_entry_proof(chosen_entry);
         let port = expected_url.port_or_known_default().unwrap_or(80);
 
@@ -694,36 +726,61 @@ pub async fn probe_openai_endpoint(
                         if crate::boot::model::is_stub_json_value(&h_json) {
                             return None;
                         }
-                        let health_model = h_json
-                            .get("model")
-                            .and_then(|s| s.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        if health_model.is_some_and(|hm| !boot_model_ids_agree(hm, &model_id)) {
-                            return None;
-                        }
-                        health_has_model = health_model.is_some();
-                        if crate::boot::model::is_llama_health_json(&h_body)
-                            && crate::boot::model::has_llama_health_proof(&h_json)
-                        {
-                            health_verified = true;
-                            health_has_llama_slots =
-                                h_json.get("slots_idle").and_then(|n| n.as_u64()).is_some()
-                                    || h_json
-                                        .get("slots_processing")
-                                        .and_then(|n| n.as_u64())
-                                        .is_some();
+                        if crate::boot::model::is_llama_health_json(&h_body) {
+                            let health_model = h_json
+                                .get("model")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(hm) = health_model {
+                                if !boot_model_ids_agree(hm, &model_id) {
+                                    return None;
+                                }
+                                health_has_model = true;
+                            }
+                            if crate::boot::model::has_llama_health_proof(&h_json) {
+                                health_verified = true;
+                                health_has_llama_slots =
+                                    h_json.get("slots_idle").and_then(|n| n.as_u64()).is_some()
+                                        || h_json
+                                            .get("slots_processing")
+                                            .and_then(|n| n.as_u64())
+                                            .is_some();
+                            }
+                            if !health_has_model
+                                && !health_verified
+                                && entry_has_llama_proof
+                                && !crate::boot::model::is_native_engine_health(&h_json)
+                            {
+                                let mut props_url = expected_url.clone();
+                                props_url.set_query(None);
+                                props_url.set_fragment(None);
+                                props_url.set_path("/props");
+                                if let Some(props_id) =
+                                    crate::boot::model::query_llama_server_props_identity(
+                                        &client,
+                                        props_url.as_str(),
+                                        Some(timeout.min(Duration::from_millis(250))),
+                                    )
+                                    .await
+                                {
+                                    if !boot_model_ids_agree(&props_id.model, &model_id) {
+                                        return None;
+                                    }
+                                    health_has_model = true;
+                                    health_verified = true;
+                                    if reported_ctx.is_none() {
+                                        reported_ctx = Some(props_id.n_ctx);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let ownership_verified = if health_has_model {
-            entry_has_llama_proof || health_verified
-        } else {
-            entry_has_llama_proof
-        };
+        let ownership_verified = health_has_model && (entry_has_llama_proof || health_verified);
         if !ownership_verified {
             return None;
         }
@@ -789,39 +846,52 @@ pub fn build_functiongemma_scout_prompt(
             PrivacyTier::ExternalCloud => "external_cloud",
         };
         let exact_match = c.model.eq_ignore_ascii_case(preferred_model);
+        let is_boot_fallback = is_boot_assistant_candidate(c);
         let ctx_display = c
             .context_length
             .map(|n| n.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         listing.push_str(&format!(
-            "[{}] provider={} | locality={} | model={} | preferred_match={} | context_length={} | latency_ms={} | endpoint={}\n",
-            idx,
+            "[{idx}] provider={} | locality={locality} | preferred_match={} | boot_assistant_fallback={} | model={} | context_length={ctx_display} | latency_ms={} | endpoint={}\n",
             c.provider,
-            locality,
-            c.model,
             if exact_match { "yes" } else { "no" },
-            ctx_display,
+            if is_boot_fallback { "yes" } else { "no" },
+            c.model,
             c.latency_ms,
             crate::config::redact_endpoint(&c.endpoint),
         ));
     }
 
-    let system = "You are FunctionGemma 270M, Selfware's local endpoint recovery assistant.\n\
-        The primary LLM endpoint is down. Choose the single best verified reachable fallback endpoint from the numbered candidate list.\n\
-        Selection rules:\n\
-        1. Prefer a local loopback or LAN server with a coding model (e.g. qwen, deepseek, llama, lfm3, bonsai, inkling) or an exact preferred_model match over external clouds and over the tiny boot-assistant model.\n\
-        2. Among equals, prefer larger context_length and lower latency_ms.\n\
-        3. Call the `select_endpoint` tool with `candidate_index` set to the chosen index (or reply `SELECT [<index>]`).";
+    let system = "You are a model that can do function calling with the following functions";
 
+    let tail_instruction = "Select the best verified live endpoint by calling select_endpoint with its zero-based candidate_index. Ranking rules: (1) prefer boot_assistant_fallback=no over boot_assistant_fallback=yes when a non-fallback candidate is available; (2) prefer preferred_match=yes; (3) prefer local_loopback, then private_lan, over external_cloud; (4) break ties by larger context_length and lower latency_ms.";
     let user = format!(
-        "Failed endpoint: {}\nPreferred model: {}\n\nVerified live candidates:\n{}\nSelect the best candidate index `[0..{}]` using `select_endpoint`.",
+        "Primary endpoint `{}` is down (preferred model `{}`).\n\
+         Verified live candidates:\n{}\n\n\
+         {tail_instruction}",
         crate::config::redact_endpoint(failed_endpoint),
         preferred_model,
         listing.trim_end(),
-        candidates.len().saturating_sub(1)
     );
 
-    let tools = serde_json::json!([select_endpoint_tool_declaration_json()]);
+    let scout_tool = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "select_endpoint",
+            "description": "Select the best verified live LLM endpoint from the candidate list by its zero-based index.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "candidate_index": {
+                        "type": "integer",
+                        "description": "Zero-based index of the chosen verified endpoint candidate."
+                    }
+                },
+                "required": ["candidate_index"]
+            }
+        }
+    });
+    let tools = serde_json::json!([scout_tool]);
 
     let mut body = serde_json::json!({
         "model": SERVER_ALIAS,
@@ -1179,13 +1249,19 @@ pub async fn select_candidate_with_functiongemma(
             return None;
         }
     }
+    let is_local = endpoint_requires_local_neural_proof(&normalized_base);
+    let timeout = if is_local {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(10)
+    };
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10));
+        .timeout(timeout);
     if expected_url.scheme() == "https" {
         builder = builder.https_only(true);
     }
-    if crate::config::is_local_endpoint(&normalized_base) {
+    if is_local {
         builder = builder.no_proxy();
     }
     let client = builder.build().ok()?;
@@ -1694,8 +1770,13 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
-                    let _ = stream.read(&mut buf).await;
-                    let body = r#"{"data":[{"id":"qwen3.8-27b","owned_by":"llamacpp","max_model_len":524288}]}"#;
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /health") {
+                        r#"{"status":"ok","slots_idle":1,"model":"qwen3.8-27b"}"#
+                    } else {
+                        r#"{"data":[{"id":"qwen3.8-27b","owned_by":"llamacpp","max_model_len":524288}]}"#
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -2147,10 +2228,15 @@ mod tests {
                     };
                     tokio::spawn(async move {
                         let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf).await;
-                        let body = format!(
-                            r#"{{"data":[{{"id":"{model_id}","owned_by":"llamacpp","max_model_len":{max_len}}}]}}"#
-                        );
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /health") {
+                            format!(r#"{{"status":"ok","slots_idle":1,"model":"{model_id}"}}"#)
+                        } else {
+                            format!(
+                                r#"{{"data":[{{"id":"{model_id}","owned_by":"llamacpp","max_model_len":{max_len}}}]}}"#
+                            )
+                        };
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -2523,14 +2609,16 @@ mod tests {
             "id-only local row without engine owner/meta or health proof must be rejected"
         );
 
-        // 2. Local row with engine owner (`owned_by: "llamacpp"`) and only `n_ctx_train` (no `/props` `n_ctx`
-        //    and unprofiled model id) is accepted for reachability, but `context_length` stays `None`
-        //    (never substituting `n_ctx_train` or `32768`), and prompt prints `context_length=unknown`.
-        let train_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let train_only_addr = train_only_listener.local_addr().unwrap();
+        // 2. Local row with engine owner (`owned_by: "llamacpp"`) and 404 `/health` (missing
+        //    `health.model`) MUST be rejected (`None`), while the same row with HTTP 200 `/health`
+        //    reporting `"model": "unprofiled-custom-gguf"` (and 404 `/props`) is accepted with
+        //    `context_length == None` (never substituting `n_ctx_train` or `32768`), and refuses
+        //    any disagreeing explicit `preferred_model`.
+        let train_404_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let train_404_addr = train_404_listener.local_addr().unwrap();
         tokio::spawn(async move {
             for _ in 0..4 {
-                let Ok((mut stream, _)) = train_only_listener.accept().await else {
+                let Ok((mut stream, _)) = train_404_listener.accept().await else {
                     break;
                 };
                 let mut buf = [0u8; 1024];
@@ -2550,6 +2638,66 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes()).await;
             }
         });
+        assert!(
+            probe_openai_endpoint(
+                &format!("http://{train_404_addr}/v1"),
+                "Local Llama",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none(),
+            "404 /health must reject loopback probe even when /v1/models carries owned_by: llamacpp"
+        );
+
+        let train_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let train_only_addr = train_only_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = train_only_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"unprofiled-custom-gguf","owned_by":"llamacpp","meta":{"n_ctx_train":262144}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.starts_with("GET /health") {
+                    let body = r#"{"status":"ok","slots_idle":1,"model":"unprofiled-custom-gguf"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        assert!(
+            probe_openai_endpoint(
+                &format!("http://{train_only_addr}/v1"),
+                "Local Llama",
+                None,
+                Some("requested-missing-model"),
+                None,
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none(),
+            "explicit preferred_model miss must return None rather than falling back to models.first()"
+        );
         let scouted = probe_openai_endpoint(
             &format!("http://{train_only_addr}/v1"),
             "Local Llama",
@@ -2560,7 +2708,7 @@ mod tests {
             Duration::from_secs(1),
         )
         .await
-        .expect("engine-owned row should be accepted");
+        .expect("engine-owned row with matching health.model should be accepted");
         assert_eq!(scouted.context_length, None);
         let prompt = build_functiongemma_scout_prompt(
             "http://127.0.0.1:9/v1",
@@ -2623,14 +2771,57 @@ mod tests {
             );
         }
 
-        // 4. Profiled ids (`boot-assistant`, `functiongemma-270m-it`) with explicit `context_hint`
-        //    and missing `/props` MUST keep `context_length == None` instead of falling back to 32768.
+        // 4. Profiled ids (`boot-assistant`, `functiongemma-270m-it`) reject 404 `/health` even
+        //    with `owned_by: "llamacpp"`, and when `/health` supplies matching `model` with
+        //    missing `/props` MUST keep `context_length == None` instead of falling back to 32768.
         for profiled_id in ["boot-assistant", "functiongemma-270m-it"] {
+            let listener_404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_404 = listener_404.local_addr().unwrap();
+            let id_404 = profiled_id.to_string();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener_404.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        let body = format!(
+                            r#"{{"data":[{{"id":"{id_404}","owned_by":"llamacpp","meta":{{"n_ctx_train":32768}}}}]}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            assert!(
+                probe_openai_endpoint(
+                    &format!("http://{addr_404}/v1"),
+                    "Bundled FunctionGemma",
+                    None,
+                    Some(profiled_id),
+                    Some(FUNCTIONGEMMA_CTX_32K),
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await
+                .is_none(),
+                "profiled `{profiled_id}` with 404 /health must be rejected even with owned_by: llamacpp"
+            );
+
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let id_owned = profiled_id.to_string();
             tokio::spawn(async move {
-                for _ in 0..4 {
+                for _ in 0..6 {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
                     };
@@ -2641,6 +2832,14 @@ mod tests {
                         let body = format!(
                             r#"{{"data":[{{"id":"{id_owned}","owned_by":"llamacpp","meta":{{"n_ctx_train":32768}}}}]}}"#
                         );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if req.starts_with("GET /health") {
+                        let body =
+                            format!(r#"{{"status":"ok","slots_idle":1,"model":"{id_owned}"}}"#);
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -2663,7 +2862,7 @@ mod tests {
                 Duration::from_secs(1),
             )
             .await
-            .expect("owned row should pass reachability");
+            .expect("owned row with matching health.model should pass reachability");
             assert_eq!(
                 scouted_profiled.context_length, None,
                 "profiled `{profiled_id}` without live window must not store hint/profile 32768"
@@ -2731,6 +2930,286 @@ mod tests {
                 .is_none(),
                 "loopback probe must reject disagreeing health.model ({health_body}) even with owned_by ({models_body})"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_probe_openai_endpoint_requires_neural_health_proof_on_unspecified_0_0_0_0() {
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://0.0.0.0:8080/v1"),
+            PrivacyTier::ExternalCloud
+        );
+
+        let models_body =
+            r#"{"data":[{"id":"qwen3-coder","owned_by":"llamacpp","max_model_len":65536}]}"#;
+        for bad_health in [
+            None,
+            Some(r#"{"status":"ok","slots_idle":1}"#),
+            Some(r#"{"status":"ok","slots_idle":1,"model":"different-model"}"#),
+        ] {
+            let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let m_owned = models_body.to_string();
+            let h_owned = bad_health.map(str::to_string);
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            m_owned.len(),
+                            m_owned
+                        )
+                    } else if req.starts_with("GET /health") {
+                        if let Some(ref hb) = h_owned {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                hb.len(),
+                                hb
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let ep = format!("http://0.0.0.0:{port}/v1");
+            assert_eq!(
+                classify_endpoint_privacy_tier(&ep),
+                PrivacyTier::ExternalCloud
+            );
+            assert!(
+                probe_openai_endpoint(
+                    &ep,
+                    "Local Unspecified",
+                    None,
+                    Some("qwen3-coder"),
+                    None,
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await
+                .is_none(),
+                "0.0.0.0 probe must reject missing/disagreeing health.model ({bad_health:?}) even when /v1/models carries owned_by: llamacpp"
+            );
+        }
+
+        // Control: agreeing `health.model` + llama proof on `0.0.0.0:<port>` succeeds while keeping ExternalCloud tier.
+        let ok_listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let m_ok = models_body.to_string();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = ok_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        m_ok.len(),
+                        m_ok
+                    )
+                } else if req.starts_with("GET /health") {
+                    let hb = r#"{"status":"ok","slots_idle":1,"model":"qwen3-coder"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        hb.len(),
+                        hb
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ok_ep = format!("http://0.0.0.0:{ok_port}/v1");
+        let scouted = probe_openai_endpoint(
+            &ok_ep,
+            "Local Unspecified",
+            None,
+            Some("qwen3-coder"),
+            None,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("0.0.0.0 probe with agreeing health.model + llama proof should succeed");
+        assert_eq!(scouted.model, "qwen3-coder");
+        assert_eq!(scouted.context_length, Some(65_536));
+    }
+
+    #[test]
+    fn test_scout_prompt_never_leaks_recommended_flag_or_answer_index() {
+        let candidates_winner_at_1 = vec![
+            ScoutedEndpoint {
+                provider: "External Cloud".to_string(),
+                endpoint: "https://api.cloud.example/v1".to_string(),
+                model: "other-model".to_string(),
+                context_length: Some(32_768),
+                latency_ms: 120,
+                profile_name: None,
+            },
+            ScoutedEndpoint {
+                provider: "Local Ollama".to_string(),
+                endpoint: "http://127.0.0.1:11434/v1".to_string(),
+                model: "target-model".to_string(),
+                context_length: Some(32_768),
+                latency_ms: 5,
+                profile_name: None,
+            },
+        ];
+        assert_eq!(
+            rank_best_candidate_index(&candidates_winner_at_1, "target-model"),
+            Some(1)
+        );
+        let prompt_1 = build_functiongemma_scout_prompt(
+            "https://dead-primary.ngrok.dev/v1",
+            "target-model",
+            &candidates_winner_at_1,
+        );
+        assert_eq!(prompt_1["tool_choice"], "required");
+        let user_1 = prompt_1["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_1.contains("recommended="), "{user_1}");
+        assert!(!user_1.contains("Best privacy"), "{user_1}");
+        assert!(!user_1.contains("set to "), "{user_1}");
+
+        let candidates_winner_at_2 = vec![
+            ScoutedEndpoint {
+                provider: "Bundled FunctionGemma".to_string(),
+                endpoint: "http://127.0.0.1:8787/v1".to_string(),
+                model: "boot-assistant".to_string(),
+                context_length: Some(32_768),
+                latency_ms: 3,
+                profile_name: None,
+            },
+            ScoutedEndpoint {
+                provider: "External Cloud B".to_string(),
+                endpoint: "https://cloud-b.example/v1".to_string(),
+                model: "other2".to_string(),
+                context_length: Some(32_768),
+                latency_ms: 40,
+                profile_name: None,
+            },
+            ScoutedEndpoint {
+                provider: "Loopback Native".to_string(),
+                endpoint: "http://127.0.0.1:8788/v1".to_string(),
+                model: "lfm3-1.7b-gsq-1gb".to_string(),
+                context_length: Some(65_536),
+                latency_ms: 2,
+                profile_name: None,
+            },
+        ];
+        assert_eq!(
+            rank_best_candidate_index(&candidates_winner_at_2, "lfm3-1.7b-gsq-1gb"),
+            Some(2)
+        );
+        let prompt_2 = build_functiongemma_scout_prompt(
+            "https://dead-primary.ngrok.dev/v1",
+            "lfm3-1.7b-gsq-1gb",
+            &candidates_winner_at_2,
+        );
+        assert_eq!(prompt_2["tool_choice"], "required");
+        let user_2 = prompt_2["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_2.contains("recommended="), "{user_2}");
+        assert!(!user_2.contains("Best privacy"), "{user_2}");
+        assert!(!user_2.contains("set to "), "{user_2}");
+        assert!(user_2.contains("boot_assistant_fallback=yes"), "{user_2}");
+        assert!(user_2.contains("boot_assistant_fallback=no"), "{user_2}");
+    }
+
+    #[tokio::test]
+    async fn test_ipv6_unspecified_and_ipv4_mapped_require_local_neural_health_proof() {
+        for local_ep in [
+            "http://127.0.0.1:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://[::]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://[::ffff:0.0.0.0]:8080/v1",
+        ] {
+            assert!(
+                endpoint_requires_local_neural_proof(local_ep),
+                "expected local neural proof requirement for {local_ep}"
+            );
+        }
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://0.0.0.0:8080/v1"),
+            PrivacyTier::ExternalCloud
+        );
+        for non_local in [
+            "http://[::2]:8080/v1",
+            "http://192.168.1.50:8000/v1",
+            "https://openrouter.ai/api/v1",
+            "http://127.0.0.1@attacker.example/v1",
+        ] {
+            assert!(
+                !endpoint_requires_local_neural_proof(non_local),
+                "unexpected local neural proof requirement for {non_local}"
+            );
+        }
+
+        if let Ok(listener) = TcpListener::bind("[::]:0").await {
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.starts_with("GET /v1/models") {
+                            let body = r#"{"data":[{"id":"qwen3-coder","owned_by":"llamacpp","max_model_len":65536}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            for host in ["[::]", "[::ffff:127.0.0.1]", "[::ffff:0.0.0.0]"] {
+                let ep = format!("http://{host}:{port}/v1");
+                assert!(
+                    probe_openai_endpoint(
+                        &ep,
+                        "IPv6 Local",
+                        None,
+                        Some("qwen3-coder"),
+                        None,
+                        None,
+                        Duration::from_secs(1),
+                    )
+                    .await
+                    .is_none(),
+                    "probe_openai_endpoint must reject 404 /health on {ep}"
+                );
+            }
         }
     }
 }

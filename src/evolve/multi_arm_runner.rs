@@ -685,6 +685,38 @@ fn describe_failure(step: &str, out: &QuarantinedOutput) -> String {
     format!("{step} failed (exit {:?}): {tail}", out.exit_code)
 }
 
+fn every_test_result_line_has_numeric_passed_and_failed(output: &str) -> bool {
+    output.lines().all(|line| {
+        let Some(rest) = line.trim_start().strip_prefix("test result:") else {
+            return true;
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut has_passed = false;
+        let mut has_failed = false;
+        for (idx, raw) in words.iter().enumerate() {
+            match raw.trim_end_matches([';', ',', '.']) {
+                "passed" => {
+                    if idx == 0 || words[idx - 1].parse::<usize>().is_err() {
+                        return false;
+                    }
+                    has_passed = true;
+                }
+                "failed" => {
+                    if idx == 0 || words[idx - 1].parse::<usize>().is_err() {
+                        return false;
+                    }
+                    has_failed = true;
+                }
+                "ignored" if idx == 0 || words[idx - 1].parse::<usize>().is_err() => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        has_passed && has_failed
+    })
+}
+
 /// Validate a quarantined `cargo test` output before accepting its `(passed, failed)`
 /// counts. Any stream truncation or missing/malformed numeric `test result:` summary
 /// line fails closed so neither a truncated baseline (`0 passed / 0 failed`) nor a
@@ -701,19 +733,34 @@ pub(crate) fn interpret_test_run_output(out: &QuarantinedOutput) -> Result<(usiz
         ));
     }
     let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let summary_line_count = stdout_str
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    let combined = match (stdout_str.is_empty(), stderr_str.is_empty()) {
+        (false, false) => format!("{stdout_str}\n{stderr_str}"),
+        (false, true) => stdout_str.into_owned(),
+        (true, false) => stderr_str.into_owned(),
+        (true, true) => String::new(),
+    };
+    let summary_line_count = combined
         .lines()
         .filter(|line| line.trim_start().starts_with("test result:"))
         .count();
-    let Some(totals) = crate::tools::cargo::libtest_totals(&stdout_str) else {
+    let Some(totals) = crate::tools::cargo::libtest_totals(&combined) else {
         if !out.success {
             return Err(describe_failure("cargo test", out));
+        }
+        if summary_line_count > 0 {
+            return Err(
+                "cargo test output contained a malformed non-numeric `test result:` summary line"
+                    .into(),
+            );
         }
         return Err(
             "cargo test output contained no valid numeric `test result:` summary line".into(),
         );
     };
-    if totals.binaries < summary_line_count {
+    if totals.binaries < summary_line_count
+        || !every_test_result_line_has_numeric_passed_and_failed(&combined)
+    {
         if !out.success {
             return Err(describe_failure("cargo test", out));
         }
@@ -998,6 +1045,43 @@ mod redact_tests {
         assert!(
             !msg.contains("sk-live-secret-arm-token-999999"),
             "describe_failure must redact child stderr secrets: {msg}"
+        );
+    }
+
+    #[test]
+    fn interpret_test_run_output_checks_combined_stdout_and_stderr_and_requires_numeric_failed() {
+        let mk = |stdout: &str, stderr: &str| QuarantinedOutput {
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            success: true,
+            exit_code: Some(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+            timed_out: false,
+            killed_descendants: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            wall: std::time::Duration::from_millis(10),
+        };
+
+        let mixed_stderr = mk(
+            "test result: ok. 8 passed; 0 failed; 0 ignored\n",
+            "test result: truncated\n",
+        );
+        let err = interpret_test_run_output(&mixed_stderr).unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+
+        let missing_failed_token = mk("test result: ok. 8 passed;\n", "");
+        let err_partial = interpret_test_run_output(&missing_failed_token).unwrap_err();
+        assert!(err_partial.contains("malformed"), "{err_partial}");
+
+        let valid_across_streams = mk(
+            "test result: ok. 4 passed; 0 failed; 0 ignored\n",
+            "test result: ok. 6 passed; 1 failed; 0 ignored\n",
+        );
+        assert_eq!(
+            interpret_test_run_output(&valid_across_streams).unwrap(),
+            (10, 1)
         );
     }
 }

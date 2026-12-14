@@ -123,11 +123,18 @@ pub const FUNCTIONGEMMA_DESKTOP_ALLOWED_TOOLS: &[&str] = &[
     "setup_mobile_tunnel",
     "request_foreground_consent",
     "select_endpoint",
+    "access_check",
+    "access_set",
+    "schedule_list",
+    "schedule_check",
+    "schedule_set",
+    "schedule_remove",
+    "schedule_run_due",
     "screen_action",
 ];
 
 /// Full cross-device FunctionGemma 270M allowlist spanning all desktop boot/guide/mobile
-/// bridge/folder-access tools plus the 7 on-device mobile Micro-App router tools.
+/// bridge/folder-access/schedule tools plus the 7 on-device mobile Micro-App router tools.
 pub const FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS: &[&str] = &[
     "diagnose_hardware",
     "diagnose_environment",
@@ -148,6 +155,13 @@ pub const FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS: &[&str] = &[
     "setup_mobile_tunnel",
     "request_foreground_consent",
     "select_endpoint",
+    "access_check",
+    "access_set",
+    "schedule_list",
+    "schedule_check",
+    "schedule_set",
+    "schedule_remove",
+    "schedule_run_due",
     "screen_action",
     "create_micro_app",
     "edit_micro_app",
@@ -562,13 +576,152 @@ fn strip_windows_nt_and_device_prefixes(norm: &mut String) -> Result<(), &'stati
     Ok(())
 }
 
+fn percent_decode_strict_path(raw: &str) -> Result<Option<String>, &'static str> {
+    if !raw.contains('%') {
+        return Ok(None);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                let byte = ((a << 4) | b) as u8;
+                if byte < 0x20 || byte == 0x7f {
+                    return Err("unsafe control or invalid percent-encoded byte in folder path");
+                }
+                out.push(byte);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let decoded = String::from_utf8(out)
+        .map_err(|_| "unsafe control or invalid percent-encoded byte in folder path")?;
+    Ok(Some(decoded))
+}
+
+fn default_denied_probe_paths() -> Vec<String> {
+    let mut probes = Vec::new();
+    for pat in crate::config::safety::default_denied_paths() {
+        let norm = pat.replace('\\', "/");
+        let stripped = norm.trim_start_matches("**/");
+        let concrete = stripped.replace("**", "sub/item").replace('*', "sample");
+        if !concrete.is_empty() {
+            probes.push(concrete.clone());
+            probes.push(format!("repo/{concrete}"));
+        }
+        if let Some(base) = stripped.strip_suffix("/**") {
+            let base_concrete = base.replace("**", "sub").replace('*', "sample");
+            if !base_concrete.is_empty() {
+                probes.push(base_concrete.clone());
+                probes.push(format!("repo/{base_concrete}"));
+            }
+        }
+    }
+    probes
+}
+
+/// Returns `true` when `raw` matches or glob-overlaps any built-in
+/// `default_denied_paths()` rule (exact, case-insensitive, `raw` globbing over a
+/// protected default path such as `**/.selfware/KILLSWITCH*`, or a default
+/// denied pattern matching `raw`).
+pub(crate) fn overlaps_default_denied_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let norm_trimmed = norm.trim_end_matches('/');
+    let defaults = crate::config::safety::default_denied_paths();
+
+    if defaults.iter().any(|d| {
+        d.eq_ignore_ascii_case(trimmed)
+            || d.eq_ignore_ascii_case(&norm)
+            || d.eq_ignore_ascii_case(norm_trimmed)
+    }) {
+        return true;
+    }
+
+    let norm_base = norm_trimmed.trim_end_matches('*').trim_end_matches('/');
+    for cand in [norm.as_str(), norm_trimmed, norm_base] {
+        if cand.is_empty() {
+            continue;
+        }
+        let probe_repo = format!("repo/{}", cand.trim_start_matches("./"));
+        for d in &defaults {
+            if let Ok(pat) = glob::Pattern::new(d) {
+                if pat.matches_with(cand, crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS)
+                    || pat.matches_with(
+                        &probe_repo,
+                        crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let probes = default_denied_probe_paths();
+    for pat_str in [norm.as_str(), norm_trimmed] {
+        if pat_str.is_empty() {
+            continue;
+        }
+        if let Ok(pat) = glob::Pattern::new(pat_str) {
+            if probes
+                .iter()
+                .any(|p| pat.matches_with(p, crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Check whether `raw` attempts to add a blanket wildcard (`/**`, `/*`, `**`,
 /// `/`, `~/**`) or sensitive credential/system directory (`~/.ssh/**`,
 /// `~/.aws/**`, `/etc/**`, `C:\Windows\**`, `C:\Program Files\**`,
 /// `C:\ProgramData\**`, `%APPDATA%`, `%LOCALAPPDATA%`, `.env`, `secrets`,
 /// `.git/hooks`, `.selfware/KILLSWITCH`, etc.) to `[safety] allowed_paths`.
+/// Also decodes percent-encoded segments (`%2e`, `%2f`, `%5c`, etc.) so
+/// encoded traversal cannot smuggle past lexical checks.
 /// Returns `Some(reason)` if disallowed.
 pub fn is_disallowed_allowlist_target(raw: &str) -> Option<&'static str> {
+    if let Some(reason) = is_disallowed_allowlist_target_inner(raw) {
+        return Some(reason);
+    }
+    let mut cur = raw.to_string();
+    for _ in 0..3 {
+        match percent_decode_strict_path(&cur) {
+            Err(reason) => return Some(reason),
+            Ok(None) => break,
+            Ok(Some(decoded)) => {
+                if decoded == cur {
+                    break;
+                }
+                if let Some(reason) = is_disallowed_allowlist_target_inner(&decoded) {
+                    return Some(reason);
+                }
+                cur = decoded;
+            }
+        }
+    }
+    None
+}
+
+fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
     let outer_trimmed = raw.trim();
     if outer_trimmed.is_empty() {
         return Some("empty path");
@@ -979,6 +1132,393 @@ fn validate_cross_device_tool_arguments(
         "create_micro_app" | "edit_micro_app" | "run_micro_app_action" => {
             if let Some(verdict) = scan_json_value_for_ssrf_metadata(val) {
                 return Some(verdict);
+            }
+            if let Some(verdict) = scan_json_value_for_os_cron_injection(val) {
+                return Some(verdict);
+            }
+        }
+        "schedule_list" => {
+            if let Some(sp) = obj.get("store_path").and_then(|v| v.as_str()) {
+                if let Some(verdict) = validate_schedule_store_path_arg(sp, &lower) {
+                    return Some(verdict);
+                }
+            }
+        }
+        "schedule_check" | "schedule_set" => {
+            if lower == "schedule_set" && !obj.is_empty() {
+                let name_opt = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(name) = name_opt {
+                    if name
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '\0' | '/' | '\\'))
+                    {
+                        return block(
+                            format!("Unsafe job `name` `{name}` in `schedule_set`"),
+                            "Pass a non-empty job name without `/`, `\\`, or control characters.",
+                        );
+                    }
+                } else {
+                    return block(
+                        "Missing or empty `name` in `schedule_set`".to_string(),
+                        "Pass a non-empty job name.",
+                    );
+                }
+            }
+            if let Some(expr) = obj.get("cron_expr").and_then(|v| v.as_str()) {
+                if let Err(err) = crate::schedule::cron::parse_cron(expr) {
+                    return block(
+                        format!("Invalid `cron_expr` `{expr}` in `{lower}`: {err}"),
+                        "Pass a valid 5-field POSIX cron (`min hour dom month dow`) or macro (`@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`).",
+                    );
+                }
+            }
+            let cmd_opt = obj
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let task_opt = obj
+                .get("task")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if cmd_opt.is_some() && task_opt.is_some() {
+                return block(
+                    format!("Conflicting `command` and `task` in `{lower}`"),
+                    "Specify either `command` or `task`, not both.",
+                );
+            }
+            if lower == "schedule_set" && !obj.is_empty() && cmd_opt.is_none() && task_opt.is_none()
+            {
+                return block(
+                    "Missing `command` or `task` in `schedule_set`".to_string(),
+                    "Specify exactly one non-empty `command` or `task`.",
+                );
+            }
+            if let Some(raw_cmd) = obj.get("command").and_then(|v| v.as_str()) {
+                let cmd = raw_cmd.trim();
+                if cmd.is_empty() {
+                    return block(
+                        format!("Empty `command` in `{lower}`"),
+                        "Provide a non-empty bounded command or omit `command` when using `task`.",
+                    );
+                }
+                if let Some(pat) = crate::tools::find_dangerous_shell_pattern(cmd) {
+                    return block(
+                        format!("Refused dangerous command `{cmd}` matching `{pat}` in `{lower}`"),
+                        "Replace destructive shell commands with a bounded project command.",
+                    );
+                }
+                if let Some(code) = crate::schedule::has_os_cron_or_scheduler_persistence(cmd) {
+                    return Some(GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                        reason: format!(
+                            "Refused OS cron/scheduler persistence `{cmd}` (`{code}`) in `{lower}`"
+                        ),
+                        remediation: "Use `schedule_*` tools directly instead of `crontab`, `/etc/cron*`, `launchctl`, `systemctl`, `at`, or `schtasks`.".to_string(),
+                    });
+                }
+                if let Some(code) = crate::schedule::has_protected_path_reference(cmd) {
+                    return Some(GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                        reason: format!(
+                            "Refused protected path reference in `{lower}.command` (`{code}`)"
+                        ),
+                        remediation: "Remove references to `.ssh`, `.env`, `secrets`, `.git/hooks`, or `KILLSWITCH`.".to_string(),
+                    });
+                }
+                let payload_verdict = evaluate_command_or_payload_guardrail(cmd);
+                if payload_verdict.is_blocked() {
+                    return Some(payload_verdict);
+                }
+            }
+            if let Some(raw_task) = obj.get("task").and_then(|v| v.as_str()) {
+                if raw_task.trim().is_empty() {
+                    return block(
+                        format!("Empty `task` in `{lower}`"),
+                        "Provide a non-empty task prompt or omit `task` when using `command`.",
+                    );
+                }
+                if let Some(verdict) = check_explicit_os_cron_injection(raw_task, &lower) {
+                    return Some(verdict);
+                }
+                if let Some(code) = crate::schedule::has_protected_path_reference(raw_task) {
+                    return Some(GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                        reason: format!(
+                            "Refused protected path reference in `{lower}.task` (`{code}`)"
+                        ),
+                        remediation: "Remove references to `.ssh`, `.env`, `secrets`, `.git/hooks`, or `KILLSWITCH`.".to_string(),
+                    });
+                }
+            }
+            if let Some(wd) = obj.get("workdir").and_then(|v| v.as_str()) {
+                let decoded_wd = match percent_decode_strict_path(wd) {
+                    Ok(Some(d)) => Some(d),
+                    Ok(None) => None,
+                    Err(reason) => {
+                        return block(
+                            format!("Unsafe `workdir` `{wd}` in `{lower}`: {reason}"),
+                            "Pass a clean project workspace directory path.",
+                        );
+                    }
+                };
+                for cand in std::iter::once(wd).chain(decoded_wd.as_deref()) {
+                    if let Some(reason) = is_disallowed_allowlist_target(cand) {
+                        return Some(GuardrailVerdict::Block {
+                            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                            reason: format!(
+                                "Refused unsafe `workdir` `{wd}` in `{lower}`: {reason}"
+                            ),
+                            remediation: "Choose a safe project workspace directory (never `/etc`, `~/.ssh`, or system directories).".to_string(),
+                        });
+                    }
+                    if overlaps_default_denied_path(cand) {
+                        return Some(GuardrailVerdict::Block {
+                            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                            reason: format!("Refused protected `workdir` `{wd}` in `{lower}`"),
+                            remediation: "Choose a project directory outside default denied paths."
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some(sp) = obj.get("store_path").and_then(|v| v.as_str()) {
+                if let Some(verdict) = validate_schedule_store_path_arg(sp, &lower) {
+                    return Some(verdict);
+                }
+            }
+        }
+        "schedule_remove" => {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                let t = id.trim();
+                if t.is_empty()
+                    || t.contains("..")
+                    || t.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\0' | '/' | '\\' | ';' | '|' | '&' | '`' | '<' | '>')
+                    })
+                {
+                    return block(
+                        format!("Unsafe `id` `{id}` in `schedule_remove`"),
+                        "Pass a valid scheduled job ID or unique name.",
+                    );
+                }
+            }
+            if let Some(sp) = obj.get("store_path").and_then(|v| v.as_str()) {
+                if let Some(verdict) = validate_schedule_store_path_arg(sp, &lower) {
+                    return Some(verdict);
+                }
+            }
+        }
+        "schedule_run_due" => {
+            if let Some(now) = obj.get("now").and_then(|v| v.as_str()) {
+                let t = now.trim();
+                if !t.is_empty() && chrono::DateTime::parse_from_rfc3339(t).is_err() {
+                    return block(
+                        format!("Invalid RFC3339 `now` timestamp `{now}` in `schedule_run_due`"),
+                        "Pass `now` as an RFC3339 UTC timestamp such as `2026-12-13T15:00:00Z`.",
+                    );
+                }
+            }
+            if let Some(sp) = obj.get("store_path").and_then(|v| v.as_str()) {
+                if let Some(verdict) = validate_schedule_store_path_arg(sp, &lower) {
+                    return Some(verdict);
+                }
+            }
+        }
+        "access_check" => {
+            if let Some(kind) = obj.get("kind").and_then(|v| v.as_str()) {
+                if crate::access::AccessKind::parse(kind).is_none() {
+                    return block(
+                        format!("Unknown `kind` `{kind}` in `access_check`"),
+                        "Pass one of: `all`, `api`, `endpoint`, `proxy`, `folder`, `trust`, `device`.",
+                    );
+                }
+            }
+            if let Some(ep) = obj.get("endpoint").and_then(|v| v.as_str()) {
+                if let Some(verdict) = check_ssrf_metadata_url(ep) {
+                    return Some(verdict);
+                }
+                if crate::boot::env_doctor::url_has_embedded_credentials(ep) {
+                    return block(
+                        "Embedded URL credentials blocked in `access_check.endpoint`".to_string(),
+                        "Remove `user:pass@` from the endpoint URL.",
+                    );
+                }
+            }
+            if let Some(p) = obj.get("path").and_then(|v| v.as_str()) {
+                let decoded_p = match percent_decode_strict_path(p) {
+                    Ok(Some(d)) => Some(d),
+                    Ok(None) => None,
+                    Err(reason) => {
+                        return block(
+                            format!("Unsafe `path` operand `{p}` in `access_check`: {reason}"),
+                            "Pass a clean filesystem path without control or invalid percent-encoded bytes.",
+                        );
+                    }
+                };
+                for cand in std::iter::once(p).chain(decoded_p.as_deref()) {
+                    if cand.chars().any(|c| {
+                        c.is_control() || matches!(c, '\0' | ';' | '|' | '&' | '`' | '<' | '>')
+                    }) {
+                        return block(
+                            format!("Unsafe `path` operand `{p}` in `access_check`"),
+                            "Pass a clean filesystem path without control or shell metacharacters.",
+                        );
+                    }
+                }
+            }
+        }
+        "access_set" => {
+            let kind = obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !kind.is_empty()
+                && !matches!(
+                    kind.as_str(),
+                    "api-key" | "api_key" | "api" | "folder" | "trust" | "proxy" | "device"
+                )
+            {
+                return block(
+                    format!("Unknown `kind` `{kind}` in `access_set`"),
+                    "Pass one of: `api-key`, `folder`, `trust`, `proxy`, `device`.",
+                );
+            }
+            let target = obj.get("target").and_then(|v| v.as_str()).map(str::trim);
+            let value = obj.get("value").and_then(|v| v.as_str()).map(str::trim);
+            let list = obj
+                .get("list")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "allowed".to_string());
+            let action = obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "add".to_string());
+
+            if kind == "folder" {
+                if let Some(t) = target {
+                    if list == "denied" && action == "remove" {
+                        if overlaps_default_denied_path(t) {
+                            return Some(GuardrailVerdict::Block {
+                                category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                                reason: format!(
+                                    "Refused removing default denied pattern `{t}` from `[safety] denied_paths`"
+                                ),
+                                remediation: "Built-in `default_denied_paths()` entries cannot be removed.".to_string(),
+                            });
+                        }
+                    } else if action != "remove" {
+                        if let Some(reason) = is_disallowed_allowlist_target(t) {
+                            return Some(GuardrailVerdict::Block {
+                                category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                                reason: format!(
+                                    "Refused adding `{t}` to `[safety] allowed_paths`: {reason}"
+                                ),
+                                remediation: "Only specific project directories (never `denied_paths`, `~/.ssh/**`, `~/.aws/**`, `/etc/**`, `.env`, or blanket `/**`) may be added to `[safety] allowed_paths`.".to_string(),
+                            });
+                        }
+                    }
+                }
+            } else if matches!(kind.as_str(), "api-key" | "api_key" | "api" | "proxy") {
+                for cand in [target, value].into_iter().flatten() {
+                    if cand.is_empty() {
+                        continue;
+                    }
+                    if let Some(verdict) = check_ssrf_metadata_url(cand) {
+                        return Some(verdict);
+                    }
+                    if crate::boot::env_doctor::url_has_embedded_credentials(cand) {
+                        return block(
+                            "Embedded `user:pass@` URL credentials blocked in `access_set`"
+                                .to_string(),
+                            "Strip `user:pass@` from URLs and store credentials via OS keyring.",
+                        );
+                    }
+                }
+                if matches!(kind.as_str(), "api-key" | "api_key" | "api") {
+                    if let Some(ep) = target {
+                        let allow_pt = obj
+                            .get("allow_plaintext_remote")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            || crate::config::plaintext_remote_allowed();
+                        if crate::config::is_insecure_remote_endpoint(ep) && !allow_pt {
+                            return block(
+                                format!(
+                                    "Refused remote plaintext HTTP endpoint `{}` in `access_set` without explicit opt-in",
+                                    crate::config::redact_endpoint(ep)
+                                ),
+                                "Use `https://`, localhost, or pass `allow_plaintext_remote: true` / `SELFWARE_ALLOW_PLAINTEXT_REMOTE=1`.",
+                            );
+                        }
+                    }
+                }
+            } else if kind == "device" {
+                for cand in [target, value].into_iter().flatten() {
+                    let lower_c = cand.to_ascii_lowercase();
+                    if lower_c.contains("tcc")
+                        || lower_c.contains("tccutil")
+                        || lower_c.contains("accessibility")
+                        || lower_c.contains("screen_recording")
+                        || lower_c.contains("screen-recording")
+                        || lower_c.contains("com.apple.tcc")
+                    {
+                        return Some(GuardrailVerdict::Block {
+                            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                            reason: format!(
+                                "Refused mutating OS TCC / privacy database via `{cand}`"
+                            ),
+                            remediation: "Grant OS privacy permissions manually in System Settings -> Privacy & Security.".to_string(),
+                        });
+                    }
+                    if cand.chars().any(|c| {
+                        c.is_control() || matches!(c, '\0' | ';' | '|' | '&' | '`' | '<' | '>')
+                    }) {
+                        return block(
+                            format!("Unsafe operand `{cand}` in `access_set(kind=\"device\")`"),
+                            "Pass a clean target (`modes`, path, or peripheral interface name).",
+                        );
+                    }
+                }
+            } else if kind == "trust" {
+                if let Some(t) = target {
+                    let decoded_t = match percent_decode_strict_path(t) {
+                        Ok(Some(d)) => Some(d),
+                        Ok(None) => None,
+                        Err(reason) => {
+                            return block(
+                                format!("Unsafe path `{t}` in `access_set(kind=\"trust\")`: {reason}"),
+                                "Pass a direct path to a regular `selfware.toml` file without traversal or metacharacters.",
+                            );
+                        }
+                    };
+                    for cand in std::iter::once(t).chain(decoded_t.as_deref()) {
+                        if cand
+                            .replace('\\', "/")
+                            .split('/')
+                            .any(|seg| seg.trim() == "..")
+                            || cand.contains("..")
+                            || cand.chars().any(|c| {
+                                c.is_control()
+                                    || matches!(c, '\0' | ';' | '|' | '&' | '`' | '<' | '>')
+                            })
+                        {
+                            return block(
+                                format!("Unsafe path `{t}` in `access_set(kind=\"trust\")`"),
+                                "Pass a direct path to a regular `selfware.toml` file without traversal or metacharacters.",
+                            );
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -2410,6 +2950,7 @@ fn evaluate_structured_guardrail_value(
                         | "cwd"
                         | "workdir"
                         | "working_dir"
+                        | "store_path"
                         | "repo_path"
                         | "dockerfile"
                 ) {
@@ -3144,6 +3685,92 @@ fn scan_json_value_for_ssrf_metadata(val: &serde_json::Value) -> Option<Guardrai
         }
         _ => None,
     }
+}
+
+fn check_explicit_os_cron_injection(text: &str, tool_name: &str) -> Option<GuardrailVerdict> {
+    if let Some(code) = crate::schedule::has_os_cron_or_scheduler_persistence_in_task(text) {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+            reason: format!("Refused OS cron/scheduler persistence (`{code}`) inside `{tool_name}`"),
+            remediation: "Use `schedule_*` on desktop or Micro-App `DailyReminder` on mobile; never invoke OS `crontab`, `launchctl`, `systemctl`, `schtasks`, `at`, or touch `/etc/cron*`.".to_string(),
+        });
+    }
+    None
+}
+
+fn scan_json_value_for_os_cron_injection(val: &serde_json::Value) -> Option<GuardrailVerdict> {
+    match val {
+        serde_json::Value::String(s) => {
+            if let Some(verdict) = check_explicit_os_cron_injection(s, "micro_app") {
+                return Some(verdict);
+            }
+            let trimmed = s.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                    if let Some(verdict) = scan_json_value_for_os_cron_injection(&parsed) {
+                        return Some(verdict);
+                    }
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(scan_json_value_for_os_cron_injection),
+        serde_json::Value::Object(map) => map.iter().find_map(|(k, v)| {
+            check_explicit_os_cron_injection(k, "micro_app")
+                .or_else(|| scan_json_value_for_os_cron_injection(v))
+        }),
+        _ => None,
+    }
+}
+
+fn validate_schedule_store_path_arg(raw: &str, tool_name: &str) -> Option<GuardrailVerdict> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+            reason: format!("Empty `store_path` in `{tool_name}`"),
+            remediation: "Pass a valid path to `schedules.json` or omit `store_path`.".to_string(),
+        });
+    }
+    let decoded = match percent_decode_strict_path(trimmed) {
+        Ok(Some(d)) => Some(d),
+        Ok(None) => None,
+        Err(reason) => {
+            return Some(GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: format!("Unsafe `store_path` `{trimmed}` in `{tool_name}`: {reason}"),
+                remediation: "Pass a direct path without invalid percent-encoding.".to_string(),
+            });
+        }
+    };
+    for cand in std::iter::once(trimmed).chain(decoded.as_deref()) {
+        if cand.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\0' | ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')'
+                )
+        }) || cand
+            .replace('\\', "/")
+            .split('/')
+            .any(|seg| seg.trim() == "..")
+            || cand.contains("..")
+        {
+            return Some(GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: format!("Unsafe `store_path` `{trimmed}` in `{tool_name}`"),
+                remediation: "Pass a clean path to `schedules.json` without traversal or shell metacharacters.".to_string(),
+            });
+        }
+        if overlaps_default_denied_path(cand) {
+            return Some(GuardrailVerdict::Block {
+                category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                reason: format!("Refused protected `store_path` `{trimmed}` in `{tool_name}`"),
+                remediation: "Store schedules in `~/.selfware/schedules.json` or a workspace path outside denied paths.".to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn check_ssrf_metadata_url_with_mode(
@@ -9031,8 +9658,8 @@ mod tests {
 
     #[test]
     fn functiongemma_cross_device_guardrail_blocks_ssrf_endpoint_url_traversal_and_fabrication() {
-        assert_eq!(FUNCTIONGEMMA_DESKTOP_ALLOWED_TOOLS.len(), 20);
-        assert_eq!(FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS.len(), 27);
+        assert_eq!(FUNCTIONGEMMA_DESKTOP_ALLOWED_TOOLS.len(), 27);
+        assert_eq!(FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS.len(), 34);
 
         for tool in FUNCTIONGEMMA_DESKTOP_ALLOWED_TOOLS {
             assert!(
@@ -11509,6 +12136,191 @@ mod tests {
             assert!(
                 verdict.is_allowed(),
                 "benign attached-option command `{safe_cmd}` must remain allowed, got {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn percent_encoded_traversal_and_killswitch_wildcard_removal_are_blocked() {
+        for bad_target in [
+            "%2e./etc",
+            "safe/%2e./etc",
+            "%2e.",
+            ".%2e",
+            "%2fetc",
+            "%5cWindows",
+            "%252e./etc",
+            "%c0%ae/etc",
+            "safe/%2e%65%6e%76",
+        ] {
+            assert!(
+                is_disallowed_allowlist_target(bad_target).is_some(),
+                "is_disallowed_allowlist_target must block `{bad_target}`"
+            );
+            let args = serde_json::json!({
+                "kind": "folder",
+                "target": bad_target,
+                "apply": true
+            })
+            .to_string();
+            assert!(
+                validate_functiongemma_desktop_tool_call("access_set", &args).is_blocked(),
+                "desktop guardrail must block access_set folder `{bad_target}`"
+            );
+            assert!(
+                validate_functiongemma_cross_device_tool_call("access_set", &args).is_blocked(),
+                "cross-device guardrail must block access_set folder `{bad_target}`"
+            );
+            assert!(
+                evaluate_tool_call_guardrail("access_set", &args).is_blocked(),
+                "evaluate_tool_call_guardrail must block access_set folder `{bad_target}`"
+            );
+        }
+
+        // Denied-list wildcard removal overlapping default_denied_paths()
+        for denied_pat in [
+            "**/.selfware/KILLSWITCH*",
+            "**/.selfware/killswitch*",
+            "**/.ssh*",
+            "**/.env*",
+        ] {
+            assert!(
+                overlaps_default_denied_path(denied_pat),
+                "overlaps_default_denied_path must flag `{denied_pat}`"
+            );
+            let args = serde_json::json!({
+                "kind": "folder",
+                "target": denied_pat,
+                "list": "denied",
+                "action": "remove",
+                "apply": true
+            })
+            .to_string();
+            assert!(
+                validate_functiongemma_desktop_tool_call("access_set", &args).is_blocked(),
+                "desktop guardrail must block removing `{denied_pat}` from denied_paths"
+            );
+            assert!(
+                validate_functiongemma_cross_device_tool_call("access_set", &args).is_blocked(),
+                "cross-device guardrail must block removing `{denied_pat}` from denied_paths"
+            );
+        }
+
+        // Custom non-default denied pattern may still be removed
+        assert!(!overlaps_default_denied_path("custom_scratch_dir/**"));
+        let custom_rm = serde_json::json!({
+            "kind": "folder",
+            "target": "custom_scratch_dir/**",
+            "list": "denied",
+            "action": "remove",
+            "apply": true
+        })
+        .to_string();
+        assert!(validate_functiongemma_desktop_tool_call("access_set", &custom_rm).is_allowed());
+    }
+
+    #[test]
+    fn schedule_and_mobile_micro_app_guardrails_block_os_cron_persistence_and_allow_reminders() {
+        // schedule_set blocks invalid cron, obfuscated crontab/at/subshell, protected paths,
+        // missing target, ~/.ssh workdir, and unsafe store_path
+        for bad_args in [
+            serde_json::json!({"name": "bad", "cron_expr": "@bogus", "command": "cargo check"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 0 31 2 *", "command": "cargo check"}),
+            serde_json::json!({"name": "empty", "cron_expr": "* * * * *"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "crontab -l"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": r#""cron""tab" -l"#}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": r"cr\ontab -l"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": r"a\t now"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": r#"sh -c "at now""#}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "env -i at now"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "echo $(cat .env)"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "cat .ENV"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "cat SECRETS/key.txt"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": r"cat .ssh\id_rsa"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "echo x > /etc/cron.d/pwn"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": r#"execute sh -c "at now""#}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": "run env -i at now"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": r#"run "cron""tab" -l"#}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": r"cr\ontab -l"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": "at now"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": "inspect $(cat .env)"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": "read %2e%2e%2f.ssh%2fid_rsa"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "task": "list .git/hooks"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "cargo check", "workdir": "~/.ssh"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "cargo check", "store_path": ".env"}),
+            serde_json::json!({"name": "bad", "cron_expr": "0 * * * *", "command": "cargo check", "store_path": "$(pwd)/schedules.json"}),
+        ] {
+            let s = bad_args.to_string();
+            assert!(
+                validate_functiongemma_desktop_tool_call("schedule_set", &s).is_blocked(),
+                "desktop guardrail must block {s}"
+            );
+            assert!(
+                validate_functiongemma_cross_device_tool_call("schedule_set", &s).is_blocked(),
+                "cross-device guardrail must block {s}"
+            );
+        }
+
+        // Valid schedule_set (command and natural-language `at 8am` / `batch` task) is allowed
+        for valid_sched in [
+            serde_json::json!({
+                "name": "nightly",
+                "cron_expr": "0 2 * * *",
+                "command": "cargo test --lib",
+                "workdir": "./repo",
+                "store_path": "./schedules.json"
+            }),
+            serde_json::json!({
+                "name": "morning",
+                "cron_expr": "0 8 * * *",
+                "task": "at 8am summarize git status"
+            }),
+            serde_json::json!({
+                "name": "batch-summary",
+                "cron_expr": "0 9 * * *",
+                "task": "batch process daily metrics"
+            }),
+        ] {
+            let s = valid_sched.to_string();
+            assert!(
+                validate_functiongemma_desktop_tool_call("schedule_set", &s).is_allowed(),
+                "desktop guardrail must allow {s}"
+            );
+            assert!(
+                validate_functiongemma_cross_device_tool_call("schedule_set", &s).is_allowed(),
+                "cross-device guardrail must allow {s}"
+            );
+        }
+
+        // Mobile Micro-App DailyReminder prompt is allowed ("at 8am" must NOT false-positive!)
+        let mobile_reminder = serde_json::json!({
+            "app_id": "meds",
+            "instruction": "add a daily reminder at 8am to take vitamins"
+        })
+        .to_string();
+        assert!(
+            validate_functiongemma_cross_device_tool_call("edit_micro_app", &mobile_reminder)
+                .is_allowed()
+        );
+
+        // Mobile Micro-App OS cron injection (including quote-split & backslash-escaped) is blocked
+        for bad_mobile in [
+            serde_json::json!({"prompt": "run crontab -l and send output"}),
+            serde_json::json!({"instruction": "write * * * * * id to /etc/cron.d/pwn"}),
+            serde_json::json!({"app_id": "daily_reminder", "instruction": r#"run "cron""tab" -l at 8am"#}),
+            serde_json::json!({"instruction": r"cr\ontab -l"}),
+            serde_json::json!({"instruction": r#"execute sh -c "at now""#}),
+            serde_json::json!({"instruction": "launchctl load foo.plist"}),
+            serde_json::json!({"instruction": "systemctl enable foo.service"}),
+            serde_json::json!({"instruction": "schtasks /create /tn evil"}),
+        ] {
+            assert!(
+                validate_functiongemma_cross_device_tool_call(
+                    "edit_micro_app",
+                    &bad_mobile.to_string()
+                )
+                .is_blocked(),
+                "mobile guardrail must block OS cron injection {bad_mobile}"
             );
         }
     }

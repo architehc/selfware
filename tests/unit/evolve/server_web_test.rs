@@ -829,18 +829,27 @@ async fn chunk_token_cost_and_review_selection_match_pretty_json_and_verify_wind
         "preview must account for question + pretty JSON and withhold evidence_complete when window overflows: {preview_val}"
     );
     assert_eq!(preview_val["truncated"], serde_json::json!(true));
-    assert!(preview_val["evidence_chunks"].as_u64().unwrap() < 3);
+    assert_eq!(
+        preview_val["evidence_chunks"],
+        serde_json::json!(3),
+        "small overflow slices the 3rd boundary chunk instead of dropping all 40 lines: {preview_val}"
+    );
 
     let sel_long = select_review_evidence_with_question(
         &fit_server,
         &ctx_summary,
-        doc_snap,
+        doc_snap.clone(),
         ReviewScope::SelectedDocument,
         &long_q,
     )
     .unwrap();
     assert!(!sel_long.complete);
-    assert!(!sel_long.evidence.is_empty());
+    assert_eq!(sel_long.evidence.len(), 3);
+    assert!(
+        sel_long.evidence[2].end_line < 120,
+        "boundary chunk 3 must be sliced below line 120: {:?}",
+        sel_long.evidence[2]
+    );
     assert!(
         fit_server
             .assistant
@@ -851,4 +860,303 @@ async fn chunk_token_cost_and_review_selection_match_pretty_json_and_verify_wind
             .is_ok(),
         "trimmed evidence selection must pass verify_prompt_fits_window"
     );
+
+    // An overflow larger than chunk 3's full span still drops chunk 3 completely (`evidence_chunks < 3`).
+    let very_long_q = format!(
+        "{short_q} {}",
+        "Explain every boundary condition, invariant, caller contract, and error propagation path in detail."
+            .repeat(85)
+    );
+    let preview_req_2 = Request::builder()
+        .method("POST")
+        .uri("/api/assistant/evidence/preview")
+        .header("content-type", "application/json")
+        .header(SESSION_HEADER, fit_server.session_token())
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "path": "src/target.rs",
+                "expected_hash": doc_snap.hash,
+                "question": very_long_q,
+                "mode": "full_extended",
+                "scope": "selected_document"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let preview_resp_2 = fit_server.router().oneshot(preview_req_2).await.unwrap();
+    assert_eq!(preview_resp_2.status(), StatusCode::OK);
+    let preview_bytes_2 = axum::body::to_bytes(preview_resp_2.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let preview_val_2: serde_json::Value = serde_json::from_slice(&preview_bytes_2).unwrap();
+    assert_eq!(preview_val_2["evidence_complete"], serde_json::json!(false));
+    assert_eq!(preview_val_2["truncated"], serde_json::json!(true));
+    assert!(
+        preview_val_2["evidence_chunks"].as_u64().unwrap() < 3,
+        "overflow past chunk 2 must drop chunk 3 completely: {preview_val_2}"
+    );
+}
+
+#[tokio::test]
+async fn ide_files_omission_envelope_context_dedup_completeness_and_distinct_assistant_400s() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // Create 22 small files plus an empty file, a comment-only file, and a #[cfg(test)]-only file.
+    let mut nodes = Vec::new();
+    for idx in 1..=22 {
+        let rel = format!("src/mod_{idx:02}.rs");
+        std::fs::write(
+            dir.path().join(&rel),
+            format!("pub fn helper_{idx:02}() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+        let node_id = format!("crate::mod_{idx:02}");
+        nodes.push(crate::evolve::Node::code(&node_id, &rel));
+    }
+    std::fs::write(src_dir.join("empty.rs"), "").unwrap();
+    nodes.push(crate::evolve::Node::code("crate::empty", "src/empty.rs"));
+
+    std::fs::write(
+        src_dir.join("comments_only.rs"),
+        "// top comment\n/* block comment */\n",
+    )
+    .unwrap();
+    nodes.push(crate::evolve::Node::code(
+        "crate::comments_only",
+        "src/comments_only.rs",
+    ));
+
+    std::fs::write(
+        src_dir.join("tests_only.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {}\n}\n",
+    )
+    .unwrap();
+    nodes.push(crate::evolve::Node::code(
+        "crate::tests_only",
+        "src/tests_only.rs",
+    ));
+
+    // Add a graph node whose file vanishes after startup to exercise unreadable accounting.
+    let vanished_path = src_dir.join("vanished.rs");
+    std::fs::write(&vanished_path, "pub fn transient_before_vanish() {}\n").unwrap();
+    nodes.push(crate::evolve::Node::code(
+        "crate::vanished",
+        "src/vanished.rs",
+    ));
+
+    let graph = crate::evolve::Graph {
+        nodes,
+        edges: vec![],
+    };
+    let cfg = Config {
+        context_mode: "full".to_string(),
+        ..Default::default()
+    };
+    let server = EvolveServer::with_config(graph, dir.path(), &cfg).unwrap();
+    std::fs::remove_file(&vanished_path).unwrap();
+
+    // 1. `/api/ide/files` defaults to JSON array + omission headers, and `?include_omissions=true` returns envelope.
+    let files_resp = server
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ide/files")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(files_resp.status(), StatusCode::OK);
+    assert_eq!(
+        files_resp
+            .headers()
+            .get("x-selfware-truncated")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    assert_eq!(
+        files_resp
+            .headers()
+            .get("x-selfware-gitignore-bypassed")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let files_arr: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(files_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(files_arr.is_array(), "{files_arr}");
+
+    let env_resp = server
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ide/files?include_omissions=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_resp.status(), StatusCode::OK);
+    let env_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(env_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(env_json["files"].is_array(), "{env_json}");
+    assert_eq!(env_json["truncated"], serde_json::json!(false));
+    assert!(env_json["omissions"].is_object(), "{env_json}");
+
+    // 2. `/api/context/dedup` reports `selected_files`, `included_files`, `omitted_files`, and `truncated`.
+    let dedup_resp = server
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/api/context/dedup?kind=understand&target=src/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dedup_resp.status(), StatusCode::OK);
+    let dedup_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(dedup_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        dedup_json["selected_files"].as_u64().unwrap() > 20,
+        "{dedup_json}"
+    );
+    assert!(
+        dedup_json["omitted_files"].as_u64().unwrap() > 0,
+        "{dedup_json}"
+    );
+    assert_eq!(dedup_json["truncated"], serde_json::json!(true));
+    assert_eq!(dedup_json["files"], dedup_json["included_files"]);
+
+    // 3. `/api/assistant/review` distinguishes empty selected document vs `#[cfg(test)]`-only selected document.
+    let empty_doc = server.ide.read_document("src/empty.rs").unwrap();
+    let empty_rev = server
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/assistant/review")
+                .header("content-type", "application/json")
+                .header(SESSION_HEADER, server.session_token())
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "path": "src/empty.rs",
+                        "expected_hash": empty_doc.hash,
+                        "question": "Review this file.",
+                        "mode": "full",
+                        "scope": "selected_document"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_rev.status(), StatusCode::BAD_REQUEST);
+    let empty_rev_body = String::from_utf8(
+        axum::body::to_bytes(empty_rev.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        empty_rev_body.contains("is empty (0 lines)"),
+        "{empty_rev_body}"
+    );
+
+    let tests_doc = server.ide.read_document("src/tests_only.rs").unwrap();
+    let tests_rev = server
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/assistant/review")
+                .header("content-type", "application/json")
+                .header(SESSION_HEADER, server.session_token())
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "path": "src/tests_only.rs",
+                        "expected_hash": tests_doc.hash,
+                        "question": "Review this file.",
+                        "mode": "full",
+                        "scope": "selected_document"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tests_rev.status(), StatusCode::BAD_REQUEST);
+    let tests_rev_body = String::from_utf8(
+        axum::body::to_bytes(tests_rev.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        tests_rev_body.contains("contains only #[cfg(test)] lines"),
+        "{tests_rev_body}"
+    );
+
+    // 4. `/api/assistant/task` distinguishes 0-match selection, unreadable selection, comment-only compact stripping, and empty document.
+    for (target, compact, expected_substr) in [
+        ("src/nonexistent_xyz.rs", true, "matched 0 files"),
+        ("src/vanished.rs", true, "no readable source evidence"),
+        ("src/comments_only.rs", true, "contained only comments"),
+        ("src/empty.rs", false, "are empty (0 lines)"),
+    ] {
+        let task_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/assistant/task")
+                    .header("content-type", "application/json")
+                    .header(SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "kind": "understand",
+                            "target": target,
+                            "question": "Explain invariants.",
+                            "compact": compact
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            task_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "target={target}"
+        );
+        let task_body = String::from_utf8(
+            axum::body::to_bytes(task_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            task_body.contains(expected_substr),
+            "target={target}: expected `{expected_substr}` in `{task_body}`"
+        );
+    }
 }

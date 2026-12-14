@@ -561,7 +561,7 @@ fn resolve_restore_unix_mode(
     path: &std::path::Path,
     snapshot: &FileSnapshot,
 ) -> std::io::Result<u32> {
-    let existing_mode = match std::fs::symlink_metadata(path) {
+    let existing_mode: Option<u32> = match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

@@ -1389,3 +1389,52 @@ async fn test_unconfirmed_pending_deferred_strategy_escalates_and_bounds_pattern
         MAX_TRACKED_RETRY_PATTERNS
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_self_healing_refuses_symlinked_ancestor_above_selfware() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+    let engine = SelfHealingEngine::default();
+    let state_dir = home_link.join(".selfware").join("self_healing");
+    let predictor_path = state_dir.join("health_predictor.json");
+    let learner_path = state_dir.join("error_learner.json");
+
+    // 1. Neither `.selfware` nor `self_healing` exists yet inside `real_target`.
+    assert!(
+        engine.load_state(&state_dir).is_err(),
+        "load_state on missing leaf under symlinked ancestor must return Err, never Ok(())"
+    );
+    assert!(
+        engine.save_state(&state_dir).is_err(),
+        "save_state must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(
+        engine.predictor().save_history(&predictor_path).is_err(),
+        "HealthPredictor::save_history must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(
+        engine.learner().save_patterns(&learner_path).is_err(),
+        "ErrorLearner::save_patterns must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(engine.predictor().load_history(&predictor_path).is_err());
+    assert!(engine.learner().load_patterns(&learner_path).is_err());
+    assert!(!real_target.join(".selfware").exists());
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+    //    existing ancestor is real while `home_link` above it is a symlink), load and save must
+    //    still fail closed without creating `self_healing`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(engine.load_state(&state_dir).is_err());
+    assert!(engine.save_state(&state_dir).is_err());
+    assert!(engine.predictor().save_history(&predictor_path).is_err());
+    assert!(engine.learner().save_patterns(&learner_path).is_err());
+    assert!(
+        !real_target.join(".selfware").join("self_healing").exists(),
+        "self_healing directory must never be created inside real_target"
+    );
+}

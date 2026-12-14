@@ -135,6 +135,14 @@ EXPECTED_BOOT_26_TOOLS: Set[str] = {
     "check_privacy_ledger",
     "switch_model_tier",
     "pair_lan_node",
+    # 7 M1+M2 access & schedule boot tools
+    "access_check",
+    "access_set",
+    "schedule_list",
+    "schedule_check",
+    "schedule_set",
+    "schedule_remove",
+    "schedule_run_due",
 }
 
 FIVE_PLATFORMS: Tuple[str, ...] = ("linux", "macos", "windows", "ios", "android")
@@ -1355,7 +1363,7 @@ class TestTier1FeatureCoverage(unittest.TestCase):
         self.assertEqual(boot_proc.returncode, 0, f"boot --schemas-json failed: {boot_proc.stderr}")
         boot_schemas = json.loads(boot_proc.stdout)
         self.assertIsInstance(boot_schemas, list)
-        self.assertEqual(len(boot_schemas), 26, f"Expected 26 boot schemas, got {len(boot_schemas)}")
+        self.assertEqual(len(boot_schemas), 33, f"Expected 33 boot schemas, got {len(boot_schemas)}")
         boot_names = {item["name"] for item in boot_schemas if isinstance(item, dict)}
         self.assertEqual(boot_names, EXPECTED_BOOT_26_TOOLS)
 
@@ -1369,7 +1377,7 @@ class TestTier1FeatureCoverage(unittest.TestCase):
         catalog = json.loads(tools_proc.stdout)
         self.assertIsInstance(catalog, dict)
         self.assertTrue(isinstance(catalog.get("version"), str) and catalog["version"].strip())
-        self.assertEqual(catalog.get("boot_schema_count"), 26)
+        self.assertEqual(catalog.get("boot_schema_count"), 33)
 
         tools = catalog.get("tools")
         self.assertIsInstance(tools, list)
@@ -1415,8 +1423,8 @@ class TestTier1FeatureCoverage(unittest.TestCase):
         )
         self.assertEqual(
             len(boot_tools),
-            26,
-            f"Expected 26 `boot_tools` in tools --schemas-json, got {len(boot_tools)} (stale pre-F9 binary?)",
+            33,
+            f"Expected 33 `boot_tools` in tools --schemas-json, got {len(boot_tools)} (stale pre-M2 binary?)",
         )
         for bt in boot_tools:
             self.assertIsInstance(bt, dict)

@@ -1301,7 +1301,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
                 let body = if req.starts_with("GET /v1/models") {
                     r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
                 } else {
-                    r#"{"status":"ok","slots_idle":1}"#
+                    r#"{"status":"ok","slots_idle":1,"model":"ternary-bonsai-2.5-27b-ptq1"}"#
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1364,6 +1364,43 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
     assert!(!slots_bare_report.neural_inference);
     assert!(slots_bare_report.endpoint.is_none());
     assert!(slots_bare_report.model_id.is_none());
+
+    // 6. Missing `health.model` (`{"status":"ok","slots_idle":1}`) paired with `owned_by: "llamacpp"`
+    // MUST also fail loopback neural ownership in `probe_local_engine_status`.
+    let no_hm_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let no_hm_port = no_hm_listener.local_addr().unwrap().port();
+    let no_hm_handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = no_hm_listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#
+                } else {
+                    r#"{"status":"ok","slots_idle":1}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let no_hm_report = probe_local_engine_status(
+        &hw,
+        [no_hm_port],
+        None,
+        Some(&fake_bin),
+        Duration::from_millis(250),
+    );
+    no_hm_handle.join().unwrap();
+    assert_eq!(no_hm_report.kind, EngineKind::StandbyNoServer);
+    assert!(!no_hm_report.neural_inference);
+    assert!(no_hm_report.endpoint.is_none());
+    assert!(no_hm_report.model_id.is_none());
 }
 
 #[tokio::test]
@@ -4404,6 +4441,8 @@ async fn probe_local_engine_status_and_cli_rendering_reflect_live_health_cpu_sim
     for rep in [&apple_rep, &cuda_rep] {
         assert_eq!(rep.kind, EngineKind::InProcessRust);
         assert!(rep.neural_inference);
+        assert!(rep.backend_measured);
+        assert_eq!(rep.live_backend, Some(AcceleratorBackend::CpuSimd));
         assert_eq!(rep.backend, AcceleratorBackend::CpuSimd);
         assert_eq!(rep.backend.as_str(), "cpu-simd");
         assert!(!rep.backend.is_gpu());
@@ -4415,8 +4454,101 @@ async fn probe_local_engine_status_and_cli_rendering_reflect_live_health_cpu_sim
         );
         let rendered_json = render_engine_status_report(rep, true).unwrap();
         let parsed_json: EngineStatusReport = serde_json::from_str(&rendered_json).unwrap();
+        assert!(parsed_json.backend_measured);
+        assert_eq!(parsed_json.live_backend, Some(AcceleratorBackend::CpuSimd));
         assert_eq!(parsed_json.backend, AcceleratorBackend::CpuSimd);
     }
 
     handle.shutdown().await;
+
+    // 3. Verified-live server whose `/health` omits `compute_backend` or reports an
+    //    unparseable `compute_backend` value MUST NOT copy `hw.preferred_backend()` (`AppleMetal` /
+    //    `NvidiaCuda`); it reports `backend_measured == false`, `live_backend == None`, non-GPU
+    //    `backend`, and CLI status prints `Backend : unknown (unreported by /health)`.
+    for health_payload in [
+        r#"{"status":"ok","slots_idle":1,"model":"boot-assistant"}"#,
+        r#"{"status":"ok","slots_idle":1,"model":"boot-assistant","compute_backend":"bogus"}"#,
+    ] {
+        let unmeasured_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let unmeasured_port = unmeasured_listener.local_addr().unwrap().port();
+        let health_owned = health_payload.to_string();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = unmeasured_listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#
+                } else {
+                    health_owned.as_str()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let hw_apple_u = hw_apple.clone();
+        let hw_cuda_u = hw_cuda.clone();
+        let (rep_a, rep_c) = tokio::task::spawn_blocking(move || {
+            let a = probe_local_engine_status(
+                &hw_apple_u,
+                [unmeasured_port],
+                None,
+                None,
+                Duration::from_secs(1),
+            );
+            let c = probe_local_engine_status(
+                &hw_cuda_u,
+                [unmeasured_port],
+                None,
+                None,
+                Duration::from_secs(1),
+            );
+            (a, c)
+        })
+        .await
+        .unwrap();
+        srv.join().unwrap();
+
+        for (rep, hw_pref) in [
+            (&rep_a, hw_apple.preferred_backend()),
+            (&rep_c, hw_cuda.preferred_backend()),
+        ] {
+            assert!(
+                rep.neural_inference,
+                "expected verified neural_inference for {health_payload}"
+            );
+            assert!(
+                !rep.backend_measured,
+                "backend_measured must be false when compute_backend is missing/bogus: {rep:?}"
+            );
+            assert_eq!(rep.live_backend, None);
+            assert_ne!(
+                rep.backend, hw_pref,
+                "verified-live unmeasured backend must never copy hw.preferred_backend() ({hw_pref:?})"
+            );
+            assert!(!rep.backend.is_gpu());
+            assert!(
+                rep.detail.contains("compute_backend"),
+                "detail should note missing/unparseable compute_backend, got: {}",
+                rep.detail
+            );
+            let rendered = render_engine_status_report(rep, false).unwrap();
+            assert!(
+                rendered.contains("  Backend          : unknown (unreported by /health)"),
+                "expected unknown backend line, got:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains(&format!("  Backend          : {}", hw_pref.as_str())),
+                "rendered status must not print hardware preference `{}` as live backend:\n{rendered}",
+                hw_pref.as_str()
+            );
+        }
+    }
 }

@@ -507,17 +507,111 @@ class TestE2EBootPipelineContracts(unittest.TestCase):
     """Fast bare-venv CI-parity E2E contract tests (<3s)."""
 
     def test_disk_guard_passes_200gib_fails_impossible_threshold_and_sweeps_dead_tmp(self) -> None:
-        ok = subprocess.run(
-            ["bash", str(DISK_GUARD), "check", "--min-free-mb", "204800"],
+        # 1. Hermetic PATH-shimmed `df` mock (bridged into disk_guard.sh's python3 subprocess
+        #    via sitecustomize.py so `df` on PATH deterministically drives measure_free_mb
+        #    on both >=200 GiB workstations and <200 GiB CI runner VMs):
+        with tempfile.TemporaryDirectory() as shim_tmp:
+            shim_dir = Path(shim_tmp)
+            df_shim = shim_dir / "df"
+            df_shim.write_text(
+                "#!/usr/bin/env bash\n"
+                "avail_kb=$(( ${MOCK_DF_FREE_MB:?} * 1024 ))\n"
+                "total_kb=$(( avail_kb * 2 ))\n"
+                "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'\n"
+                "printf '/dev/mock %s 1024 %s 50%% /\\n' \"${total_kb}\" \"${avail_kb}\"\n",
+                encoding="utf-8",
+            )
+            df_shim.chmod(0o755)
+            (shim_dir / "sitecustomize.py").write_text(
+                "import os, subprocess\n"
+                "_orig_statvfs = os.statvfs\n"
+                "class _DfShimmedStatVfs:\n"
+                "    def __init__(self, real_st, avail_kb: int) -> None:\n"
+                "        self._real = real_st\n"
+                "        self.f_frsize = 1024\n"
+                "        self.f_bsize = 1024\n"
+                "        self.f_bavail = avail_kb\n"
+                "        self.f_bfree = avail_kb\n"
+                "        self.f_blocks = max(avail_kb * 2, getattr(real_st, 'f_blocks', avail_kb * 2))\n"
+                "    def __getattr__(self, name: str):\n"
+                "        return getattr(self._real, name)\n"
+                "def _shimmed_statvfs(path):\n"
+                "    out = subprocess.check_output(['df', '-Pk', str(path)], text=True)\n"
+                "    avail_kb = int(out.strip().splitlines()[-1].split()[3])\n"
+                "    return _DfShimmedStatVfs(_orig_statvfs(path), avail_kb)\n"
+                "os.statvfs = _shimmed_statvfs\n",
+                encoding="utf-8",
+            )
+
+            def _shimmed_env(free_mb_val: int) -> Dict[str, str]:
+                env = os.environ.copy()
+                env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+                orig_py_path = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = (
+                    f"{shim_dir}{os.pathsep}{orig_py_path}" if orig_py_path else str(shim_dir)
+                )
+                env["MOCK_DF_FREE_MB"] = str(free_mb_val)
+                return env
+
+            # Unconditional pass when shimmed `df` reports >= 200 GiB (256000 MiB >= 204800 MiB)
+            mock_pass_200 = subprocess.run(
+                ["bash", str(DISK_GUARD), "check", "--min-free-mb", "204800", "--proactive-sweep-mb", "0"],
+                cwd=str(REPO_ROOT),
+                env=_shimmed_env(256000),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(mock_pass_200.returncode, 0, mock_pass_200.stdout + mock_pass_200.stderr)
+            self.assertIn("disk_guard check: OK", mock_pass_200.stdout)
+
+            # Unconditional STOP-THE-LINE failure when shimmed `df` reports < 200 GiB (51200 MiB < 204800 MiB)
+            mock_fail_200 = subprocess.run(
+                ["bash", str(DISK_GUARD), "check", "--min-free-mb", "204800", "--proactive-sweep-mb", "0"],
+                cwd=str(REPO_ROOT),
+                env=_shimmed_env(51200),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertNotEqual(mock_fail_200.returncode, 0, mock_fail_200.stdout + mock_fail_200.stderr)
+            self.assertIn("STOP-THE-LINE", mock_fail_200.stderr)
+
+        # 2. Live-host check & 999999999 fail-closed check
+        probe = subprocess.run(
+            ["bash", str(DISK_GUARD), "check", "--min-free-mb", "1", "--proactive-sweep-mb", "0", "--json"],
             cwd=str(REPO_ROOT),
             text=True,
             capture_output=True,
             timeout=15,
         )
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        free_mb = int(json.loads(probe.stdout)["free_disk_mb"])
+
+        check_200 = subprocess.run(
+            ["bash", str(DISK_GUARD), "check", "--min-free-mb", "204800", "--proactive-sweep-mb", "0"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        if free_mb >= 204800:
+            self.assertEqual(check_200.returncode, 0, check_200.stdout + check_200.stderr)
+        else:
+            self.assertNotEqual(check_200.returncode, 0, check_200.stdout + check_200.stderr)
+            self.assertIn("STOP-THE-LINE", check_200.stderr)
+            reachable_floor = str(max(1, free_mb // 2))
+            ok_reachable = subprocess.run(
+                ["bash", str(DISK_GUARD), "check", "--min-free-mb", reachable_floor, "--proactive-sweep-mb", "0"],
+                cwd=str(REPO_ROOT),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(ok_reachable.returncode, 0, ok_reachable.stdout + ok_reachable.stderr)
 
         fail_closed = subprocess.run(
-            ["bash", str(DISK_GUARD), "check", "--min-free-mb", "999999999"],
+            ["bash", str(DISK_GUARD), "check", "--min-free-mb", "999999999", "--proactive-sweep-mb", "0"],
             cwd=str(REPO_ROOT),
             text=True,
             capture_output=True,

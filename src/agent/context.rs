@@ -1101,13 +1101,16 @@ impl ContextCompressor {
 
         // ONE boundary message combining the task anchor and the compression
         // note, sized strictly to `task_room` via binary search over UTF-8
-        // char boundaries (`AGENTS.md` Rules 3 & 4).
-        result.push(Message::user(
-            super::context_management::render_hard_compress_boundary(
-                raw_task.as_deref(),
-                task_room,
-            ),
-        ));
+        // char boundaries (`AGENTS.md` Rules 3 & 4). Omitted when `task_room`
+        // cannot hold even a minimal measured marker.
+        let boundary = super::context_management::render_hard_compress_boundary(
+            raw_task.as_deref(),
+            task_room,
+        );
+        let pushed_boundary = boundary.is_some();
+        if let Some(boundary_text) = boundary {
+            result.push(Message::user(boundary_text));
+        }
 
         // Keep only last few messages (must end with user for next assistant response)
         let mut first_tail = true;
@@ -1126,8 +1129,9 @@ impl ContextCompressor {
             // tail cannot open on two consecutive user-role messages. XML
             // tool-result user messages and image-bearing turns are never
             // folded (the tool_use/tool_result pairing must keep its own
-            // user message).
-            let fold = first_tail && super::Agent::is_mergeable_user_turn(msg);
+            // user message). Never fold into the system message when no
+            // boundary user message fit `task_room`.
+            let fold = pushed_boundary && first_tail && super::Agent::is_mergeable_user_turn(msg);
             first_tail = false;
             if fold {
                 if let Some(last) = result.last_mut() {
@@ -1142,11 +1146,21 @@ impl ContextCompressor {
             result.push(msg.clone());
         }
 
-        // Always end with user message to prompt assistant
+        // End with a user message to prompt the assistant whenever measured budget allows.
+        // Never claim `"based on the summary above"` when no boundary note was emitted,
+        // and never push `cont` unconditionally past `self.token_budget`.
         if result.last().map(|m| m.role.as_str()) != Some("user") {
-            result.push(Message::user(
-                "[Continue the task based on the summary above]",
-            ));
+            let cont = Message::user(if pushed_boundary {
+                "[Continue the task based on the summary above]"
+            } else {
+                "[Continue the task]"
+            });
+            if crate::token_count::estimate_messages_tokens(&result)
+                .saturating_add(estimate_message_tokens(&cont))
+                <= self.token_budget
+            {
+                result.push(cont);
+            }
         }
 
         // The consecutive-assistant pruning above can strand a `tool` result

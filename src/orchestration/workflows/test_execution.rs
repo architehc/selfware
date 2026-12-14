@@ -3418,6 +3418,19 @@ async fn test_literal_shell_step_rejects_non_file_verb_private_discovery_and_sym
         "echo leaked > .selfware/out.txt",
         "grep --exclude-from=.CLAUDE/secret.txt line README.md",
         "awk -f.git/HEAD README.md",
+        "wc .$(printf %s git)/HEAD",
+        "wc .git$(:)/HEAD",
+        "wc .git`:`/HEAD",
+        "wc .git${PATH:+}/HEAD",
+        "cd .git$(:) && wc HEAD",
+        "wc $(printf %s .; printf git/HEAD)",
+        "wc \".$(printf %s claude)/secret.txt\"",
+        "wc .selfware$UNSET_EMPTY_VAR/state.json",
+        "wc < $(printf %s .; printf git/HEAD)",
+        "echo leaked > $(printf %s .; printf selfware/out.txt)",
+        "cd $(printf %s .; printf git) && wc HEAD",
+        "test -f $(printf %s .; printf git/HEAD)",
+        "echo $(printf %s .; printf 'git/*')",
     ] {
         let Err(err) = exec
             .execute_step_inner(
@@ -3494,6 +3507,16 @@ async fn test_literal_shell_step_rejects_non_file_verb_private_discovery_and_sym
         wc_out.as_string().unwrap_or_default().contains("README.md"),
         "unexpected wc output: {wc_out:?}"
     );
+
+    exec.execute_step_inner(
+        &StepType::Shell {
+            command: "test $(wc -l < README.md) -ge 2".to_string(),
+            working_dir: None,
+        },
+        &mut ctx,
+    )
+    .await
+    .expect("benign whole-word arithmetic `test $(wc -l < README.md) -ge 2` must succeed");
 }
 
 #[tokio::test]
@@ -3601,4 +3624,572 @@ steps:
             "required failed until body '{bad_id}' must fail the workflow"
         );
     }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_literal_shell_step_rejects_globs_braces_test_operator_expansions_and_unquoted_runtime_globs(
+) {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "line one\nline two\n").unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".CLAUDE")).unwrap();
+    std::fs::write(dir.path().join(".CLAUDE/secret.txt"), "top-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".selfware")).unwrap();
+    std::fs::write(dir.path().join(".selfware/state.json"), "{}\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    std::fs::write(dir.path().join("pkg/secret.txt"), "pkg-secret\n").unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("git_alias")).unwrap();
+
+    let mut ctx = WorkflowContext::new(dir.path());
+    let exec = WorkflowExecutor::new();
+
+    // 1. Bug 1 (globs & braces), Bug 2 (`test`/`[`/`[[` operator expansions),
+    //    and Bug 3 (unquoted runtime glob emission) must all be refused BEFORE `sh -c`.
+    for blocked_cmd in [
+        "wc .[g]it/HEAD",
+        "wc .{git,nope}/HEAD",
+        "wc .{f..h}it/HEAD",
+        "wc .*/HEAD",
+        "wc *git*/HEAD",
+        "wc .?it/HEAD",
+        "wc .[[:lower:]]it/HEAD",
+        "wc .[!G]it/HEAD",
+        "cd .{git,nope} && wc HEAD",
+        "cd .[g]it && wc HEAD",
+        "wc .[s]elfware/*",
+        "wc git_*/HEAD",
+        "awk -f.[g]it/HEAD README.md",
+        "awk -f.{git,nope}/HEAD README.md",
+        "grep --exclude-from=.[C]LAUDE/secret.txt line README.md",
+        "wc < .[g]it/HEAD",
+        "wc < .{git,nope}/HEAD",
+        "touch never_created_before_vet && wc .[g]it/HEAD",
+        "test $(printf %s -f) $(printf %s .; printf git/HEAD)",
+        "[ $(printf %s -e) $(printf %s .git/HEAD) ]",
+        "[ $(printf %s -e) $(printf %s .; printf git/HEAD) ]",
+        "[[ $(printf %s -f) $(printf %s .; printf git/HEAD) ]]",
+        "test \"$(printf %s -f)\" \"$(printf %s .; printf git/HEAD)\"",
+        "[ \"$(printf %s -e)\" \"$(printf %s .; printf git/HEAD)\" ]",
+        "test \"$(printf %s .; printf git/HEAD)\" \"$(printf %s -ef)\" README.md",
+        "echo $(printf \"\\056\\147\\151\\164\\057\\052\")",
+        "echo \"\"$(printf \"\\056\\147\\151\\164\\057\\052\")",
+        "echo $((printf \"\\056\\147\\151\\164\\057\\052\"); :)",
+    ] {
+        let Err(err) = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: blocked_cmd.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+        else {
+            panic!("literal shell command `{blocked_cmd}` must be rejected before sh -c");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private discovery") || msg.to_ascii_lowercase().contains("blocked"),
+            "unexpected error for `{blocked_cmd}`: {msg}"
+        );
+    }
+    assert!(
+        !dir.path().join("never_created_before_vet").exists(),
+        "vetting failure must block the entire command before sh -c executes"
+    );
+
+    // 2. Even in an empty/uninitialized directory with no `.git` or `.selfware` on disk yet,
+    //    globs and braces that could match private-discovery directory names are refused.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut empty_ctx = WorkflowContext::new(empty_dir.path());
+    for blocked_empty_cmd in [
+        "wc .[g]it/HEAD",
+        "wc .{git,nope}/HEAD",
+        "wc .*/HEAD",
+        "wc *git*/HEAD",
+        "wc .[s]elfware/*",
+    ] {
+        let err = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: blocked_empty_cmd.to_string(),
+                    working_dir: None,
+                },
+                &mut empty_ctx,
+            )
+            .await
+            .expect_err("private-discovery glob/brace must be refused even in empty directory");
+        assert!(
+            err.to_string().contains("private discovery"),
+            "unexpected error for `{blocked_empty_cmd}`: {err}"
+        );
+    }
+
+    // 3. Out-of-workspace zero-match globs and `denied_paths` glob matches are refused by SafetyChecker.
+    for outside_glob_cmd in [
+        "ls /etc/selfware_nonexistent_*.conf",
+        "ls ../selfware_outside_nonexistent_*",
+    ] {
+        let err = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: outside_glob_cmd.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+            .expect_err("out-of-workspace glob must be rejected even when zero files match");
+        let lower = err.to_string().to_ascii_lowercase();
+        assert!(
+            lower.contains("outside")
+                || lower.contains("traversal")
+                || lower.contains("not allowed")
+                || lower.contains("blocked"),
+            "unexpected error for `{outside_glob_cmd}`: {err}"
+        );
+    }
+
+    let mut deny_safety = crate::config::SafetyConfig::default();
+    deny_safety
+        .denied_paths
+        .push("**/pkg/secret.txt".to_string());
+    let deny_exec = WorkflowExecutor::new_with_config(&deny_safety);
+    let deny_err = deny_exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "wc pkg/*.txt".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("glob matching denied_paths entry must be rejected");
+    assert!(
+        deny_err.to_string().contains("pkg/secret.txt") || deny_err.to_string().contains("denied"),
+        "unexpected error for denied glob: {deny_err}"
+    );
+
+    // 4. Benign commands (`test $(wc -l < README.md) -ge 2`, `echo "$(printf hello)"`,
+    //    pure arithmetic `$((...))`, and public globs like `ls *.rs`) continue to succeed.
+    exec.execute_step_inner(
+        &StepType::Shell {
+            command: "test $(wc -l < README.md) -ge 2".to_string(),
+            working_dir: None,
+        },
+        &mut ctx,
+    )
+    .await
+    .expect("benign `test $(wc -l < README.md) -ge 2` must succeed");
+
+    exec.execute_step_inner(
+        &StepType::Shell {
+            command: "[ $(wc -l < README.md) -ge 2 ]".to_string(),
+            working_dir: None,
+        },
+        &mut ctx,
+    )
+    .await
+    .expect("benign `[ $(wc -l < README.md) -ge 2 ]` must succeed");
+
+    let quoted_echo = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "echo \"$(printf hello)\"".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign double-quoted `echo \"$(printf hello)\"` must succeed");
+    assert_eq!(quoted_echo.as_string().unwrap_or_default().trim(), "hello");
+
+    exec.execute_step_inner(
+        &StepType::Shell {
+            command: "[ \"$(printf hello)\" = \"hello\" ] && [ ! \"$(printf hello)\" = \"world\" ]"
+                .to_string(),
+            working_dir: None,
+        },
+        &mut ctx,
+    )
+    .await
+    .expect("benign 3-token and 4-token `!` quoted string comparisons must succeed");
+
+    let arith_out = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "echo $((2 + 3))".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign pure arithmetic expansion `echo $((2 + 3))` must succeed");
+    assert_eq!(arith_out.as_string().unwrap_or_default().trim(), "5");
+
+    let ls_rs = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "ls *.rs".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign `ls *.rs` on public allowed files must succeed");
+    assert_eq!(ls_rs.as_string().unwrap_or_default().trim(), "lib.rs");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_literal_shell_step_tracks_subshell_cwd_output_redirects_and_post_cd_substitutions() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let git_head_path = dir.path().join(".git/HEAD");
+    let original_git_head = "ref: refs/heads/main\n";
+    std::fs::write(&git_head_path, original_git_head).unwrap();
+
+    std::fs::create_dir_all(dir.path().join(".selfware/tool_results")).unwrap();
+    let spill_path = dir.path().join(".selfware/tool_results/spill.txt");
+
+    // Root-level symlink `git_alias -> .git` and subdirectory `sub` with `sub/link -> .git`.
+    symlink(dir.path().join(".git"), dir.path().join("git_alias")).unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/notes.txt"), "alpha\nbeta\n").unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("sub/link")).unwrap();
+
+    // `scoped/HEAD` is benign at workspace root, while `sub/scoped -> .git` is private.
+    std::fs::create_dir_all(dir.path().join("scoped")).unwrap();
+    std::fs::write(dir.path().join("scoped/HEAD"), "public-head\n").unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("sub/scoped")).unwrap();
+
+    std::fs::create_dir_all(dir.path().join("protected")).unwrap();
+
+    let mut ctx = WorkflowContext::new(dir.path());
+    let exec = WorkflowExecutor::new();
+
+    // 1. Subshell `(cd sub && ...)` cwd tracking + input/output redirect symlink & private vetting:
+    //    Every input/output redirect inside `(...)` must resolve against `sub` and fail BEFORE `sh -c`.
+    for blocked_subshell_cmd in [
+        "(cd sub && wc < link/HEAD)",
+        "(cd sub && wc < scoped/HEAD)",
+        "(pushd sub && wc < link/HEAD)",
+        "echo hi | (cd sub && wc < link/HEAD)",
+        "(cd sub && echo pwned > ../git_alias/HEAD)",
+        "(cd sub && echo pwned >> ../git_alias/HEAD)",
+        "(cd sub && echo pwned >| ../git_alias/HEAD)",
+        "(cd sub && echo pwned &> ../git_alias/HEAD)",
+        "(cd sub && cat <> ../git_alias/HEAD)",
+        "(cd sub && echo pwned > link/HEAD)",
+        "(cd sub && echo forged > ../.selfware/tool_results/spill.txt)",
+    ] {
+        let err = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: blocked_subshell_cmd.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+            .expect_err(&format!(
+                "subshell redirect `{blocked_subshell_cmd}` must be rejected before sh -c"
+            ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private")
+                || msg.contains("sensitive")
+                || msg.contains("denied")
+                || msg.contains("protected")
+                || msg.contains("blocked")
+                || msg.contains("not allowed"),
+            "unexpected rejection reason for `{blocked_subshell_cmd}`: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&git_head_path).unwrap(),
+            original_git_head,
+            "`.git/HEAD` must never be modified when `{blocked_subshell_cmd}` is rejected"
+        );
+        assert!(
+            !spill_path.exists(),
+            "`.selfware/tool_results/spill.txt` must never be created by `{blocked_subshell_cmd}`"
+        );
+    }
+
+    // Output redirects must also enforce `SafetyChecker::check_path_for_write` against `denied_paths`.
+    let mut deny_safety = crate::config::SafetyConfig::default();
+    deny_safety.denied_paths.push("**/protected/**".to_string());
+    let deny_exec = WorkflowExecutor::new_with_config(&deny_safety);
+    let deny_write_err = deny_exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "(cd sub && echo nope > ../protected/out.txt)".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("output redirect into denied_paths must be rejected before sh -c");
+    assert!(
+        deny_write_err.to_string().contains("protected")
+            || deny_write_err.to_string().contains("denied"),
+        "unexpected error for denied output redirect: {deny_write_err}"
+    );
+    assert!(
+        !dir.path().join("protected/out.txt").exists(),
+        "denied output redirect target must not be created on disk"
+    );
+
+    // 2. Subshell `)` pops `seg_cwd` back to outer `cwd`:
+    //    - `link` exists ONLY in `sub` (`sub/link -> .git`), so after `(cd sub && echo ok)` exits,
+    //      outer `cwd` is still workspace root: `(cd sub && echo ok) && wc < link/HEAD` passes static
+    //      vetting against root (where `link` is absent) and fails only at shell runtime (`No such file`)
+    //      without touching `sub/link/HEAD`.
+    let popped_missing_err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "(cd sub && echo ok) && wc < link/HEAD".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("outer `wc < link/HEAD` must run in unmoved root cwd where `link` is absent");
+    let popped_msg = popped_missing_err.to_string();
+    assert!(
+        !popped_msg.contains("private/sensitive"),
+        "outer segment after `)` must vet against popped root cwd, not sub/: {popped_msg}"
+    );
+    assert!(
+        popped_msg.contains("failed with exit code"),
+        "outer `wc < link/HEAD` must fail at shell runtime for missing root `link/HEAD`: {popped_msg}"
+    );
+
+    exec.execute_step_inner(
+        &StepType::Shell {
+            command: "(cd sub && echo ok) && test ! -e link/HEAD".to_string(),
+            working_dir: None,
+        },
+        &mut ctx,
+    )
+    .await
+    .expect("outer `test ! -e link/HEAD` must succeed in popped root cwd");
+
+    //    - And when `scoped/HEAD` exists at root (benign) while `sub/scoped -> .git`,
+    //      `(cd sub && echo ok) && wc -l < scoped/HEAD` reads the root benign file.
+    let popped_scoped = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "(cd sub && echo ok) && wc -l < scoped/HEAD".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("after subshell `)`, outer `wc -l < scoped/HEAD` must read root `scoped/HEAD`");
+    let popped_str = popped_scoped.as_string().unwrap_or_default();
+    let popped_lines: Vec<&str> = popped_str
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(popped_lines, vec!["ok", "1"]);
+
+    // 3. Command/process/arithmetic substitutions after `cd` (outer or subshell) must be vetted
+    //    against the active post-`cd` `seg_cwd`.
+    for blocked_post_cd_sub in [
+        "cd sub && test $(wc -l < link/HEAD) -ge 0",
+        "cd sub && [ $(wc -l < link/HEAD) -ge 0 ]",
+        "cd sub && echo $(($(wc -l < link/HEAD)))",
+        "cd sub && echo \"$(wc -l < link/HEAD)\"",
+        "cd sub && echo \"`wc -l < link/HEAD`\"",
+        "(cd sub && test $(wc -l < link/HEAD) -ge 0)",
+        "(cd sub && echo $(($(wc -l < link/HEAD))))",
+    ] {
+        let err = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: blocked_post_cd_sub.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+            .expect_err(&format!(
+                "post-cd substitution `{blocked_post_cd_sub}` must be rejected before sh -c"
+            ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private") || msg.contains("sensitive") || msg.contains("blocked"),
+            "unexpected rejection reason for `{blocked_post_cd_sub}`: {msg}"
+        );
+    }
+
+    // Benign post-`cd` substitutions reading `sub/notes.txt` continue to succeed.
+    exec.execute_step_inner(
+        &StepType::Shell {
+            command: "cd sub && test $(wc -l < notes.txt) -ge 2".to_string(),
+            working_dir: None,
+        },
+        &mut ctx,
+    )
+    .await
+    .expect("benign post-cd `test $(wc -l < notes.txt) -ge 2` must succeed");
+
+    let benign_arith = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cd sub && echo $(($(wc -l < notes.txt) + 1))".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign post-cd `echo $(($(wc -l < notes.txt) + 1))` must succeed");
+    assert_eq!(benign_arith.as_string().unwrap_or_default().trim(), "3");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_literal_shell_step_logical_vs_physical_cd_conditional_cwds_and_dirstack_indices() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(dir.path().join("README.md"), "line one\nline two\n").unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("root_link")).unwrap();
+
+    // `a/shortcut -> deep/nest/real_dir`, `a/a_priv -> .git`, `deep/nest/phys_priv -> .git`.
+    std::fs::create_dir_all(dir.path().join("a")).unwrap();
+    std::fs::create_dir_all(dir.path().join("deep/nest/real_dir")).unwrap();
+    std::fs::write(dir.path().join("deep/nest/real_dir/ok.txt"), "hello\n").unwrap();
+    symlink(
+        dir.path().join("deep/nest/real_dir"),
+        dir.path().join("a/shortcut"),
+    )
+    .unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("a/a_priv")).unwrap();
+    symlink(
+        dir.path().join(".git"),
+        dir.path().join("deep/nest/phys_priv"),
+    )
+    .unwrap();
+
+    // `sub1/sub1_priv -> .git` (only in `sub1`), `safe` (empty benign dir).
+    std::fs::create_dir_all(dir.path().join("sub1")).unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("sub1/sub1_priv")).unwrap();
+    std::fs::create_dir_all(dir.path().join("safe")).unwrap();
+
+    let mut ctx = WorkflowContext::new(dir.path());
+    let exec = WorkflowExecutor::new();
+
+    for blocked_cmd in [
+        // Bug 1: logical `cd -L` (default & explicit) vs physical `cd -P`
+        "cd a/shortcut && cd .. && wc < a_priv/HEAD",
+        "cd -P -L a/shortcut && cd .. && wc < a_priv/HEAD",
+        "cd a/shortcut/.. && wc < a_priv/HEAD",
+        "cd a/shortcut && wc < ../phys_priv/HEAD",
+        "cd -L a/shortcut && cd .. && wc < a_priv/HEAD",
+        "cd -P a/shortcut && cd .. && wc < phys_priv/HEAD",
+        "cd -L -P a/shortcut && cd .. && wc < phys_priv/HEAD",
+        "cd a/shortcut && cd -P .. && wc < phys_priv/HEAD",
+        // Bug 2: speculative / short-circuited / compound / function-body / wrapper `cd`
+        "true || cd safe; wc < root_link/HEAD",
+        "if false; then cd safe; fi; wc < root_link/HEAD",
+        "f() { cd safe; }; wc < root_link/HEAD",
+        "env cd safe && wc < root_link/HEAD",
+        "false || cd sub1; wc < sub1_priv/HEAD",
+        "cd sub1; true || cd safe; wc < sub1_priv/HEAD",
+        "cd sub1 && true || cd safe && wc < sub1_priv/HEAD",
+        "cd sub1; false && cd safe; wc < sub1_priv/HEAD",
+        "cd sub1; if false; then cd safe; fi; wc < sub1_priv/HEAD",
+        "if true; then cd sub1; fi; wc < sub1_priv/HEAD",
+        "cd sub1; while false; do cd safe; done; wc < sub1_priv/HEAD",
+        "cd sub1; for x in 1; do cd safe; break; done; wc < sub1_priv/HEAD",
+        "cd sub1; case x in y) cd safe ;; esac; wc < sub1_priv/HEAD",
+        "cd sub1; f() { cd safe; }; wc < sub1_priv/HEAD",
+        "f() { cd sub1; }; f; wc < sub1_priv/HEAD",
+        "function f { cd sub1; }; f; wc < sub1_priv/HEAD",
+        "cd sub1; env cd safe; wc < sub1_priv/HEAD",
+        "cd sub1; command -v cd; wc < sub1_priv/HEAD",
+        "echo hi | { cd sub1; wc < sub1_priv/HEAD; }",
+        // Bug 3: `pushd`/`popd` stack indices, `-n`, and dynamic expansion
+        "touch never_executed_sentinel && pushd +1",
+        "pushd -0",
+        "popd +0",
+        "popd -1",
+        "popd $(printf %s +0)",
+        "pushd sub1 && popd +1 && wc < sub1_priv/HEAD",
+        "pushd sub1 && pushd +0 && wc < sub1_priv/HEAD",
+        "pushd sub1 && pushd -0 && wc < sub1_priv/HEAD",
+        "pushd sub1 && popd -0 && wc < sub1_priv/HEAD",
+        "pushd -n sub1 && popd && wc < sub1_priv/HEAD",
+    ] {
+        let err = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: blocked_cmd.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+            .expect_err(&format!("`{blocked_cmd}` must fail closed before sh -c"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private") || msg.contains("sensitive") || msg.contains("blocked"),
+            "unexpected rejection reason for `{blocked_cmd}`: {msg}"
+        );
+    }
+    assert!(
+        exec.execute_step_inner(
+            &StepType::Shell {
+                command: "cd a/shortcut && wc < ../a_priv/HEAD".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .is_err(),
+        "`cd a/shortcut && wc < ../a_priv/HEAD` must also fail closed before sh -c"
+    );
+    assert!(
+        !dir.path().join("never_executed_sentinel").exists(),
+        "rejected commands must fail closed before sh -c executes"
+    );
+
+    // Benign controls: logical `cd -L` into symlinked dir and back, and short-circuited `true || cd safe`.
+    let ok_out = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command:
+                    "if [ -d a/shortcut ]; then cd a/shortcut && wc -l < ok.txt && cd ../..; fi"
+                        .to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign logical cd into symlinked dir and back to root must succeed");
+    assert_eq!(ok_out.as_string().unwrap_or_default().trim(), "1");
+
+    let ok_speculative = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "true || cd safe; wc -l < README.md".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign `true || cd safe; wc -l < README.md` must succeed");
+    assert_eq!(ok_speculative.as_string().unwrap_or_default().trim(), "2");
 }

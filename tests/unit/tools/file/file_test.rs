@@ -3048,3 +3048,252 @@ fn portable_batch_writer_rolls_back_readable_and_absent_without_deleting_unreada
         assert_eq!(fs::read_to_string(&sym_target).unwrap(), "keep symlink\n");
     }
 }
+
+#[tokio::test]
+async fn test_directory_tree_marks_truncated_on_hardlinks() {
+    let ws = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    fs::write(ws.path().join("visible.txt"), "ok\n").unwrap();
+    let outside_secret = outside.path().join("secret.txt");
+    fs::write(&outside_secret, "secret\n").unwrap();
+    fs::hard_link(&outside_secret, ws.path().join("hardlinked.txt")).unwrap();
+
+    let tool = DirectoryTree::with_safety_config(restricted_safety_config(ws.path()));
+    let result = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path()),
+        tool.execute(serde_json::json!({
+            "path": ws.path().to_str().unwrap(),
+            "max_depth": 3
+        })),
+    )
+    .await
+    .unwrap();
+
+    let entries = flatten_tree(&result["tree"]);
+    assert!(
+        entries
+            .iter()
+            .any(|(name, t)| name == "visible.txt" && t == "file"),
+        "regular single-link file must appear: {result}"
+    );
+    assert!(
+        !entries.iter().any(|(name, _)| name == "hardlinked.txt"),
+        "hard-linked file must be omitted from directory_tree entries: {entries:?}"
+    );
+    assert_eq!(
+        result["truncated"], true,
+        "omitting a hard-linked file must mark truncated=true: {result}"
+    );
+    assert_eq!(result["incomplete_corpus"], true, "{result}");
+    assert!(
+        result["walk_errors"].as_u64().unwrap_or(0) >= 1,
+        "hard-linked omission must increment walk_errors: {result}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_directory_tree_marks_truncated_on_invalid_symlinks_symlink_dirs_and_non_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // 1. Escaping, denied, private, and dangling symlinks are omitted and set truncated=true.
+    let ws_bad_syms = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let outside_file = outside.path().join("outside.txt");
+    fs::write(&outside_file, "outside\n").unwrap();
+
+    fs::write(ws_bad_syms.path().join("ok.txt"), "ok\n").unwrap();
+    let denied_dir = ws_bad_syms.path().join("denied_vault");
+    fs::create_dir_all(&denied_dir).unwrap();
+    let denied_target = denied_dir.join("secret.txt");
+    fs::write(&denied_target, "denied\n").unwrap();
+
+    let claude_dir = ws_bad_syms.path().join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let claude_target = claude_dir.join("state.json");
+    fs::write(&claude_target, "{}\n").unwrap();
+
+    std::os::unix::fs::symlink(&outside_file, ws_bad_syms.path().join("escape_link")).unwrap();
+    std::os::unix::fs::symlink(&denied_target, ws_bad_syms.path().join("denied_link")).unwrap();
+    std::os::unix::fs::symlink(&claude_target, ws_bad_syms.path().join("private_link")).unwrap();
+    std::os::unix::fs::symlink(
+        ws_bad_syms.path().join("missing_target"),
+        ws_bad_syms.path().join("dangling_link"),
+    )
+    .unwrap();
+
+    let mut safety = restricted_safety_config(ws_bad_syms.path());
+    safety.denied_paths.push("**/denied_vault/**".to_string());
+    safety.denied_paths.push("**/denied_vault".to_string());
+
+    let tool = DirectoryTree::with_safety_config(safety);
+    let bad_sym_res = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(ws_bad_syms.path()),
+        tool.execute(serde_json::json!({
+            "path": ws_bad_syms.path().to_str().unwrap(),
+            "max_depth": 3
+        })),
+    )
+    .await
+    .unwrap();
+
+    let bad_entries = flatten_tree(&bad_sym_res["tree"]);
+    assert!(bad_entries.iter().any(|(n, _)| n == "ok.txt"));
+    for forbidden in [
+        "escape_link",
+        "denied_link",
+        "private_link",
+        "dangling_link",
+        "denied_vault",
+        "secret.txt",
+    ] {
+        assert!(
+            !bad_entries.iter().any(|(n, _)| n == forbidden),
+            "{forbidden} must not appear in directory_tree: {bad_entries:?}"
+        );
+    }
+    assert_eq!(bad_sym_res["truncated"], true, "{bad_sym_res}");
+    assert_eq!(bad_sym_res["incomplete_corpus"], true, "{bad_sym_res}");
+    assert!(
+        bad_sym_res["walk_errors"].as_u64().unwrap_or(0) >= 4,
+        "all 4 invalid symlinks must increment walk_errors: {bad_sym_res}"
+    );
+
+    // 2. Valid symlinked directory inside workspace is never labeled "file" and marks
+    //    omitted_subdirs >= 1 and truncated == true because children are not walked.
+    let ws_sym_dir = TempDir::new().unwrap();
+    let real_sub = ws_sym_dir.path().join("real_sub");
+    fs::create_dir_all(&real_sub).unwrap();
+    fs::write(real_sub.join("inside.txt"), "inside\n").unwrap();
+    std::os::unix::fs::symlink(&real_sub, ws_sym_dir.path().join("linked_sub")).unwrap();
+
+    let sym_dir_tool =
+        DirectoryTree::with_safety_config(restricted_safety_config(ws_sym_dir.path()));
+    let sym_dir_res = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(ws_sym_dir.path()),
+        sym_dir_tool.execute(serde_json::json!({
+            "path": ws_sym_dir.path().to_str().unwrap(),
+            "max_depth": 4
+        })),
+    )
+    .await
+    .unwrap();
+
+    let sym_dir_entries = flatten_tree(&sym_dir_res["tree"]);
+    assert!(
+        sym_dir_entries
+            .iter()
+            .any(|(name, t)| name == "linked_sub" && t == "directory"),
+        "valid symlink directory must be emitted as type 'directory', never 'file': {sym_dir_entries:?}"
+    );
+    assert!(
+        !sym_dir_entries
+            .iter()
+            .any(|(name, t)| name == "linked_sub" && t == "file"),
+        "symlink directory must never be labeled 'file': {sym_dir_entries:?}"
+    );
+    assert!(
+        sym_dir_res["omitted_subdirs"].as_u64().unwrap_or(0) >= 1,
+        "undescended symlink directory must increment omitted_subdirs: {sym_dir_res}"
+    );
+    assert_eq!(
+        sym_dir_res["truncated"], true,
+        "undescended symlink directory must set truncated=true: {sym_dir_res}"
+    );
+
+    // 3. Non-UTF-8 file/directory names: strict_tree_entry_utf8 and insert_tree_entry
+    //    must reject arbitrary non-UTF-8 OsStr bytes unconditionally (even on APFS where
+    //    creating non-UTF-8 filenames returns EILSEQ), and on filesystems that permit
+    //    non-UTF-8 entries (Linux tmpfs/ext4), DirectoryTree::execute must omit them and
+    //    mark walk_errors >= 1, incomplete_corpus == true, truncated == true.
+    let synthetic_non_utf8_name = OsStr::from_bytes(b"bad_\xff_file.txt");
+    let synthetic_non_utf8_rel = PathBuf::from(OsStr::from_bytes(b"sub/bad_\xff_file.txt"));
+    assert!(
+        strict_tree_entry_utf8(synthetic_non_utf8_name, &synthetic_non_utf8_rel).is_none(),
+        "strict_tree_entry_utf8 must reject non-UTF-8 paths without lossy decoding"
+    );
+    let mut tree_probe = TreeNode {
+        name: "root".to_string(),
+        type_: "directory".to_string(),
+        size: None,
+        children: Vec::new(),
+    };
+    insert_tree_entry(&mut tree_probe, &synthetic_non_utf8_rel, "file", 1);
+    assert!(
+        tree_probe.children.is_empty(),
+        "insert_tree_entry must refuse non-UTF-8 components rather than emitting U+FFFD"
+    );
+
+    let ws_non_utf8 = TempDir::new().unwrap();
+    fs::write(ws_non_utf8.path().join("clean.txt"), "ok\n").unwrap();
+    let raw_bad_file = ws_non_utf8
+        .path()
+        .join(OsStr::from_bytes(b"bad_\xff_file.txt"));
+    let raw_bad_dir = ws_non_utf8.path().join(OsStr::from_bytes(b"bad_\xfe_dir"));
+    let created_bad_file = fs::write(&raw_bad_file, "x\n").is_ok();
+    let created_bad_dir = fs::create_dir(&raw_bad_dir).is_ok();
+    if created_bad_dir {
+        let _ = fs::write(raw_bad_dir.join("hidden_child.txt"), "x\n");
+    }
+    if created_bad_file || created_bad_dir {
+        let non_utf8_tool =
+            DirectoryTree::with_safety_config(restricted_safety_config(ws_non_utf8.path()));
+        let non_utf8_res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_non_utf8.path()),
+            non_utf8_tool.execute(serde_json::json!({
+                "path": ws_non_utf8.path().to_str().unwrap(),
+                "max_depth": 3
+            })),
+        )
+        .await
+        .unwrap();
+
+        let serialized = non_utf8_res.to_string();
+        assert!(
+            !serialized.contains('\u{FFFD}'),
+            "non-UTF-8 paths must never be published via to_string_lossy: {serialized}"
+        );
+        let non_utf8_entries = flatten_tree(&non_utf8_res["tree"]);
+        assert!(
+            !non_utf8_entries
+                .iter()
+                .any(|(n, _)| n == "hidden_child.txt"),
+            "children of non-UTF-8 directories must not be walked: {non_utf8_entries:?}"
+        );
+        assert_eq!(non_utf8_res["truncated"], true, "{non_utf8_res}");
+        assert_eq!(non_utf8_res["incomplete_corpus"], true, "{non_utf8_res}");
+        assert!(
+            non_utf8_res["walk_errors"].as_u64().unwrap_or(0) >= 1,
+            "{non_utf8_res}"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_directory_tree_root_symlink_to_regular_file_increments_walk_errors() {
+    let ws = TempDir::new().unwrap();
+    let target = ws.path().join("target.txt");
+    fs::write(&target, "regular single-link target\n").unwrap();
+    let file_link = ws.path().join("file_link");
+    std::os::unix::fs::symlink(&target, &file_link).unwrap();
+
+    let tool = DirectoryTree::with_safety_config(restricted_safety_config(ws.path()));
+    let res = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path()),
+        tool.execute(serde_json::json!({
+            "path": file_link.to_str().unwrap(),
+            "max_depth": 2
+        })),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        res["walk_errors"].as_u64().unwrap_or(0) >= 1,
+        "root symlink to a regular file must increment walk_errors: {res}"
+    );
+    assert_eq!(res["incomplete_corpus"], true, "{res}");
+    assert_eq!(res["truncated"], true, "{res}");
+}

@@ -280,14 +280,19 @@ fn is_source_file(path: &Path) -> bool {
 fn parse_recent_git_nul_output(bytes: &[u8]) -> (HashSet<String>, bool) {
     let mut files = HashSet::new();
     let mut commit_count = 0usize;
-    let mut hit_commit_cap = false;
+    let mut truncated = false;
     let mut after_sentinel = false;
 
-    for chunk in String::from_utf8_lossy(bytes).split('\0') {
+    for raw_chunk in bytes.split(|&b| b == 0) {
+        let Ok(chunk) = std::str::from_utf8(raw_chunk) else {
+            truncated = true;
+            after_sentinel = false;
+            continue;
+        };
         if chunk == GIT_COMMIT_SENTINEL {
             commit_count = commit_count.saturating_add(1);
             if commit_count > MAX_RECENT_GIT_COMMITS {
-                hit_commit_cap = true;
+                truncated = true;
                 break;
             }
             after_sentinel = true;
@@ -307,7 +312,7 @@ fn parse_recent_git_nul_output(bytes: &[u8]) -> (HashSet<String>, bool) {
         }
     }
 
-    (files, hit_commit_cap)
+    (files, truncated)
 }
 
 /// Collect files recently modified in git (last 30 days), returning `(files, truncated)`.
@@ -317,6 +322,8 @@ fn recent_git_files_checked(repo_path: &str) -> (HashSet<String>, bool) {
     let child = std::process::Command::new("git")
         .sanitized_git(repo_path, GitScope::Internal)
         .args([
+            "-c",
+            "core.quotepath=off",
             "log",
             "-z",
             "--relative",
@@ -673,9 +680,12 @@ fn localize_issue_with_limits_and_candidates(
     source_candidates.sort_by(|left, right| left.0.cmp(&right.0));
 
     for (relative_path, path) in source_candidates {
-        let path_str = path.to_string_lossy();
+        let Some(path_str) = path.to_str() else {
+            read_errors = read_errors.saturating_add(1);
+            continue;
+        };
         let read = read_source_file(
-            &path_str,
+            path_str,
             &canonical_repo_root,
             &relative_path,
             read_policy,

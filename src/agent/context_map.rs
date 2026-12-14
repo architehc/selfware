@@ -350,6 +350,24 @@ impl ContextMap {
         self.budget.saturating_sub(self.total_tokens)
     }
 
+    /// Current tokens charged to `path` in `total_tokens` (0 if untracked).
+    pub fn entry_tokens(&self, path: &Path) -> usize {
+        self.entries
+            .get(path)
+            .map(|e| e.current_tokens)
+            .unwrap_or(0)
+    }
+
+    /// True when replacing `path` with an entry costing `new_tokens` keeps
+    /// `total_tokens <= budget`.
+    pub fn fits_replacement(&self, path: &Path, new_tokens: usize) -> bool {
+        let existing = self.entry_tokens(path);
+        self.total_tokens
+            .saturating_sub(existing)
+            .saturating_add(new_tokens)
+            <= self.budget
+    }
+
     /// Usage as a fraction of budget (0.0–1.0).
     pub fn usage_fraction(&self) -> f32 {
         if self.budget == 0 {
@@ -491,17 +509,25 @@ impl ContextMap {
     /// Returns `(estimated_tokens, used_fallback)` where `used_fallback` is true
     /// whenever the target file could not be read and measured.
     async fn estimate_level_tokens(&self, path: &Path, level: ContextMode) -> (usize, bool) {
-        // If we already have cached measured costs from an in-memory load, use them.
-        // `register_tree_entry` records directory listings without reading the file,
-        // so `ContextMode::Map` only skips the disk readability check once L2/L3
-        // content has actually been loaded for this entry.
+        // Only short-circuit before disk read when the requested representation is
+        // currently resident in memory. Non-resident cached `costs.l2`/`costs.l3`
+        // on downgraded/evicted entries can go stale if the disk file changed.
         if let Some(entry) = self.entries.get(path) {
             match level {
-                ContextMode::Map if entry.costs.l2 > 0 || entry.costs.l3 > 0 => {
-                    return (entry.costs.l1, false);
+                ContextMode::Lite
+                    if entry.level == ContextMode::Lite
+                        && entry.skeleton.is_some()
+                        && entry.costs.l2 > 0 =>
+                {
+                    return (entry.costs.l2, false);
                 }
-                ContextMode::Lite if entry.costs.l2 > 0 => return (entry.costs.l2, false),
-                ContextMode::Full if entry.costs.l3 > 0 => return (entry.costs.l3, false),
+                ContextMode::Full
+                    if entry.level == ContextMode::Full
+                        && entry.full_content.is_some()
+                        && entry.costs.l3 > 0 =>
+                {
+                    return (entry.costs.l3, false);
+                }
                 _ => {}
             }
         }
@@ -530,6 +556,22 @@ impl ContextMap {
                 _ => estimate_content_tokens(&content).max(1),
             };
             return (tokens, false);
+        }
+
+        // Pure in-memory entries (no filesystem object at `full_path`) may reuse
+        // previously measured in-memory load costs; any existing on-disk path that
+        // failed safe reading above must NOT reuse stale cached costs.
+        if tokio::fs::symlink_metadata(&full_path).await.is_err() {
+            if let Some(entry) = self.entries.get(path) {
+                match level {
+                    ContextMode::Map if entry.costs.l2 > 0 || entry.costs.l3 > 0 => {
+                        return (entry.costs.l1, false);
+                    }
+                    ContextMode::Lite if entry.costs.l2 > 0 => return (entry.costs.l2, false),
+                    ContextMode::Full if entry.costs.l3 > 0 => return (entry.costs.l3, false),
+                    _ => {}
+                }
+            }
         }
 
         let file_size = match tokio::fs::metadata(&full_path).await {
@@ -731,15 +773,16 @@ impl ContextMap {
 
         let old_cost = entry.current_tokens;
         let skeleton_cost = entry.costs.l2;
-        if skeleton_cost == 0 || entry.skeleton.is_none() {
-            // No skeleton available — can't downgrade, only evict entirely.
+        if skeleton_cost == 0 || entry.skeleton.is_none() || skeleton_cost > old_cost {
+            // No skeleton available, or skeleton costs more than full content —
+            // never raise `total_tokens` on a downgrade.
             return 0;
         }
 
         entry.level = ContextMode::Lite;
         entry.current_tokens = skeleton_cost;
         entry.full_content = None;
-        let freed = old_cost.saturating_sub(skeleton_cost);
+        let freed = old_cost - skeleton_cost;
         self.total_tokens = self
             .total_tokens
             .saturating_sub(old_cost)
@@ -758,6 +801,9 @@ impl ContextMap {
     }
 
     /// Evict a file entirely (back to L1/tree).
+    /// Refuses cost-increasing eviction (`tree_cost > current_tokens`) so
+    /// eviction never raises `total_tokens`; allows `tree_cost == current_tokens`
+    /// (`freed == 0`) so equal-cost L2/L3 entries still transition to `Map`.
     pub fn evict_to_tree(&mut self, path: &Path) -> usize {
         let entry = match self.entries.get_mut(path) {
             Some(e) if e.level != ContextMode::Map => e,
@@ -765,15 +811,20 @@ impl ContextMap {
         };
 
         let old_cost = entry.current_tokens;
-        if entry.costs.l1 == 0 {
-            entry.costs.l1 = Self::measure_tree_row_tokens(&entry.path, entry.file_size);
+        let tree_cost = if entry.costs.l1 > 0 {
+            entry.costs.l1
+        } else {
+            Self::measure_tree_row_tokens(&entry.path, entry.file_size)
+        };
+        if tree_cost > old_cost {
+            return 0;
         }
-        let tree_cost = entry.costs.l1;
+        entry.costs.l1 = tree_cost;
         entry.level = ContextMode::Map;
         entry.current_tokens = tree_cost;
         entry.skeleton = None;
         entry.full_content = None;
-        let freed = old_cost.saturating_sub(tree_cost);
+        let freed = old_cost - tree_cost;
         self.total_tokens = self
             .total_tokens
             .saturating_sub(old_cost)
@@ -792,56 +843,182 @@ impl ContextMap {
     /// existing headroom and stops ~`remaining()` tokens short).
     /// Returns total tokens freed.
     pub fn compress_to_fit(&mut self, needed: usize) -> usize {
+        self.compress_to_fit_excluding(needed, &[])
+    }
+
+    /// Compress older entries as needed so replacing `path` with `new_tokens`
+    /// keeps `total_tokens <= budget`. Returns `true` iff the replacement fits.
+    pub fn ensure_room_for(&mut self, path: &Path, new_tokens: usize) -> bool {
+        self.ensure_room_for_excluding(path, new_tokens, &[])
+    }
+
+    /// Like [`Self::ensure_room_for`], additionally keeping `pinned` entries
+    /// out of eviction candidates. If evicting every non-excluded entry still
+    /// cannot make the replacement fit within `budget`, returns `false` with
+    /// the map completely unchanged.
+    pub(crate) fn ensure_room_for_excluding(
+        &mut self,
+        path: &Path,
+        new_tokens: usize,
+        pinned: &[PathBuf],
+    ) -> bool {
+        let existing = self.entry_tokens(path);
+        let projected = self
+            .total_tokens
+            .saturating_sub(existing)
+            .saturating_add(new_tokens);
+        if projected <= self.budget {
+            return true;
+        }
+        let required_freed = projected - self.budget;
+        let mut excluded = Vec::with_capacity(pinned.len() + 1);
+        excluded.push(path.to_path_buf());
+        for p in pinned {
+            if !excluded.iter().any(|e| e == p) {
+                excluded.push(p.clone());
+            }
+        }
+        if self.reclaimable_tokens_excluding(&excluded) < required_freed {
+            return false;
+        }
+        self.free_tokens_excluding(required_freed, &excluded);
+        self.fits_replacement(path, new_tokens)
+    }
+
+    fn entry_tree_cost(entry: &FileEntry) -> usize {
+        if entry.costs.l1 > 0 {
+            entry.costs.l1
+        } else {
+            Self::measure_tree_row_tokens(&entry.path, entry.file_size)
+        }
+    }
+
+    /// Exact tokens freed if `entry` is downgraded L3→L2 (`0` when not Full,
+    /// missing a skeleton, or when skeleton cost is not smaller than current).
+    fn entry_downgrade_savings(entry: &FileEntry) -> usize {
+        if entry.level == ContextMode::Full
+            && entry.costs.l2 > 0
+            && entry.skeleton.is_some()
+            && entry.costs.l2 < entry.current_tokens
+        {
+            entry.current_tokens - entry.costs.l2
+        } else {
+            0
+        }
+    }
+
+    /// Exact maximum tokens reclaimable from `entry` across all compression
+    /// passes (L3→L2 when beneficial, then →L1 when beneficial).
+    fn entry_reclaimable_tokens(entry: &FileEntry) -> usize {
+        if !matches!(entry.level, ContextMode::Full | ContextMode::Lite) {
+            return 0;
+        }
+        let after_downgrade = entry.current_tokens - Self::entry_downgrade_savings(entry);
+        let tree_cost = Self::entry_tree_cost(entry);
+        let min_cost = tree_cost.min(after_downgrade);
+        entry.current_tokens - min_cost
+    }
+
+    fn reclaimable_tokens_excluding(&self, excluded: &[PathBuf]) -> usize {
+        self.entries
+            .values()
+            .filter(|e| {
+                matches!(e.level, ContextMode::Full | ContextMode::Lite)
+                    && !excluded.iter().any(|p| p == &e.path)
+            })
+            .map(Self::entry_reclaimable_tokens)
+            .sum()
+    }
+
+    fn compress_to_fit_excluding(&mut self, needed: usize, excluded: &[PathBuf]) -> usize {
         if self.remaining() >= needed {
             return 0;
         }
 
-        let deficit = needed.saturating_sub(self.remaining());
+        let over_budget = self.total_tokens.saturating_sub(self.budget);
+        let deficit = over_budget.saturating_add(needed.saturating_sub(self.remaining()));
+        self.free_tokens_excluding(deficit, excluded)
+    }
+
+    fn free_tokens_excluding(&mut self, deficit: usize, excluded: &[PathBuf]) -> usize {
+        if deficit == 0 {
+            return 0;
+        }
+
         let mut freed = 0usize;
 
-        // Collect paths sorted by last_accessed (oldest first).
+        // Collect paths sorted by last_accessed (oldest first), tie-breaking by path.
         let mut candidates: Vec<(PathBuf, Instant, ContextMode)> = self
             .entries
             .values()
-            .filter(|e| e.level != ContextMode::Map)
+            .filter(|e| {
+                matches!(e.level, ContextMode::Full | ContextMode::Lite)
+                    && !excluded.iter().any(|p| p == &e.path)
+            })
             .map(|e| (e.path.clone(), e.last_accessed, e.level.clone()))
             .collect();
-        candidates.sort_by_key(|(_, t, _)| *t);
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-        // Pass 1: downgrade L3 → L2.
+        // Pass 1: downgrade L3 → L2 when skeleton is strictly smaller than current tokens.
         for (path, _, level) in &candidates {
             if freed >= deficit {
                 break;
             }
-            if *level == ContextMode::Full {
+            if *level == ContextMode::Full
+                && self
+                    .entries
+                    .get(path)
+                    .is_some_and(|e| Self::entry_downgrade_savings(e) > 0)
+            {
                 freed += self.downgrade_to_skeleton(path);
             }
         }
 
-        // Pass 1b: Full entries without a skeleton can't be downgraded
-        // (load_full never populates skeletons, so directly-read files hit
-        // this). Evict them straight to L1 (tree) instead of leaving them
-        // incompressible.
+        // Pass 1b: Full entries without a beneficial skeleton can't be downgraded
+        // (load_full never populates skeletons, so directly-read files hit this).
+        // Evict them straight to L1 (tree) whenever tree cost does not exceed current cost.
         if freed < deficit {
             for (path, _, level) in &candidates {
                 if freed >= deficit {
                     break;
                 }
-                // Snapshot said Full and it is STILL Full (pass 1 skipped it
-                // for lack of a skeleton).
-                if *level == ContextMode::Full && self.level_of(path) == Some(ContextMode::Full) {
+                if *level == ContextMode::Full
+                    && self.entries.get(path).is_some_and(|e| {
+                        e.level == ContextMode::Full && Self::entry_tree_cost(e) <= e.current_tokens
+                    })
+                {
                     freed += self.evict_to_tree(path);
                 }
             }
         }
 
-        // Pass 2: evict L2 → L1.
+        // Pass 2: evict snapshot-time L2 → L1.
         if freed < deficit {
             for (path, _, level) in &candidates {
                 if freed >= deficit {
                     break;
                 }
-                if *level == ContextMode::Lite {
+                if *level == ContextMode::Lite
+                    && self.entries.get(path).is_some_and(|e| {
+                        e.level == ContextMode::Lite && Self::entry_tree_cost(e) <= e.current_tokens
+                    })
+                {
+                    freed += self.evict_to_tree(path);
+                }
+            }
+        }
+
+        // Pass 2b: if still short, evict Pass-1-downgraded L2 entries → L1.
+        if freed < deficit {
+            for (path, _, level) in &candidates {
+                if freed >= deficit {
+                    break;
+                }
+                if *level == ContextMode::Full
+                    && self.entries.get(path).is_some_and(|e| {
+                        e.level == ContextMode::Lite && Self::entry_tree_cost(e) <= e.current_tokens
+                    })
+                {
                     freed += self.evict_to_tree(path);
                 }
             }
@@ -849,8 +1026,8 @@ impl ContextMap {
 
         if freed > 0 {
             info!(
-                "Compressed context: freed {} tokens (needed {}, total now: {}/{})",
-                freed, needed, self.total_tokens, self.budget
+                "Compressed context: freed {} tokens (deficit {}, total now: {}/{})",
+                freed, deficit, self.total_tokens, self.budget
             );
         }
 
@@ -1134,9 +1311,14 @@ impl ContextMap {
         );
         let token_cost = estimate_content_tokens(&framed);
 
-        // Auto-compress if needed.
-        if self.remaining() < token_cost {
-            self.compress_to_fit(token_cost);
+        // Auto-compress if needed; skip inserting when the measured entry still
+        // exceeds the remaining budget so `total_tokens` never crosses `budget`.
+        if !self.ensure_room_for(&virtual_path, token_cost) {
+            debug!(
+                "Skipping external context '{}' from {}: {} tokens exceeds budget ({}/{})",
+                key, source, token_cost, self.total_tokens, self.budget
+            );
+            return;
         }
 
         let content_size = framed.len() as u64;
@@ -1290,6 +1472,8 @@ impl ContextMap {
     pub async fn focus_on_query(&mut self, query: &str, max_promote: usize) -> Vec<PathBuf> {
         let relevant = self.find_relevant_files(query);
         let mut promoted = Vec::new();
+        let mut reserved_current = 0usize;
+        let mut reserved_est = 0usize;
 
         for (path, _score) in relevant.into_iter().take(max_promote) {
             let current_level = self.level_of(&path);
@@ -1300,19 +1484,27 @@ impl ContextMap {
             }
 
             // Estimate cost and ensure headroom. Never compress resident entries
-            // or promote an unreadable file from an unmeasured fallback heuristic.
+            // or promote an unreadable file from an unmeasured fallback heuristic,
+            // and never evict `path`, already-promoted paths, or resident entries
+            // when the candidate cannot fit even after full compression.
             let estimate = self.can_load(&path, ContextMode::Full).await;
             if estimate.used_fallback {
                 continue;
             }
-            if !estimate.fits {
-                // compress_to_fit takes the TOTAL free room required, not
-                // the additional deficit over remaining().
-                self.compress_to_fit(estimate.estimated_tokens);
+            let effective_tokens = estimate
+                .estimated_tokens
+                .saturating_add(reserved_est)
+                .saturating_sub(reserved_current);
+            if !self.fits_replacement(&path, effective_tokens)
+                && !self.ensure_room_for_excluding(&path, effective_tokens, &promoted)
+            {
+                continue;
             }
 
             // We can't load the actual content here (no filesystem access in ContextMap),
             // but we mark it as needing promotion. The caller should load the content.
+            reserved_current = reserved_current.saturating_add(self.entry_tokens(&path));
+            reserved_est = reserved_est.saturating_add(estimate.estimated_tokens);
             promoted.push(path);
         }
 
@@ -1394,13 +1586,7 @@ impl ContextMap {
                     let (est, used_fallback) = self
                         .estimate_level_tokens(&entry.path, ContextMode::Full)
                         .await;
-                    let measured_est = if entry.costs.l3 > 0 {
-                        entry.costs.l3
-                    } else if used_fallback {
-                        0
-                    } else {
-                        est
-                    };
+                    let measured_est = if used_fallback { 0 } else { est };
                     promote.push(ContextSuggestion {
                         path: entry.path.clone(),
                         current_level: entry.level.clone(),

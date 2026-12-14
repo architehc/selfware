@@ -72,6 +72,109 @@ fn parse_trust_line(line: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Detailed trust status for a configuration file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustState {
+    /// Canonical path and SHA-256 content digest match `trusted_repos`.
+    Trusted,
+    /// Config file exists and is regular, but is not recorded in `trusted_repos`.
+    Untrusted,
+    /// Config path is recorded in `trusted_repos`, but its SHA-256 digest is stale or missing.
+    StaleDigest,
+    /// Config file does not exist (or is not a regular file).
+    MissingConfig,
+    /// Path points to a directory rather than a config file.
+    IsDirectory,
+    /// Config path itself is a symlink (blocked by symlink-safety policy).
+    SymlinkBlocked,
+    /// The `trusted_repos` file or its parent directory is a symlink, oversized, or invalid UTF-8.
+    TrustFileInvalid,
+}
+
+/// Inspect the detailed [`TrustState`] of `config_path` against the default `trusted_repos` file.
+pub fn inspect_config_trust(config_path: &Path) -> TrustState {
+    match trusted_repos_file() {
+        Some(f) => inspect_config_trust_in(&f, config_path),
+        None => TrustState::TrustFileInvalid,
+    }
+}
+
+/// Testable core: inspect detailed [`TrustState`] of `config_path` against `trust_file`.
+pub(crate) fn inspect_config_trust_in(trust_file: &Path, config_path: &Path) -> TrustState {
+    let cfg_meta = match std::fs::symlink_metadata(config_path) {
+        Ok(m) => m,
+        Err(_) => return TrustState::MissingConfig,
+    };
+    if cfg_meta.file_type().is_symlink() {
+        return TrustState::SymlinkBlocked;
+    }
+    if cfg_meta.is_dir() {
+        return TrustState::IsDirectory;
+    }
+    if !cfg_meta.is_file() {
+        return TrustState::MissingConfig;
+    }
+
+    if let Some(parent) = trust_file.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return TrustState::TrustFileInvalid;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return TrustState::Untrusted;
+            }
+            Err(_) => return TrustState::TrustFileInvalid,
+        }
+    }
+
+    match std::fs::symlink_metadata(trust_file) {
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
+            return TrustState::TrustFileInvalid;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return TrustState::Untrusted;
+        }
+        Err(_) => return TrustState::TrustFileInvalid,
+    }
+
+    let Some(bytes) = read_regular_capped(trust_file) else {
+        return TrustState::TrustFileInvalid;
+    };
+    let Ok(content) = String::from_utf8(bytes) else {
+        return TrustState::TrustFileInvalid;
+    };
+
+    let target = canonical(config_path);
+    let Some(digest) = content_digest(&target) else {
+        return TrustState::TrustFileInvalid;
+    };
+
+    let mut saw_path_match = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (recorded, path) = parse_trust_line(line);
+        let entry = Path::new(path);
+        if entry.is_absolute() && canonical(entry) == target {
+            if recorded == Some(digest.as_str()) {
+                return TrustState::Trusted;
+            }
+            saw_path_match = true;
+        }
+    }
+
+    if saw_path_match {
+        TrustState::StaleDigest
+    } else {
+        TrustState::Untrusted
+    }
+}
+
 /// Whether `config_path` is listed in the default trusted-repos file.
 pub fn is_config_trusted(config_path: &Path) -> bool {
     match trusted_repos_file() {
@@ -134,24 +237,80 @@ pub fn add_trusted_config(config_path: &Path) -> Result<()> {
 /// Unix). Idempotent — a path already trusted with this content is a no-op;
 /// a line recorded for other content of the same path is replaced, so only
 /// the content reviewed last stays trusted.
-fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Result<()> {
-    // Directory trust does not exist (see `is_config_trusted_in`): refuse to
-    // write a line that can never match rather than report "Trusted".
-    if config_path.is_dir() {
-        anyhow::bail!(
-            "refusing to trust directory '{}': trust names one config file (e.g. {})",
-            config_path.display(),
-            config_path.join("selfware.toml").display()
-        );
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(trust_file) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to trust symlink '{}': trust targets a regular config file",
+                    config_path.display()
+                );
+            }
+            // Directory trust does not exist (see `is_config_trusted_in`): refuse to
+            // write a line that can never match rather than report "Trusted".
+            if meta.is_dir() {
+                anyhow::bail!(
+                    "refusing to trust directory '{}': trust names one config file (e.g. {})",
+                    config_path.display(),
+                    config_path.join("selfware.toml").display()
+                );
+            }
+            if !meta.is_file() {
+                anyhow::bail!(
+                    "refusing to trust non-regular file '{}'",
+                    config_path.display()
+                );
+            }
+        }
+        Err(_) if config_path.is_dir() => {
             anyhow::bail!(
-                "refusing to write trust file '{}': symlink or non-regular file",
-                trust_file.display()
+                "refusing to trust directory '{}': trust names one config file (e.g. {})",
+                config_path.display(),
+                config_path.join("selfware.toml").display()
             );
         }
+        Err(_) => {}
     }
+
+    if let Some(parent) = trust_file.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!(
+                    "refusing to write under symlinked or non-directory trust parent '{}'",
+                    parent.display()
+                );
+            }
+        }
+    }
+
+    let existing_raw = match std::fs::symlink_metadata(trust_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "refusing to write trust file '{}': symlink or non-regular file",
+                    trust_file.display()
+                );
+            }
+            let bytes = read_regular_capped(trust_file).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to update trust file '{}': unreadable or exceeds {} bytes",
+                    trust_file.display(),
+                    MAX_TRUST_FILE_BYTES
+                )
+            })?;
+            Some(String::from_utf8(bytes).map_err(|_| {
+                anyhow::anyhow!(
+                    "refusing to update trust file '{}': invalid UTF-8",
+                    trust_file.display()
+                )
+            })?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            anyhow::bail!("cannot inspect trust file '{}': {e}", trust_file.display());
+        }
+    };
+
     let target = canonical(config_path);
     let target_str = target.to_string_lossy();
     // `trusted_repos` is a newline-delimited list of absolute canonical paths.
@@ -176,6 +335,13 @@ fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Result<()> {
     })?;
     if let Some(parent) = trust_file.parent() {
         std::fs::create_dir_all(parent)?;
+        let parent_meta = std::fs::symlink_metadata(parent)?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            anyhow::bail!(
+                "refusing to write under symlinked or non-directory trust parent '{}'",
+                parent.display()
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -184,8 +350,7 @@ fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Result<()> {
     }
     // Drop any earlier line for this path (stale digest or legacy bare path):
     // trust follows the content reviewed now, not every content ever reviewed.
-    let mut existing: String = read_regular_capped(trust_file)
-        .and_then(|b| String::from_utf8(b).ok())
+    let mut existing: String = existing_raw
         .unwrap_or_default()
         .lines()
         .filter(|line| {
@@ -197,6 +362,116 @@ fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Result<()> {
     existing.push_str(&format!("{digest}  {target_str}\n"));
     crate::session::checkpoint::write_bytes_atomically(trust_file, existing.as_bytes(), 0o600)?;
     Ok(())
+}
+
+/// Canonicalize an existing or deleted config path for trust removal without
+/// following a symlinked leaf.
+fn canonical_for_removal(config_path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(config_path) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (config_path.parent(), config_path.file_name()) {
+        if let Ok(cp) = std::fs::canonicalize(parent) {
+            return cp.join(name);
+        }
+    }
+    config_path.to_path_buf()
+}
+
+/// Remove any trust entry for `config_path` from the default `trusted_repos` file.
+/// Returns `Ok(true)` if an entry was removed, `Ok(false)` if none existed.
+pub fn remove_trusted_config(config_path: &Path) -> Result<bool> {
+    let file =
+        trusted_repos_file().ok_or_else(|| anyhow::anyhow!("cannot resolve home directory"))?;
+    remove_trusted_config_from(&file, config_path)
+}
+
+/// Testable core: remove any trust entry matching `config_path` from `trust_file`.
+pub(crate) fn remove_trusted_config_from(trust_file: &Path, config_path: &Path) -> Result<bool> {
+    if let Ok(meta) = std::fs::symlink_metadata(config_path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to untrust symlink '{}': pass the regular config file path",
+                config_path.display()
+            );
+        }
+        if meta.is_dir() {
+            anyhow::bail!(
+                "refusing to untrust directory '{}': pass the config file path (e.g. {})",
+                config_path.display(),
+                config_path.join("selfware.toml").display()
+            );
+        }
+    }
+
+    if let Some(parent) = trust_file.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                anyhow::bail!(
+                    "refusing to read/write under symlinked or non-directory trust parent '{}'",
+                    parent.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                anyhow::bail!("cannot inspect trust parent '{}': {e}", parent.display());
+            }
+        }
+    }
+
+    let existing_raw = match std::fs::symlink_metadata(trust_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "refusing to update trust file '{}': symlink or non-regular file",
+                    trust_file.display()
+                );
+            }
+            let bytes = read_regular_capped(trust_file).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to update trust file '{}': unreadable or exceeds {} bytes",
+                    trust_file.display(),
+                    MAX_TRUST_FILE_BYTES
+                )
+            })?;
+            String::from_utf8(bytes).map_err(|_| {
+                anyhow::anyhow!(
+                    "refusing to update trust file '{}': invalid UTF-8",
+                    trust_file.display()
+                )
+            })?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            anyhow::bail!("cannot inspect trust file '{}': {e}", trust_file.display());
+        }
+    };
+
+    let target = canonical_for_removal(config_path);
+    let mut removed = false;
+    let mut kept = String::new();
+    for line in existing_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (_, path) = parse_trust_line(trimmed);
+        let entry = Path::new(path);
+        if entry.is_absolute() && (canonical(entry) == target || entry == target) {
+            removed = true;
+            continue;
+        }
+        kept.push_str(trimmed);
+        kept.push('\n');
+    }
+
+    if !removed {
+        return Ok(false);
+    }
+
+    crate::session::checkpoint::write_bytes_atomically(trust_file, kept.as_bytes(), 0o600)?;
+    Ok(true)
 }
 
 #[cfg(test)]

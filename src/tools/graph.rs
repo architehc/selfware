@@ -110,6 +110,9 @@ fn merge_scan_omissions(
     if omissions.git_probe_failed {
         dropped.insert("git_probe_failed".into(), json!(true));
     }
+    if omissions.gitignore_bypassed_for_ignored_root {
+        dropped.insert("gitignore_bypassed_for_ignored_root".into(), json!(true));
+    }
 }
 
 /// Wrap a tool payload in the honesty envelope. `measured_tokens` covers the

@@ -2,6 +2,7 @@
 //!
 //! Software you own. Software that knows you. Software that lasts.
 
+pub(crate) mod access_cmd;
 pub(crate) mod args;
 mod bench_cmd;
 pub(crate) mod engine_cmd;
@@ -12,6 +13,7 @@ mod improve_cmd;
 pub(crate) mod init_wizard;
 pub(crate) mod mobile_cmd;
 pub mod orchestrate_cmd;
+pub(crate) mod schedule_cmd;
 pub mod subagent_cmd;
 mod subcommands;
 mod task_cmd;
@@ -232,6 +234,8 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Engine { .. }
                 | Commands::Models { .. }
                 | Commands::Mobile { .. }
+                | Commands::Access { .. }
+                | Commands::Schedule { .. }
                 | Commands::Guide { .. }
                 | Commands::Tools { .. }
         )
@@ -842,20 +846,27 @@ pub async fn run() -> Result<()> {
         original_cwd.as_deref(),
     );
 
-    // Change to working directory
+    // Change to working directory (skip for `Commands::Schedule`, which treats
+    // global `-C/--workdir` as the safety-validated schedule job target or context)
     if let Some(ref workdir) = cli.workdir {
-        std::env::set_current_dir(workdir)
-            .map_err(|e| anyhow::anyhow!("Cannot enter garden '{}': {}", workdir, e))?;
+        if !matches!(&cli.command, Some(Commands::Schedule { .. })) {
+            std::env::set_current_dir(workdir)
+                .map_err(|e| anyhow::anyhow!("Cannot enter garden '{}': {}", workdir, e))?;
 
-        // Machine-readable output (--output-format json/stream-json) must stay
-        // valid: the garden banner would precede the JSON object on stdout and
-        // break every json.load(stdout). Drop it like the other human headers.
-        if should_print_garden_banner(cli.quiet, cli.output_format) {
-            println!(
-                "{} Entering garden: {}",
-                Glyphs::sprout(),
-                workdir.as_str().path_local()
+            // Machine-readable output (--output-format json/stream-json) must stay
+            // valid: the garden banner would precede the JSON object on stdout and
+            // break every json.load(stdout). Drop it like the other human headers.
+            let access_json = matches!(
+                &cli.command,
+                Some(Commands::Access { command }) if access_cmd::access_command_wants_json(command)
             );
+            if should_print_garden_banner(cli.quiet, cli.output_format) && !access_json {
+                println!(
+                    "{} Entering garden: {}",
+                    Glyphs::sprout(),
+                    workdir.as_str().path_local()
+                );
+            }
         }
     }
 
@@ -1097,6 +1108,70 @@ pub async fn run() -> Result<()> {
     }
     if let Some(Commands::Mobile { command }) = &cli.command {
         return mobile_cmd::run_mobile_command(command).await;
+    }
+    if let Some(Commands::Access { command }) = &cli.command {
+        let json_global = matches!(
+            cli.output_format,
+            HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+        );
+        let env_config = std::env::var("SELFWARE_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let p = std::path::PathBuf::from(&s);
+                if p.is_relative() {
+                    original_cwd.as_deref().map(|c| c.join(&p)).unwrap_or(p)
+                } else {
+                    p
+                }
+            });
+        let access_cfg = if cli.config.is_some() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else if env_config.is_some() {
+            env_config
+        } else if cli.workdir.is_none() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        return access_cmd::run_access_command(command, access_cfg.as_deref(), json_global).await;
+    }
+    if let Some(Commands::Schedule { command }) = &cli.command {
+        let json_global = matches!(
+            cli.output_format,
+            HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+        );
+        let env_config = std::env::var("SELFWARE_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let p = std::path::PathBuf::from(&s);
+                if p.is_relative() {
+                    original_cwd.as_deref().map(|c| c.join(&p)).unwrap_or(p)
+                } else {
+                    p
+                }
+            });
+        let sched_cfg = if cli.config.is_some() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else if env_config.is_some() {
+            env_config
+        } else if cli.workdir.is_none() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        return schedule_cmd::run_schedule_command_with_sandbox(
+            command,
+            sched_cfg.as_deref(),
+            cli.workdir.as_deref(),
+            json_global,
+            cli.sandbox,
+            cli.sandbox_image.as_deref(),
+        )
+        .await;
     }
     if let Some(Commands::Guide {
         models,
@@ -2987,24 +3062,71 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                     );
                                     continue;
                                 }
+                                let expected_model = agent.config().model.clone();
                                 let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
                                     target_url,
                                     "User Endpoint",
                                     None,
-                                    Some(&agent.config().model),
+                                    Some(&expected_model),
                                     Some(agent.config().context_length),
                                     None,
                                     std::time::Duration::from_millis(3000),
                                 )
                                 .await;
-                                let Some(chosen) = probed else {
+                                let chosen = match probed {
+                                    Some(chosen) => chosen,
+                                    None => {
+                                        if let Some(other) =
+                                            crate::boot::endpoint_scout::probe_openai_endpoint(
+                                                target_url,
+                                                "User Endpoint",
+                                                None,
+                                                None,
+                                                None,
+                                                None,
+                                                std::time::Duration::from_millis(1500),
+                                            )
+                                            .await
+                                        {
+                                            if crate::boot::endpoint_scout::boot_model_ids_agree(
+                                                &other.model,
+                                                &expected_model,
+                                            ) {
+                                                other
+                                            } else {
+                                                log_line(format!(
+                                                    "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
+                                                    crate::config::redact_endpoint(target_url),
+                                                    other.model,
+                                                    expected_model,
+                                                    crate::config::redact_endpoint(&agent.config().endpoint),
+                                                ));
+                                                continue;
+                                            }
+                                        } else {
+                                            log_line(format!(
+                                                "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint serving `{}` (active endpoint `{}` unchanged).",
+                                                crate::config::redact_endpoint(target_url),
+                                                expected_model,
+                                                crate::config::redact_endpoint(&agent.config().endpoint),
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                };
+                                if !crate::boot::endpoint_scout::boot_model_ids_agree(
+                                    &chosen.model,
+                                    &expected_model,
+                                ) {
                                     log_line(format!(
-                                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint (active endpoint `{}` unchanged).",
+                                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
                                         crate::config::redact_endpoint(target_url),
+                                        chosen.model,
+                                        expected_model,
                                         crate::config::redact_endpoint(&agent.config().endpoint),
                                     ));
                                     continue;
-                                };
+                                }
                                 let live_ctx = chosen.context_length;
                                 let latency_ms = chosen.latency_ms;
                                 match agent.apply_scouted_endpoint(&chosen) {
@@ -5416,10 +5538,12 @@ max_recovery_attempts = 3
         Commands::Engine { .. }
         | Commands::Models { .. }
         | Commands::Mobile { .. }
+        | Commands::Access { .. }
+        | Commands::Schedule { .. }
         | Commands::Guide { .. }
         | Commands::Tools(_) => {
             unreachable!(
-                "engine, models, mobile, guide, and tools commands are handled before Config::load"
+                "engine, models, mobile, access, schedule, guide, and tools commands are handled before Config::load"
             );
         }
 

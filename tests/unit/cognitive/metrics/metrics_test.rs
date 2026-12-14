@@ -471,3 +471,48 @@ fn clean_success_rate_follows_the_banner_not_the_completion() {
     let loaded: PerformanceSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(loaded.clean_success_rate, None);
 }
+
+#[cfg(unix)]
+#[test]
+fn metrics_store_refuses_symlinked_ancestor_above_selfware() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+    let store = MetricsStore::with_path(
+        home_link
+            .join(".selfware")
+            .join("metrics")
+            .join("snapshots.jsonl"),
+    );
+
+    // 1. Neither `.selfware` nor `metrics` exists yet inside `real_target`.
+    assert!(
+        store.load_all().is_err(),
+        "load_all must fail closed on missing leaf under symlinked ancestor instead of Ok([])"
+    );
+    assert!(store.latest().is_err());
+    assert!(store.trend(10).is_err());
+    assert!(store.running_average(10).is_err());
+    assert!(
+        store.record(&completed(3, 5, 1000)).is_err(),
+        "record() must refuse create_dir_all through symlinked ancestor"
+    );
+    assert!(!real_target.join(".selfware").exists());
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+    //    existing ancestor is real while `home_link` above it is a symlink), both load and record
+    //    must still fail closed without creating `metrics`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(store.load_all().is_err());
+    assert!(store.latest().is_err());
+    assert!(store.trend(10).is_err());
+    assert!(store.running_average(10).is_err());
+    assert!(store.record(&completed(3, 5, 1000)).is_err());
+    assert!(
+        !real_target.join(".selfware").join("metrics").exists(),
+        "metrics directory must never be created inside real_target"
+    );
+}

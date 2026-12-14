@@ -2396,7 +2396,28 @@ impl VectorStore {
             "indexed source file",
         )?)
         .with_context(|| format!("Indexed source file is not UTF-8: {}", file_path.display()))?;
-        let chunks = self.chunker.chunk(&content, file_path);
+        self.index_loaded_content(collection_name, file_path, &content)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn index_raw_content_for_test(
+        &mut self,
+        collection_name: &str,
+        file_path: &Path,
+        content: &str,
+    ) -> Result<usize> {
+        self.index_loaded_content(collection_name, file_path, content)
+            .await
+    }
+
+    async fn index_loaded_content(
+        &mut self,
+        collection_name: &str,
+        file_path: &Path,
+        content: &str,
+    ) -> Result<usize> {
+        let chunks = self.chunker.chunk(content, file_path);
         let chunk_count = chunks.len();
 
         // Generate embeddings

@@ -662,16 +662,16 @@ async fn non_llama_html_server_is_rejected_by_is_boot_server_healthy() {
         "Arbitrary non-boot catalog ID must not pass generic boot server health verification"
     );
 
-    // 7. Spawn a real llama-server or native-server shape: `/health` with slots OR
-    // native-engine proof OR `/v1/models` with `owned_by: "llamacpp"` + `meta` AND a
-    // matching configured boot model ID — MUST pass.
+    // 7. Spawn a real llama-server or native-server shape: `/health` with matching
+    // `model` AND either slots/native-engine proof OR `/v1/models` with
+    // `owned_by: "llamacpp"` AND a matching configured boot model ID — MUST pass.
     for (health_body, models_body) in [
         (
-            r#"{"status":"ok","slots_idle":1,"slots_processing":0}"#,
+            r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"boot-assistant"}"#,
             r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#,
         ),
         (
-            r#"{"status":"ok"}"#,
+            r#"{"status":"ok","model":"boot-assistant"}"#,
             r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#,
         ),
         (
@@ -767,6 +767,67 @@ async fn non_llama_html_server_is_rejected_by_is_boot_server_healthy() {
             diag.failure_class,
             crate::boot::env_doctor::EndpointFailureClass::Unknown,
             "diagnose_endpoint_live must reject slots_idle + bare id-only row (expected={expected:?}): {diag:?}"
+        );
+    }
+
+    // 9. Missing `health.model` (whether `{"status":"ok","slots_idle":1}` or 404 `/health`)
+    // paired with `owned_by: "llamacpp"` on `/v1/models` MUST also be rejected across
+    // `is_boot_server_healthy`, `probe_openai_endpoint`, and `diagnose_endpoint_live`.
+    let missing_hm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let missing_hm_port = missing_hm_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = missing_hm_listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /v1/models") {
+                r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#
+            } else {
+                r#"{"status":"ok","slots_idle":1}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    assert!(
+        !super::is_boot_server_healthy(missing_hm_port).await,
+        "missing health.model must not pass is_boot_server_healthy even with owned_by: llamacpp"
+    );
+    let missing_hm_ep = format!("http://127.0.0.1:{missing_hm_port}/v1");
+    assert!(
+        crate::boot::endpoint_scout::probe_openai_endpoint(
+            &missing_hm_ep,
+            "Missing Health Model",
+            None,
+            Some("boot-assistant"),
+            None,
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .is_none(),
+        "probe_openai_endpoint must reject loopback row when health.model is omitted even with owned_by: llamacpp"
+    );
+    for expected in [Some("boot-assistant"), None] {
+        let diag = crate::boot::env_doctor::diagnose_endpoint_live(
+            &missing_hm_ep,
+            expected,
+            None,
+            false,
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            diag.failure_class,
+            crate::boot::env_doctor::EndpointFailureClass::Unknown,
+            "diagnose_endpoint_live must reject missing health.model + owned_by: llamacpp (expected={expected:?}): {diag:?}"
         );
     }
 }
@@ -1877,7 +1938,7 @@ async fn spawn_server_records_live_props_n_ctx_and_rejects_explicit_undercut() {
                 } else if req.starts_with("GET /props") {
                     format!(r#"{{"default_generation_settings":{{"n_ctx":{live_n_ctx}}}}}"#)
                 } else {
-                    r#"{"status":"ok","slots_idle":1}"#.to_string()
+                    r#"{"status":"ok","slots_idle":1,"model":"boot-assistant"}"#.to_string()
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
