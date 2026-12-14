@@ -14,7 +14,7 @@ import org.junit.Test
 
 /**
  * JVM unit tests verifying:
- * 1. Unified 1-tap studio route enum & mapping (all 4 newest studios reachable + intent keys preserved).
+ * 1. Unified 1-tap studio route enum & mapping (all 6 Sovereign Studios reachable + intent keys preserved).
  * 2. Non-breaking `"0\u00A0B"` byte formatting helper for crisp `fontScale = 2.0f` badges.
  * 3. Full-pixel responsive Bento column calculation (`360dp -> 1`, `720dp -> 2`, `1024dp -> 2/3`).
  * 4. Collapsible top chrome (`isChromeCollapsed`) vertical pixel-ratio math (`>= 92%`).
@@ -22,20 +22,26 @@ import org.junit.Test
 class UnifiedFullPixelNavigationUnitTest {
 
     @Test
-    fun unifiedStudioRoutesExposeAllFourStudiosWithDeterministicWireMapping() {
+    fun unifiedStudioRoutesExposeAllTenStudiosWithDeterministicWireMapping() {
         val routes = UnifiedStudioRoute.entries
         assertEquals(UnifiedStudioRoute.STUDIO_COUNT, routes.size)
-        assertEquals(4, routes.size)
+        assertEquals(10, routes.size)
 
         val expectedIds = listOf(
             "live_ui_sculptor",
             "pq_wallet_percolator_publish",
             "hardware_setup_human_pq",
-            "markdown_context_workspace"
+            "markdown_context_workspace",
+            "heartbeat_pipeline_synergy",
+            "deep_assistant_migrations",
+            "automation_dataflow",
+            "vision_self_maintenance",
+            "hardware_experiment_lab",
+            "sovereign_saas_cowork"
         )
         assertEquals(expectedIds, routes.map { it.wireId })
-        assertEquals(4, routes.map { it.cardTestTag }.toSet().size)
-        assertEquals(4, routes.map { it.modalTestTag }.toSet().size)
+        assertEquals(10, routes.map { it.cardTestTag }.toSet().size)
+        assertEquals(10, routes.map { it.modalTestTag }.toSet().size)
 
         for (route in routes) {
             assertTrue("Route ${route.name} must have a title", route.title.isNotBlank())

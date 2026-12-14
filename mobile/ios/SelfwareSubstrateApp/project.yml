@@ -57,6 +57,14 @@ targets:
         NSLocalNetworkUsageDescription: "Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled."
         NSFaceIDUsageDescription: "Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants."
         NSCameraUsageDescription: "Selfware Substrate uses the camera strictly on-device for local QR pairing, document OCR, and air-gapped recovery shard scanning with zero cloud egress."
+        NSBluetoothAlwaysUsageDescription: "Selfware Substrate scans and decodes allowlisted Bluetooth LE peripherals strictly on-device when explicitly granted, with 0 B cloud egress."
+        NSMotionUsageDescription: "Selfware Substrate reads CoreMotion accelerometer, gyroscope, and barometer telemetry strictly on-device for local micro-apps with 0 B cloud egress."
+        NFCReaderUsageDescription: "Selfware Substrate reads and writes foreground NFC NDEF tags strictly on-device for local routines and air-gapped recovery shards with 0 B cloud egress."
+        NSLocationWhenInUseUsageDescription: "Selfware Substrate acquires local offline GNSS coordinates strictly on-device when foreground location is explicitly granted, with 0 B cloud egress."
+        ITSAppUsesNonExemptEncryption: false
+        BGTaskSchedulerPermittedIdentifiers:
+          - design.selfware.substrate.heartbeat.refresh
+          - design.selfware.substrate.vault.maintenance
     settings:
       base:
         PRODUCT_NAME: SelfwareSubstrate

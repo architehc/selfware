@@ -1077,7 +1077,7 @@ fn normalize_unix_seconds(raw: u64) -> u64 {
 fn parse_iso8601_utc_unix(raw: &str) -> Option<u64> {
     let s = raw.trim();
     let bytes = s.as_bytes();
-    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if !s.is_ascii() || bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;

@@ -191,6 +191,8 @@ public struct DeviceHardwareIdentity: Equatable, Hashable, Sendable {
         "iPad14,11": KnownModelSpec(marketingName: "iPad Air 13", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
         "iPad16,1": KnownModelSpec(marketingName: "iPad mini (7th gen)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
         "iPad16,2": KnownModelSpec(marketingName: "iPad mini (7th gen)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
+        "iPad19,1": KnownModelSpec(marketingName: "iPad mini (2026)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
+        "iPad19,2": KnownModelSpec(marketingName: "iPad mini (2026)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
         "iPad13,4": KnownModelSpec(marketingName: "iPad Pro 11 (3rd gen)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
         "iPad13,5": KnownModelSpec(marketingName: "iPad Pro 11 (3rd gen)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
         "iPad13,6": KnownModelSpec(marketingName: "iPad Pro 11 (3rd gen)", tier: .ipadProPencil, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: true),
@@ -327,18 +329,30 @@ public struct TopStatusBarScrollScrim: View {
     }
 
     public var body: some View {
-        LinearGradient(
-            stops: [
-                .init(color: backgroundColor.opacity(0.98), location: 0.0),
-                .init(color: backgroundColor.opacity(0.82), location: 0.55),
-                .init(color: backgroundColor.opacity(0.0), location: 1.0),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        GeometryReader { proxy in
+            let topInset = max(0, proxy.safeAreaInsets.top)
+            VStack(spacing: 0) {
+                if topInset > 0 {
+                    backgroundColor
+                        .opacity(0.98)
+                        .frame(height: topInset)
+                }
+                LinearGradient(
+                    stops: [
+                        .init(color: backgroundColor.opacity(0.98), location: 0.0),
+                        .init(color: backgroundColor.opacity(0.84), location: 0.50),
+                        .init(color: backgroundColor.opacity(0.0), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: fadeHeight)
+            }
+            .frame(maxWidth: .infinity, alignment: .top)
+            .offset(y: -topInset)
+        }
         .frame(maxWidth: .infinity)
         .frame(height: fadeHeight)
-        .ignoresSafeArea(edges: .top)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

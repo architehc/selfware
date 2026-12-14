@@ -2,6 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>design.selfware.substrate.heartbeat.refresh</string>
+		<string>design.selfware.substrate.vault.maintenance</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -20,14 +25,24 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>NFCReaderUsageDescription</key>
+	<string>Selfware Substrate reads and writes foreground NFC NDEF tags strictly on-device for local routines and air-gapped recovery shards with 0 B cloud egress.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Selfware Substrate scans and decodes allowlisted Bluetooth LE peripherals strictly on-device when explicitly granted, with 0 B cloud egress.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Selfware Substrate uses the camera strictly on-device for local QR pairing, document OCR, and air-gapped recovery shard scanning with zero cloud egress.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Selfware Substrate acquires local offline GNSS coordinates strictly on-device when foreground location is explicitly granted, with 0 B cloud egress.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Selfware Substrate captures your voice strictly on-device so Phi can morph micro-apps locally with zero cloud egress.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Selfware Substrate reads CoreMotion accelerometer, gyroscope, and barometer telemetry strictly on-device for local micro-apps with 0 B cloud egress.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers.</string>
 	<key>UIApplicationSceneManifest</key>

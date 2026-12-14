@@ -138,7 +138,8 @@ final class LiveUiSculptorAndMarkdownRealDeviceUITests: XCTestCase {
 
         let egressBadge = app.staticTexts["sculptor_egress_badge"]
         XCTAssertTrue(egressBadge.waitForExistence(timeout: 10), "Expected 0 B CLOUD badge")
-        XCTAssertTrue(egressBadge.label.contains("0 B CLOUD"), "Unexpected egress label: \(egressBadge.label)")
+        let normalizedEgress = egressBadge.label.replacingOccurrences(of: "\u{00A0}", with: " ")
+        XCTAssertTrue(normalizedEgress.contains("0 B CLOUD"), "Unexpected egress label: \(egressBadge.label)")
 
         let wireSelTag = app.staticTexts["sculptor_wire_sel_tag"]
         XCTAssertTrue(wireSelTag.waitForExistence(timeout: 10), "Expected sculptor_wire_sel_tag")
@@ -201,7 +202,10 @@ final class LiveUiSculptorAndMarkdownRealDeviceUITests: XCTestCase {
         // Confirm version badge back at v3 and still 0 B cloud egress
         scrollToTop(in: app, anchor: title)
         waitForLabel(of: versionTag, containing: "v3")
-        XCTAssertTrue(egressBadge.label.contains("0 B CLOUD"))
+        XCTAssertTrue(
+            egressBadge.label.replacingOccurrences(of: "\u{00A0}", with: " ").contains("0 B CLOUD"),
+            "Unexpected egress label after undo: \(egressBadge.label)"
+        )
 
         emitReceipt(
             suite: "live_ui_sculptor",
@@ -230,7 +234,10 @@ final class LiveUiSculptorAndMarkdownRealDeviceUITests: XCTestCase {
 
         let zeroEgressBadge = app.staticTexts["workspace_zero_egress_badge"]
         XCTAssertTrue(zeroEgressBadge.waitForExistence(timeout: 10))
-        XCTAssertTrue(zeroEgressBadge.label.contains("0 B EGRESS"))
+        XCTAssertTrue(
+            zeroEgressBadge.label.replacingOccurrences(of: "\u{00A0}", with: " ").contains("0 B EGRESS"),
+            "Unexpected workspace egress badge: \(zeroEgressBadge.label)"
+        )
 
         let activeGoal = app.staticTexts["intent_active_goal_text"]
         XCTAssertTrue(activeGoal.waitForExistence(timeout: 10), "Expected INTENT.md active_goal text")
@@ -360,7 +367,10 @@ final class LiveUiSculptorAndMarkdownRealDeviceUITests: XCTestCase {
         )
         XCTAssertTrue(exportReceipt.label.contains("EXPORTED"))
         XCTAssertTrue(exportReceipt.label.contains("ML-DSA-65"))
-        XCTAssertTrue(exportReceipt.label.contains("0 B"))
+        XCTAssertTrue(
+            exportReceipt.label.replacingOccurrences(of: "\u{00A0}", with: " ").contains("0 B"),
+            "Unexpected export receipt badge: \(exportReceipt.label)"
+        )
         captureMilestone(named: "11_markdown_swzip_blueprint_preview", detail: "Sanitized .swzip ML-DSA-65 Airlock Preview + Signed Receipt")
 
         emitReceipt(

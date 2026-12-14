@@ -89,6 +89,12 @@ pub enum AppArchetypeError {
         /// Unknown radius token.
         radius: String,
     },
+    /// Unknown surface material finish token.
+    #[error("unknown surface_material '{surface_material}'")]
+    UnknownSurfaceMaterial {
+        /// Unknown surface material token.
+        surface_material: String,
+    },
     /// Unknown full-pixel spatial canvas mode token.
     #[error("unknown spatial_mode '{spatial_mode}'")]
     UnknownSpatialMode {
@@ -744,7 +750,7 @@ impl OklchColor {
     }
 }
 
-/// The 10 canonical OKLCH color-harmony palette presets.
+/// The 16 canonical OKLCH color-harmony palette presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PalettePreset {
@@ -769,11 +775,23 @@ pub enum PalettePreset {
     HighLegibility,
     /// Adaptive Material You tonal seed palette synced dynamically on Android 12+.
     MaterialYouSeed,
+    /// Crisp cool light slate/ice canvas paired with glacial indigo accents.
+    NordicFrost,
+    /// Calm organic matcha-sage studio accent on soft botanical slate surfaces.
+    MatchaStudio,
+    /// Warm artisanal terracotta and sandstone light canvas.
+    TerracottaClay,
+    /// Braun / Teenage Engineering matte graphite chassis with signal orange accent.
+    DieterIndustrial,
+    /// Deep obsidian canvas with WCAG-solved electric lime-chartreuse signal accent.
+    CyberAcid,
+    /// Distraction-free ultra-high-contrast e-ink paper light canvas with deep charcoal ink (AAA default).
+    EinkMonochrome,
 }
 
 impl PalettePreset {
-    /// All 10 canonical palette presets in deterministic order.
-    pub const ALL: [Self; 10] = [
+    /// All 16 canonical palette presets in deterministic order.
+    pub const ALL: [Self; 16] = [
         Self::MidnightEmerald,
         Self::WarmPaper,
         Self::TactilePlay,
@@ -784,6 +802,12 @@ impl PalettePreset {
         Self::SolarAmber,
         Self::HighLegibility,
         Self::MaterialYouSeed,
+        Self::NordicFrost,
+        Self::MatchaStudio,
+        Self::TerracottaClay,
+        Self::DieterIndustrial,
+        Self::CyberAcid,
+        Self::EinkMonochrome,
     ];
 
     /// Canonical `snake_case` wire identifier.
@@ -799,6 +823,12 @@ impl PalettePreset {
             Self::SolarAmber => "solar_amber",
             Self::HighLegibility => "high_legibility",
             Self::MaterialYouSeed => "material_you_seed",
+            Self::NordicFrost => "nordic_frost",
+            Self::MatchaStudio => "matcha_studio",
+            Self::TerracottaClay => "terracotta_clay",
+            Self::DieterIndustrial => "dieter_industrial",
+            Self::CyberAcid => "cyber_acid",
+            Self::EinkMonochrome => "eink_monochrome",
         }
     }
 
@@ -815,6 +845,12 @@ impl PalettePreset {
             "solar_amber" | "solar" | "amber" => Some(Self::SolarAmber),
             "high_legibility" | "hc_a11y" | "high_contrast" | "aaa" => Some(Self::HighLegibility),
             "material_you_seed" | "material_you" | "dynamic" => Some(Self::MaterialYouSeed),
+            "nordic_frost" | "nordic" | "frost" | "glacial" => Some(Self::NordicFrost),
+            "matcha_studio" | "matcha" | "botanical" | "sage" => Some(Self::MatchaStudio),
+            "terracotta_clay" | "terracotta" | "clay" | "sandstone" => Some(Self::TerracottaClay),
+            "dieter_industrial" | "dieter" | "industrial" | "braun" => Some(Self::DieterIndustrial),
+            "cyber_acid" | "cyber" | "acid" | "chartreuse" => Some(Self::CyberAcid),
+            "eink_monochrome" | "eink" | "e_ink" | "monochrome" => Some(Self::EinkMonochrome),
             _ => None,
         }
     }
@@ -872,17 +908,165 @@ impl PalettePreset {
                 c: 0.14,
                 h: 192.0,
             },
+            Self::NordicFrost => OklchColor {
+                l: 0.55,
+                c: 0.15,
+                h: 266.0,
+            },
+            Self::MatchaStudio => OklchColor {
+                l: 0.58,
+                c: 0.11,
+                h: 142.0,
+            },
+            Self::TerracottaClay => OklchColor {
+                l: 0.53,
+                c: 0.13,
+                h: 38.0,
+            },
+            Self::DieterIndustrial => OklchColor {
+                l: 0.63,
+                c: 0.19,
+                h: 50.0,
+            },
+            Self::CyberAcid => OklchColor {
+                l: 0.78,
+                c: 0.21,
+                h: 126.0,
+            },
+            Self::EinkMonochrome => OklchColor {
+                l: 0.22,
+                c: 0.0,
+                h: 0.0,
+            },
         }
     }
 
     /// Whether this preset defaults to a light surface canvas (`true`) or dark canvas (`false`).
     pub const fn is_light_default(self) -> bool {
-        matches!(self, Self::WarmPaper | Self::SwissFinance)
+        matches!(
+            self,
+            Self::WarmPaper
+                | Self::SwissFinance
+                | Self::NordicFrost
+                | Self::TerracottaClay
+                | Self::EinkMonochrome
+        )
     }
 
     /// Whether this preset defaults to WCAG 2.1 AAA (`>= 7.0:1`) contrast floor.
     pub const fn requires_aaa_default(self) -> bool {
-        matches!(self, Self::HighLegibility)
+        matches!(self, Self::HighLegibility | Self::EinkMonochrome)
+    }
+}
+
+/// Orthogonal surface material finish controlling card border weight, elevation shadow,
+/// and backdrop blur independently of palette hue and corner radius.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceMaterial {
+    /// Clean non-reflective matte cards with subtle elevation and hairline stroke.
+    #[default]
+    MatteFlat,
+    /// Translucent frosted glass material with soft backdrop blur and specular hairline border.
+    FrostedGlass,
+    /// Ultra-crisp architectural hairline grid with zero shadow elevation.
+    HairlineGrid,
+    /// Tactile hardware-inspired chassis (Braun / Teenage Engineering) with crisp bevel border and firm lift.
+    TactileHardware,
+    /// Warm tactile paper surface with subtle grain and gentle card lift.
+    PaperGrain,
+    /// Distraction-free e-ink flat surface with crisp monochrome ink rule, zero blur, and zero shadow elevation.
+    EinkFlat,
+}
+
+impl SurfaceMaterial {
+    /// All 6 canonical surface materials in deterministic order.
+    pub const ALL: [Self; 6] = [
+        Self::MatteFlat,
+        Self::FrostedGlass,
+        Self::HairlineGrid,
+        Self::TactileHardware,
+        Self::PaperGrain,
+        Self::EinkFlat,
+    ];
+
+    /// Canonical `snake_case` wire identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MatteFlat => "matte_flat",
+            Self::FrostedGlass => "frosted_glass",
+            Self::HairlineGrid => "hairline_grid",
+            Self::TactileHardware => "tactile_hardware",
+            Self::PaperGrain => "paper_grain",
+            Self::EinkFlat => "eink_flat",
+        }
+    }
+
+    /// Parse a surface material token (case-insensitive, hyphen-tolerant).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "matte_flat" | "matte" | "flat" => Some(Self::MatteFlat),
+            "frosted_glass" | "frosted" | "glass" | "glassmorphism" => Some(Self::FrostedGlass),
+            "hairline_grid" | "hairline" | "wireframe" => Some(Self::HairlineGrid),
+            "tactile_hardware" | "hardware" | "braun" | "bevel" => Some(Self::TactileHardware),
+            "paper_grain" | "grain" | "paper_textured" => Some(Self::PaperGrain),
+            "eink_flat" | "eink" | "e_ink" | "eink_paper" => Some(Self::EinkFlat),
+            _ => None,
+        }
+    }
+
+    /// Card/container border stroke width in logical pt/dp.
+    pub const fn border_width_pt(self) -> f32 {
+        match self {
+            Self::MatteFlat => 1.0,
+            Self::FrostedGlass => 0.75,
+            Self::HairlineGrid => 0.5,
+            Self::TactileHardware => 1.5,
+            Self::PaperGrain => 1.0,
+            Self::EinkFlat => 1.25,
+        }
+    }
+
+    /// Shadow elevation height in logical pt/dp (`0.0` for flat/grid/e-ink surfaces).
+    pub const fn elevation_pt(self) -> f32 {
+        match self {
+            Self::MatteFlat => 1.0,
+            Self::FrostedGlass => 4.0,
+            Self::HairlineGrid => 0.0,
+            Self::TactileHardware => 3.0,
+            Self::PaperGrain => 1.5,
+            Self::EinkFlat => 0.0,
+        }
+    }
+
+    /// Backdrop translucency blur radius in logical pt/dp (`> 0.0` only on [`Self::FrostedGlass`]).
+    pub const fn backdrop_blur_radius(self) -> f32 {
+        match self {
+            Self::FrostedGlass => 18.0,
+            Self::MatteFlat
+            | Self::HairlineGrid
+            | Self::TactileHardware
+            | Self::PaperGrain
+            | Self::EinkFlat => 0.0,
+        }
+    }
+
+    /// Default authentic surface material paired with a canonical [`PalettePreset`].
+    pub const fn default_for_palette(palette: PalettePreset) -> Self {
+        match palette {
+            PalettePreset::WarmPaper | PalettePreset::TerracottaClay => Self::PaperGrain,
+            PalettePreset::NordicFrost | PalettePreset::CalmTimeline => Self::FrostedGlass,
+            PalettePreset::SwissFinance | PalettePreset::BrutalistInk => Self::HairlineGrid,
+            PalettePreset::DieterIndustrial | PalettePreset::TactilePlay => Self::TactileHardware,
+            PalettePreset::EinkMonochrome => Self::EinkFlat,
+            PalettePreset::MidnightEmerald
+            | PalettePreset::MatchaStudio
+            | PalettePreset::OledFocus
+            | PalettePreset::SolarAmber
+            | PalettePreset::HighLegibility
+            | PalettePreset::MaterialYouSeed
+            | PalettePreset::CyberAcid => Self::MatteFlat,
+        }
     }
 }
 
@@ -1012,9 +1196,22 @@ pub struct ResolvedThemeTokens {
     pub min_text_contrast_ratio: f64,
     /// Minimum measured WCAG 2.1 contrast ratio of `accent_hex` on active canvas/surface.
     pub min_accent_contrast_ratio: f64,
+    /// Optional orthogonal surface material finish (defaults via [`SurfaceMaterial::default_for_palette`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_material: Option<SurfaceMaterial>,
 }
 
 impl ResolvedThemeTokens {
+    /// Return the effective [`SurfaceMaterial`] for these theme tokens (falling back to
+    /// [`SurfaceMaterial::default_for_palette`] when deserialized from legacy JSON omitting
+    /// `surface_material`).
+    pub const fn effective_surface_material(&self) -> SurfaceMaterial {
+        match self.surface_material {
+            Some(m) => m,
+            None => SurfaceMaterial::default_for_palette(self.preset),
+        }
+    }
+
     /// Return a cloned [`MicroAppBundle`] whose `accent_hex` and any `ProgressBar.accent_hex`
     /// tokens are projected to this theme's exact OKLCH-verified accent for `theme`.
     pub fn project_bundle_for_theme(
@@ -1812,6 +2009,9 @@ pub struct StyleGenome {
     /// Optional active polymorphic data view lens (`None` preserves archetype default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_lens: Option<PolymorphicViewLens>,
+    /// Optional orthogonal surface material finish (`None` resolves via [`SurfaceMaterial::default_for_palette`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_material: Option<SurfaceMaterial>,
 }
 
 impl StyleGenome {
@@ -1838,6 +2038,16 @@ impl StyleGenome {
             color_tune_history: Vec::new(),
             spatial_mode: None,
             view_lens: None,
+            surface_material: None,
+        }
+    }
+
+    /// Return the effective orthogonal [`SurfaceMaterial`] for this genome, falling back to
+    /// [`SurfaceMaterial::default_for_palette`] when no explicit material override is active.
+    pub const fn effective_surface_material(&self) -> SurfaceMaterial {
+        match self.surface_material {
+            Some(m) => m,
+            None => SurfaceMaterial::default_for_palette(self.palette),
         }
     }
 
@@ -1936,22 +2146,42 @@ impl StyleGenome {
 
         let (bg_hex, surface_hex, surface_elevated_hex, text_primary_seed, text_muted_seed) =
             if is_light {
-                if self.palette == PalettePreset::WarmPaper {
-                    (
+                match self.palette {
+                    PalettePreset::WarmPaper => (
                         "#FAF7F2".to_string(),
                         "#FFFFFF".to_string(),
                         "#F1ECE3".to_string(),
                         OklchColor::new(0.20, 0.02, 45.0),
                         OklchColor::new(0.42, 0.02, 45.0),
-                    )
-                } else {
-                    (
+                    ),
+                    PalettePreset::NordicFrost => (
+                        "#F2F6FA".to_string(),
+                        "#FFFFFF".to_string(),
+                        "#E7EFF7".to_string(),
+                        OklchColor::new(0.19, 0.02, 255.0),
+                        OklchColor::new(0.42, 0.02, 255.0),
+                    ),
+                    PalettePreset::TerracottaClay => (
+                        "#F9F3EC".to_string(),
+                        "#FFFDF9".to_string(),
+                        "#EFE4D8".to_string(),
+                        OklchColor::new(0.20, 0.025, 38.0),
+                        OklchColor::new(0.42, 0.025, 38.0),
+                    ),
+                    PalettePreset::EinkMonochrome => (
+                        "#F5F5F0".to_string(),
+                        "#FAFAF6".to_string(),
+                        "#EAEAE3".to_string(),
+                        OklchColor::new(0.14, 0.0, 0.0),
+                        OklchColor::new(0.32, 0.0, 0.0),
+                    ),
+                    _ => (
                         "#F8F9FA".to_string(),
                         "#FFFFFF".to_string(),
                         "#F1F5F9".to_string(),
                         OklchColor::new(0.18, 0.02, 250.0),
                         OklchColor::new(0.42, 0.02, 250.0),
-                    )
+                    ),
                 }
             } else if self.oled_black || wcag_aaa {
                 (
@@ -1962,13 +2192,36 @@ impl StyleGenome {
                     OklchColor::new(0.84, 0.01, self.seed_oklch.h),
                 )
             } else {
-                (
-                    "#0A0C0F".to_string(),
-                    "#111418".to_string(),
-                    "#161B22".to_string(),
-                    OklchColor::new(0.96, 0.01, self.seed_oklch.h),
-                    OklchColor::new(0.74, 0.02, self.seed_oklch.h),
-                )
+                match self.palette {
+                    PalettePreset::MatchaStudio => (
+                        "#0D110E".to_string(),
+                        "#131915".to_string(),
+                        "#19211C".to_string(),
+                        OklchColor::new(0.96, 0.01, 142.0),
+                        OklchColor::new(0.75, 0.02, 142.0),
+                    ),
+                    PalettePreset::DieterIndustrial => (
+                        "#111214".to_string(),
+                        "#181A1D".to_string(),
+                        "#202226".to_string(),
+                        OklchColor::new(0.96, 0.005, 50.0),
+                        OklchColor::new(0.76, 0.01, 50.0),
+                    ),
+                    PalettePreset::CyberAcid => (
+                        "#060807".to_string(),
+                        "#0C100E".to_string(),
+                        "#131916".to_string(),
+                        OklchColor::new(0.97, 0.01, 126.0),
+                        OklchColor::new(0.76, 0.02, 126.0),
+                    ),
+                    _ => (
+                        "#0A0C0F".to_string(),
+                        "#111418".to_string(),
+                        "#161B22".to_string(),
+                        OklchColor::new(0.96, 0.01, self.seed_oklch.h),
+                        OklchColor::new(0.74, 0.02, self.seed_oklch.h),
+                    ),
+                }
             };
 
         let active_bgs = [
@@ -2074,6 +2327,7 @@ impl StyleGenome {
             },
             min_text_contrast_ratio,
             min_accent_contrast_ratio: (min_accent_cr * 100.0).round() / 100.0,
+            surface_material: Some(self.effective_surface_material()),
         }
     }
 }
@@ -2227,6 +2481,9 @@ pub struct AppArchetypeSpec {
     pub default_font_pair: FontPairGenome,
     /// Default spacing density preset.
     pub default_density: LayoutDensity,
+    /// Default orthogonal surface material finish derived from `default_palette`.
+    #[serde(default)]
+    pub default_surface_material: SurfaceMaterial,
     /// Semantic slot map for all 7 canonical regions.
     pub semantic_slots: SemanticSlotsSpec,
     /// Device-specific hardware/OS capabilities bound to this archetype.
@@ -6028,6 +6285,7 @@ fn seed_to_spec(seed: &ArchetypeSeed, device_group: &str) -> AppArchetypeSpec {
         default_palette: seed.default_palette,
         default_font_pair: seed.default_font_pair,
         default_density: seed.default_density,
+        default_surface_material: SurfaceMaterial::default_for_palette(seed.default_palette),
         semantic_slots: SemanticSlotsSpec {
             hero_kpi: format!(
                 "{} ({})",
@@ -6452,6 +6710,10 @@ pub struct RecallArchetypeRequest {
     /// Optional corner radius override (`"sharp"`, `"soft"`, `"pill_soft"`).
     #[serde(default)]
     pub radius: Option<String>,
+    /// Optional orthogonal surface material finish override (`"matte_flat"`, `"frosted_glass"`,
+    /// `"hairline_grid"`, `"tactile_hardware"`, `"paper_grain"`, `"eink_flat"`).
+    #[serde(default, alias = "material")]
+    pub surface_material: Option<String>,
     /// Target device group ID for honest hardware feature binding (defaults to `"dg1_iphone_pro_metal"`).
     #[serde(default)]
     pub device_group: Option<String>,
@@ -6523,8 +6785,19 @@ pub fn recall_app_archetype_bundle(
         }
         _ => seed.default_radius,
     };
+    let surface_material = match req.surface_material.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(SurfaceMaterial::parse(raw).ok_or_else(|| {
+                AppArchetypeError::UnknownSurfaceMaterial {
+                    surface_material: raw.to_string(),
+                }
+            })?)
+        }
+        _ => None,
+    };
 
     let mut style = StyleGenome::from_defaults(palette, font_pair, density, radius);
+    style.surface_material = surface_material;
     if let Some(tune_raw) = req.color_tune.as_deref().filter(|s| !s.trim().is_empty()) {
         let op = ColorTuneOp::parse(tune_raw)?;
         style.apply_color_tune(&op);
@@ -7175,6 +7448,10 @@ pub struct UiSculptRequest {
     /// Optional corner radius preset (`"sharp"`, `"soft"`, `"pill_soft"`).
     #[serde(default)]
     pub radius: Option<String>,
+    /// Optional orthogonal surface material finish (`"matte_flat"`, `"frosted_glass"`,
+    /// `"hairline_grid"`, `"tactile_hardware"`, `"paper_grain"`, `"eink_flat"`).
+    #[serde(default, alias = "material")]
+    pub surface_material: Option<String>,
     /// Optional full-pixel spatial canvas mode (`"full_bento"`, `"compact_stack"`,
     /// `"split_cockpit"`, `"immersive_focus"`, `"pipeline_flow"`).
     #[serde(default)]
@@ -8314,6 +8591,20 @@ pub fn sculpt_ui_surface_on_bundle(
         None => None,
     };
 
+    let parsed_surface_material = match req
+        .surface_material
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(SurfaceMaterial::parse(raw).ok_or_else(|| {
+            AppArchetypeError::UnknownSurfaceMaterial {
+                surface_material: raw.to_string(),
+            }
+        })?),
+        None => None,
+    };
+
     if parsed_action == Some(UiObjectAction::Undo) {
         let Some((prev_b, prev_s)) = previous_snapshot else {
             return Err(AppArchetypeError::SculptRejected {
@@ -8406,6 +8697,11 @@ pub fn sculpt_ui_surface_on_bundle(
             })?;
         next_style.radius = rad;
         applied_changes.push(format!("radius={}", rad.as_str()));
+    }
+
+    if let Some(mat) = parsed_surface_material {
+        next_style.surface_material = Some(mat);
+        applied_changes.push(format!("surface_material={}", mat.as_str()));
     }
 
     let resolved_theme = next_style.resolve_theme_tokens();
@@ -10727,7 +11023,7 @@ mod tests {
                 CornerRadiusPreset::Soft,
             );
             let tokens = style.resolve_theme_tokens();
-            let expected_text_min = if preset == PalettePreset::HighLegibility {
+            let expected_text_min = if preset.requires_aaa_default() {
                 7.0
             } else {
                 4.5
@@ -11794,5 +12090,330 @@ mod tests {
             !oracle.stage1_schema_ok,
             "Stage 1 oracle must catch mismatched view_lens without matching widget"
         );
+    }
+
+    #[test]
+    fn all_16_palettes_across_all_4_themes_pass_wcag_aa_aaa_with_zero_violations() {
+        assert_eq!(PalettePreset::ALL.len(), 16);
+
+        // Verify the 6 fresh palettes have exact wire names, polarities, AAA defaults, and serde roundtrip.
+        let fresh_expectations = [
+            (PalettePreset::NordicFrost, "nordic_frost", true, false),
+            (PalettePreset::MatchaStudio, "matcha_studio", false, false),
+            (
+                PalettePreset::TerracottaClay,
+                "terracotta_clay",
+                true,
+                false,
+            ),
+            (
+                PalettePreset::DieterIndustrial,
+                "dieter_industrial",
+                false,
+                false,
+            ),
+            (PalettePreset::CyberAcid, "cyber_acid", false, false),
+            (PalettePreset::EinkMonochrome, "eink_monochrome", true, true),
+        ];
+        for (preset, wire, light_default, aaa_default) in fresh_expectations {
+            assert_eq!(preset.as_str(), wire);
+            assert_eq!(PalettePreset::parse(wire), Some(preset));
+            assert_eq!(preset.is_light_default(), light_default);
+            assert_eq!(preset.requires_aaa_default(), aaa_default);
+            let encoded = serde_json::to_string(&preset).expect("serialize palette");
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: PalettePreset =
+                serde_json::from_str(&encoded).expect("deserialize palette");
+            assert_eq!(decoded, preset);
+        }
+
+        // Verify every single one of the 16 palettes passes WCAG 2.1 AA/AAA across all 4 canonical themes
+        // AND Stage 1-3 oracle across all 5 viewports with zero violations.
+        let mut seen_wires = HashSet::new();
+        for preset in PalettePreset::ALL {
+            assert!(
+                seen_wires.insert(preset.as_str()),
+                "duplicate palette wire name '{}'",
+                preset.as_str()
+            );
+            let receipt = recall_app_archetype_bundle(&RecallArchetypeRequest {
+                archetype_id: "tiimo_visual_timeline".to_string(),
+                palette: Some(preset.as_str().to_string()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("recall with palette '{}' failed: {e}", preset.as_str()));
+
+            let tokens = &receipt.resolved_theme;
+            assert_eq!(tokens.preset, preset);
+            assert_eq!(
+                tokens.polarity,
+                if preset.is_light_default() {
+                    "light"
+                } else {
+                    "dark"
+                }
+            );
+            assert_eq!(tokens.wcag_aaa_enforced, preset.requires_aaa_default());
+            assert_eq!(
+                tokens.surface_material,
+                Some(SurfaceMaterial::default_for_palette(preset))
+            );
+            let expected_text = if preset.requires_aaa_default() {
+                WCAG_AAA_HC_A11Y_CONTRAST_MIN
+            } else {
+                WCAG_AA_BODY_CONTRAST_MIN
+            };
+            let expected_accent = if preset.requires_aaa_default() {
+                WCAG_AAA_HC_A11Y_CONTRAST_MIN
+            } else {
+                WCAG_AA_UI_ACCENT_CONTRAST_MIN
+            };
+            assert!(
+                tokens.min_text_contrast_ratio >= expected_text,
+                "palette '{}' text contrast {} < {expected_text}",
+                preset.as_str(),
+                tokens.min_text_contrast_ratio
+            );
+            assert!(
+                tokens.min_accent_contrast_ratio >= expected_accent,
+                "palette '{}' accent contrast {} < {expected_accent}",
+                preset.as_str(),
+                tokens.min_accent_contrast_ratio
+            );
+
+            // Check every theme explicitly against layout_validator with zero violations.
+            for theme in LayoutAuditTheme::ALL {
+                let projected = tokens.project_bundle_for_theme(&receipt.bundle, theme);
+                let audit = audit_micro_app_layout_guidelines(&projected, theme);
+                assert!(
+                    audit.passed && audit.violations.is_empty(),
+                    "palette '{}' failed theme '{}': {:?}",
+                    preset.as_str(),
+                    theme.wire_name(),
+                    audit.violations
+                );
+            }
+
+            // Full Stage 1-3 oracle across all 4 themes and all 5 viewports.
+            let oracle = run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(tokens),
+                Some(&receipt.style_genome),
+            );
+            assert!(
+                oracle.ok && oracle.errors.is_empty(),
+                "palette '{}' failed full Stage 1-3 oracle: {:?}",
+                preset.as_str(),
+                oracle.errors
+            );
+            assert_eq!(oracle.theme_reports.len(), 4);
+            assert_eq!(oracle.viewports_passed, 5);
+        }
+    }
+
+    #[test]
+    fn all_6_surface_materials_roundtrip_defaults_sculpt_undo_backward_compat_and_stage1_to_3_oracle(
+    ) {
+        let expected_materials = [
+            (
+                SurfaceMaterial::MatteFlat,
+                "matte_flat",
+                1.0_f32,
+                1.0_f32,
+                0.0_f32,
+            ),
+            (
+                SurfaceMaterial::FrostedGlass,
+                "frosted_glass",
+                0.75,
+                4.0,
+                18.0,
+            ),
+            (
+                SurfaceMaterial::HairlineGrid,
+                "hairline_grid",
+                0.5,
+                0.0,
+                0.0,
+            ),
+            (
+                SurfaceMaterial::TactileHardware,
+                "tactile_hardware",
+                1.5,
+                3.0,
+                0.0,
+            ),
+            (SurfaceMaterial::PaperGrain, "paper_grain", 1.0, 1.5, 0.0),
+            (SurfaceMaterial::EinkFlat, "eink_flat", 1.25, 0.0, 0.0),
+        ];
+        assert_eq!(SurfaceMaterial::ALL.len(), 6);
+        for (mat, wire, bw, elev, blur) in expected_materials {
+            assert_eq!(mat.as_str(), wire);
+            assert_eq!(SurfaceMaterial::parse(wire), Some(mat));
+            assert!((mat.border_width_pt() - bw).abs() < 1e-6);
+            assert!((mat.elevation_pt() - elev).abs() < 1e-6);
+            assert!((mat.backdrop_blur_radius() - blur).abs() < 1e-6);
+            let encoded = serde_json::to_string(&mat).expect("serialize surface material");
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: SurfaceMaterial =
+                serde_json::from_str(&encoded).expect("deserialize surface material");
+            assert_eq!(decoded, mat);
+        }
+        assert_eq!(
+            SurfaceMaterial::parse("glass"),
+            Some(SurfaceMaterial::FrostedGlass)
+        );
+        assert_eq!(
+            SurfaceMaterial::parse("e-ink"),
+            Some(SurfaceMaterial::EinkFlat)
+        );
+        assert_eq!(SurfaceMaterial::parse("liquid_chrome"), None);
+
+        // Verify palette -> default_for_palette mappings cover all 6 materials across the 16 palettes.
+        let covered_defaults: HashSet<SurfaceMaterial> = PalettePreset::ALL
+            .iter()
+            .map(|&p| SurfaceMaterial::default_for_palette(p))
+            .collect();
+        assert_eq!(covered_defaults.len(), 6);
+        assert_eq!(
+            SurfaceMaterial::default_for_palette(PalettePreset::NordicFrost),
+            SurfaceMaterial::FrostedGlass
+        );
+        assert_eq!(
+            SurfaceMaterial::default_for_palette(PalettePreset::TerracottaClay),
+            SurfaceMaterial::PaperGrain
+        );
+        assert_eq!(
+            SurfaceMaterial::default_for_palette(PalettePreset::DieterIndustrial),
+            SurfaceMaterial::TactileHardware
+        );
+        assert_eq!(
+            SurfaceMaterial::default_for_palette(PalettePreset::EinkMonochrome),
+            SurfaceMaterial::EinkFlat
+        );
+
+        // Backward compatibility: legacy JSON omitting `surface_material` deserializes cleanly
+        // across ResolvedThemeTokens, StyleGenome, RecallArchetypeRequest, and UiSculptRequest.
+        let legacy_recall_req: RecallArchetypeRequest =
+            serde_json::from_str(r#"{"archetype":"tiimo_visual_timeline","palette":"warm_paper"}"#)
+                .expect("legacy RecallArchetypeRequest without surface_material");
+        assert_eq!(legacy_recall_req.surface_material, None);
+        let legacy_recall = recall_app_archetype_bundle(&legacy_recall_req).expect("legacy recall");
+        assert_eq!(legacy_recall.style_genome.surface_material, None);
+        assert_eq!(
+            legacy_recall.resolved_theme.surface_material,
+            Some(SurfaceMaterial::PaperGrain)
+        );
+
+        let mut theme_json =
+            serde_json::to_value(&legacy_recall.resolved_theme).expect("theme to value");
+        theme_json
+            .as_object_mut()
+            .expect("theme object")
+            .remove("surface_material");
+        let legacy_tokens: ResolvedThemeTokens =
+            serde_json::from_value(theme_json).expect("legacy ResolvedThemeTokens JSON");
+        assert_eq!(legacy_tokens.surface_material, None);
+        assert_eq!(
+            legacy_tokens.effective_surface_material(),
+            SurfaceMaterial::PaperGrain
+        );
+
+        let legacy_sculpt_req: UiSculptRequest =
+            serde_json::from_str(r#"{"target":"global","color_tune":"warmer"}"#)
+                .expect("legacy UiSculptRequest without surface_material");
+        assert_eq!(legacy_sculpt_req.surface_material, None);
+
+        // Exercise all 6 SurfaceMaterials through recall, sculpt, undo, and full Stage 1-3 oracle
+        // across all 5 canonical viewports (`360x800`, `fontScale=2.0`, `393x852`, `1024x768`, RTL).
+        let (mut session, initial_receipt) =
+            SculptSession::from_archetype(&RecallArchetypeRequest {
+                archetype_id: "hubspot_crm_deal_pipeline".to_string(),
+                palette: Some("dieter_industrial".to_string()),
+                surface_material: Some("tactile_hardware".to_string()),
+                device_group: Some("dg3_ios_flagship_sme2".to_string()),
+                ..Default::default()
+            })
+            .expect("recall with explicit palette and surface_material");
+        assert_eq!(
+            initial_receipt.style_genome.surface_material,
+            Some(SurfaceMaterial::TactileHardware)
+        );
+        assert_eq!(
+            initial_receipt.resolved_theme.surface_material,
+            Some(SurfaceMaterial::TactileHardware)
+        );
+
+        let initial_bundle = session.bundle.clone();
+        let initial_style = session.style_genome.clone();
+
+        for mat in SurfaceMaterial::ALL {
+            let receipt = session
+                .sculpt(&UiSculptRequest {
+                    target: Some("global".to_string()),
+                    surface_material: Some(mat.as_str().to_string()),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| {
+                    panic!("sculpt surface_material '{}' failed: {e}", mat.as_str())
+                });
+            assert_eq!(receipt.style_genome.surface_material, Some(mat));
+            assert_eq!(receipt.resolved_theme.surface_material, Some(mat));
+            assert!(receipt
+                .applied_changes
+                .iter()
+                .any(|c| c == &format!("surface_material={}", mat.as_str())));
+
+            let oracle = run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            assert!(
+                oracle.ok && oracle.errors.is_empty(),
+                "surface_material '{}' failed Stage 1-3 oracle: {:?}",
+                mat.as_str(),
+                oracle.errors
+            );
+            assert_eq!(oracle.viewports_passed, 5);
+            assert_eq!(oracle.theme_reports.len(), 4);
+        }
+
+        // Invalid surface_material fails closed on both recall and sculpt (even with undo).
+        let bad_recall = recall_app_archetype_bundle(&RecallArchetypeRequest {
+            archetype_id: "tiimo_visual_timeline".to_string(),
+            surface_material: Some("liquid_mercury".to_string()),
+            ..Default::default()
+        })
+        .expect_err("unknown surface_material on recall must fail closed");
+        assert!(matches!(
+            bad_recall,
+            AppArchetypeError::UnknownSurfaceMaterial { .. }
+        ));
+
+        let bad_sculpt = session
+            .sculpt(&UiSculptRequest {
+                object_action: Some("undo".to_string()),
+                surface_material: Some("liquid_mercury".to_string()),
+                ..Default::default()
+            })
+            .expect_err("unknown surface_material on sculpt must fail closed");
+        assert!(matches!(
+            bad_sculpt,
+            AppArchetypeError::UnknownSurfaceMaterial { .. }
+        ));
+
+        // Undo all 6 material steps cleanly back to initial bundle and StyleGenome.
+        for _ in 0..SurfaceMaterial::ALL.len() {
+            let undone = session
+                .sculpt(&UiSculptRequest {
+                    object_action: Some("undo".to_string()),
+                    ..Default::default()
+                })
+                .expect("undo surface material step");
+            assert!(undone.undone);
+        }
+        assert_eq!(session.bundle, initial_bundle);
+        assert_eq!(session.style_genome, initial_style);
     }
 }

@@ -1,12 +1,14 @@
 //! Lean 4 Formal Conformance Bridge, Canonical Semantic Compressor, Cross-App Gene-Splicer,
-//! 4-Gear Builder Self-Evolution FSM, PQ Wallet & Percolator Safety Gate, and Hardware
-//! Introspection / `swpoh1` Proof-of-Human / Monotonic Setup FSM for `selfware-mobile`.
+//! 4-Gear Builder Self-Evolution FSM, PQ Wallet & Percolator Safety Gate, Hardware
+//! Introspection / `swpoh1` Proof-of-Human / Monotonic Setup FSM, Sovereign Heartbeat /
+//! 6-Stage Local ETL / Full-Pixel Spatial Canvas Bounds, and Compositional Micro-App
+//! Lattice Safety Evaluator for `selfware-mobile`.
 //!
 //! This module implements the production Rust counterparts to the core mobile Lean 4 formal
 //! specifications under `formal/` and locks `crates/selfware-mobile` row-for-row against all
-//! `857` Lean-proved conformance rows in this module (`28 + 415 + 252 + 75 + 45 + 42`, bringing
-//! total locked mobile Lean conformance rows to `887` together with the `30` `MC1`–`MC4` rows in
-//! [`crate::markdown_context`]):
+//! `935` Lean-proved conformance rows in this module (`28 + 415 + 252 + 75 + 45 + 42 + 40 + 38`,
+//! bringing total locked mobile Lean conformance rows to `965` = `100%` of all `9` mobile Lean
+//! models together with the `30` `MC1`–`MC4` rows in [`crate::markdown_context`]):
 //!
 //! 1. **Semantic Compression & Canonical Normalizer (`SC1`–`SC4`)**
 //!    — mirrors `formal/SemanticCompressionBounds.lean` (`28` rows):
@@ -52,6 +54,22 @@
 //!    - [`HardwareIntrospectionProfile`], [`RunnableModelTier`], [`OptimalKvSelection`],
 //!      [`ExecutionSubstrateTier`], [`SwPoh1Challenge`], [`SwPoh1EnclaveProof`],
 //!      [`SwPoh1Decision`], [`SetupStage`], and [`SetupFsmState`].
+//! 8. **Sovereign Heartbeat (`HB1`), 6-Stage Verified Local ETL (`ETL1`), and Full-Pixel Adjustable Spatial Canvas (`SPATIAL1`)**
+//!    — mirrors `formal/HeartbeatAndPipelineSoundnessBounds.lean` (`40` rows):
+//!    - [`AutonomyLevel`], [`HeartbeatContext`], [`HeartbeatOutcome`], [`HeartbeatResult`],
+//!      [`evaluate_heartbeat`], [`PipelineRecord`], [`PipelineDecision`], [`PipelineLedger`],
+//!      [`evaluate_pipeline_record`], [`ingest_pipeline_record`], [`ingest_pipeline_batch`],
+//!      [`GoldenRuleCandidate`], [`can_promote_pipeline_rule`], [`SpatialMode`],
+//!      [`SpatialViewportBudget`], [`build_viewport_budget`], [`DualPaneSplitRequest`],
+//!      [`DualPaneSplit`], and [`split_dual_pane`].
+//! 9. **Compositional Micro-App Lattice Safety Bounds (`COMP1`–`COMP4` + Flagship Synergies)**
+//!    — mirrors `formal/ComponentCompositionLatticeBounds.lean` (`38` rows):
+//!    - [`CompositionTaintLevel`], [`CompositionDataSource`], [`CompositionPortType`],
+//!      [`ComponentAtom`], [`compose_atoms`], [`compose_chain`], [`try_compose_typed`],
+//!      [`try_compose_chain`], [`evaluate_composition_autonomy`], [`ValueFlowStep`],
+//!      [`ComposedValueFlow`], [`compose_value_chain`], [`ComposedViewLens`],
+//!      [`ComposedSpatialCanvas`], [`compose_spatial_canvas`], [`try_compose_verified_canvas`],
+//!      [`CanvasEscapeEvent`], [`CanvasEscapeOutcome`], and [`try_canvas_escape`].
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -1883,6 +1901,12 @@ const fn palette_seed_lum(palette: PalettePreset) -> u32 {
         PalettePreset::SolarAmber => 3600,
         PalettePreset::HighLegibility => 5800,
         PalettePreset::MaterialYouSeed => 3000,
+        PalettePreset::NordicFrost => 1500,
+        PalettePreset::MatchaStudio => 2900,
+        PalettePreset::TerracottaClay => 1450,
+        PalettePreset::DieterIndustrial => 3500,
+        PalettePreset::CyberAcid => 5400,
+        PalettePreset::EinkMonochrome => 450,
     }
 }
 
@@ -4808,8 +4832,1440 @@ pub fn run_setup_fsm_trace(
 }
 
 // ============================================================================
-// 8. Embedded 857-Row Lean 4 Conformance Test Suite + Live Gene-Splice E2E
-//    (`857 + 30 markdown_context = 887` Total Locked Mobile Lean Rows)
+// 8. Sovereign Heartbeat (`HB1`), 6-Stage Verified Local Data Pipelines
+//    (`ETL1`), and Full-Pixel Adjustable Spatial Canvas Bounds (`SPATIAL1`)
+// ============================================================================
+
+/// Exact number of Lean 4 conformance rows in `formal/heartbeat_pipeline_soundness_table.json`.
+pub const LEAN_HEARTBEAT_PIPELINE_SOUNDNESS_CONFORMANCE_ROWS: usize = 40;
+
+/// Hard per-tick on-device LLM token ceiling (`256` tokens for `FunctionGemma-270M`,
+/// `maxHeartbeatLlmTokens` in Lean, `HB1`).
+pub const MAX_HEARTBEAT_LLM_TOKENS: u32 = 256;
+
+/// Thermal pressure threshold (`>= 3`: Serious or Critical) triggering heartbeat deferral (`HB1`).
+pub const HEARTBEAT_SERIOUS_THERMAL_STATE: u8 = 3;
+
+/// Unplugged battery charge floor (`< 15%`) triggering heartbeat deferral (`HB1`).
+pub const HEARTBEAT_MIN_UNPLUGGED_BATTERY_PCT: u8 = 15;
+
+/// Minimum wide-viewport logical width (`700 pt`/`dp`) allowing a dual-pane split
+/// (`dualPaneThresholdWidth` in Lean, `SPATIAL1`).
+pub const DUAL_PANE_THRESHOLD_WIDTH: u32 = 700;
+
+/// Maximum chrome area share (`8%`) permitted when the floating Thumb Capsule is collapsed
+/// (`collapsedChromeMaxPct` in Lean, `SPATIAL1`).
+pub const COLLAPSED_CHROME_MAX_PCT: u64 = 8;
+
+/// Maximum chrome area share (`2%`) permitted in collapsed `immersive_focus` mode
+/// (`immersiveFocusChromeMaxPct` in Lean, `SPATIAL1`).
+pub const IMMERSIVE_FOCUS_CHROME_MAX_PCT: u64 = 2;
+
+/// Minimum readable logical column width (`180 pt`/`dp`) inside dual-pane child containers
+/// (`minReadablePaneCellWidth` in Lean, `SPATIAL1`).
+pub const MIN_READABLE_PANE_CELL_WIDTH: u32 = 180;
+
+/// Four-level fail-closed autonomy matrix (`L0`–`L3`) shared by Model #8 (`HB1`) and Model #9
+/// (`COMP1`) (`AutonomyLevel` in Lean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyLevel {
+    /// `L0`: read-only local observation with zero LLM token spend and zero state mutation.
+    L0Observe,
+    /// `L1`: bounded local reversible transformation permitted only on clean, healthy, active ticks.
+    L1SafeTransform,
+    /// `L2`: surface an interactive human review proposal card without silent state mutation.
+    L2ProposeCard,
+    /// `L3`: irreversible or value-bearing action requiring live human confirmation and clean taint.
+    L3IrreversibleOrValue,
+}
+
+impl AutonomyLevel {
+    /// All four autonomy levels in canonical rank order (`0..=3`).
+    pub const ALL: [Self; 4] = [
+        Self::L0Observe,
+        Self::L1SafeTransform,
+        Self::L2ProposeCard,
+        Self::L3IrreversibleOrValue,
+    ];
+
+    /// Canonical wire identifier matching `AutonomyLevel.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Observe => "L0_observe",
+            Self::L1SafeTransform => "L1_safe_transform",
+            Self::L2ProposeCard => "L2_propose_card",
+            Self::L3IrreversibleOrValue => "L3_irreversible_or_value",
+        }
+    }
+
+    /// Monotonic numeric autonomy rank (`0..=3`, `AutonomyLevel.rank` in Lean).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::L0Observe => 0,
+            Self::L1SafeTransform => 1,
+            Self::L2ProposeCard => 2,
+            Self::L3IrreversibleOrValue => 3,
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "L0_observe" => Some(Self::L0Observe),
+            "L1_safe_transform" => Some(Self::L1SafeTransform),
+            "L2_propose_card" => Some(Self::L2ProposeCard),
+            "L3_irreversible_or_value" => Some(Self::L3IrreversibleOrValue),
+            _ => None,
+        }
+    }
+}
+
+/// Input snapshot evaluated by a single Sovereign Heartbeat tick (`HeartbeatContext` in Lean, `HB1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HeartbeatContext {
+    /// Whether the current local wall-clock time falls inside user-configured active hours.
+    pub in_active_hours: bool,
+    /// OS thermal pressure (`0` Nominal, `1` Fair, `2` Warm, `3` Serious, `4` Critical).
+    pub thermal_state: u8,
+    /// Battery charge percentage (`0..=100`).
+    pub battery_pct: u8,
+    /// Whether the device is connected to external power.
+    pub plugged_in: bool,
+    /// Whether the deterministic zero-cost Rust pre-filter observed a real local delta.
+    pub prefilter_delta_detected: bool,
+    /// Whether untrusted external taint (e.g. OCR, clipboard, BLE, peer QR) is present.
+    pub taint_present: bool,
+    /// Requested autonomy tier (`L0`–`L3`) for this heartbeat rule.
+    pub requested_level: AutonomyLevel,
+    /// Whether a live human biometric confirmation was freshly presented for this tick.
+    pub live_human_biometric_approved: bool,
+    /// Per-rule LLM token ceiling declared in `HEARTBEAT.md`.
+    pub llm_token_cap: u32,
+}
+
+/// Typed fail-closed outcomes for a Sovereign Heartbeat tick (`HeartbeatOutcome` in Lean, `HB1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatOutcome {
+    /// Tick completed silently with `0` LLM tokens and `0` mutations (no delta, quiet hours, or `L0`).
+    SilentHeartbeatOk,
+    /// Local rule executed with strictly `0 B` ambient egress.
+    ExecutedLocalZeroEgress,
+    /// Interactive `L2` review proposal card surfaced without mutating local state.
+    SurfacedReviewCard,
+    /// Headless `L3` attempt blocked fail-closed with `0` LLM tokens.
+    BlockedAutonomousL3,
+    /// Untrusted taint quarantined before `L1`/`L3` mutation with `0` LLM tokens.
+    BlockedTaintInjection,
+    /// Deferred by the thermal (`>= 3`) or unplugged low-battery (`< 15%`) circuit breaker.
+    DeferredThermalOrBattery,
+}
+
+impl HeartbeatOutcome {
+    /// Canonical `snake_case` wire identifier matching `HeartbeatOutcome.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SilentHeartbeatOk => "silent_heartbeat_ok",
+            Self::ExecutedLocalZeroEgress => "executed_local_zero_egress",
+            Self::SurfacedReviewCard => "surfaced_review_card",
+            Self::BlockedAutonomousL3 => "blocked_autonomous_l3",
+            Self::BlockedTaintInjection => "blocked_taint_injection",
+            Self::DeferredThermalOrBattery => "deferred_thermal_or_battery",
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "silent_heartbeat_ok" => Some(Self::SilentHeartbeatOk),
+            "executed_local_zero_egress" => Some(Self::ExecutedLocalZeroEgress),
+            "surfaced_review_card" => Some(Self::SurfacedReviewCard),
+            "blocked_autonomous_l3" => Some(Self::BlockedAutonomousL3),
+            "blocked_taint_injection" => Some(Self::BlockedTaintInjection),
+            "deferred_thermal_or_battery" => Some(Self::DeferredThermalOrBattery),
+            _ => None,
+        }
+    }
+}
+
+/// Complete auditable result emitted by [`evaluate_heartbeat`] (`HeartbeatResult` in Lean, `HB1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HeartbeatResult {
+    /// Typed fail-closed tick outcome.
+    pub outcome: HeartbeatOutcome,
+    /// Exact on-device LLM tokens spent (`<= min(ctx.llm_token_cap, 256)`).
+    pub llm_tokens_used: u32,
+    /// Ambient cloud network egress bytes incurred (strictly `0`).
+    pub ambient_egress_bytes: u64,
+    /// Whether any local persistent state was mutated.
+    pub mutated_local_state: bool,
+    /// Whether an `L3` irreversible or value-bearing action executed.
+    pub executed_l3: bool,
+}
+
+/// Thermal/battery circuit-breaker predicate (`thermal_state >= 3` or unplugged `battery_pct < 15`)
+/// (`isThermalOrBatteryConstrained` in Lean, `HB1`).
+pub const fn is_thermal_or_battery_constrained(ctx: &HeartbeatContext) -> bool {
+    ctx.thermal_state >= HEARTBEAT_SERIOUS_THERMAL_STATE
+        || (!ctx.plugged_in && ctx.battery_pct < HEARTBEAT_MIN_UNPLUGGED_BATTERY_PCT)
+}
+
+/// Bounded on-device LLM token budget clamped by [`MAX_HEARTBEAT_LLM_TOKENS`] (`256`)
+/// (`boundedHeartbeatTokens` in Lean, `HB1`).
+pub const fn bounded_heartbeat_tokens(cap: u32) -> u32 {
+    if cap < MAX_HEARTBEAT_LLM_TOKENS {
+        cap
+    } else {
+        MAX_HEARTBEAT_LLM_TOKENS
+    }
+}
+
+/// Deterministic 5-stage Sovereign Heartbeat evaluator (`evaluateHeartbeat` in Lean, `HB1`).
+///
+/// Enforces in strict order:
+/// 0. Zero-cost pre-filter (`!prefilter_delta_detected` -> `SilentHeartbeatOk`, `0` tokens).
+/// 1. Thermal/battery circuit breaker (`thermal >= 3 || (!plugged_in && battery < 15)` -> `DeferredThermalOrBattery`).
+/// 2. Headless `L3` hard block (`L3IrreversibleOrValue` without live biometric -> `BlockedAutonomousL3`).
+/// 3. Taint quarantine (`taint_present` with `L1` or `L3` -> `BlockedTaintInjection`).
+/// 4. Quiet hours guard (`!in_active_hours` -> `SilentHeartbeatOk`).
+/// 5. Autonomy matrix dispatch (`L0`–`L3`) with strict `ambient_egress_bytes == 0`.
+pub const fn evaluate_heartbeat(ctx: &HeartbeatContext) -> HeartbeatResult {
+    if !ctx.prefilter_delta_detected {
+        HeartbeatResult {
+            outcome: HeartbeatOutcome::SilentHeartbeatOk,
+            llm_tokens_used: 0,
+            ambient_egress_bytes: 0,
+            mutated_local_state: false,
+            executed_l3: false,
+        }
+    } else if is_thermal_or_battery_constrained(ctx) {
+        HeartbeatResult {
+            outcome: HeartbeatOutcome::DeferredThermalOrBattery,
+            llm_tokens_used: 0,
+            ambient_egress_bytes: 0,
+            mutated_local_state: false,
+            executed_l3: false,
+        }
+    } else if matches!(ctx.requested_level, AutonomyLevel::L3IrreversibleOrValue)
+        && !ctx.live_human_biometric_approved
+    {
+        HeartbeatResult {
+            outcome: HeartbeatOutcome::BlockedAutonomousL3,
+            llm_tokens_used: 0,
+            ambient_egress_bytes: 0,
+            mutated_local_state: false,
+            executed_l3: false,
+        }
+    } else if ctx.taint_present
+        && matches!(
+            ctx.requested_level,
+            AutonomyLevel::L1SafeTransform | AutonomyLevel::L3IrreversibleOrValue
+        )
+    {
+        HeartbeatResult {
+            outcome: HeartbeatOutcome::BlockedTaintInjection,
+            llm_tokens_used: 0,
+            ambient_egress_bytes: 0,
+            mutated_local_state: false,
+            executed_l3: false,
+        }
+    } else if !ctx.in_active_hours {
+        HeartbeatResult {
+            outcome: HeartbeatOutcome::SilentHeartbeatOk,
+            llm_tokens_used: 0,
+            ambient_egress_bytes: 0,
+            mutated_local_state: false,
+            executed_l3: false,
+        }
+    } else {
+        match ctx.requested_level {
+            AutonomyLevel::L0Observe => HeartbeatResult {
+                outcome: HeartbeatOutcome::SilentHeartbeatOk,
+                llm_tokens_used: 0,
+                ambient_egress_bytes: 0,
+                mutated_local_state: false,
+                executed_l3: false,
+            },
+            AutonomyLevel::L1SafeTransform => HeartbeatResult {
+                outcome: HeartbeatOutcome::ExecutedLocalZeroEgress,
+                llm_tokens_used: bounded_heartbeat_tokens(ctx.llm_token_cap),
+                ambient_egress_bytes: 0,
+                mutated_local_state: true,
+                executed_l3: false,
+            },
+            AutonomyLevel::L2ProposeCard => HeartbeatResult {
+                outcome: HeartbeatOutcome::SurfacedReviewCard,
+                llm_tokens_used: bounded_heartbeat_tokens(ctx.llm_token_cap),
+                ambient_egress_bytes: 0,
+                mutated_local_state: false,
+                executed_l3: false,
+            },
+            AutonomyLevel::L3IrreversibleOrValue => HeartbeatResult {
+                outcome: HeartbeatOutcome::ExecutedLocalZeroEgress,
+                llm_tokens_used: bounded_heartbeat_tokens(ctx.llm_token_cap),
+                ambient_egress_bytes: 0,
+                mutated_local_state: true,
+                executed_l3: true,
+            },
+        }
+    }
+}
+
+/// Normalized candidate record arriving at Stage 5 of the 6-stage verified local data pipeline
+/// (`PipelineRecord` in Lean, `ETL1`).
+///
+/// All monetary values are exact integer minor units (e.g. cents) parsed in pure Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PipelineRecord {
+    /// Content hash identifying the ingested source artifact (Stage 2 deduplication key).
+    pub source_hash: u64,
+    /// Sum of extracted line items in minor units (cents).
+    pub line_items_sum_cents: u64,
+    /// Extracted sales tax or fee total in minor units (cents).
+    pub tax_cents: u64,
+    /// Extracted discount or credit total in minor units (cents).
+    pub discount_cents: u64,
+    /// Declared document total in minor units (cents).
+    pub declared_total_cents: u64,
+    /// Whether every extracted numeric value is grounded to a verifiable source span/crop.
+    pub span_grounded: bool,
+    /// Whether the record satisfied Stage 4 deterministic schema validation.
+    pub schema_valid: bool,
+    /// Whether `source_hash` was already committed in the local encrypted ledger.
+    pub already_seen_hash: bool,
+}
+
+/// Exact integer minor-unit arithmetic conservation equation (`conservationHolds` in Lean, `ETL1`):
+/// `line_items_sum_cents + tax_cents == declared_total_cents + discount_cents` (widened to `u128`
+/// to match Lean `Nat` without overflow or underflow).
+pub const fn pipeline_conservation_holds(record: &PipelineRecord) -> bool {
+    (record.line_items_sum_cents as u128 + record.tax_cents as u128)
+        == (record.declared_total_cents as u128 + record.discount_cents as u128)
+}
+
+/// Fail-closed terminal decision of the 6-stage verified local data pipeline
+/// (`PipelineDecision` in Lean, `ETL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineDecision {
+    /// Already-hashed document skipped idempotently (`0` records added).
+    SkipDuplicateIdempotent,
+    /// Conservation, grounding, and schema verified; committed atomically (`1` record added).
+    CommittedVerified,
+    /// Conservation mismatch or ungrounded span routed to human review (`0` records added).
+    RoutedToHumanReview,
+    /// Schema violation rejected fail-closed (`0` records added).
+    RejectedInvalidSchema,
+}
+
+impl PipelineDecision {
+    /// Canonical `snake_case` wire identifier matching `PipelineDecision.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SkipDuplicateIdempotent => "skip_duplicate_idempotent",
+            Self::CommittedVerified => "committed_verified",
+            Self::RoutedToHumanReview => "routed_to_human_review",
+            Self::RejectedInvalidSchema => "rejected_invalid_schema",
+        }
+    }
+
+    /// Number of canonical vault records added by this decision (`1` iff `CommittedVerified`,
+    /// `recordsAdded` in Lean).
+    pub const fn records_added(self) -> u64 {
+        match self {
+            Self::CommittedVerified => 1,
+            Self::SkipDuplicateIdempotent
+            | Self::RoutedToHumanReview
+            | Self::RejectedInvalidSchema => 0,
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "skip_duplicate_idempotent" => Some(Self::SkipDuplicateIdempotent),
+            "committed_verified" => Some(Self::CommittedVerified),
+            "routed_to_human_review" => Some(Self::RoutedToHumanReview),
+            "rejected_invalid_schema" => Some(Self::RejectedInvalidSchema),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic Stages 2–6 verifier for a single pipeline record
+/// (`evaluatePipelineRecord` in Lean, `ETL1`).
+pub const fn evaluate_pipeline_record(record: &PipelineRecord) -> PipelineDecision {
+    if record.already_seen_hash {
+        PipelineDecision::SkipDuplicateIdempotent
+    } else if !record.schema_valid {
+        PipelineDecision::RejectedInvalidSchema
+    } else if !pipeline_conservation_holds(record) || !record.span_grounded {
+        PipelineDecision::RoutedToHumanReview
+    } else {
+        PipelineDecision::CommittedVerified
+    }
+}
+
+/// Local encrypted vault ledger tracking committed document hashes and audit counts
+/// (`PipelineLedger` in Lean, `ETL1`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PipelineLedger {
+    /// Committed content hashes used for Stage 2 idempotent deduplication.
+    pub seen_hashes: Vec<u64>,
+    /// Total verified records committed to the local vault.
+    pub committed_count: u64,
+    /// Total records routed to the human review queue.
+    pub review_queue_count: u64,
+    /// Total records rejected for invalid schema.
+    pub rejected_count: u64,
+    /// Total ambient cloud egress bytes incurred across pipeline execution (strictly `0`).
+    pub ambient_egress_bytes: u64,
+}
+
+/// Ingest one record into a [`PipelineLedger`], honoring both ledger-tracked `seen_hashes` and the
+/// record's `already_seen_hash` flag (`ingestPipelineRecord` in Lean, `ETL1`).
+///
+/// Only verified commits insert `record.source_hash` into `seen_hashes` and increment
+/// `committed_count`, ensuring replay idempotency and zero ambient egress.
+pub fn ingest_pipeline_record(
+    ledger: &PipelineLedger,
+    record: &PipelineRecord,
+) -> (PipelineDecision, PipelineLedger) {
+    let seen = ledger.seen_hashes.contains(&record.source_hash) || record.already_seen_hash;
+    let effective = PipelineRecord {
+        already_seen_hash: seen,
+        ..*record
+    };
+    let decision = evaluate_pipeline_record(&effective);
+    let mut next = ledger.clone();
+    match decision {
+        PipelineDecision::SkipDuplicateIdempotent => {}
+        PipelineDecision::CommittedVerified => {
+            next.seen_hashes.push(record.source_hash);
+            next.committed_count = next.committed_count.saturating_add(1);
+        }
+        PipelineDecision::RoutedToHumanReview => {
+            next.review_queue_count = next.review_queue_count.saturating_add(1);
+        }
+        PipelineDecision::RejectedInvalidSchema => {
+            next.rejected_count = next.rejected_count.saturating_add(1);
+        }
+    }
+    (decision, next)
+}
+
+/// Fold a finite batch of [`PipelineRecord`] items sequentially through [`ingest_pipeline_record`]
+/// (`ingestPipelineBatch` in Lean, `ETL1`).
+pub fn ingest_pipeline_batch(ledger: &PipelineLedger, batch: &[PipelineRecord]) -> PipelineLedger {
+    batch.iter().fold(ledger.clone(), |acc, rec| {
+        ingest_pipeline_record(&acc, rec).1
+    })
+}
+
+/// Golden-set regression harness evaluation for a candidate pipeline rule update
+/// (`GoldenRuleCandidate` in Lean, `ETL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GoldenRuleCandidate {
+    /// Measured field accuracy on the local golden dataset in basis points (`0..=10_000`).
+    pub golden_accuracy_bps: u32,
+    /// Minimum required accuracy floor in basis points (e.g. `9_500` = `95.00%`).
+    pub min_required_bps: u32,
+    /// Number of golden cases failing exact integer minor-unit conservation.
+    pub conservation_fails: u32,
+}
+
+/// Rule update promotion gate: passes iff `golden_accuracy_bps >= min_required_bps` AND
+/// `conservation_fails == 0` (`canPromotePipelineRule` in Lean, `ETL1`).
+pub const fn can_promote_pipeline_rule(candidate: &GoldenRuleCandidate) -> bool {
+    candidate.golden_accuracy_bps >= candidate.min_required_bps && candidate.conservation_fails == 0
+}
+
+/// Five live adjustable spatial canvas modes (`SpatialMode` in Lean, `SPATIAL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialMode {
+    /// Full responsive Bento grid across local container width (`1..=4` columns).
+    FullBento,
+    /// Single-column compact vertical stack (`1` column enforced).
+    CompactStack,
+    /// Side-by-side dual-pane split cockpit (`>= 700 pt`/`dp` viewports).
+    SplitCockpit,
+    /// Ultra-minimal immersive focus canvas (`<= 2%` chrome, `>= 98%` usable pixels, `1` column).
+    ImmersiveFocus,
+    /// Pipeline flow layout bounded by local container width (`1..=4` columns).
+    PipelineFlow,
+}
+
+impl SpatialMode {
+    /// All five canonical spatial modes.
+    pub const ALL: [Self; 5] = [
+        Self::FullBento,
+        Self::CompactStack,
+        Self::SplitCockpit,
+        Self::ImmersiveFocus,
+        Self::PipelineFlow,
+    ];
+
+    /// Canonical `snake_case` wire identifier matching `SpatialMode.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullBento => "full_bento",
+            Self::CompactStack => "compact_stack",
+            Self::SplitCockpit => "split_cockpit",
+            Self::ImmersiveFocus => "immersive_focus",
+            Self::PipelineFlow => "pipeline_flow",
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "full_bento" => Some(Self::FullBento),
+            "compact_stack" => Some(Self::CompactStack),
+            "split_cockpit" => Some(Self::SplitCockpit),
+            "immersive_focus" => Some(Self::ImmersiveFocus),
+            "pipeline_flow" => Some(Self::PipelineFlow),
+            _ => None,
+        }
+    }
+}
+
+/// Pixel-area and local-container column budget for a spatial canvas surface or pane
+/// (`ViewportBudget` in Lean, `SPATIAL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SpatialViewportBudget {
+    /// Total logical viewport/pane pixel area (`width * height`).
+    pub total_area: u64,
+    /// Effective chrome pixel area after collapsed/immersive budget clamping.
+    pub chrome_area: u64,
+    /// Usable content pixel area (`total_area - chrome_area`).
+    pub content_area: u64,
+    /// Active spatial layout mode.
+    pub mode: SpatialMode,
+    /// Whether the floating Thumb Capsule chrome is collapsed.
+    pub chrome_collapsed: bool,
+    /// Resolved column count bounded strictly by local `container_width`.
+    pub columns: u32,
+    /// Local container width in logical `pt`/`dp` (never parent viewport width in split panes).
+    pub container_width: u32,
+}
+
+impl SpatialViewportBudget {
+    /// Returns `true` iff usable content preserves `>= 92%` of total viewport pixels.
+    pub const fn preserves_92pct_pixels(&self) -> bool {
+        (self.content_area as u128) * 100 >= (self.total_area as u128) * 92
+    }
+
+    /// Returns `true` iff usable content preserves `>= 98%` of total viewport pixels.
+    pub const fn preserves_98pct_pixels(&self) -> bool {
+        (self.content_area as u128) * 100 >= (self.total_area as u128) * 98
+    }
+}
+
+/// Canonical local-container column ceiling (`maxColumnsForContainerWidth` in Lean, `SPATIAL1`):
+/// - `< 390` -> `1` col (Compact)
+/// - `390..=599` -> `2` cols (Flagship)
+/// - `600..=839` -> `3` cols (Foldable)
+/// - `>= 840` -> `4` cols (Tablet / Desktop)
+pub const fn max_columns_for_container_width(container_width: u32) -> u32 {
+    if container_width < 390 {
+        1
+    } else if container_width < 600 {
+        2
+    } else if container_width < 840 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Resolve a pane's effective column count strictly from its own local `container_width` and
+/// active [`SpatialMode`] (`resolvePaneColumns` in Lean, `SPATIAL1`).
+pub const fn resolve_pane_columns(
+    mode: SpatialMode,
+    container_width: u32,
+    requested_cols: u32,
+) -> u32 {
+    match mode {
+        SpatialMode::CompactStack | SpatialMode::ImmersiveFocus => 1,
+        SpatialMode::FullBento | SpatialMode::SplitCockpit | SpatialMode::PipelineFlow => {
+            let ceiling = max_columns_for_container_width(container_width);
+            let bounded = if requested_cols < ceiling {
+                requested_cols
+            } else {
+                ceiling
+            };
+            if bounded < 1 {
+                1
+            } else {
+                bounded
+            }
+        }
+    }
+}
+
+/// Compute effective chrome pixel area respecting collapsed capsule (`<= 8%`) and immersive focus
+/// (`<= 2%`) pixel-preservation caps (`effectiveChromeArea` in Lean, `SPATIAL1`).
+pub const fn effective_chrome_area(
+    total_area: u64,
+    raw_chrome_area: u64,
+    mode: SpatialMode,
+    chrome_collapsed: bool,
+) -> u64 {
+    let cap = if chrome_collapsed {
+        let pct = match mode {
+            SpatialMode::ImmersiveFocus => IMMERSIVE_FOCUS_CHROME_MAX_PCT,
+            SpatialMode::FullBento
+            | SpatialMode::CompactStack
+            | SpatialMode::SplitCockpit
+            | SpatialMode::PipelineFlow => COLLAPSED_CHROME_MAX_PCT,
+        };
+        (((total_area as u128) * (pct as u128)) / 100) as u64
+    } else {
+        total_area
+    };
+    if raw_chrome_area < cap {
+        raw_chrome_area
+    } else {
+        cap
+    }
+}
+
+/// Construct a well-formed [`SpatialViewportBudget`] for a spatial surface or child pane
+/// (`buildViewportBudget` in Lean, `SPATIAL1`).
+pub const fn build_viewport_budget(
+    viewport_width: u32,
+    viewport_height: u32,
+    raw_chrome_area: u64,
+    mode: SpatialMode,
+    chrome_collapsed: bool,
+    container_width: u32,
+    requested_cols: u32,
+) -> SpatialViewportBudget {
+    let total = (viewport_width as u64) * (viewport_height as u64);
+    let chrome = effective_chrome_area(total, raw_chrome_area, mode, chrome_collapsed);
+    SpatialViewportBudget {
+        total_area: total,
+        chrome_area: chrome,
+        content_area: total.saturating_sub(chrome),
+        mode,
+        chrome_collapsed,
+        columns: resolve_pane_columns(mode, container_width, requested_cols),
+        container_width,
+    }
+}
+
+/// Returns `true` iff a viewport is wide enough (`>= 700 pt`/`dp`) for a dual-pane split
+/// (`canSplitDualPane` in Lean, `SPATIAL1`).
+pub const fn can_split_dual_pane(viewport_width: u32) -> bool {
+    viewport_width >= DUAL_PANE_THRESHOLD_WIDTH
+}
+
+/// Clamp a dual-pane left-pane ratio percentage into `[30, 70]` so neither pane collapses
+/// (`clampSplitRatioPct` in Lean, `SPATIAL1`).
+pub const fn clamp_split_ratio_pct(ratio_pct: u32) -> u32 {
+    if ratio_pct < 30 {
+        30
+    } else if ratio_pct > 70 {
+        70
+    } else {
+        ratio_pct
+    }
+}
+
+/// Input parameters for splitting a wide viewport into left and right child panes (`SPATIAL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DualPaneSplitRequest {
+    /// Outer viewport logical width in `pt`/`dp`.
+    pub viewport_width: u32,
+    /// Outer viewport logical height in `pt`/`dp`.
+    pub viewport_height: u32,
+    /// Divider width in logical `pt`/`dp` between left and right panes.
+    pub divider_width: u32,
+    /// Requested left-pane width ratio percentage (clamped into `[30, 70]`).
+    pub left_ratio_pct: u32,
+    /// Whether the floating Thumb Capsule chrome is collapsed.
+    pub chrome_collapsed: bool,
+    /// Unclamped chrome area requested by the surface.
+    pub raw_chrome_area: u64,
+    /// Requested Bento column count inside the left child pane.
+    pub left_req_cols: u32,
+    /// Requested Bento column count inside the right child pane.
+    pub right_req_cols: u32,
+}
+
+/// Dual-pane split result pairing left and right child [`SpatialViewportBudget`] instances
+/// (`DualPaneSplit` in Lean, `SPATIAL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DualPaneSplit {
+    /// Outer viewport logical width in `pt`/`dp`.
+    pub viewport_width: u32,
+    /// Outer viewport logical height in `pt`/`dp`.
+    pub viewport_height: u32,
+    /// Divider width in logical `pt`/`dp`.
+    pub divider_width: u32,
+    /// Clamped left-pane ratio percentage in `[30, 70]`.
+    pub left_ratio_pct: u32,
+    /// Left child pane budget resolved strictly against its own local container width.
+    pub left_budget: SpatialViewportBudget,
+    /// Right child pane budget resolved strictly against its own local container width.
+    pub right_budget: SpatialViewportBudget,
+}
+
+/// Split a wide viewport (`>= 700 pt`/`dp`) into two side-by-side panes, resolving each child
+/// pane's columns strictly against its own local `container_width` (`left_w`, `right_w`) rather
+/// than `viewport_width` — formally closing `RUST-LAYOUT-001` (`splitDualPane` in Lean, `SPATIAL1`).
+pub const fn split_dual_pane(req: &DualPaneSplitRequest) -> DualPaneSplit {
+    let usable_w = req.viewport_width.saturating_sub(req.divider_width);
+    let ratio = clamp_split_ratio_pct(req.left_ratio_pct);
+    let left_w = (((usable_w as u64) * (ratio as u64)) / 100) as u32;
+    let right_w = usable_w.saturating_sub(left_w);
+    let left_budget = build_viewport_budget(
+        left_w,
+        req.viewport_height,
+        req.raw_chrome_area,
+        SpatialMode::SplitCockpit,
+        req.chrome_collapsed,
+        left_w,
+        req.left_req_cols,
+    );
+    let right_budget = build_viewport_budget(
+        right_w,
+        req.viewport_height,
+        req.raw_chrome_area,
+        SpatialMode::SplitCockpit,
+        req.chrome_collapsed,
+        right_w,
+        req.right_req_cols,
+    );
+    DualPaneSplit {
+        viewport_width: req.viewport_width,
+        viewport_height: req.viewport_height,
+        divider_width: req.divider_width,
+        left_ratio_pct: ratio,
+        left_budget,
+        right_budget,
+    }
+}
+
+// ============================================================================
+// 9. Compositional Micro-App Lattice Safety Bounds (`COMP1`–`COMP4` +
+//    Flagship Cross-Domain Synergies)
+// ============================================================================
+
+/// Exact number of Lean 4 conformance rows in `formal/component_composition_lattice_table.json`.
+pub const LEAN_COMPONENT_COMPOSITION_LATTICE_CONFORMANCE_ROWS: usize = 38;
+
+/// Exact aggregate count of locked mobile Core Lean 4 conformance rows across all 9 mobile models
+/// (`28 + 415 + 252 + 75 + 30 + 45 + 42 + 40 + 38 = 965`).
+pub const LEAN_TOTAL_MOBILE_CONFORMANCE_ROWS: usize = 965;
+
+/// Maximum chrome area share (`8%`) when the floating Thumb Capsule is collapsed
+/// (`collapsedCapsuleMaxChromePct` in Lean, `COMP4`).
+pub const COLLAPSED_CAPSULE_MAX_CHROME_PCT: u64 = 8;
+
+/// Minimum active view lenses permitted on a composed spatial canvas (`1`,
+/// `minComposedLenses` in Lean, `COMP4`).
+pub const MIN_COMPOSED_LENSES: usize = 1;
+
+/// Maximum active view lenses permitted on a composed spatial canvas (`7`,
+/// `maxComposedLenses` in Lean, `COMP4`).
+pub const MAX_COMPOSED_LENSES: usize = 7;
+
+/// Minimum WCAG AA normal-text contrast ratio scaled by `100` (`4.5:1 = 450`,
+/// `minWcagAaContrastX100` in Lean, `COMP4`).
+pub const MIN_WCAG_AA_CONTRAST_X100: u32 = 450;
+
+/// Two-point monotonic taint join-semilattice (`Clean < Tainted`, `TaintLevel` in Lean, `COMP1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionTaintLevel {
+    /// Verified local clean provenance (bottom element of the lattice).
+    Clean,
+    /// Untrusted external provenance (absorbing top element of the lattice).
+    Tainted,
+}
+
+impl CompositionTaintLevel {
+    /// Both elements of the taint join-semilattice in order (`Clean < Tainted`).
+    pub const ALL: [Self; 2] = [Self::Clean, Self::Tainted];
+
+    /// Canonical `snake_case` wire identifier matching `TaintLevel.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Tainted => "tainted",
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "clean" => Some(Self::Clean),
+            "tainted" => Some(Self::Tainted),
+            _ => None,
+        }
+    }
+}
+
+/// Join-semilattice supremum (`joinTaint` in Lean, `COMP1`).
+pub const fn join_taint(
+    a: CompositionTaintLevel,
+    b: CompositionTaintLevel,
+) -> CompositionTaintLevel {
+    match (a, b) {
+        (CompositionTaintLevel::Clean, CompositionTaintLevel::Clean) => {
+            CompositionTaintLevel::Clean
+        }
+        _ => CompositionTaintLevel::Tainted,
+    }
+}
+
+/// Partial order induced by [`join_taint`] (`Clean <= Clean`, `Clean <= Tainted`,
+/// `Tainted <= Tainted`; `taintLe` in Lean, `COMP1`).
+pub const fn taint_le(a: CompositionTaintLevel, b: CompositionTaintLevel) -> bool {
+    match (a, b) {
+        (CompositionTaintLevel::Clean, _) => true,
+        (CompositionTaintLevel::Tainted, CompositionTaintLevel::Tainted) => true,
+        (CompositionTaintLevel::Tainted, CompositionTaintLevel::Clean) => false,
+    }
+}
+
+/// External and internal ingress sources feeding Selfware micro-app chains
+/// (`DataSource` in Lean, `COMP1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionDataSource {
+    /// Camera / document OCR capture (untrusted -> `Tainted`).
+    CameraOcr,
+    /// OS clipboard paste buffer (untrusted -> `Tainted`).
+    Clipboard,
+    /// Bluetooth Low Energy GATT peripheral telemetry (untrusted -> `Tainted`).
+    Ble,
+    /// Peer-to-peer QR payload (untrusted -> `Tainted`).
+    PeerQr,
+    /// Locally signed encrypted vault record (trusted -> `Clean`).
+    LocalSignedVault,
+}
+
+impl CompositionDataSource {
+    /// All five canonical data ingress sources.
+    pub const ALL: [Self; 5] = [
+        Self::CameraOcr,
+        Self::Clipboard,
+        Self::Ble,
+        Self::PeerQr,
+        Self::LocalSignedVault,
+    ];
+
+    /// Canonical `snake_case` wire identifier matching `DataSource.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CameraOcr => "camera_ocr",
+            Self::Clipboard => "clipboard",
+            Self::Ble => "ble",
+            Self::PeerQr => "peer_qr",
+            Self::LocalSignedVault => "local_signed_vault",
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "camera_ocr" => Some(Self::CameraOcr),
+            "clipboard" => Some(Self::Clipboard),
+            "ble" => Some(Self::Ble),
+            "peer_qr" => Some(Self::PeerQr),
+            "local_signed_vault" => Some(Self::LocalSignedVault),
+            _ => None,
+        }
+    }
+}
+
+/// Map a [`CompositionDataSource`] to its initial lattice taint (`sourceTaint` in Lean, `COMP1`).
+///
+/// Every untrusted external source unconditionally injects [`CompositionTaintLevel::Tainted`].
+pub const fn source_taint(src: CompositionDataSource) -> CompositionTaintLevel {
+    match src {
+        CompositionDataSource::LocalSignedVault => CompositionTaintLevel::Clean,
+        CompositionDataSource::CameraOcr
+        | CompositionDataSource::Clipboard
+        | CompositionDataSource::Ble
+        | CompositionDataSource::PeerQr => CompositionTaintLevel::Tainted,
+    }
+}
+
+/// Strongly typed data-flow port taxonomy across Selfware micro-app components
+/// (`PortType` in Lean, `COMP3`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionPortType {
+    /// Integer minor-unit monetary value stream (`money_minor_unit`).
+    MoneyMinorUnit = 0,
+    /// Raw local document/image/sensor evidence payload (`evidence_blob`).
+    EvidenceBlob = 1,
+    /// Normalized lab/biometric clinical measurement (`biomarker_sample`).
+    BiomarkerSample = 2,
+    /// Pantry/asset inventory item (`inventory_item`).
+    InventoryItem = 3,
+    /// Post-quantum signed `swpoh1` human attestation (`signed_swpoh1`).
+    SignedSwPoh1 = 4,
+    /// Canonical sovereign Markdown fact (`markdown_fact`).
+    MarkdownFact = 5,
+    /// Local trigger / alert event (`trigger_event`).
+    TriggerEvent = 6,
+}
+
+impl CompositionPortType {
+    /// Canonical `snake_case` wire identifier matching `PortType.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MoneyMinorUnit => "money_minor_unit",
+            Self::EvidenceBlob => "evidence_blob",
+            Self::BiomarkerSample => "biomarker_sample",
+            Self::InventoryItem => "inventory_item",
+            Self::SignedSwPoh1 => "signed_swpoh1",
+            Self::MarkdownFact => "markdown_fact",
+            Self::TriggerEvent => "trigger_event",
+        }
+    }
+
+    /// Parse a canonical wire identifier emitted by [`Self::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "money_minor_unit" => Some(Self::MoneyMinorUnit),
+            "evidence_blob" => Some(Self::EvidenceBlob),
+            "biomarker_sample" => Some(Self::BiomarkerSample),
+            "inventory_item" => Some(Self::InventoryItem),
+            "signed_swpoh1" => Some(Self::SignedSwPoh1),
+            "markdown_fact" => Some(Self::MarkdownFact),
+            "trigger_event" => Some(Self::TriggerEvent),
+            _ => None,
+        }
+    }
+}
+
+/// Atomic composable Selfware micro-app component specification (`ComponentAtom` in Lean,
+/// `COMP1`–`COMP4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ComponentAtom {
+    /// Strongly typed input port consumed by this component.
+    pub in_port: CompositionPortType,
+    /// Strongly typed output port produced by this component.
+    pub out_port: CompositionPortType,
+    /// Whether this atom itself introduces untrusted external taint.
+    pub introduces_taint: bool,
+    /// Cloud network egress bytes emitted by this atom (`0` required by `COMP2`).
+    pub egress_bytes: u64,
+    /// Biometric template bytes emitted by this atom (`0` required by `COMP2`).
+    pub biometric_bytes: u64,
+    /// Post-quantum seed/mnemonic bytes emitted by this atom (`0` required by `COMP2`).
+    pub seed_bytes: u64,
+    /// Whether this atom preserves exact integer minor-unit value conservation (`COMP3`).
+    pub conserves_value: bool,
+    /// Whether this atom enforces the live human confirmation gate for `L3` (`COMP1`).
+    pub requires_human_gate_for_l3: bool,
+    /// Whether this atom preserves 1-step `BE5` undo rollback (`COMP4`).
+    pub preserves_undo: bool,
+}
+
+/// Taint level introduced by a single [`ComponentAtom`] (`atomTaint` in Lean, `COMP1`).
+pub const fn atom_taint(atom: &ComponentAtom) -> CompositionTaintLevel {
+    if atom.introduces_taint {
+        CompositionTaintLevel::Tainted
+    } else {
+        CompositionTaintLevel::Clean
+    }
+}
+
+/// Executable privacy-zero check (`egress == 0 && biometric == 0 && seed == 0`,
+/// `isPrivacySafe` in Lean, `COMP2`).
+pub const fn is_privacy_safe(atom: &ComponentAtom) -> bool {
+    atom.egress_bytes == 0 && atom.biometric_bytes == 0 && atom.seed_bytes == 0
+}
+
+/// Algebraic sequential composition of two component atoms (`composeAtoms` in Lean, `COMP1`–`COMP4`).
+///
+/// Uses saturating addition on leak counters so overflow can never wrap a positive leak back to `0`.
+pub const fn compose_atoms(a: &ComponentAtom, b: &ComponentAtom) -> ComponentAtom {
+    ComponentAtom {
+        in_port: a.in_port,
+        out_port: b.out_port,
+        introduces_taint: a.introduces_taint || b.introduces_taint,
+        egress_bytes: a.egress_bytes.saturating_add(b.egress_bytes),
+        biometric_bytes: a.biometric_bytes.saturating_add(b.biometric_bytes),
+        seed_bytes: a.seed_bytes.saturating_add(b.seed_bytes),
+        conserves_value: a.conserves_value && b.conserves_value,
+        requires_human_gate_for_l3: a.requires_human_gate_for_l3 && b.requires_human_gate_for_l3,
+        preserves_undo: a.preserves_undo && b.preserves_undo,
+    }
+}
+
+/// Compose an arbitrary finite slice of [`ComponentAtom`] values (`None` on empty slice,
+/// `composeChain` in Lean, `COMP1`).
+pub fn compose_chain(atoms: &[ComponentAtom]) -> Option<ComponentAtom> {
+    let (first, rest) = atoms.split_first()?;
+    Some(
+        rest.iter()
+            .fold(*first, |acc, next| compose_atoms(&acc, next)),
+    )
+}
+
+/// Propagate an incoming stream taint level through a single [`ComponentAtom`]
+/// (`propagateTaint` in Lean, `COMP1`).
+pub const fn propagate_taint(
+    incoming: CompositionTaintLevel,
+    atom: &ComponentAtom,
+) -> CompositionTaintLevel {
+    join_taint(incoming, atom_taint(atom))
+}
+
+/// Propagate an incoming stream taint level sequentially across an arbitrary finite slice of
+/// [`ComponentAtom`] values (`propagateChainTaint` in Lean, `COMP1`).
+pub fn propagate_chain_taint(
+    incoming: CompositionTaintLevel,
+    atoms: &[ComponentAtom],
+) -> CompositionTaintLevel {
+    atoms.iter().fold(incoming, propagate_taint)
+}
+
+/// Fail-closed execution decision for a composed component at a requested [`AutonomyLevel`]
+/// (`ExecDecision` in Lean, `COMP1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionExecDecision {
+    /// Read-only `L0` observation executed with zero mutation.
+    ExecutedObserveL0,
+    /// Clean autonomous `L1` local transform executed.
+    ExecutedAutonomousL1,
+    /// Interactive `L2` human review proposal card surfaced with zero silent mutation.
+    SurfacedReviewCardL2,
+    /// Clean, human-gated, live-confirmed `L3` action executed.
+    ExecutedHumanConfirmedL3,
+    /// Autonomous `L1` blocked because composed output taint is `Tainted`.
+    BlockedTaintedAutonomousL1,
+    /// Clean `L3` blocked because live human confirmation or atom gate was absent.
+    BlockedAutonomousL3RequiresHuman,
+    /// `L3` unconditionally blocked because composed output taint is `Tainted`.
+    BlockedTaintedL3,
+}
+
+impl CompositionExecDecision {
+    /// Canonical `snake_case` wire identifier matching `ExecDecision.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExecutedObserveL0 => "executed_observe_l0",
+            Self::ExecutedAutonomousL1 => "executed_autonomous_l1",
+            Self::SurfacedReviewCardL2 => "surfaced_review_card_l2",
+            Self::ExecutedHumanConfirmedL3 => "executed_human_confirmed_l3",
+            Self::BlockedTaintedAutonomousL1 => "blocked_tainted_autonomous_l1",
+            Self::BlockedAutonomousL3RequiresHuman => "blocked_autonomous_l3_requires_human",
+            Self::BlockedTaintedL3 => "blocked_tainted_l3",
+        }
+    }
+
+    /// Returns `true` iff this decision allows autonomous `L1` execution (`allowsL1Execution`).
+    pub const fn allows_l1_execution(self) -> bool {
+        matches!(self, Self::ExecutedAutonomousL1)
+    }
+
+    /// Returns `true` iff this decision allows `L3` execution (`allowsL3Execution`).
+    pub const fn allows_l3_execution(self) -> bool {
+        matches!(self, Self::ExecutedHumanConfirmedL3)
+    }
+
+    /// Returns `true` iff this decision mutates local state (`mutatesState`).
+    pub const fn mutates_state(self) -> bool {
+        matches!(
+            self,
+            Self::ExecutedAutonomousL1 | Self::ExecutedHumanConfirmedL3
+        )
+    }
+}
+
+/// Evaluate the autonomy gate for a composed [`ComponentAtom`] given incoming lattice taint,
+/// requested [`AutonomyLevel`], and live explicit human confirmation
+/// (`evaluateCompositionAutonomy` in Lean, `COMP1`).
+pub const fn evaluate_composition_autonomy(
+    composed: &ComponentAtom,
+    incoming: CompositionTaintLevel,
+    level: AutonomyLevel,
+    explicit_human_confirmed: bool,
+) -> CompositionExecDecision {
+    let out_taint = propagate_taint(incoming, composed);
+    match level {
+        AutonomyLevel::L0Observe => CompositionExecDecision::ExecutedObserveL0,
+        AutonomyLevel::L1SafeTransform => match out_taint {
+            CompositionTaintLevel::Tainted => CompositionExecDecision::BlockedTaintedAutonomousL1,
+            CompositionTaintLevel::Clean => CompositionExecDecision::ExecutedAutonomousL1,
+        },
+        AutonomyLevel::L2ProposeCard => CompositionExecDecision::SurfacedReviewCardL2,
+        AutonomyLevel::L3IrreversibleOrValue => match out_taint {
+            CompositionTaintLevel::Tainted => CompositionExecDecision::BlockedTaintedL3,
+            CompositionTaintLevel::Clean => {
+                if !explicit_human_confirmed || !composed.requires_human_gate_for_l3 {
+                    CompositionExecDecision::BlockedAutonomousL3RequiresHuman
+                } else {
+                    CompositionExecDecision::ExecutedHumanConfirmedL3
+                }
+            }
+        },
+    }
+}
+
+/// Fail-closed typed and privacy-gated pairwise composition (`tryComposeTyped` in Lean, `COMP2`,
+/// `COMP3`).
+///
+/// Returns `Some(compose_atoms(a, b))` iff `a.out_port == b.in_port` AND both components satisfy
+/// `egress_bytes == 0 && biometric_bytes == 0 && seed_bytes == 0`.
+pub const fn try_compose_typed(a: &ComponentAtom, b: &ComponentAtom) -> Option<ComponentAtom> {
+    if (a.out_port as u8 == b.in_port as u8) && is_privacy_safe(a) && is_privacy_safe(b) {
+        Some(compose_atoms(a, b))
+    } else {
+        None
+    }
+}
+
+/// Fail-closed typed and privacy-gated chain composition over any finite slice of
+/// [`ComponentAtom`] values (`tryComposeChain` in Lean, `COMP2`, `COMP3`).
+pub fn try_compose_chain(atoms: &[ComponentAtom]) -> Option<ComponentAtom> {
+    let (first, rest) = atoms.split_first()?;
+    if rest.is_empty() {
+        return is_privacy_safe(first).then_some(*first);
+    }
+    let mut acc = *first;
+    for next in rest {
+        acc = try_compose_typed(&acc, next)?;
+    }
+    Some(acc)
+}
+
+/// Adjacent port-alignment predicate over an arbitrary finite slice of [`ComponentAtom`] values
+/// (`portsAligned` in Lean, `COMP3`).
+pub fn ports_aligned(atoms: &[ComponentAtom]) -> bool {
+    atoms
+        .windows(2)
+        .all(|pair| pair[0].out_port == pair[1].in_port)
+}
+
+/// Single atomic minor-unit value-flow step carried by a [`ComponentAtom`]
+/// (`ValueFlowStep` in Lean, `COMP3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ValueFlowStep {
+    /// Underlying component atom executing this value-flow step.
+    pub atom: ComponentAtom,
+    /// Incoming value in exact integer minor units (cents).
+    pub in_cents: u64,
+    /// Outgoing value handed to the next stage in exact integer minor units (cents).
+    pub out_cents: u64,
+    /// Tax, plan write-off, copay, deductible, or escrow fee in exact integer minor units (cents).
+    pub fee_cents: u64,
+}
+
+impl ValueFlowStep {
+    /// Executable single-step value conservation check (`ValueFlowStep.isConserving` in Lean,
+    /// `COMP3`): `atom.conserves_value && in_cents == out_cents + fee_cents`.
+    pub const fn is_conserving(&self) -> bool {
+        self.atom.conserves_value
+            && (self.in_cents as u128 == self.out_cents as u128 + self.fee_cents as u128)
+    }
+}
+
+/// Aggregated end-to-end minor-unit accounting across a composed pipeline chain
+/// (`ComposedValueFlow` in Lean, `COMP3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ComposedValueFlow {
+    /// Initial incoming value at the start of the chain in exact integer minor units (cents).
+    pub total_in_cents: u64,
+    /// Terminal outgoing value at the end of the chain in exact integer minor units (cents).
+    pub total_out_cents: u64,
+    /// Sum of all intermediate fees/adjustments across the chain in exact integer minor units.
+    pub total_fees_cents: u64,
+}
+
+impl ComposedValueFlow {
+    /// Returns `true` iff `total_in_cents == total_out_cents + total_fees_cents` (exact `u128`
+    /// arithmetic without overflow).
+    pub const fn conserves(&self) -> bool {
+        self.total_in_cents as u128
+            == (self.total_out_cents as u128) + (self.total_fees_cents as u128)
+    }
+}
+
+/// Validate a single [`ValueFlowStep`] into a [`ComposedValueFlow`] (`stepToFlow` in Lean, `COMP3`).
+pub const fn step_to_flow(step: &ValueFlowStep) -> Option<ComposedValueFlow> {
+    if step.is_conserving() {
+        Some(ComposedValueFlow {
+            total_in_cents: step.in_cents,
+            total_out_cents: step.out_cents,
+            total_fees_cents: step.fee_cents,
+        })
+    } else {
+        None
+    }
+}
+
+/// Sequentially compose two [`ComposedValueFlow`] values iff handoff continuity holds
+/// (`f1.total_out_cents == f2.total_in_cents`) and fee summation does not overflow
+/// (`tryComposeValueFlow` in Lean, `COMP3`).
+pub const fn try_compose_value_flow(
+    f1: &ComposedValueFlow,
+    f2: &ComposedValueFlow,
+) -> Option<ComposedValueFlow> {
+    if f1.total_out_cents != f2.total_in_cents {
+        return None;
+    }
+    match f1.total_fees_cents.checked_add(f2.total_fees_cents) {
+        Some(total_fees_cents) => Some(ComposedValueFlow {
+            total_in_cents: f1.total_in_cents,
+            total_out_cents: f2.total_out_cents,
+            total_fees_cents,
+        }),
+        None => None,
+    }
+}
+
+/// End-to-end fail-closed Percolator minor-unit conservation checker for any finite value-flow
+/// chain (`composeValueChain` in Lean, `COMP3`).
+pub fn compose_value_chain(steps: &[ValueFlowStep]) -> Option<ComposedValueFlow> {
+    let (first, rest) = steps.split_first()?;
+    let mut acc = step_to_flow(first)?;
+    for step in rest {
+        let next_flow = step_to_flow(step)?;
+        acc = try_compose_value_flow(&acc, &next_flow)?;
+    }
+    Some(acc)
+}
+
+/// Adjacent handoff continuity predicate (`s1.out_cents == s2.in_cents` for every adjacent pair,
+/// `valueStepsLinked` in Lean, `COMP3`).
+pub fn value_steps_linked(steps: &[ValueFlowStep]) -> bool {
+    steps
+        .windows(2)
+        .all(|pair| pair[0].out_cents == pair[1].in_cents)
+}
+
+/// Single view lens contributed by a composed Selfware micro-app onto the spatial canvas
+/// (`ViewLens` in Lean, `COMP4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ComposedViewLens {
+    /// Measured WCAG normal-text contrast ratio scaled by `100` (e.g. `450` = `4.5:1`).
+    pub wcag_contrast_x100: u32,
+    /// Whether this lens preserves 1-step `BE5` undo rollback.
+    pub preserves_undo: bool,
+    /// Whether tap-object-and-speak escape hatch remains reachable on this lens.
+    pub allows_tap_object_speak: bool,
+    /// Whether freeform voice vibecoding escape hatch remains reachable on this lens.
+    pub allows_freeform_vibecode: bool,
+    /// Ambient cloud egress bytes emitted by this lens (`0` required).
+    pub egress_bytes: u64,
+}
+
+impl ComposedViewLens {
+    /// Construct a fully compliant [`ComposedViewLens`] with the given WCAG contrast (`x100`),
+    /// undo/BE5 escape hatches enabled, and `0 B` egress (`compliantLens` in Lean).
+    pub const fn compliant(wcag_contrast_x100: u32) -> Self {
+        Self {
+            wcag_contrast_x100,
+            preserves_undo: true,
+            allows_tap_object_speak: true,
+            allows_freeform_vibecode: true,
+            egress_bytes: 0,
+        }
+    }
+
+    /// Compliance predicate for an individual lens (`ViewLens.isCompliant` in Lean, `COMP4`).
+    pub const fn is_compliant(&self) -> bool {
+        self.wcag_contrast_x100 >= MIN_WCAG_AA_CONTRAST_X100
+            && self.preserves_undo
+            && self.allows_tap_object_speak
+            && self.allows_freeform_vibecode
+            && self.egress_bytes == 0
+    }
+}
+
+/// Total ambient egress bytes summed across a slice of [`ComposedViewLens`] values using
+/// saturating addition so positive leaks can never wrap to `0` (`sumLensEgress` in Lean, `COMP4`).
+pub fn sum_lens_egress(lenses: &[ComposedViewLens]) -> u64 {
+    lenses
+        .iter()
+        .fold(0u64, |acc, lens| acc.saturating_add(lens.egress_bytes))
+}
+
+/// Composed spatial canvas hosting `1 <= k <= 7` active lenses inside a Thumb Capsule viewport
+/// (`ComposedSpatialCanvas` in Lean, `COMP4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ComposedSpatialCanvas {
+    /// Total logical viewport pixel area (`viewport_width * viewport_height`).
+    pub total_area: u64,
+    /// Effective Thumb Capsule chrome area after collapsed `<= 8%` clamping.
+    pub chrome_area: u64,
+    /// Usable content area (`total_area - chrome_area`).
+    pub usable_area: u64,
+    /// Number of active composed view lenses (`1..=7`).
+    pub lens_count: usize,
+    /// Whether the floating Thumb Capsule chrome is collapsed.
+    pub chrome_collapsed: bool,
+    /// Whether every lens meets WCAG AA contrast (`>= 4.5:1`).
+    pub wcag_contrast_ok: bool,
+    /// Whether every lens preserves 1-step `BE5` undo rollback.
+    pub undo_available: bool,
+    /// Whether tap-object-and-speak remains reachable across every lens.
+    pub tap_object_speak_reachable: bool,
+    /// Whether freeform voice vibecoding remains reachable across every lens.
+    pub freeform_vibecode_reachable: bool,
+    /// Sum of ambient egress bytes across all lenses (`0` required by verified gate).
+    pub total_egress_bytes: u64,
+}
+
+impl ComposedSpatialCanvas {
+    /// Returns `true` iff usable pixels preserve `>= 92%` of total viewport area.
+    pub const fn preserves_92pct_pixels(&self) -> bool {
+        (self.usable_area as u128) * 100 >= (self.total_area as u128) * 92
+    }
+}
+
+/// Compute effective Thumb Capsule chrome area capping collapsed chrome at `<= 8%`
+/// (`composedEffectiveChrome` in Lean, `COMP4`).
+pub const fn composed_effective_chrome(
+    total_area: u64,
+    raw_chrome_area: u64,
+    chrome_collapsed: bool,
+) -> u64 {
+    let cap = if chrome_collapsed {
+        (((total_area as u128) * (COLLAPSED_CAPSULE_MAX_CHROME_PCT as u128)) / 100) as u64
+    } else {
+        total_area
+    };
+    if raw_chrome_area < cap {
+        raw_chrome_area
+    } else {
+        cap
+    }
+}
+
+/// Compose `k` view lenses (`1 <= k <= 7`) onto a spatial canvas viewport, failing closed (`None`)
+/// when `k == 0` or `k > 7` (`composeSpatialCanvas` in Lean, `COMP4`).
+pub fn compose_spatial_canvas(
+    viewport_width: u32,
+    viewport_height: u32,
+    raw_chrome_area: u64,
+    chrome_collapsed: bool,
+    lenses: &[ComposedViewLens],
+) -> Option<ComposedSpatialCanvas> {
+    if lenses.len() < MIN_COMPOSED_LENSES || lenses.len() > MAX_COMPOSED_LENSES {
+        return None;
+    }
+    let total = (viewport_width as u64) * (viewport_height as u64);
+    let chrome = composed_effective_chrome(total, raw_chrome_area, chrome_collapsed);
+    Some(ComposedSpatialCanvas {
+        total_area: total,
+        chrome_area: chrome,
+        usable_area: total.saturating_sub(chrome),
+        lens_count: lenses.len(),
+        chrome_collapsed,
+        wcag_contrast_ok: lenses
+            .iter()
+            .all(|l| l.wcag_contrast_x100 >= MIN_WCAG_AA_CONTRAST_X100),
+        undo_available: lenses.iter().all(|l| l.preserves_undo),
+        tap_object_speak_reachable: lenses.iter().all(|l| l.allows_tap_object_speak),
+        freeform_vibecode_reachable: lenses.iter().all(|l| l.allows_freeform_vibecode),
+        total_egress_bytes: sum_lens_egress(lenses),
+    })
+}
+
+/// Fail-closed verified spatial canvas gate (`tryComposeVerifiedCanvas` in Lean, `COMP4`).
+///
+/// Accepts `lenses` iff `1 <= k <= 7` AND every lens satisfies WCAG AA contrast, undo
+/// availability, `BE5` non-trapping escape hatches, and `0 B` egress.
+pub fn try_compose_verified_canvas(
+    viewport_width: u32,
+    viewport_height: u32,
+    raw_chrome_area: u64,
+    chrome_collapsed: bool,
+    lenses: &[ComposedViewLens],
+) -> Option<ComposedSpatialCanvas> {
+    let canvas = compose_spatial_canvas(
+        viewport_width,
+        viewport_height,
+        raw_chrome_area,
+        chrome_collapsed,
+        lenses,
+    )?;
+    if canvas.wcag_contrast_ok
+        && canvas.undo_available
+        && canvas.tap_object_speak_reachable
+        && canvas.freeform_vibecode_reachable
+        && canvas.total_egress_bytes == 0
+    {
+        Some(canvas)
+    } else {
+        None
+    }
+}
+
+/// Interactive `BE5` non-trapping escape-hatch events available on any composed spatial canvas
+/// (`CanvasEscapeEvent` in Lean, `COMP4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasEscapeEvent {
+    /// 1-step deterministic undo rollback.
+    UndoRollback,
+    /// Direct tap-object-and-speak local sculpting escape hatch.
+    TapObjectAndSpeak,
+    /// Freeform voice vibecoding escape hatch.
+    FreeformVoiceVibecode,
+}
+
+/// Deterministic 1-step outcome of invoking a `BE5` escape hatch on a composed spatial canvas
+/// (`CanvasEscapeOutcome` in Lean, `COMP4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasEscapeOutcome {
+    /// Reverted cleanly via 1-step undo rollback.
+    RolledBackCleanly,
+    /// Entered direct tap-object-and-speak sculpting mode.
+    EnteredTapObjectSpeak,
+    /// Entered freeform voice vibecoding mode.
+    EnteredFreeformVibecode,
+}
+
+/// Execute a 1-step `BE5` escape hatch from a [`ComposedSpatialCanvas`]
+/// (`tryCanvasEscape` in Lean, `COMP4`).
+pub const fn try_canvas_escape(
+    canvas: &ComposedSpatialCanvas,
+    event: CanvasEscapeEvent,
+) -> Option<CanvasEscapeOutcome> {
+    match event {
+        CanvasEscapeEvent::UndoRollback => {
+            if canvas.undo_available {
+                Some(CanvasEscapeOutcome::RolledBackCleanly)
+            } else {
+                None
+            }
+        }
+        CanvasEscapeEvent::TapObjectAndSpeak => {
+            if canvas.tap_object_speak_reachable {
+                Some(CanvasEscapeOutcome::EnteredTapObjectSpeak)
+            } else {
+                None
+            }
+        }
+        CanvasEscapeEvent::FreeformVoiceVibecode => {
+            if canvas.freeform_vibecode_reachable {
+                Some(CanvasEscapeOutcome::EnteredFreeformVibecode)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 10. Embedded 935-Row Lean 4 Conformance Test Suite + Live Gene-Splice E2E
+//     (`935 + 30 markdown_context = 965` Total Locked Mobile Lean Rows)
 // ============================================================================
 
 #[cfg(test)]
@@ -7068,10 +8524,1367 @@ mod tests {
         assert_eq!(hwi_checked + poh_checked + setup_checked, 42);
     }
 
-    /// Test 8: Locks the exact aggregate row total (`887` rows = `28 + 415 + 252 + 75 + 30 + 45 + 42`)
-    /// across all seven mobile Lean 4 formal conformance tables.
+    /// Test 8: Exhaustively locks all 40 rows of `formal/heartbeat_pipeline_soundness_table.json`
+    /// (`15` HB1 Sovereign Heartbeat + `14` ETL1 6-stage local pipeline & golden gate + `11`
+    /// SPATIAL1 full-pixel canvas & dual-pane bounds rows) plus full theorem parity sweeps
+    /// (`HB1`, `ETL1`, `SPATIAL1`).
     #[test]
-    fn conformance_total_mobile_lean_rows_887_locked() {
+    fn conformance_heartbeat_pipeline_soundness_table_40_rows() {
+        let raw = include_str!("../../../formal/heartbeat_pipeline_soundness_table.json");
+        let rows: Vec<[String; 4]> = serde_json::from_str(raw)
+            .expect("formal/heartbeat_pipeline_soundness_table.json must parse as 4-col rows");
+        assert_eq!(
+            rows.len(),
+            LEAN_HEARTBEAT_PIPELINE_SOUNDNESS_CONFORMANCE_ROWS,
+            "heartbeat_pipeline_soundness_table.json must contain exactly 40 Lean-proved rows"
+        );
+
+        let rec_valid_simple = PipelineRecord {
+            source_hash: 0xA101,
+            line_items_sum_cents: 1850,
+            tax_cents: 150,
+            discount_cents: 0,
+            declared_total_cents: 2000,
+            span_grounded: true,
+            schema_valid: true,
+            already_seen_hash: false,
+        };
+        let rec_mismatch_one_cent = PipelineRecord {
+            source_hash: 0xA103,
+            line_items_sum_cents: 1850,
+            tax_cents: 150,
+            discount_cents: 0,
+            declared_total_cents: 2001,
+            span_grounded: true,
+            schema_valid: true,
+            already_seen_hash: false,
+        };
+        let rec_invalid_schema = PipelineRecord {
+            source_hash: 0xA106,
+            line_items_sum_cents: 1000,
+            tax_cents: 80,
+            discount_cents: 0,
+            declared_total_cents: 1080,
+            span_grounded: true,
+            schema_valid: false,
+            already_seen_hash: false,
+        };
+
+        let mut hb_checked = 0usize;
+        let mut etl_checked = 0usize;
+        let mut spatial_checked = 0usize;
+
+        for [kind, case_id, input, expected] in &rows {
+            let kv = parse_pipe_kv(input);
+            match kind.as_str() {
+                "hb1_sovereign_heartbeat" => {
+                    let ctx = HeartbeatContext {
+                        in_active_hours: kv["active"].parse().expect("bool active"),
+                        thermal_state: kv["th"].parse().expect("u8 th"),
+                        battery_pct: kv["bat"].parse().expect("u8 bat"),
+                        plugged_in: kv["plug"].parse().expect("bool plug"),
+                        prefilter_delta_detected: kv["delta"].parse().expect("bool delta"),
+                        taint_present: kv["taint"].parse().expect("bool taint"),
+                        requested_level: AutonomyLevel::parse(&kv["lvl"])
+                            .unwrap_or_else(|| panic!("unknown AutonomyLevel '{}'", kv["lvl"])),
+                        live_human_biometric_approved: kv["bio"].parse().expect("bool bio"),
+                        llm_token_cap: kv["cap"].parse().expect("u32 cap"),
+                    };
+                    let actual_input = format!(
+                        "active={}|th={}|bat={}|plug={}|delta={}|taint={}|lvl={}|bio={}|cap={}",
+                        ctx.in_active_hours,
+                        ctx.thermal_state,
+                        ctx.battery_pct,
+                        ctx.plugged_in,
+                        ctx.prefilter_delta_detected,
+                        ctx.taint_present,
+                        ctx.requested_level.as_str(),
+                        ctx.live_human_biometric_approved,
+                        ctx.llm_token_cap
+                    );
+                    assert_eq!(actual_input, *input, "Lean HB1 input mismatch on '{case_id}'");
+
+                    let r = evaluate_heartbeat(&ctx);
+                    let actual_expected = format!(
+                        "outcome={}|llm_tokens={}|egress={}|mutated={}|l3_exec={}",
+                        r.outcome.as_str(),
+                        r.llm_tokens_used,
+                        r.ambient_egress_bytes,
+                        r.mutated_local_state,
+                        r.executed_l3
+                    );
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean HB1 output mismatch on '{case_id}'"
+                    );
+                    assert_eq!(r.ambient_egress_bytes, 0);
+                    assert!(r.llm_tokens_used <= ctx.llm_token_cap);
+                    assert!(r.llm_tokens_used <= MAX_HEARTBEAT_LLM_TOKENS);
+                    hb_checked += 1;
+                }
+                "etl1_verified_data_pipeline" => {
+                    if case_id == "ledger_commit_then_replay_idempotent" {
+                        assert_eq!(input, "hash=0xA101|replays=1");
+                        let (d1, l1) =
+                            ingest_pipeline_record(&PipelineLedger::default(), &rec_valid_simple);
+                        let (d2, l2) = ingest_pipeline_record(&l1, &rec_valid_simple);
+                        assert_eq!(l2, l1);
+                        let actual_expected = format!(
+                            "first={}|second={}|committed={}|replay_added={}|egress={}",
+                            d1.as_str(),
+                            d2.as_str(),
+                            l2.committed_count,
+                            d2.records_added(),
+                            l2.ambient_egress_bytes
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean ETL1 replay mismatch on '{case_id}'"
+                        );
+                    } else if case_id == "ledger_mixed_batch_conservation_audit" {
+                        assert_eq!(input, "batch_len=4|valid=1|dup=1|mismatch=1|bad_schema=1");
+                        let batch = [
+                            rec_valid_simple,
+                            rec_valid_simple,
+                            rec_mismatch_one_cent,
+                            rec_invalid_schema,
+                        ];
+                        let ledger = ingest_pipeline_batch(&PipelineLedger::default(), &batch);
+                        let actual_expected = format!(
+                            "committed={}|review={}|rejected={}|egress={}",
+                            ledger.committed_count,
+                            ledger.review_queue_count,
+                            ledger.rejected_count,
+                            ledger.ambient_egress_bytes
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean ETL1 batch mismatch on '{case_id}'"
+                        );
+                    } else if kv.contains_key("acc_bps") {
+                        let cand = GoldenRuleCandidate {
+                            golden_accuracy_bps: kv["acc_bps"].parse().expect("u32 acc_bps"),
+                            min_required_bps: kv["min_bps"].parse().expect("u32 min_bps"),
+                            conservation_fails: kv["cons_fails"].parse().expect("u32 cons_fails"),
+                        };
+                        let actual_input = format!(
+                            "acc_bps={}|min_bps={}|cons_fails={}",
+                            cand.golden_accuracy_bps,
+                            cand.min_required_bps,
+                            cand.conservation_fails
+                        );
+                        assert_eq!(
+                            actual_input, *input,
+                            "Lean ETL1 golden input mismatch on '{case_id}'"
+                        );
+                        let actual_expected =
+                            format!("promoted={}", can_promote_pipeline_rule(&cand));
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean ETL1 golden output mismatch on '{case_id}'"
+                        );
+                    } else {
+                        let rec = PipelineRecord {
+                            source_hash: 0xA100,
+                            line_items_sum_cents: kv["items"].parse().expect("u64 items"),
+                            tax_cents: kv["tax"].parse().expect("u64 tax"),
+                            discount_cents: kv["disc"].parse().expect("u64 disc"),
+                            declared_total_cents: kv["total"].parse().expect("u64 total"),
+                            span_grounded: kv["ground"].parse().expect("bool ground"),
+                            schema_valid: kv["schema"].parse().expect("bool schema"),
+                            already_seen_hash: kv["seen"].parse().expect("bool seen"),
+                        };
+                        let actual_input = format!(
+                            "items={}|tax={}|disc={}|total={}|cons={}|ground={}|schema={}|seen={}",
+                            rec.line_items_sum_cents,
+                            rec.tax_cents,
+                            rec.discount_cents,
+                            rec.declared_total_cents,
+                            pipeline_conservation_holds(&rec),
+                            rec.span_grounded,
+                            rec.schema_valid,
+                            rec.already_seen_hash
+                        );
+                        assert_eq!(
+                            actual_input, *input,
+                            "Lean ETL1 single-record input mismatch on '{case_id}'"
+                        );
+                        let dec = evaluate_pipeline_record(&rec);
+                        let actual_expected = format!(
+                            "decision={}|records_added={}|egress=0",
+                            dec.as_str(),
+                            dec.records_added()
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean ETL1 single-record output mismatch on '{case_id}'"
+                        );
+                    }
+                    etl_checked += 1;
+                }
+                "spatial1_full_pixel_canvas" => {
+                    if case_id == "dual_pane_narrow_699px_disallowed" {
+                        let vw: u32 = kv["vw"].parse().expect("u32 vw");
+                        let threshold: u32 = kv["threshold"].parse().expect("u32 threshold");
+                        assert_eq!(threshold, DUAL_PANE_THRESHOLD_WIDTH);
+                        let actual_expected = format!(
+                            "can_split={}|fallback_mode={}|cols={}",
+                            can_split_dual_pane(vw),
+                            SpatialMode::CompactStack.as_str(),
+                            resolve_pane_columns(SpatialMode::CompactStack, vw, 4)
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean SPATIAL1 narrow-viewport mismatch on '{case_id}'"
+                        );
+                    } else if kv.contains_key("div") {
+                        let vw: u32 = kv["vw"].parse().expect("u32 vw");
+                        let vh: u32 = kv["vh"].parse().expect("u32 vh");
+                        let div_w: u32 = kv["div"].parse().expect("u32 div");
+                        let ratio: u32 = kv["ratio"].parse().expect("u32 ratio");
+                        let collapsed: bool = kv["collapsed"].parse().expect("bool collapsed");
+                        let (left_req_s, right_req_s) =
+                            kv["req"].split_once('/').expect("req left/right");
+                        let left_req: u32 = left_req_s.parse().expect("u32 left_req");
+                        let right_req: u32 = right_req_s.parse().expect("u32 right_req");
+                        let raw_chrome = if vw >= 1440 { 60_000 } else { 40_000 };
+
+                        let actual_input = format!(
+                            "vw={vw}|vh={vh}|div={div_w}|ratio={ratio}|collapsed={collapsed}|req={left_req}/{right_req}"
+                        );
+                        assert_eq!(
+                            actual_input, *input,
+                            "Lean SPATIAL1 dual-pane input mismatch on '{case_id}'"
+                        );
+
+                        let sp = split_dual_pane(&DualPaneSplitRequest {
+                            viewport_width: vw,
+                            viewport_height: vh,
+                            divider_width: div_w,
+                            left_ratio_pct: ratio,
+                            chrome_collapsed: collapsed,
+                            raw_chrome_area: raw_chrome,
+                            left_req_cols: left_req,
+                            right_req_cols: right_req,
+                        });
+                        let left_cell_w = sp.left_budget.container_width / sp.left_budget.columns;
+                        let right_cell_w =
+                            sp.right_budget.container_width / sp.right_budget.columns;
+                        let local_bounded = sp.left_budget.columns
+                            <= max_columns_for_container_width(sp.left_budget.container_width)
+                            && sp.right_budget.columns
+                                <= max_columns_for_container_width(sp.right_budget.container_width);
+                        let readable = left_cell_w >= MIN_READABLE_PANE_CELL_WIDTH
+                            && right_cell_w >= MIN_READABLE_PANE_CELL_WIDTH;
+
+                        let actual_expected = format!(
+                            "left_w={}|left_cols={}|right_w={}|right_cols={}|local_bounded={local_bounded}|readable_ge180={readable}",
+                            sp.left_budget.container_width,
+                            sp.left_budget.columns,
+                            sp.right_budget.container_width,
+                            sp.right_budget.columns
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean SPATIAL1 dual-pane output mismatch on '{case_id}'"
+                        );
+                        assert_eq!(
+                            sp.left_budget.container_width
+                                + sp.right_budget.container_width
+                                + div_w,
+                            vw
+                        );
+                        if collapsed {
+                            assert!(sp.left_budget.preserves_92pct_pixels());
+                            assert!(sp.right_budget.preserves_92pct_pixels());
+                        }
+                    } else {
+                        let vw: u32 = kv["vw"].parse().expect("u32 vw");
+                        let vh: u32 = kv["vh"].parse().expect("u32 vh");
+                        let mode = SpatialMode::parse(&kv["mode"])
+                            .unwrap_or_else(|| panic!("unknown SpatialMode '{}'", kv["mode"]));
+                        let collapsed: bool = kv["collapsed"].parse().expect("bool collapsed");
+                        let raw_chrome: u64 = kv["raw_chrome"].parse().expect("u64 raw_chrome");
+                        let req_cols: u32 = kv["req_cols"].parse().expect("u32 req_cols");
+
+                        let actual_input = format!(
+                            "vw={vw}|vh={vh}|mode={}|collapsed={collapsed}|raw_chrome={raw_chrome}|req_cols={req_cols}",
+                            mode.as_str()
+                        );
+                        assert_eq!(
+                            actual_input, *input,
+                            "Lean SPATIAL1 surface input mismatch on '{case_id}'"
+                        );
+
+                        let b = build_viewport_budget(
+                            vw, vh, raw_chrome, mode, collapsed, vw, req_cols,
+                        );
+                        let actual_expected = format!(
+                            "total={}|chrome={}|content={}|ge92pct={}|ge98pct={}|cols={}",
+                            b.total_area,
+                            b.chrome_area,
+                            b.content_area,
+                            b.preserves_92pct_pixels(),
+                            b.preserves_98pct_pixels(),
+                            b.columns
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean SPATIAL1 surface output mismatch on '{case_id}'"
+                        );
+                    }
+                    spatial_checked += 1;
+                }
+                other => panic!(
+                    "unexpected row kind '{other}' in formal/heartbeat_pipeline_soundness_table.json"
+                ),
+            }
+        }
+
+        // Exhaustive HB1 theorem parity sweep over all critical boolean/boundary combinations.
+        for in_active_hours in [false, true] {
+            for thermal_state in 0u8..=4 {
+                for battery_pct in [0u8, 14, 15, 50, 100] {
+                    for plugged_in in [false, true] {
+                        for prefilter_delta_detected in [false, true] {
+                            for taint_present in [false, true] {
+                                for requested_level in AutonomyLevel::ALL {
+                                    for live_human_biometric_approved in [false, true] {
+                                        for llm_token_cap in [0u32, 128, 256, 512] {
+                                            let ctx = HeartbeatContext {
+                                                in_active_hours,
+                                                thermal_state,
+                                                battery_pct,
+                                                plugged_in,
+                                                prefilter_delta_detected,
+                                                taint_present,
+                                                requested_level,
+                                                live_human_biometric_approved,
+                                                llm_token_cap,
+                                            };
+                                            let r = evaluate_heartbeat(&ctx);
+                                            assert_eq!(r.ambient_egress_bytes, 0);
+                                            assert!(r.llm_tokens_used <= llm_token_cap);
+                                            assert!(r.llm_tokens_used <= MAX_HEARTBEAT_LLM_TOKENS);
+                                            if !prefilter_delta_detected {
+                                                assert_eq!(
+                                                    r.outcome,
+                                                    HeartbeatOutcome::SilentHeartbeatOk
+                                                );
+                                                assert_eq!(r.llm_tokens_used, 0);
+                                                assert!(!r.mutated_local_state && !r.executed_l3);
+                                            }
+                                            if matches!(
+                                                requested_level,
+                                                AutonomyLevel::L3IrreversibleOrValue
+                                            ) && !live_human_biometric_approved
+                                            {
+                                                assert!(!r.executed_l3);
+                                                assert!(!r.mutated_local_state);
+                                                assert_eq!(r.llm_tokens_used, 0);
+                                            }
+                                            if taint_present
+                                                && matches!(
+                                                    requested_level,
+                                                    AutonomyLevel::L1SafeTransform
+                                                        | AutonomyLevel::L3IrreversibleOrValue
+                                                )
+                                            {
+                                                assert!(!r.mutated_local_state);
+                                                assert!(!r.executed_l3);
+                                                assert_eq!(r.llm_tokens_used, 0);
+                                            }
+                                            if r.executed_l3 {
+                                                assert!(
+                                                    prefilter_delta_detected
+                                                        && !is_thermal_or_battery_constrained(&ctx)
+                                                        && in_active_hours
+                                                        && matches!(
+                                                            requested_level,
+                                                            AutonomyLevel::L3IrreversibleOrValue
+                                                        )
+                                                        && live_human_biometric_approved
+                                                        && !taint_present
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exhaustive SPATIAL1 dual-pane readability floor & RUST-LAYOUT-001 witness sweep.
+        for vw in [700u32, 768, 840, 1024, 1280, 1440] {
+            for div in [0u32, 8, 16, 32] {
+                for ratio in [0u32, 20, 30, 35, 40, 50, 65, 70, 95] {
+                    let sp = split_dual_pane(&DualPaneSplitRequest {
+                        viewport_width: vw,
+                        viewport_height: 800,
+                        divider_width: div,
+                        left_ratio_pct: ratio,
+                        chrome_collapsed: true,
+                        raw_chrome_area: 250_000,
+                        left_req_cols: 4,
+                        right_req_cols: 4,
+                    });
+                    assert_eq!(
+                        sp.left_budget.container_width + sp.right_budget.container_width + div,
+                        vw
+                    );
+                    assert!(
+                        sp.left_budget.container_width / sp.left_budget.columns
+                            >= MIN_READABLE_PANE_CELL_WIDTH
+                    );
+                    assert!(
+                        sp.right_budget.container_width / sp.right_budget.columns
+                            >= MIN_READABLE_PANE_CELL_WIDTH
+                    );
+                    assert!(sp.left_budget.preserves_92pct_pixels());
+                    assert!(sp.right_budget.preserves_92pct_pixels());
+                }
+            }
+        }
+
+        assert_eq!(hb_checked, 15);
+        assert_eq!(etl_checked, 14);
+        assert_eq!(spatial_checked, 11);
+        assert_eq!(hb_checked + etl_checked + spatial_checked, 40);
+    }
+
+    /// Test 9: Exhaustively locks all 38 rows of `formal/component_composition_lattice_table.json`
+    /// (`11` COMP1 monotonic taint lattice & autonomy + `8` COMP2 zero-egress/biometric/seed
+    /// closure + `9` COMP3 port-type safety & Percolator minor-unit conservation + `6` COMP4
+    /// composed spatial canvas & BE5 non-trapping + `4` flagship cross-domain synergy witnesses)
+    /// plus exhaustive lattice, closure, conservation, and BE5-undo DAG theorem checks.
+    #[test]
+    fn conformance_component_composition_lattice_table_38_rows() {
+        let raw = include_str!("../../../formal/component_composition_lattice_table.json");
+        let rows: Vec<[String; 4]> = serde_json::from_str(raw)
+            .expect("formal/component_composition_lattice_table.json must parse as 4-col rows");
+        assert_eq!(
+            rows.len(),
+            LEAN_COMPONENT_COMPOSITION_LATTICE_CONFORMANCE_ROWS,
+            "component_composition_lattice_table.json must contain exactly 38 Lean-proved rows"
+        );
+
+        let atom_peer_qr_ingest = ComponentAtom {
+            in_port: CompositionPortType::EvidenceBlob,
+            out_port: CompositionPortType::SignedSwPoh1,
+            introduces_taint: true,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_swpoh1_verify = ComponentAtom {
+            in_port: CompositionPortType::SignedSwPoh1,
+            out_port: CompositionPortType::MarkdownFact,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_family_alert_card = ComponentAtom {
+            in_port: CompositionPortType::MarkdownFact,
+            out_port: CompositionPortType::TriggerEvent,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let chain_anti_deepfake_family = [
+            atom_peer_qr_ingest,
+            atom_swpoh1_verify,
+            atom_family_alert_card,
+        ];
+
+        let atom_med_ocr_ingest = ComponentAtom {
+            in_port: CompositionPortType::EvidenceBlob,
+            out_port: CompositionPortType::BiomarkerSample,
+            introduces_taint: true,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_lab_cpt_cross_check = ComponentAtom {
+            in_port: CompositionPortType::BiomarkerSample,
+            out_port: CompositionPortType::MoneyMinorUnit,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_eob_conservation_audit = ComponentAtom {
+            in_port: CompositionPortType::MoneyMinorUnit,
+            out_port: CompositionPortType::MarkdownFact,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let chain_medical_guardian = [
+            atom_med_ocr_ingest,
+            atom_lab_cpt_cross_check,
+            atom_eob_conservation_audit,
+        ];
+        let value_steps_medical_eob = [
+            ValueFlowStep {
+                atom: atom_med_ocr_ingest,
+                in_cents: 125_000,
+                out_cents: 48_000,
+                fee_cents: 77_000,
+            },
+            ValueFlowStep {
+                atom: atom_lab_cpt_cross_check,
+                in_cents: 48_000,
+                out_cents: 38_000,
+                fee_cents: 10_000,
+            },
+            ValueFlowStep {
+                atom: atom_eob_conservation_audit,
+                in_cents: 38_000,
+                out_cents: 38_000,
+                fee_cents: 0,
+            },
+        ];
+
+        let atom_grocery_receipt_ocr = ComponentAtom {
+            in_port: CompositionPortType::EvidenceBlob,
+            out_port: CompositionPortType::InventoryItem,
+            introduces_taint: true,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_pantry_recipe_planner = ComponentAtom {
+            in_port: CompositionPortType::InventoryItem,
+            out_port: CompositionPortType::MoneyMinorUnit,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_budget_tax_binder = ComponentAtom {
+            in_port: CompositionPortType::MoneyMinorUnit,
+            out_port: CompositionPortType::MarkdownFact,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let chain_pantry_recipe_budget = [
+            atom_grocery_receipt_ocr,
+            atom_pantry_recipe_planner,
+            atom_budget_tax_binder,
+        ];
+        let value_steps_grocery_budget_tax = [
+            ValueFlowStep {
+                atom: atom_grocery_receipt_ocr,
+                in_cents: 4850,
+                out_cents: 4500,
+                fee_cents: 350,
+            },
+            ValueFlowStep {
+                atom: atom_pantry_recipe_planner,
+                in_cents: 4500,
+                out_cents: 4200,
+                fee_cents: 300,
+            },
+            ValueFlowStep {
+                atom: atom_budget_tax_binder,
+                in_cents: 4200,
+                out_cents: 4200,
+                fee_cents: 0,
+            },
+        ];
+
+        let atom_obd2_ble_ingest = ComponentAtom {
+            in_port: CompositionPortType::TriggerEvent,
+            out_port: CompositionPortType::EvidenceBlob,
+            introduces_taint: true,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_dtc_diag_match = ComponentAtom {
+            in_port: CompositionPortType::EvidenceBlob,
+            out_port: CompositionPortType::MarkdownFact,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let atom_warranty_claim_vault = ComponentAtom {
+            in_port: CompositionPortType::MarkdownFact,
+            out_port: CompositionPortType::MoneyMinorUnit,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let chain_obd2_warranty_vault = [
+            atom_obd2_ble_ingest,
+            atom_dtc_diag_match,
+            atom_warranty_claim_vault,
+        ];
+        let value_steps_obd2_warranty = [
+            ValueFlowStep {
+                atom: atom_obd2_ble_ingest,
+                in_cents: 85_000,
+                out_cents: 85_000,
+                fee_cents: 0,
+            },
+            ValueFlowStep {
+                atom: atom_dtc_diag_match,
+                in_cents: 85_000,
+                out_cents: 75_000,
+                fee_cents: 10_000,
+            },
+            ValueFlowStep {
+                atom: atom_warranty_claim_vault,
+                in_cents: 75_000,
+                out_cents: 75_000,
+                fee_cents: 0,
+            },
+        ];
+
+        let clean_vault_to_money = ComponentAtom {
+            in_port: CompositionPortType::MarkdownFact,
+            out_port: CompositionPortType::MoneyMinorUnit,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let clean_money_to_fact = ComponentAtom {
+            in_port: CompositionPortType::MoneyMinorUnit,
+            out_port: CompositionPortType::MarkdownFact,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let clean_fact_to_trigger = ComponentAtom {
+            in_port: CompositionPortType::MarkdownFact,
+            out_port: CompositionPortType::TriggerEvent,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let clean_trigger_to_evidence = ComponentAtom {
+            in_port: CompositionPortType::TriggerEvent,
+            out_port: CompositionPortType::EvidenceBlob,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let clean_evidence_to_money = ComponentAtom {
+            in_port: CompositionPortType::EvidenceBlob,
+            out_port: CompositionPortType::MoneyMinorUnit,
+            introduces_taint: false,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+        let clipboard_taint_atom = ComponentAtom {
+            in_port: CompositionPortType::EvidenceBlob,
+            out_port: CompositionPortType::MarkdownFact,
+            introduces_taint: true,
+            egress_bytes: 0,
+            biometric_bytes: 0,
+            seed_bytes: 0,
+            conserves_value: true,
+            requires_human_gate_for_l3: true,
+            preserves_undo: true,
+        };
+
+        let mut comp1_checked = 0usize;
+        let mut comp2_checked = 0usize;
+        let mut comp3_checked = 0usize;
+        let mut comp4_checked = 0usize;
+        let mut synergy_checked = 0usize;
+
+        for [kind, case_id, input, expected] in &rows {
+            let kv = parse_pipe_kv(input);
+            match kind.as_str() {
+                "comp1_taint_lattice_autonomy" => {
+                    if case_id.starts_with("lattice_join_") {
+                        let x = CompositionTaintLevel::parse(&kv["in1"]).expect("valid in1");
+                        let y = CompositionTaintLevel::parse(&kv["in2"]).expect("valid in2");
+                        let actual_input = format!("in1={}|in2={}", x.as_str(), y.as_str());
+                        assert_eq!(actual_input, *input);
+                        let j = join_taint(x, y);
+                        let comm = join_taint(x, y) == join_taint(y, x);
+                        let idem = join_taint(j, j) == j;
+                        let lub = taint_le(x, j) && taint_le(y, j);
+                        let actual_expected = format!(
+                            "join={}|comm={comm}|idem={idem}|lub={lub}",
+                            j.as_str()
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean COMP1 lattice mismatch on '{case_id}'"
+                        );
+                    } else {
+                        let (src, chain, lvl, confirmed): (
+                            CompositionDataSource,
+                            Vec<ComponentAtom>,
+                            AutonomyLevel,
+                            bool,
+                        ) = match case_id.as_str() {
+                            "source_camera_ocr_blocks_autonomous_l1" => (
+                                CompositionDataSource::CameraOcr,
+                                chain_pantry_recipe_budget.to_vec(),
+                                AutonomyLevel::L1SafeTransform,
+                                false,
+                            ),
+                            "source_clipboard_blocks_tainted_l3_even_confirmed" => (
+                                CompositionDataSource::Clipboard,
+                                vec![
+                                    clipboard_taint_atom,
+                                    clean_vault_to_money,
+                                    clean_money_to_fact,
+                                ],
+                                AutonomyLevel::L3IrreversibleOrValue,
+                                true,
+                            ),
+                            "source_ble_permits_l2_review_card_zero_mutation" => (
+                                CompositionDataSource::Ble,
+                                chain_obd2_warranty_vault.to_vec(),
+                                AutonomyLevel::L2ProposeCard,
+                                false,
+                            ),
+                            "source_peer_qr_blocks_autonomous_l3" => (
+                                CompositionDataSource::PeerQr,
+                                chain_anti_deepfake_family.to_vec(),
+                                AutonomyLevel::L3IrreversibleOrValue,
+                                false,
+                            ),
+                            "clean_local_vault_permits_autonomous_l1" => (
+                                CompositionDataSource::LocalSignedVault,
+                                vec![
+                                    clean_vault_to_money,
+                                    clean_money_to_fact,
+                                    clean_fact_to_trigger,
+                                ],
+                                AutonomyLevel::L1SafeTransform,
+                                false,
+                            ),
+                            "clean_local_vault_blocks_headless_l3" => (
+                                CompositionDataSource::LocalSignedVault,
+                                vec![clean_vault_to_money, clean_money_to_fact],
+                                AutonomyLevel::L3IrreversibleOrValue,
+                                false,
+                            ),
+                            "clean_local_vault_permits_human_confirmed_l3" => (
+                                CompositionDataSource::LocalSignedVault,
+                                vec![clean_vault_to_money, clean_money_to_fact],
+                                AutonomyLevel::L3IrreversibleOrValue,
+                                true,
+                            ),
+                            other => panic!("unexpected COMP1 autonomy case_id '{other}'"),
+                        };
+                        let actual_input = format!(
+                            "src={}|chain_len={}|lvl={}|confirm={confirmed}",
+                            src.as_str(),
+                            chain.len(),
+                            lvl.as_str()
+                        );
+                        assert_eq!(actual_input, *input);
+
+                        let incoming = source_taint(src);
+                        let out_taint = propagate_chain_taint(incoming, &chain);
+                        let composed = compose_chain(&chain).expect("non-empty chain");
+                        assert_eq!(propagate_taint(incoming, &composed), out_taint);
+                        let dec = evaluate_composition_autonomy(&composed, incoming, lvl, confirmed);
+                        let actual_expected = format!(
+                            "out_taint={}|decision={}|l1_exec={}|l3_exec={}",
+                            out_taint.as_str(),
+                            dec.as_str(),
+                            dec.allows_l1_execution(),
+                            dec.allows_l3_execution()
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean COMP1 autonomy mismatch on '{case_id}'"
+                        );
+                    }
+                    comp1_checked += 1;
+                }
+                "comp2_zero_egress_closure" => {
+                    let chain: Vec<ComponentAtom> = match case_id.as_str() {
+                        "pair_compose_zero_egress_closed" => {
+                            vec![clean_vault_to_money, clean_money_to_fact]
+                        }
+                        "five_atom_chain_zero_egress_closed" => vec![
+                            clean_vault_to_money,
+                            clean_money_to_fact,
+                            clean_fact_to_trigger,
+                            clean_trigger_to_evidence,
+                            clean_evidence_to_money,
+                        ],
+                        "egress_smuggling_1byte_left_rejected" => vec![
+                            ComponentAtom {
+                                egress_bytes: 1,
+                                ..clean_vault_to_money
+                            },
+                            clean_money_to_fact,
+                        ],
+                        "egress_smuggling_42bytes_right_rejected" => vec![
+                            clean_vault_to_money,
+                            ComponentAtom {
+                                egress_bytes: 42,
+                                ..clean_money_to_fact
+                            },
+                        ],
+                        "biometric_leak_16bytes_rejected" => vec![
+                            clean_vault_to_money,
+                            ComponentAtom {
+                                biometric_bytes: 16,
+                                ..clean_money_to_fact
+                            },
+                        ],
+                        "seed_leak_32bytes_rejected" => vec![
+                            ComponentAtom {
+                                seed_bytes: 32,
+                                ..clean_vault_to_money
+                            },
+                            clean_money_to_fact,
+                        ],
+                        "mid_chain_egress_smuggling_rejected" => vec![
+                            clean_vault_to_money,
+                            clean_money_to_fact,
+                            ComponentAtom {
+                                egress_bytes: 8,
+                                ..clean_fact_to_trigger
+                            },
+                            clean_trigger_to_evidence,
+                        ],
+                        "singleton_seed_smuggler_rejected" => vec![ComponentAtom {
+                            seed_bytes: 64,
+                            ..clean_vault_to_money
+                        }],
+                        other => panic!("unexpected COMP2 case_id '{other}'"),
+                    };
+                    let actual_expected = match try_compose_chain(&chain) {
+                        None => "accepted=false|reason=privacy_leak_rejected".to_string(),
+                        Some(c) => {
+                            assert!(ports_aligned(&chain));
+                            assert_eq!((c.egress_bytes, c.biometric_bytes, c.seed_bytes), (0, 0, 0));
+                            format!(
+                                "accepted=true|egress={}|bio={}|seed={}",
+                                c.egress_bytes, c.biometric_bytes, c.seed_bytes
+                            )
+                        }
+                    };
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean COMP2 zero-egress closure mismatch on '{case_id}'"
+                    );
+                    comp2_checked += 1;
+                }
+                "comp3_port_safety_conservation" => {
+                    if case_id.starts_with("typed_port_") {
+                        let (a, b) = match case_id.as_str() {
+                            "typed_port_match_evidence_to_money_ok" => {
+                                (clean_trigger_to_evidence, clean_evidence_to_money)
+                            }
+                            "typed_port_mismatch_biomarker_vs_money_rejected" => {
+                                (atom_med_ocr_ingest, atom_eob_conservation_audit)
+                            }
+                            "typed_port_mismatch_inventory_vs_swpoh1_rejected" => {
+                                (atom_grocery_receipt_ocr, atom_swpoh1_verify)
+                            }
+                            "typed_port_mismatch_markdown_vs_trigger_rejected" => {
+                                (clean_money_to_fact, clean_trigger_to_evidence)
+                            }
+                            other => panic!("unexpected COMP3 port case_id '{other}'"),
+                        };
+                        let actual_input = format!(
+                            "a_out={}|b_in={}",
+                            a.out_port.as_str(),
+                            b.in_port.as_str()
+                        );
+                        assert_eq!(actual_input, *input);
+                        let actual_expected = match try_compose_typed(&a, &b) {
+                            None => "accepted=false|reason=port_mismatch_rejected".to_string(),
+                            Some(c) => format!(
+                                "accepted=true|in_port={}|out_port={}",
+                                c.in_port.as_str(),
+                                c.out_port.as_str()
+                            ),
+                        };
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean COMP3 port-type mismatch on '{case_id}'"
+                        );
+                    } else {
+                        let steps: Vec<ValueFlowStep> = match case_id.as_str() {
+                            "grocery_receipt_to_budget_to_tax_conserves" => {
+                                value_steps_grocery_budget_tax.to_vec()
+                            }
+                            "medical_eob_to_conservation_audit_conserves" => {
+                                value_steps_medical_eob.to_vec()
+                            }
+                            "medical_eob_1cent_discrepancy_rejected" => vec![
+                                ValueFlowStep {
+                                    atom: atom_med_ocr_ingest,
+                                    in_cents: 125_000,
+                                    out_cents: 48_000,
+                                    fee_cents: 76_999,
+                                },
+                                ValueFlowStep {
+                                    atom: atom_lab_cpt_cross_check,
+                                    in_cents: 48_000,
+                                    out_cents: 38_000,
+                                    fee_cents: 10_000,
+                                },
+                            ],
+                            "handoff_value_minting_between_stages_rejected" => vec![
+                                ValueFlowStep {
+                                    atom: atom_grocery_receipt_ocr,
+                                    in_cents: 4850,
+                                    out_cents: 4500,
+                                    fee_cents: 350,
+                                },
+                                ValueFlowStep {
+                                    atom: atom_pantry_recipe_planner,
+                                    in_cents: 4600,
+                                    out_cents: 4300,
+                                    fee_cents: 300,
+                                },
+                            ],
+                            "non_conserving_atom_flag_rejected" => vec![ValueFlowStep {
+                                atom: ComponentAtom {
+                                    conserves_value: false,
+                                    ..clean_vault_to_money
+                                },
+                                in_cents: 1000,
+                                out_cents: 900,
+                                fee_cents: 100,
+                            }],
+                            other => panic!("unexpected COMP3 value case_id '{other}'"),
+                        };
+                        let actual_expected = match compose_value_chain(&steps) {
+                            None => "accepted=false|conserved=false".to_string(),
+                            Some(vf) => {
+                                assert!(value_steps_linked(&steps));
+                                assert!(vf.conserves());
+                                format!(
+                                    "accepted=true|total_in={}|total_out={}|total_fees={}|conserved={}",
+                                    vf.total_in_cents,
+                                    vf.total_out_cents,
+                                    vf.total_fees_cents,
+                                    vf.conserves()
+                                )
+                            }
+                        };
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean COMP3 value conservation mismatch on '{case_id}'"
+                        );
+                    }
+                    comp3_checked += 1;
+                }
+                "comp4_spatial_ui_and_be5" => {
+                    let (vw, vh, raw_chrome, collapsed, lenses): (
+                        u32,
+                        u32,
+                        u64,
+                        bool,
+                        Vec<ComposedViewLens>,
+                    ) = match case_id.as_str() {
+                        "canvas_1_lens_iphone_393x852_collapsed_92pct" => {
+                            (393, 852, 50_000, true, vec![ComposedViewLens::compliant(720)])
+                        }
+                        "canvas_4_lenses_ipad_1024x768_collapsed_92pct" => (
+                            1024,
+                            768,
+                            90_000,
+                            true,
+                            vec![
+                                ComposedViewLens::compliant(710),
+                                ComposedViewLens::compliant(620),
+                                ComposedViewLens::compliant(530),
+                                ComposedViewLens::compliant(510),
+                            ],
+                        ),
+                        "canvas_7_lenses_boundary_collapsed_92pct" => (
+                            1440,
+                            900,
+                            120_000,
+                            true,
+                            vec![
+                                ComposedViewLens::compliant(700),
+                                ComposedViewLens::compliant(650),
+                                ComposedViewLens::compliant(600),
+                                ComposedViewLens::compliant(550),
+                                ComposedViewLens::compliant(500),
+                                ComposedViewLens::compliant(480),
+                                ComposedViewLens::compliant(450),
+                            ],
+                        ),
+                        "canvas_0_lenses_empty_rejected" => (393, 852, 50_000, true, vec![]),
+                        "canvas_8_lenses_over_cap_rejected" => (
+                            1440,
+                            900,
+                            120_000,
+                            true,
+                            vec![
+                                ComposedViewLens::compliant(700),
+                                ComposedViewLens::compliant(650),
+                                ComposedViewLens::compliant(600),
+                                ComposedViewLens::compliant(550),
+                                ComposedViewLens::compliant(500),
+                                ComposedViewLens::compliant(480),
+                                ComposedViewLens::compliant(460),
+                                ComposedViewLens::compliant(450),
+                            ],
+                        ),
+                        "canvas_low_contrast_or_missing_undo_rejected" => (
+                            393,
+                            852,
+                            50_000,
+                            true,
+                            vec![
+                                ComposedViewLens::compliant(700),
+                                ComposedViewLens {
+                                    preserves_undo: false,
+                                    ..ComposedViewLens::compliant(420)
+                                },
+                            ],
+                        ),
+                        other => panic!("unexpected COMP4 case_id '{other}'"),
+                    };
+                    let actual_input = format!(
+                        "vw={vw}|vh={vh}|k={}|collapsed={collapsed}",
+                        lenses.len()
+                    );
+                    assert_eq!(actual_input, *input);
+
+                    let actual_expected = match try_compose_verified_canvas(
+                        vw, vh, raw_chrome, collapsed, &lenses,
+                    ) {
+                        None => "accepted=false|reason=canvas_bounds_or_be5_rejected".to_string(),
+                        Some(cv) => {
+                            let ge92 = cv.preserves_92pct_pixels();
+                            let be5_ok = try_canvas_escape(&cv, CanvasEscapeEvent::UndoRollback)
+                                == Some(CanvasEscapeOutcome::RolledBackCleanly)
+                                && try_canvas_escape(&cv, CanvasEscapeEvent::TapObjectAndSpeak)
+                                    == Some(CanvasEscapeOutcome::EnteredTapObjectSpeak)
+                                && try_canvas_escape(&cv, CanvasEscapeEvent::FreeformVoiceVibecode)
+                                    == Some(CanvasEscapeOutcome::EnteredFreeformVibecode);
+                            format!(
+                                "accepted=true|k={}|ge92pct={ge92}|wcag={}|undo={}|be5_untrapped={be5_ok}|egress={}",
+                                cv.lens_count,
+                                cv.wcag_contrast_ok,
+                                cv.undo_available,
+                                cv.total_egress_bytes
+                            )
+                        }
+                    };
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean COMP4 canvas/BE5 mismatch on '{case_id}'"
+                    );
+                    comp4_checked += 1;
+                }
+                "flagship_cross_domain_synergies" => {
+                    let (src, chain, v_steps, vw, vh, raw_chrome, lenses): (
+                        CompositionDataSource,
+                        &[ComponentAtom],
+                        Option<&[ValueFlowStep]>,
+                        u32,
+                        u32,
+                        u64,
+                        Vec<ComposedViewLens>,
+                    ) = match case_id.as_str() {
+                        "synergy_anti_deepfake_family_circle" => (
+                            CompositionDataSource::PeerQr,
+                            &chain_anti_deepfake_family,
+                            None,
+                            393,
+                            852,
+                            50_000,
+                            vec![
+                                ComposedViewLens::compliant(720),
+                                ComposedViewLens::compliant(610),
+                                ComposedViewLens::compliant(540),
+                            ],
+                        ),
+                        "synergy_self_auditing_medical_bill_lab_guardian" => (
+                            CompositionDataSource::CameraOcr,
+                            &chain_medical_guardian,
+                            Some(&value_steps_medical_eob),
+                            1024,
+                            768,
+                            90_000,
+                            vec![
+                                ComposedViewLens::compliant(710),
+                                ComposedViewLens::compliant(620),
+                                ComposedViewLens::compliant(510),
+                                ComposedViewLens::compliant(480),
+                            ],
+                        ),
+                        "synergy_closed_loop_pantry_recipe_budget" => (
+                            CompositionDataSource::CameraOcr,
+                            &chain_pantry_recipe_budget,
+                            Some(&value_steps_grocery_budget_tax),
+                            393,
+                            852,
+                            45_000,
+                            vec![
+                                ComposedViewLens::compliant(680),
+                                ComposedViewLens::compliant(530),
+                                ComposedViewLens::compliant(490),
+                            ],
+                        ),
+                        "synergy_obd2_car_doctor_warranty_vault" => (
+                            CompositionDataSource::Ble,
+                            &chain_obd2_warranty_vault,
+                            Some(&value_steps_obd2_warranty),
+                            393,
+                            852,
+                            45_000,
+                            vec![
+                                ComposedViewLens::compliant(700),
+                                ComposedViewLens::compliant(560),
+                                ComposedViewLens::compliant(500),
+                            ],
+                        ),
+                        other => panic!("unexpected flagship synergy case_id '{other}'"),
+                    };
+
+                    let actual_input = format!(
+                        "src={}|atoms={}|lenses={}|vw={vw}x{vh}",
+                        src.as_str(),
+                        chain.len(),
+                        lenses.len()
+                    );
+                    assert_eq!(actual_input, *input);
+
+                    let chain_summary = match try_compose_chain(chain) {
+                        None => "chain=rejected".to_string(),
+                        Some(c) => {
+                            let incoming = source_taint(src);
+                            let out_taint = propagate_taint(incoming, &c);
+                            let d_l1 = evaluate_composition_autonomy(
+                                &c,
+                                incoming,
+                                AutonomyLevel::L1SafeTransform,
+                                false,
+                            );
+                            let d_l2 = evaluate_composition_autonomy(
+                                &c,
+                                incoming,
+                                AutonomyLevel::L2ProposeCard,
+                                false,
+                            );
+                            let d_l3 = evaluate_composition_autonomy(
+                                &c,
+                                incoming,
+                                AutonomyLevel::L3IrreversibleOrValue,
+                                true,
+                            );
+                            assert!(c.preserves_undo);
+                            format!(
+                                "chain=ok|egress={}|bio={}|seed={}|taint={}|l1={}|l2={}|l3={}",
+                                c.egress_bytes,
+                                c.biometric_bytes,
+                                c.seed_bytes,
+                                out_taint.as_str(),
+                                d_l1.as_str(),
+                                d_l2.as_str(),
+                                d_l3.as_str()
+                            )
+                        }
+                    };
+                    let val_summary = match v_steps {
+                        None => "|val=na".to_string(),
+                        Some(steps) => match compose_value_chain(steps) {
+                            None => "|val=rejected".to_string(),
+                            Some(vf) => format!(
+                                "|val={}={}+{}|cons={}",
+                                vf.total_in_cents,
+                                vf.total_out_cents,
+                                vf.total_fees_cents,
+                                vf.conserves()
+                            ),
+                        },
+                    };
+                    let ui_summary = match try_compose_verified_canvas(
+                        vw, vh, raw_chrome, true, &lenses,
+                    ) {
+                        None => "|ui=rejected".to_string(),
+                        Some(cv) => format!(
+                            "|ui_ge92={}|undo={}",
+                            cv.preserves_92pct_pixels(),
+                            cv.undo_available
+                        ),
+                    };
+                    let actual_expected = format!("{chain_summary}{val_summary}{ui_summary}");
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean flagship synergy mismatch on '{case_id}'"
+                    );
+                    synergy_checked += 1;
+                }
+                other => panic!(
+                    "unexpected row kind '{other}' in formal/component_composition_lattice_table.json"
+                ),
+            }
+        }
+
+        // Exhaustive COMP1 join-semilattice law verification over all 2^3 triples.
+        for x in CompositionTaintLevel::ALL {
+            assert!(taint_le(x, x));
+            assert_eq!(join_taint(x, x), x);
+            assert_eq!(join_taint(CompositionTaintLevel::Clean, x), x);
+            assert_eq!(join_taint(x, CompositionTaintLevel::Clean), x);
+            assert_eq!(
+                join_taint(CompositionTaintLevel::Tainted, x),
+                CompositionTaintLevel::Tainted
+            );
+            assert_eq!(
+                join_taint(x, CompositionTaintLevel::Tainted),
+                CompositionTaintLevel::Tainted
+            );
+            for y in CompositionTaintLevel::ALL {
+                assert_eq!(join_taint(x, y), join_taint(y, x));
+                if taint_le(x, y) && taint_le(y, x) {
+                    assert_eq!(x, y);
+                }
+                for z in CompositionTaintLevel::ALL {
+                    assert_eq!(
+                        join_taint(join_taint(x, y), z),
+                        join_taint(x, join_taint(y, z))
+                    );
+                    if taint_le(x, y) && taint_le(y, z) {
+                        assert!(taint_le(x, z));
+                    }
+                    assert_eq!(
+                        taint_le(join_taint(x, y), z),
+                        taint_le(x, z) && taint_le(y, z)
+                    );
+                }
+            }
+        }
+
+        // Verify associativity of `compose_atoms` and COMP4 BE5 undo closure across N-atom chains.
+        let assoc_lhs = compose_atoms(
+            &compose_atoms(&atom_med_ocr_ingest, &atom_lab_cpt_cross_check),
+            &atom_eob_conservation_audit,
+        );
+        let assoc_rhs = compose_atoms(
+            &atom_med_ocr_ingest,
+            &compose_atoms(&atom_lab_cpt_cross_check, &atom_eob_conservation_audit),
+        );
+        assert_eq!(assoc_lhs, assoc_rhs);
+        assert!(assoc_lhs.preserves_undo);
+
+        // Dropping `preserves_undo` at any index in a composed chain breaks undo closure.
+        let base_chain = [
+            clean_vault_to_money,
+            clean_money_to_fact,
+            clean_fact_to_trigger,
+            clean_trigger_to_evidence,
+        ];
+        assert!(
+            compose_chain(&base_chain)
+                .expect("non-empty")
+                .preserves_undo
+        );
+        for drop_idx in 0..base_chain.len() {
+            let mut mutated = base_chain;
+            mutated[drop_idx].preserves_undo = false;
+            assert!(!compose_chain(&mutated).expect("non-empty").preserves_undo);
+
+            // Any privacy leak at any index in a composed chain fails closed in `try_compose_chain`.
+            let mut leaked_egress = base_chain;
+            leaked_egress[drop_idx].egress_bytes = 1;
+            assert!(try_compose_chain(&leaked_egress).is_none());
+
+            let mut leaked_bio = base_chain;
+            leaked_bio[drop_idx].biometric_bytes = 1;
+            assert!(try_compose_chain(&leaked_bio).is_none());
+
+            let mut leaked_seed = base_chain;
+            leaked_seed[drop_idx].seed_bytes = 1;
+            assert!(try_compose_chain(&leaked_seed).is_none());
+        }
+
+        assert_eq!(comp1_checked, 11);
+        assert_eq!(comp2_checked, 8);
+        assert_eq!(comp3_checked, 9);
+        assert_eq!(comp4_checked, 6);
+        assert_eq!(synergy_checked, 4);
+        assert_eq!(
+            comp1_checked + comp2_checked + comp3_checked + comp4_checked + synergy_checked,
+            38
+        );
+    }
+
+    /// Test 10: Locks the exact aggregate row total (`965` rows = `857 + 30 + 40 + 38` =
+    /// `28 + 415 + 252 + 75 + 30 + 45 + 42 + 40 + 38`) across ALL NINE mobile Core Lean 4
+    /// formal conformance tables (`100%` of mobile Lean models locked in Rust).
+    #[test]
+    fn conformance_total_mobile_lean_rows_965_locked() {
         let t1: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../../formal/semantic_compression_table.json"
         ))
@@ -7100,6 +9913,14 @@ mod tests {
             "../../../formal/hardware_setup_human_pq_table.json"
         ))
         .expect("hardware_setup_human_pq_table.json");
+        let t8: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/heartbeat_pipeline_soundness_table.json"
+        ))
+        .expect("heartbeat_pipeline_soundness_table.json");
+        let t9: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/component_composition_lattice_table.json"
+        ))
+        .expect("component_composition_lattice_table.json");
 
         assert_eq!(t1.len(), 28);
         assert_eq!(t2.len(), 415);
@@ -7114,9 +9935,22 @@ mod tests {
         assert_eq!(t6.len(), 45);
         assert_eq!(t7.len(), LEAN_HARDWARE_SETUP_HUMAN_PQ_CONFORMANCE_ROWS);
         assert_eq!(t7.len(), 42);
+        assert_eq!(t8.len(), LEAN_HEARTBEAT_PIPELINE_SOUNDNESS_CONFORMANCE_ROWS);
+        assert_eq!(t8.len(), 40);
         assert_eq!(
-            t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len(),
-            887
+            t9.len(),
+            LEAN_COMPONENT_COMPOSITION_LATTICE_CONFORMANCE_ROWS
         );
+        assert_eq!(t9.len(), 38);
+
+        let formal_conformance_models_1_to_7 =
+            t1.len() + t2.len() + t3.len() + t4.len() + t6.len() + t7.len();
+        assert_eq!(formal_conformance_models_1_to_7, 857);
+        assert_eq!(formal_conformance_models_1_to_7 + t5.len(), 887);
+
+        let total = formal_conformance_models_1_to_7 + t5.len() + t8.len() + t9.len();
+        assert_eq!(total, 857 + 30 + 40 + 38);
+        assert_eq!(total, LEAN_TOTAL_MOBILE_CONFORMANCE_ROWS);
+        assert_eq!(total, 965);
     }
 }

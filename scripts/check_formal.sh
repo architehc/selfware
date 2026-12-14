@@ -24,6 +24,8 @@
 #        HardwareSetupAndHumanPqAttestationBounds.lean -> hardware_setup_human_pq_table.json
 #        HeartbeatAndPipelineSoundnessBounds.lean -> heartbeat_pipeline_soundness_table.json
 #        ComponentCompositionLatticeBounds.lean -> component_composition_lattice_table.json
+#        AutomationDataflowGraphBounds.lean -> automation_dataflow_graph_table.json
+#        HardwareExperimentSandboxBounds.lean -> hardware_experiment_sandbox_table.json
 #
 # Usage: scripts/check_formal.sh [--write]
 #   --write   regenerate the committed tables instead of comparing.
@@ -217,6 +219,8 @@ check_mobile_formal_model PqWalletAndPercolatorSafetyBounds.lean "${FORMAL}/pq_w
 check_mobile_formal_model HardwareSetupAndHumanPqAttestationBounds.lean "${FORMAL}/hardware_setup_human_pq_table.json" 4
 check_mobile_formal_model HeartbeatAndPipelineSoundnessBounds.lean "${FORMAL}/heartbeat_pipeline_soundness_table.json" 4
 check_mobile_formal_model ComponentCompositionLatticeBounds.lean "${FORMAL}/component_composition_lattice_table.json" 4
+check_mobile_formal_model AutomationDataflowGraphBounds.lean "${FORMAL}/automation_dataflow_graph_table.json" 4
+check_mobile_formal_model HardwareExperimentSandboxBounds.lean "${FORMAL}/hardware_experiment_sandbox_table.json" 4
 
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."

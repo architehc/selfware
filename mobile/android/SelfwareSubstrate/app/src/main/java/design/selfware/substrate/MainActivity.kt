@@ -148,15 +148,18 @@ import design.selfware.substrate.bridge.VoiceClarificationPayload
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.AmbientCurveBackdrop
 import design.selfware.substrate.ui.AndroidBiometricGateManager
+import design.selfware.substrate.ui.AutomationDataflowStudioScreen
 import design.selfware.substrate.ui.ChainExecutionTimelineCard
 import design.selfware.substrate.ui.ClarificationSheet
 import design.selfware.substrate.ui.CustomizeAppSheet
+import design.selfware.substrate.ui.DeepAssistantAndMigrationsScreen
 import design.selfware.substrate.ui.FloatingPhiOrbController
 import design.selfware.substrate.ui.FloatingPhiOrbOverlay
 import design.selfware.substrate.ui.FullPixelSpatialLayout
 import design.selfware.substrate.ui.HardwareSetupAndHumanPqScreen
 import design.selfware.substrate.ui.HardwareSetupAndHumanPqState
 import design.selfware.substrate.ui.HealthDiagnosticsScreen
+import design.selfware.substrate.ui.HeartbeatPipelineAndSynergyScreen
 import design.selfware.substrate.ui.HeroStallGuideLogic
 import design.selfware.substrate.ui.HeroStallGuideStage
 import design.selfware.substrate.ui.HonestStatusBadge
@@ -188,6 +191,9 @@ import design.selfware.substrate.ui.SubstrateRenderer
 import design.selfware.substrate.ui.UnifiedStudioRoute
 import design.selfware.substrate.ui.UnifiedStudioSwitcherSection
 import design.selfware.substrate.ui.ViewportMetrics
+import design.selfware.substrate.ui.HardwareExperimentLabStudioScreen
+import design.selfware.substrate.ui.SovereignSaasCoworkStudioScreen
+import design.selfware.substrate.ui.VisionSelfMaintenanceStudioScreen
 import design.selfware.substrate.ui.WorkspaceScmSheet
 import design.selfware.substrate.ui.ZERO_BYTES_NBSP
 import design.selfware.substrate.ui.accessibleAccentInk
@@ -490,7 +496,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
 
-                    // Unified 1-Tap Sovereign Studio Overlays (100-App Sculptor, 24-Word PQ Wallet + Percolator + Publish, Hardware & swpoh1 Setup, 4-File Markdown Context)
+                    // Unified 1-Tap Sovereign Studio Overlays (Studios #1–#6: Sculptor, PQ Wallet + Percolator + Publish, Hardware & swpoh1, 4-File Markdown Context, Heartbeat + Pipeline + Synergies, Deep Assistant + 16 Permissions + Vault v2)
                     BackHandler(enabled = activeStudioRoute != null) {
                         activeStudioRoute = null
                     }
@@ -531,6 +537,54 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .testTag(UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY -> {
+                            HeartbeatPipelineAndSynergyScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS -> {
+                            DeepAssistantAndMigrationsScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.AUTOMATION_DATAFLOW -> {
+                            AutomationDataflowStudioScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.AUTOMATION_DATAFLOW.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.VISION_SELF_MAINTENANCE -> {
+                            VisionSelfMaintenanceStudioScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.VISION_SELF_MAINTENANCE.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB -> {
+                            HardwareExperimentLabStudioScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK -> {
+                            SovereignSaasCoworkStudioScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK.modalTestTag)
                             )
                         }
                         null -> Unit

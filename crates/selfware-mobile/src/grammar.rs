@@ -3956,19 +3956,38 @@ pub const CANONICAL_FG_12_DEVICE_GROUPS: &[&str; 12] = &[
     "dg12_web_wasm_simd_cpu",
 ];
 
-/// Exact 10 canonical OKLCH `palette` enum values matching
+/// Exact 16 canonical OKLCH `palette` enum values matching
 /// [`crate::app_archetype_catalog::PalettePreset::ALL`].
-pub const CANONICAL_FG_PALETTES: &[&str; 10] = &[
+pub const CANONICAL_FG_PALETTES: &[&str; 16] = &[
     "brutalist_ink",
     "calm_timeline",
+    "cyber_acid",
+    "dieter_industrial",
+    "eink_monochrome",
     "high_legibility",
+    "matcha_studio",
     "material_you_seed",
     "midnight_emerald",
+    "nordic_frost",
     "oled_focus",
     "solar_amber",
     "swiss_finance",
     "tactile_play",
+    "terracotta_clay",
     "warm_paper",
+];
+
+/// Exact 6 canonical orthogonal `surface_material` enum values matching
+/// [`crate::app_archetype_catalog::SurfaceMaterial::ALL`] (strictly disjoint from
+/// [`CANONICAL_FG_PALETTES`], [`CANONICAL_FG_DENSITIES`], [`CANONICAL_FG_RADII`],
+/// and [`CANONICAL_FG_COLOR_TUNES`]).
+pub const CANONICAL_FG_SURFACE_MATERIALS: &[&str; 6] = &[
+    "eink_flat",
+    "frosted_glass",
+    "hairline_grid",
+    "matte_flat",
+    "paper_grain",
+    "tactile_hardware",
 ];
 
 /// Exact 8 canonical `font_pair` enum values matching
@@ -4221,10 +4240,10 @@ fn write_gbnf_quoted_alternation(out: &mut String, items: &[&str]) {
 ///   ([`CANONICAL_FG_100_ARCHETYPES`]) on `recall_app_archetype`, making invented
 ///   slugs (`lfm3_thermal_kv_hud`) and non-ASCII Unicode drift
 ///   (`paprika_รา_recipe_box`) mathematically impossible.
-/// - Exact disjoint closed UI Studio enums for `palette` (10), `font_pair` (8),
-///   `density` (`compact | cozy | relaxed_a11y`), `radius` (`sharp | soft | pill_soft`),
-///   `color_tune` (11 canonical `ColorTuneOp` + `#RRGGBB`), `object_action` (22),
-///   `semantic_slot` (7), and `device_feature` (15).
+/// - Exact disjoint closed UI Studio enums for `palette` (16), `surface_material` (6),
+///   `font_pair` (8), `density` (`compact | cozy | relaxed_a11y`), `radius`
+///   (`sharp | soft | pill_soft`), `color_tune` (11 canonical `ColorTuneOp` + `#RRGGBB`),
+///   `object_action` (22), `semantic_slot` (7), and `device_feature` (15).
 /// - Strict `active_app_present == false` sequencing guard: when no app is active on
 ///   screen, the first call in a turn CANNOT be bare `sculpt_ui_surface` (and
 ///   `sculpt_ui_surface` cannot appear anywhere in the chain until a preceding
@@ -4288,7 +4307,7 @@ pub fn build_functiongemma_v5_strict_gbnf(active_app_present: bool) -> String {
         "recall-archetype-arg ::= ( \"archetype\" | \"archetype_id\" ) \":<escape>\" archetype-slug-enum \"<escape>\"\n",
     );
     g.push_str(
-        "recall-opt-arg ::= \"palette:<escape>\" palette-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"device_feature:<escape>\" device-feature-enum \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\" | \"kv_precision:<escape>\" dh2-kv-enum \"<escape>\" | ( \"title\" | \"custom_title\" ) \":<escape>\" fg-label-text \"<escape>\"\n",
+        "recall-opt-arg ::= \"palette:<escape>\" palette-enum \"<escape>\" | \"surface_material:<escape>\" surface-material-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"device_feature:<escape>\" device-feature-enum \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\" | \"kv_precision:<escape>\" dh2-kv-enum \"<escape>\" | ( \"title\" | \"custom_title\" ) \":<escape>\" fg-label-text \"<escape>\"\n",
     );
 
     // 4. `sculpt_ui_surface` — exact disjoint UI enums, ASCII slug `app_id`, closed 22 `object_action`s.
@@ -4297,7 +4316,7 @@ pub fn build_functiongemma_v5_strict_gbnf(active_app_present: bool) -> String {
     );
     g.push_str("sculpt-args ::= sculpt-arg ( \",\" sculpt-arg )*\n");
     g.push_str(
-        "sculpt-arg ::= \"app_id:<escape>\" ascii-slug-id \"<escape>\" | \"target:<escape>\" sculpt-target-enum \"<escape>\" | \"selected_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"relative_to_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"palette:<escape>\" palette-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"font_scale_delta:\" fg-number | \"tabular_nums:\" fg-bool | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"object_action:<escape>\" object-action-enum \"<escape>\" | ( \"new_label\" | \"value\" ) \":<escape>\" fg-label-text \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\"\n",
+        "sculpt-arg ::= \"app_id:<escape>\" ascii-slug-id \"<escape>\" | \"target:<escape>\" sculpt-target-enum \"<escape>\" | \"selected_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"relative_to_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"palette:<escape>\" palette-enum \"<escape>\" | \"surface_material:<escape>\" surface-material-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"font_scale_delta:\" fg-number | \"tabular_nums:\" fg-bool | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"object_action:<escape>\" object-action-enum \"<escape>\" | ( \"new_label\" | \"value\" ) \":<escape>\" fg-label-text \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\"\n",
     );
     g.push_str(
         "sculpt-target-enum ::= \"global\" | \"selected\" | \"slot:\" semantic-slot-enum | \"type:\" ui-node-type-enum\n",
@@ -4342,14 +4361,19 @@ pub fn build_functiongemma_v5_strict_gbnf(active_app_present: bool) -> String {
         "non-kv-arg-key ::= [a-jm-z] [a-z0-9_]* | \"k\" ( [a-uw-z0-9_] [a-z0-9_]* )? | \"kv\" ( [a-z0-9] [a-z0-9_]* )? | \"l\" ( [a-eg-z0-9_] [a-z0-9_]* )? | \"lf\" ( [a-ln-z0-9_] [a-z0-9_]* )? | \"lfm\" ( [a-z0-24-9_] [a-z0-9_]* )? | \"lfm3\" ( [a-z0-9] [a-z0-9_]* )? | \"lfm3_\" ( [a-jl-z0-9_] [a-z0-9_]* )? | \"lfm3_k\" ( [a-uw-z0-9_] [a-z0-9_]* )? | \"lfm3_kv\" ( [a-z0-9] [a-z0-9_]* )?\n",
     );
 
-    // 8. Closed canonical enumerations (100 archetypes, 10 palettes, 8 font pairs, 3 densities,
-    //    3 radii, 11 color tunes + `#RRGGBB`, 22 object actions, 7 slots, widget targets, 15 features, 12 device groups).
+    // 8. Closed canonical enumerations (100 archetypes, 16 palettes, 6 surface materials, 8 font pairs,
+    //    3 densities, 3 radii, 11 color tunes + `#RRGGBB`, 22 object actions, 7 slots, widget targets,
+    //    15 features, 12 device groups).
     g.push_str("archetype-slug-enum ::= ");
     write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_100_ARCHETYPES);
     g.push('\n');
 
     g.push_str("palette-enum ::= ");
     write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_PALETTES);
+    g.push('\n');
+
+    g.push_str("surface-material-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_SURFACE_MATERIALS);
     g.push('\n');
 
     g.push_str("font-pair-enum ::= ");
@@ -4695,6 +4719,15 @@ pub enum FunctionGemmaViolation {
         /// Invalid palette value.
         value: String,
     },
+    /// Invalid `surface_material` value (must be in [`CANONICAL_FG_SURFACE_MATERIALS`]).
+    InvalidSurfaceMaterial {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Tool emitting the invalid argument.
+        tool: String,
+        /// Invalid surface material value.
+        value: String,
+    },
     /// Invalid `font_pair` value (must be in [`CANONICAL_FG_FONT_PAIRS`]).
     InvalidFontPair {
         /// Zero-based call index in the turn.
@@ -5000,7 +5033,11 @@ fn validate_functiongemma_strict_only(
     }
 
     // Legacy uncoded `Refused: ...` format is strictly rejected in v5.0.
-    if cleaned.len() >= 8 && cleaned[..8].eq_ignore_ascii_case("refused:") {
+    if cleaned
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"refused:"))
+    {
         return FunctionGemmaValidationReport {
             valid: false,
             kind: FunctionGemmaOutputKind::Invalid,
@@ -5111,6 +5148,16 @@ fn validate_common_ui_style_enums(
         let s = value_as_scalar_string(val);
         if !CANONICAL_FG_PALETTES.contains(&s.as_str()) {
             violations.push(FunctionGemmaViolation::InvalidPalette {
+                call_index,
+                tool: tool.to_string(),
+                value: s,
+            });
+        }
+    }
+    if let Some(val) = args.get("surface_material") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_SURFACE_MATERIALS.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidSurfaceMaterial {
                 call_index,
                 tool: tool.to_string(),
                 value: s,
@@ -5361,7 +5408,12 @@ fn validate_strict_private_lan_target(raw: &str) -> Result<(), String> {
     {
         return Ok(());
     }
+    let looks_like_obfuscated_numeric_ip = host.bytes().all(|b| b.is_ascii_digit())
+        || host
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
     if !host.contains('.')
+        && !looks_like_obfuscated_numeric_ip
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -5522,7 +5574,8 @@ fn try_deterministic_fg_repair(
 
     for v in violations {
         match v {
-            // Unambiguous repair 1: palette preset misplaced in `color_tune` (e.g. `color_tune="midnight_emerald"`).
+            // Unambiguous repair 1: palette or surface_material misplaced in `color_tune`
+            // (e.g. `color_tune="midnight_emerald"` -> `palette`, `color_tune="frosted_glass"` -> `surface_material`).
             FunctionGemmaViolation::InvalidColorTune {
                 call_index,
                 value,
@@ -5540,6 +5593,16 @@ fn try_deterministic_fg_repair(
                     notes.push(format!(
                         "call[{call_index}]: moved palette preset '{value}' from color_tune to palette"
                     ));
+                } else if CANONICAL_FG_SURFACE_MATERIALS.contains(&value.as_str()) {
+                    if call.arguments.contains_key("surface_material") {
+                        return None;
+                    }
+                    call.arguments.remove("color_tune");
+                    call.arguments
+                        .insert("surface_material".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved surface_material '{value}' from color_tune to surface_material"
+                    ));
                 } else if let Some(canon) = canonicalize_color_tune_alias(value) {
                     call.arguments
                         .insert("color_tune".to_string(), Value::String(canon.to_string()));
@@ -5550,41 +5613,121 @@ fn try_deterministic_fg_repair(
                     return None;
                 }
             }
-            // Unambiguous repair 2: radius preset misplaced in `density` (e.g. `density="pill_soft"` or `"soft"`).
+            // Unambiguous repair 1b: surface_material misplaced in `palette`, or exact palette alias/case typo.
+            FunctionGemmaViolation::InvalidPalette {
+                call_index, value, ..
+            } => {
+                let call = repaired_calls.get_mut(*call_index)?;
+                if CANONICAL_FG_SURFACE_MATERIALS.contains(&value.as_str()) {
+                    if call.arguments.contains_key("surface_material") {
+                        return None;
+                    }
+                    call.arguments.remove("palette");
+                    call.arguments
+                        .insert("surface_material".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved surface_material '{value}' from palette to surface_material"
+                    ));
+                } else if let Some(canon) = canonicalize_palette_alias(value) {
+                    call.arguments
+                        .insert("palette".to_string(), Value::String(canon.to_string()));
+                    notes.push(format!(
+                        "call[{call_index}]: canonicalized palette alias '{value}' -> '{canon}'"
+                    ));
+                } else {
+                    return None;
+                }
+            }
+            // Unambiguous repair 1c: palette misplaced in `surface_material`, or exact surface_material alias.
+            FunctionGemmaViolation::InvalidSurfaceMaterial {
+                call_index, value, ..
+            } => {
+                let call = repaired_calls.get_mut(*call_index)?;
+                if CANONICAL_FG_PALETTES.contains(&value.as_str()) {
+                    if call.arguments.contains_key("palette") {
+                        return None;
+                    }
+                    call.arguments.remove("surface_material");
+                    call.arguments
+                        .insert("palette".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved palette preset '{value}' from surface_material to palette"
+                    ));
+                } else if let Some(canon) = canonicalize_surface_material_alias(value) {
+                    call.arguments.insert(
+                        "surface_material".to_string(),
+                        Value::String(canon.to_string()),
+                    );
+                    notes.push(format!(
+                        "call[{call_index}]: canonicalized surface_material alias '{value}' -> '{canon}'"
+                    ));
+                } else {
+                    return None;
+                }
+            }
+            // Unambiguous repair 2: radius or surface_material preset misplaced in `density`.
             FunctionGemmaViolation::InvalidDensity {
                 call_index,
                 value,
                 is_radius_enum,
                 ..
-            } if *is_radius_enum => {
+            } => {
                 let call = repaired_calls.get_mut(*call_index)?;
-                if call.arguments.contains_key("radius") {
+                if *is_radius_enum {
+                    if call.arguments.contains_key("radius") {
+                        return None;
+                    }
+                    call.arguments.remove("density");
+                    call.arguments
+                        .insert("radius".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved radius preset '{value}' from density to radius"
+                    ));
+                } else if CANONICAL_FG_SURFACE_MATERIALS.contains(&value.as_str()) {
+                    if call.arguments.contains_key("surface_material") {
+                        return None;
+                    }
+                    call.arguments.remove("density");
+                    call.arguments
+                        .insert("surface_material".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved surface_material '{value}' from density to surface_material"
+                    ));
+                } else {
                     return None;
                 }
-                call.arguments.remove("density");
-                call.arguments
-                    .insert("radius".to_string(), Value::String(value.clone()));
-                notes.push(format!(
-                    "call[{call_index}]: moved radius preset '{value}' from density to radius"
-                ));
             }
-            // Unambiguous repair 3: density preset misplaced in `radius`.
+            // Unambiguous repair 3: density or surface_material preset misplaced in `radius`.
             FunctionGemmaViolation::InvalidRadius {
                 call_index,
                 value,
                 is_density_enum,
                 ..
-            } if *is_density_enum => {
+            } => {
                 let call = repaired_calls.get_mut(*call_index)?;
-                if call.arguments.contains_key("density") {
+                if *is_density_enum {
+                    if call.arguments.contains_key("density") {
+                        return None;
+                    }
+                    call.arguments.remove("radius");
+                    call.arguments
+                        .insert("density".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved density preset '{value}' from radius to density"
+                    ));
+                } else if CANONICAL_FG_SURFACE_MATERIALS.contains(&value.as_str()) {
+                    if call.arguments.contains_key("surface_material") {
+                        return None;
+                    }
+                    call.arguments.remove("radius");
+                    call.arguments
+                        .insert("surface_material".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved surface_material '{value}' from radius to surface_material"
+                    ));
+                } else {
                     return None;
                 }
-                call.arguments.remove("radius");
-                call.arguments
-                    .insert("density".to_string(), Value::String(value.clone()));
-                notes.push(format!(
-                    "call[{call_index}]: moved density preset '{value}' from radius to density"
-                ));
             }
             // Unambiguous repair 4: non-ASCII drift (`paprika_รา_recipe_box`) or close slug typo
             // (`lfm3_thermal_kv_hud`) resolving uniquely with margin >= 2 to a single canonical slug.
@@ -5627,6 +5770,48 @@ fn canonicalize_color_tune_alias(raw: &str) -> Option<&'static str> {
         "cool" => Some("cooler"),
         "dark" => Some("darker"),
         "light" => Some("lighter"),
+        _ => None,
+    }
+}
+
+fn canonicalize_palette_alias(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some(&canon) = CANONICAL_FG_PALETTES.iter().find(|&&p| p == norm) {
+        return Some(canon);
+    }
+    match norm.as_str() {
+        "emerald" | "midnight" => Some("midnight_emerald"),
+        "paper" => Some("warm_paper"),
+        "tactile" | "play" => Some("tactile_play"),
+        "swiss" | "finance" => Some("swiss_finance"),
+        "timeline" => Some("calm_timeline"),
+        "brutalist" | "ink" => Some("brutalist_ink"),
+        "oled" | "oled_black" => Some("oled_focus"),
+        "solar" | "amber" => Some("solar_amber"),
+        "hc_a11y" | "high_contrast" => Some("high_legibility"),
+        "material_you" | "dynamic" => Some("material_you_seed"),
+        "nordic" | "frost" | "glacial" => Some("nordic_frost"),
+        "matcha" | "botanical" | "sage" => Some("matcha_studio"),
+        "terracotta" | "clay" | "sandstone" => Some("terracotta_clay"),
+        "dieter" | "industrial" | "braun" => Some("dieter_industrial"),
+        "cyber" | "acid" | "chartreuse" => Some("cyber_acid"),
+        "eink" | "e_ink" | "monochrome" => Some("eink_monochrome"),
+        _ => None,
+    }
+}
+
+fn canonicalize_surface_material_alias(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some(&canon) = CANONICAL_FG_SURFACE_MATERIALS.iter().find(|&&m| m == norm) {
+        return Some(canon);
+    }
+    match norm.as_str() {
+        "matte" | "flat" => Some("matte_flat"),
+        "frosted" | "glass" | "glassmorphism" => Some("frosted_glass"),
+        "hairline" | "wireframe" => Some("hairline_grid"),
+        "hardware" | "braun" | "bevel" => Some("tactile_hardware"),
+        "grain" | "paper_textured" => Some("paper_grain"),
+        "eink" | "e_ink" | "eink_paper" => Some("eink_flat"),
         _ => None,
     }
 }
@@ -5969,7 +6154,8 @@ mod fg_v5_grammar_tests {
     use super::*;
     use crate::app_archetype_catalog::{
         list_app_archetype_specs, ColorTuneOp, CornerRadiusPreset, DeviceSpecificFeature,
-        FontPairGenome, LayoutDensity, PalettePreset, SemanticSlotName, UiObjectAction,
+        FontPairGenome, LayoutDensity, PalettePreset, SemanticSlotName, SurfaceMaterial,
+        UiObjectAction,
     };
 
     // ------------------------------------------------------------------------
@@ -6336,8 +6522,8 @@ mod fg_v5_grammar_tests {
 
         assert_eq!(sum_active.rule_count, sum_active.reachable_rule_count);
         assert_eq!(sum_no_app.rule_count, sum_no_app.reachable_rule_count);
-        assert_eq!(sum_active.rule_count, 44);
-        assert_eq!(sum_no_app.rule_count, 47);
+        assert_eq!(sum_active.rule_count, 45);
+        assert_eq!(sum_no_app.rule_count, 48);
         eprintln!(
             "fg_v5_gbnf measured: active_rules={} ({} bytes), no_app_rules={} ({} bytes)",
             sum_active.rule_count, sum_active.byte_len, sum_no_app.rule_count, sum_no_app.byte_len
@@ -6358,7 +6544,13 @@ mod fg_v5_grammar_tests {
 
         assert_eq!(CANONICAL_FG_32_TOOLS.len(), 32);
         assert_eq!(CANONICAL_FG_13_REFUSAL_CODES.len(), 13);
+        assert_eq!(CANONICAL_FG_PALETTES.len(), 16);
         assert_eq!(CANONICAL_FG_PALETTES.len(), PalettePreset::ALL.len());
+        assert_eq!(CANONICAL_FG_SURFACE_MATERIALS.len(), 6);
+        assert_eq!(
+            CANONICAL_FG_SURFACE_MATERIALS.len(),
+            SurfaceMaterial::ALL.len()
+        );
         assert_eq!(CANONICAL_FG_FONT_PAIRS.len(), FontPairGenome::ALL.len());
         assert_eq!(CANONICAL_FG_DENSITIES.len(), LayoutDensity::ALL.len());
         assert_eq!(CANONICAL_FG_RADII.len(), CornerRadiusPreset::ALL.len());
@@ -6379,8 +6571,24 @@ mod fg_v5_grammar_tests {
                 "canonical color_tune '{ct}' must pass app_archetype_catalog::ColorTuneOp::parse"
             );
         }
+        let mut expected_palettes: Vec<&str> =
+            PalettePreset::ALL.iter().map(|p| p.as_str()).collect();
+        expected_palettes.sort();
+        assert_eq!(CANONICAL_FG_PALETTES.to_vec(), expected_palettes);
         for &p in CANONICAL_FG_PALETTES {
             assert!(PalettePreset::parse(p).is_some());
+            assert!(!CANONICAL_FG_SURFACE_MATERIALS.contains(&p));
+        }
+        let mut expected_materials: Vec<&str> =
+            SurfaceMaterial::ALL.iter().map(|m| m.as_str()).collect();
+        expected_materials.sort();
+        assert_eq!(CANONICAL_FG_SURFACE_MATERIALS.to_vec(), expected_materials);
+        for &m in CANONICAL_FG_SURFACE_MATERIALS {
+            assert!(SurfaceMaterial::parse(m).is_some());
+            assert!(!CANONICAL_FG_PALETTES.contains(&m));
+            assert!(!CANONICAL_FG_DENSITIES.contains(&m));
+            assert!(!CANONICAL_FG_RADII.contains(&m));
+            assert!(!CANONICAL_FG_COLOR_TUNES.contains(&m));
         }
         for &f in CANONICAL_FG_FONT_PAIRS {
             assert!(FontPairGenome::parse(f).is_some());
@@ -6867,5 +7075,128 @@ mod fg_v5_grammar_tests {
                 rep.violations
             );
         }
+    }
+
+    #[test]
+    fn fg_v5_gbnf_accepts_all_16_palettes_all_6_surface_materials_and_repairs_cross_enum_swaps() {
+        let gbnf_active = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+        let gbnf_no_app = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(false));
+
+        // 1. Every one of the 16 canonical palettes is accepted on both `recall_app_archetype`
+        //    and `sculpt_ui_surface`.
+        for &pal in CANONICAL_FG_PALETTES {
+            let recall_call = format!(
+                "<start_function_call>call:recall_app_archetype{{archetype:<escape>tiimo_visual_timeline<escape>,palette:<escape>{pal}<escape>}}<end_function_call>"
+            );
+            assert!(
+                gbnf_no_app.matches_full(&recall_call),
+                "GBNF must accept palette '{pal}' on recall_app_archetype"
+            );
+            assert!(validate_or_constrain_functiongemma_output(&recall_call, false).valid);
+
+            let sculpt_call = format!(
+                "<start_function_call>call:sculpt_ui_surface{{app_id:<escape>tiimo_visual_timeline<escape>,palette:<escape>{pal}<escape>,target:<escape>global<escape>}}<end_function_call>"
+            );
+            assert!(
+                gbnf_active.matches_full(&sculpt_call),
+                "GBNF must accept palette '{pal}' on sculpt_ui_surface"
+            );
+            assert!(validate_or_constrain_functiongemma_output(&sculpt_call, true).valid);
+        }
+
+        // 2. Every one of the 6 canonical surface materials is accepted on both
+        //    `recall_app_archetype` and `sculpt_ui_surface` (and optional omission remains valid).
+        for &mat in CANONICAL_FG_SURFACE_MATERIALS {
+            let recall_call = format!(
+                "<start_function_call>call:recall_app_archetype{{archetype:<escape>tiimo_visual_timeline<escape>,palette:<escape>nordic_frost<escape>,surface_material:<escape>{mat}<escape>}}<end_function_call>"
+            );
+            assert!(
+                gbnf_no_app.matches_full(&recall_call),
+                "GBNF must accept surface_material '{mat}' on recall_app_archetype"
+            );
+            assert!(validate_or_constrain_functiongemma_output(&recall_call, false).valid);
+
+            let sculpt_call = format!(
+                "<start_function_call>call:sculpt_ui_surface{{app_id:<escape>tiimo_visual_timeline<escape>,surface_material:<escape>{mat}<escape>,target:<escape>global<escape>}}<end_function_call>"
+            );
+            assert!(
+                gbnf_active.matches_full(&sculpt_call),
+                "GBNF must accept surface_material '{mat}' on sculpt_ui_surface"
+            );
+            assert!(validate_or_constrain_functiongemma_output(&sculpt_call, true).valid);
+        }
+
+        // 3. Cross-enum misplacements & aliases are rejected by GBNF and deterministically repaired:
+        //    - New palette in `color_tune` (`color_tune="cyber_acid"` -> `palette="cyber_acid"`)
+        //    - Surface material in `palette` (`palette="frosted_glass"` -> `surface_material="frosted_glass"`)
+        //    - Surface material in `color_tune` (`color_tune="tactile_hardware"` -> `surface_material="tactile_hardware"`)
+        //    - Palette in `surface_material` (`surface_material="nordic_frost"` -> `palette="nordic_frost"`)
+        //    - Alias in `surface_material` (`surface_material="glass"` -> `surface_material="frosted_glass"`)
+        //    - Alias in `palette` (`palette="Nordic-Frost"` -> `palette="nordic_frost"`)
+        let repair_cases = [
+            (
+                "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>cyber_acid<escape>,target:<escape>global<escape>}<end_function_call>",
+                "palette:<escape>cyber_acid<escape>",
+            ),
+            (
+                "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,palette:<escape>frosted_glass<escape>,target:<escape>global<escape>}<end_function_call>",
+                "surface_material:<escape>frosted_glass<escape>",
+            ),
+            (
+                "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>tactile_hardware<escape>,target:<escape>global<escape>}<end_function_call>",
+                "surface_material:<escape>tactile_hardware<escape>",
+            ),
+            (
+                "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,surface_material:<escape>nordic_frost<escape>,target:<escape>global<escape>}<end_function_call>",
+                "palette:<escape>nordic_frost<escape>",
+            ),
+            (
+                "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,surface_material:<escape>glass<escape>,target:<escape>global<escape>}<end_function_call>",
+                "surface_material:<escape>frosted_glass<escape>",
+            ),
+            (
+                "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>,palette:<escape>Nordic-Frost<escape>}<end_function_call>",
+                "palette:<escape>nordic_frost<escape>",
+            ),
+        ];
+        for (raw, expected_substr) in repair_cases {
+            assert!(
+                !gbnf_active.matches_full(raw),
+                "strict GBNF must reject misplaced/aliased emission: {raw}"
+            );
+            let rep = validate_or_constrain_functiongemma_output(raw, true);
+            assert!(
+                !rep.valid,
+                "honest status: raw emission must report valid=false"
+            );
+            let repaired = rep
+                .repaired_output
+                .as_deref()
+                .unwrap_or_else(|| panic!("expected deterministic repair for {raw}: {rep:?}"));
+            assert!(
+                repaired.contains(expected_substr),
+                "repaired '{repaired}' missing expected '{expected_substr}'"
+            );
+            assert!(gbnf_active.matches_full(repaired));
+            assert!(validate_or_constrain_functiongemma_output(repaired, true).valid);
+        }
+
+        // 4. Hallucinated surface_material and bare sculpt without active app still fail closed!
+        let bad_mat = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,surface_material:<escape>liquid_mercury<escape>,target:<escape>global<escape>}<end_function_call>";
+        assert!(!gbnf_active.matches_full(bad_mat));
+        let rep_bad = validate_or_constrain_functiongemma_output(bad_mat, true);
+        assert!(!rep_bad.valid);
+        assert!(rep_bad.repaired_output.is_none());
+        assert!(matches!(
+            rep_bad.violations.as_slice(),
+            [FunctionGemmaViolation::InvalidSurfaceMaterial { value, .. }]
+                if value == "liquid_mercury"
+        ));
+
+        let bare_mat_sculpt = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,surface_material:<escape>eink_flat<escape>,target:<escape>global<escape>}<end_function_call>";
+        assert!(!gbnf_no_app.matches_full(bare_mat_sculpt));
+        let rep_bare = validate_or_constrain_functiongemma_output(bare_mat_sculpt, false);
+        assert!(!rep_bare.valid);
+        assert!(rep_bare.repaired_output.is_none());
     }
 }

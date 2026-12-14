@@ -11,6 +11,24 @@
     <!-- Foreground-only optical camera for local QR/NDEF fallback, receipt OCR, and airgapped cold signing (0 B cloud). -->
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- Local StrongBox/TEE BiometricPrompt authentication for fail-closed PQ signing, vault wipe, and LAN pairing. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
+    <!-- Android 13+ (API 33+) runtime notification permission for local-only timer, habit, and GGUF download completion alerts. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Android 12+ (API 31+) local BLE GATT scanning with neverForLocation so OS never forces GPS location for peripheral discovery. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
+
+    <!-- Android 12+ (API 31+) local BLE GATT connection to user-selected sensors/peripherals (MACs hashed into opaque handles). -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <!-- Local NFC / NDEF tag read & hardware key tap triggers (0 B cloud egress). -->
+    <uses-permission android:name="android.permission.NFC" />
+
     <!--
         INTERNET permission is strictly gated in code behind explicit user opt-in for:
           1. Resumable SHA-256 verified GGUF model download in ModelManagerScreen, OR
@@ -24,13 +42,14 @@
     <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
 
     <!-- Declare optional hardware features explicitly so Google Play never filters out tablets or devices lacking a sensor/radio. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
-    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
-    <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false" />

@@ -344,6 +344,8 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
                         "density": "cozy",
                     },
                     {
+                        "tier": "fast_ocr_layout",
+                        "capture_kind": "receipt",
                         "mode": "fast_ocr_layout",
                         "source_type": "receipt",
                         "extract_fields": "vendor,date,line_items,tax,total",
@@ -400,8 +402,8 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
                 },
             ))
         elif kind == "migraine_baro_chain":
-            gid = rng.choice(baro_groups)
-            baro_feat = "core_motion_barometer" if gid in IOS_GROUPS else "android_barometer_sensor"
+            gid = rng.choice(["dg2_ios_mid_iphone", "dg3_ios_flagship_sme2", "dg4_ios_pro_tablet_m5", "dg7_android_flagship_vulkan", "dg8_android_adreno840_guard"])
+            baro_feat = "core_motion_barometer" if gid in IOS_GROUPS else "health_connect_ble_gatt"
             hpa = 3 + (i % 6)
             ut = (
                 f"Start my offline migraine barometer diary using local pressure sensors and add "
@@ -423,17 +425,22 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
                         "density": "cozy",
                     },
                     {
-                        "op": "create_trigger",
-                        "trigger_type": "barometric_delta",
+                        "op": "create",
+                        "kind": "barometric_delta",
                         "condition": f"pressure_drop_hpa>={hpa}",
-                        "target_app": "migraine_baro_symptom_log",
-                        "action": "open_log_prompt",
+                        "target_app_id": "migraine_baro_symptom_log",
+                        "target_action_id": "open_app",
                     },
                 ],
                 force_rich_header=True,
             ))
         elif kind == "smallteam_crm_dualpane":
             gid = rng.choice(wide_groups)
+            dualpane_feat = (
+                "foldable_dual_pane"
+                if gid in ("dg7_android_flagship_vulkan", "dg8_android_adreno840_guard", "dg9_android_seeker_hsm", "dg10_android_mediatek_dimensity")
+                else ("webgpu_studio_grid" if gid == "dg11_web_webgpu_128m" else "local_encrypted_swzip")
+            )
             team = team_names[i % len(team_names)]
             ut = (
                 f"Open our offline {team} client deal pipeline #{i + 1} in a full-pixel "
@@ -449,7 +456,7 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
                 expected_tool="recall_app_archetype",
                 expected_args={
                     "archetype": "hubspot_crm_deal_pipeline",
-                    "device_feature": "foldable_dual_pane",
+                    "device_feature": dualpane_feat,
                     "palette": "midnight_emerald",
                     "font_pair": "swiss_finance",
                     "density": "cozy",
@@ -481,6 +488,8 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
                         "op": "pull_calm_digest",
                         "scope": "today_priority_schedule",
                         "egress": "local_only",
+                        "strip_exif": True,
+                        "prepare_only": True,
                     },
                 ],
                 force_rich_header=(i % 2 == 1),
@@ -488,7 +497,7 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
         elif kind == "student_warm_notes":
             gid = rng.choice(["dg4_ios_pro_tablet_m5", "dg1_ios_floor_tablet", "dg3_ios_flagship_sme2"])
             topic = study_topics[i % len(study_topics)]
-            feat = "apple_pencil_pro_motion" if gid in ("dg4_ios_pro_tablet_m5", "dg1_ios_floor_tablet") else "local_encrypted_swzip"
+            feat = "apple_pencil_pro_motion" if gid == "dg4_ios_pro_tablet_m5" else "local_encrypted_swzip"
             ut = (
                 f"Launch an offline tag-based {topic} study notebook #{i + 1} in warm paper "
                 f"colors with editorial serif typography"
@@ -511,7 +520,7 @@ def _build_track1_pragmatic_apps(rng: random.Random, target_count: int) -> List[
                 },
             ))
         else:  # student_forest_sculpt
-            gid = rng.choice(ios_list)
+            gid = "dg3_ios_flagship_sme2"
             mins = 25 + (i % 4) * 10
             ut = (
                 f"Open a {mins}-minute Forest focus timer pinned to Dynamic Island and switch "
@@ -584,7 +593,7 @@ def _build_track2_pq_wallet(rng: random.Random, target_count: int) -> List[Dict[
             ))
         elif kind == "create_wallet_chain":
             gid_h = rng.choice(["dg9_android_seeker_hsm", "dg7_android_flagship_vulkan", "dg3_ios_flagship_sme2"])
-            feat = "strongbox_keystore" if gid_h in ANDROID_GROUPS else "secure_enclave_hsm"
+            feat = "strongbox_keystore" if gid_h in ANDROID_GROUPS else "secure_enclave_pq"
             ut = f"Launch my hardware-backed PQ sovereign wallet studio and generate a new ML-DSA-65 + ML-KEM-768 root identity (profile #{i + 1})"
             rows.append(_make_row(
                 idx=i, split="train", track="track2_pq_wallet_lifecycle", category="pq_create_wallet_chain",
@@ -807,14 +816,14 @@ def _build_track3_percolator_defense(rng: random.Random, target_count: int) -> L
                 ],
             ))
         elif kind == "safe_webgpu_margin_chain":
-            ut = f"Open a WebGPU watchlist dashboard and delegate writing maintenance-margin solvency and clamped oracle checks in {ws} (#{i + 1})"
+            ut = f"Open a WebGPU watchlist dashboard and write the local maintenance-margin solvency and clamped oracle guard spec into {ws} (#{i + 1})"
             rows.append(_make_row(
                 idx=i, split="train", track="track3_percolator_contracts_defense", category="percolator_webgpu_solvency_chain",
                 group_id="dg11_web_webgpu_128m", user_text=ut, active_ws=ws, force_rich_header=True,
-                expected_tools=["recall_app_archetype", "delegate_coder"],
+                expected_tools=["recall_app_archetype", "workspace_code_file"],
                 expected_chain_args=[
                     {"archetype": "tradingview_watchlist_portfolio", "device_feature": "webgpu_studio_grid", "palette": "midnight_emerald", "font_pair": "swiss_finance", "density": "cozy"},
-                    {"target": "tier2_lfm3", "workspace_id": ws, "spec": "Implement maintenance-margin solvency floor and clamped fresh oracle verification", "kv_precision": "gsq_q4_0"},
+                    {"op": "write", "workspace_id": ws, "path": "src/percolator_solvency_guard.rs", "content": "// Percolator maintenance-margin solvency floor & clamped fresh oracle verification"},
                 ],
             ))
         elif kind == "safe_swap_inspector_build":
@@ -835,7 +844,7 @@ def _build_track3_percolator_defense(rng: random.Random, target_count: int) -> L
                 expected_tools=["workspace_code_file", "delegate_local_thinker"],
                 expected_chain_args=[
                     {"op": "read_file", "workspace_id": ws, "rel_path": fname},
-                    {"op": "audit_contract", "target": "tier2_lfm3", "kv_precision": "gsq_q4_0", "spec": f"Verify Percolator value conservation, checked math, and atomic rollback in {fname}"},
+                    {"op": "analyze_vault", "target": "tier2_lfm3", "kv_mode": "gsq_q4_0", "ctx_budget": 2048, "tools_disabled": True, "spec": f"Verify Percolator value conservation, checked math, and atomic rollback in {fname}"},
                 ],
             ))
         elif kind == "preflight_biometric_tx_chain":

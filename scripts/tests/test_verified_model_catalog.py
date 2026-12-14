@@ -1,0 +1,1475 @@
+#!/usr/bin/env python3
+"""Stdlib-only comprehensive unit tests for scripts/verified_model_catalog.py
+and mobile/ios/SelfwareSubstrateApp/Resources/PrivacyInfo.xcprivacy.
+
+Compatible with Python 3.9+ in a bare `--without-pip` venv.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import pathlib
+import plistlib
+import sys
+import tempfile
+import unittest
+from typing import Dict, List, Optional, Tuple
+
+
+TESTS_DIR = pathlib.Path(__file__).resolve().parent
+SCRIPTS_DIR = TESTS_DIR.parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import verified_model_catalog as catalog  # noqa: E402
+
+
+def _make_test_model(
+    payload: bytes,
+    *,
+    model_id: str = "test-lfm3-model",
+    tier: str = "tier2_coder_lfm3_gsq",
+    min_ram_mb: int = 1800,
+    filename: str = "test-model.gguf",
+    download_url: str = "https://huggingface.co/kaitchup/LFM3-1.7B-GSQ-GGUF/resolve/main/test-model.gguf",
+) -> catalog.CatalogModel:
+    digest = hashlib.sha256(payload).hexdigest()
+    return catalog.CatalogModel(
+        model_id=model_id,
+        display_name="Synthetic Test Model",
+        tier=tier,
+        role="Synthetic unit-test GGUF model",
+        filename=filename,
+        quant_format="IQ4_XS_RCO",
+        size_bytes=len(payload),
+        sha256=digest,
+        min_ram_mb=min_ram_mb,
+        max_thermal_state=2,
+        min_battery_pct_unplugged=15,
+        default_kv_precision="gsq_q4_0",
+        allowed_kv_precisions=catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS,
+        download_url=download_url,
+        checksum_source="synthetic_unit_test",
+    )
+
+
+def _run_cli(argv: List[str]) -> Tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = catalog.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestCatalogMetadataAndDynamicSummaries(unittest.TestCase):
+    def test_canonical_four_models_pinned_fallback_without_local_summaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = pathlib.Path(tmp) / "does_not_exist"
+            missing_bench = pathlib.Path(tmp) / "no_bench.json"
+            models = catalog.load_verified_catalog(
+                mlx_runs_dir=missing_dir,
+                benchmark_summary_path=missing_bench,
+            )
+
+        ids = [m.model_id for m in models]
+        self.assertEqual(
+            ids,
+            [
+                "functiongemma-270m-v4.9-sovereign",
+                "functiongemma-270m-v5.0-master",
+                "lfm3-1.7b-gsq-iq4_xs_rco",
+                "medgemma-2-e4b-local",
+            ],
+        )
+
+        by_id = {m.model_id: m for m in models}
+        self.assertEqual(by_id["functiongemma-270m-v4.9-sovereign"].size_bytes, 190_271_968)
+        self.assertEqual(
+            by_id["functiongemma-270m-v4.9-sovereign"].sha256,
+            "1ca5e7b5260d303df049436457ac6e6bb72dd0cabdf798fe2476cb1bc7aa9d6a",
+        )
+        self.assertEqual(by_id["functiongemma-270m-v5.0-master"].size_bytes, 190_794_208)
+        self.assertEqual(
+            by_id["functiongemma-270m-v5.0-master"].sha256,
+            "bb7a275603d52ade3ef86a4158ce762b14d8354f436707efcf1b2a8628c52202",
+        )
+        self.assertEqual(by_id["lfm3-1.7b-gsq-iq4_xs_rco"].size_bytes, 999_984_736)
+        self.assertEqual(
+            by_id["lfm3-1.7b-gsq-iq4_xs_rco"].sha256,
+            "e606ed8376b95afc09553f424560fb33e47ca95ae0caaedb33073f9b2ad4129f",
+        )
+        self.assertEqual(by_id["medgemma-2-e4b-local"].size_bytes, 5_126_245_600)
+        self.assertEqual(
+            by_id["medgemma-2-e4b-local"].sha256,
+            "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+        )
+        self.assertIsNotNone(by_id["medgemma-2-e4b-local"].non_diagnostic_disclaimer)
+        self.assertIn("HAI-DEF", by_id["medgemma-2-e4b-local"].non_diagnostic_disclaimer or "")
+
+        for m in models:
+            self.assertEqual(m.checksum_source, "pinned_catalog_entry")
+            self.assertTrue(catalog.is_valid_sha256_hex(m.sha256))
+            self.assertIn(m.default_kv_precision, catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS)
+            self.assertTrue(m.requires_wifi_consent)
+
+    def test_dynamic_load_from_local_gguf_summaries(self) -> None:
+        v49_sha = "1" * 64
+        v49_q8_sha = "2" * 64
+        v50_sha = "3" * 64
+        v50_q8_sha = "4" * 64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mlx_dir = pathlib.Path(tmp)
+            (mlx_dir / "v4_9_sovereign_final_summary.json").write_text(
+                json.dumps(
+                    {
+                        "gguf_awq_rco_mxfp4": {
+                            "path": "/tmp/custom-v4_9-awq.gguf",
+                            "quant_format": "CUSTOM-V4_9-AWQ",
+                            "size_bytes": 191_000_000,
+                            "sha256": v49_sha,
+                        },
+                        "gguf_q8l_embq4": {
+                            "path": "/tmp/custom-v4_9-q8l.gguf",
+                            "quant_format": "CUSTOM-V4_9-Q8L",
+                            "size_bytes": 216_000_000,
+                            "sha256": v49_q8_sha,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mlx_dir / "v5_0_master_final_summary.json").write_text(
+                json.dumps(
+                    {
+                        "gguf_awq_rco_mxfp4": {
+                            "path": "/tmp/custom-v5_0-awq.gguf",
+                            "quant_format": "CUSTOM-V5_0-AWQ",
+                            "size_bytes": 192_000_000,
+                            "sha256": v50_sha,
+                        },
+                        "gguf_q8l_embq4": {
+                            "path": "/tmp/custom-v5_0-q8l.gguf",
+                            "quant_format": "CUSTOM-V5_0-Q8L",
+                            "size_bytes": 217_000_000,
+                            "sha256": v50_q8_sha,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            models = catalog.load_verified_catalog(
+                mlx_runs_dir=mlx_dir,
+                benchmark_summary_path=mlx_dir / "absent.json",
+            )
+            by_id = {m.model_id: m for m in models}
+
+            v49 = by_id["functiongemma-270m-v4.9-sovereign"]
+            self.assertEqual(v49.filename, "custom-v4_9-awq.gguf")
+            self.assertEqual(v49.size_bytes, 191_000_000)
+            self.assertEqual(v49.sha256, v49_sha)
+            self.assertIn("local_gguf_summary:v4_9_sovereign_final_summary.json", v49.checksum_source)
+            self.assertEqual(v49.alternate_variants[0].sha256, v49_q8_sha)
+
+            v50 = by_id["functiongemma-270m-v5.0-master"]
+            self.assertEqual(v50.filename, "custom-v5_0-awq.gguf")
+            self.assertEqual(v50.size_bytes, 192_000_000)
+            self.assertEqual(v50.sha256, v50_sha)
+            self.assertIn("local_gguf_summary:v5_0_master_final_summary.json", v50.checksum_source)
+            self.assertEqual(v50.alternate_variants[0].sha256, v50_q8_sha)
+
+    def test_corrupt_local_summary_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mlx_dir = pathlib.Path(tmp)
+            (mlx_dir / "v5_0_master_final_summary.json").write_text(
+                json.dumps(
+                    {
+                        "gguf_awq_rco_mxfp4": {
+                            "path": "/tmp/bad.gguf",
+                            "size_bytes": 12345,
+                            "sha256": "not-a-valid-sha256",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(catalog.CatalogError):
+                catalog.load_verified_catalog(mlx_runs_dir=mlx_dir)
+
+    def test_catalog_model_rejects_forbidden_kv_and_bad_urls(self) -> None:
+        base_kwargs: Dict[str, object] = {
+            "model_id": "bad-model",
+            "display_name": "Bad",
+            "tier": "tier2_coder_lfm3_gsq",
+            "role": "test",
+            "filename": "bad.gguf",
+            "quant_format": "IQ4_XS_RCO",
+            "size_bytes": 1024,
+            "sha256": "a" * 64,
+            "min_ram_mb": 1800,
+            "max_thermal_state": 2,
+            "min_battery_pct_unplugged": 15,
+            "default_kv_precision": "gsq_q4_0",
+            "allowed_kv_precisions": catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS,
+            "download_url": "https://huggingface.co/org/repo/resolve/main/bad.gguf",
+            "checksum_source": "test",
+        }
+        for forbidden_kv in ("q8_0", "f16", "f32", "bf16"):
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                kwargs = dict(base_kwargs)
+                kwargs["default_kv_precision"] = forbidden_kv
+                catalog.CatalogModel(**kwargs)  # type: ignore[arg-type]
+
+        for bad_url in (
+            "http://huggingface.co/org/repo/resolve/main/bad.gguf",
+            "https://user:pass@huggingface.co/org/repo/resolve/main/bad.gguf",
+            "https://evil.example.com/bad.gguf",
+            "https://127.0.0.1/bad.gguf",
+            "https://huggingface.co/org/repo/../../etc/passwd.gguf",
+        ):
+            with self.assertRaises(ValueError):
+                kwargs = dict(base_kwargs)
+                kwargs["download_url"] = bad_url
+                catalog.CatalogModel(**kwargs)  # type: ignore[arg-type]
+
+
+class TestLeanHwi1AndDh2Parity(unittest.TestCase):
+    def test_hwi1_exact_parity_with_formal_hardware_table(self) -> None:
+        table_path = REPO_ROOT / "formal" / "hardware_setup_human_pq_table.json"
+        self.assertTrue(table_path.is_file(), f"Missing Lean HWI1 table: {table_path}")
+        rows = json.loads(table_path.read_text(encoding="utf-8"))
+
+        hwi_rows = [r for r in rows if r[0] == "hwi_hardware_introspection"]
+        self.assertEqual(len(hwi_rows), 17)
+
+        for _, fixture_name, raw_in, raw_expected in hwi_rows:
+            inp = dict(pair.split("=", 1) for pair in raw_in.split("|"))
+            exp = dict(pair.split("=", 1) for pair in raw_expected.split("|"))
+
+            os_kind = inp["os"]
+            avail_mb = int(inp["avail_mb"])
+            th = int(inp["th"])
+            bat = int(inp["bat"])
+            plug = inp["plug"] == "true"
+
+            # Mirror jetsam assumptions in HardwareSetupAndHumanPqAttestationBounds.lean fixtures
+            jetsam_map = {
+                "iphone_se_4gb_lfm3_gsq": 2100,
+                "iphone_13_6gb_lfm3_gsq": 3400,
+                "iphone_13_paired_lan_microvm": 3400,
+                "iphone_16_pro_8gb_lfm3_gsq": 3900,
+                "ipad_pro_13_16gb_m4_vision": 8400,
+                "ipad_pro_13_paired_lan_microvm": 8400,
+            }
+            jetsam_mb = jetsam_map.get(fixture_name, avail_mb)
+
+            tier = catalog.select_hwi1_model_tier(
+                avail_ram_mb=avail_mb,
+                thermal_state=th,
+                battery_pct=bat,
+                plugged_in=plug,
+            )
+            self.assertEqual(tier, exp["tier"], f"HWI1 tier mismatch on {fixture_name}")
+
+            kv = catalog.select_hwi1_kv_precision(
+                tier=tier,
+                avail_ram_mb=avail_mb,
+                os_kind=os_kind,
+                thermal_state=th,
+                battery_pct=bat,
+                plugged_in=plug,
+                jetsam_mb=jetsam_mb,
+                enforce_mobile_dh2_floor=False,
+            )
+            self.assertEqual(kv, exp["kv"], f"HWI1 kv mismatch on {fixture_name}")
+
+            lfm3_kv = catalog.select_hwi1_kv_precision(
+                tier="tier2_coder_lfm3_gsq",
+                avail_ram_mb=avail_mb,
+                os_kind=os_kind,
+                thermal_state=th,
+                battery_pct=bat,
+                plugged_in=plug,
+                jetsam_mb=jetsam_mb,
+                enforce_mobile_dh2_floor=True,
+            )
+            self.assertEqual(lfm3_kv, exp["lfm3_kv"], f"HWI1 lfm3_kv mismatch on {fixture_name}")
+            self.assertIn(lfm3_kv, catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS)
+
+    def test_dh2_exact_parity_with_device_capability_honesty_table(self) -> None:
+        table_path = REPO_ROOT / "formal" / "device_capability_honesty_table.json"
+        self.assertTrue(table_path.is_file(), f"Missing Lean DH2 table: {table_path}")
+        rows = json.loads(table_path.read_text(encoding="utf-8"))
+
+        dh2_rows = [r for r in rows if r[0] == "lfm3_kv"]
+        self.assertEqual(len(dh2_rows), 12)
+        for _, dg, _, lean_kv, guard in dh2_rows:
+            self.assertEqual(guard, "forbids_q8_f16=true")
+            expected = catalog.normalize_kv_precision(lean_kv)
+            actual = catalog.auto_dh2_lfm3_kv_for_device_group(dg)
+            self.assertEqual(actual, expected, f"DH2 mismatch for {dg}")
+            self.assertNotIn(actual, catalog.DH2_FORBIDDEN_MOBILE_KV_PRECISIONS)
+
+    def test_strict_dh2_4bit_kv_floor_rejects_q8_f16_f32_fail_closed(self) -> None:
+        for allowed in ("turboquant_k3v2", "TurboQuantK3V2", "gsq_q4_0", "GsqQ4_0", "rotated_q4_0", "RotatedQ4_0"):
+            norm = catalog.validate_dh2_kv_precision(allowed)
+            self.assertIn(norm, catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS)
+
+        for forbidden in ("q8_0", "Q8_0", "f16", "F16", "fp16", "f32", "F32", "fp32", "bf16", "q5_k_m", ""):
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                catalog.validate_dh2_kv_precision(forbidden)
+            hw = catalog.HardwarePreflightInput(
+                ram_mb=8192,
+                disk_mb=16384,
+                os_kind="android",
+                requested_kv_precision=forbidden,
+            )
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                catalog.recommend_models(hw)
+
+    def test_hwi1_ram_disk_thermal_and_battery_boundaries(self) -> None:
+        models = catalog.load_verified_catalog(
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+
+        # < 700 MiB: all models blocked
+        rec_low = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=699, disk_mb=20_000, os_kind="android"),
+            models,
+        )
+        self.assertEqual(rec_low["hwi1_max_runnable_tier"], "blocked_insufficient_ram")
+        self.assertEqual(rec_low["recommended_model_ids"], [])
+        self.assertEqual(rec_low["eligible_model_ids"], [])
+        self.assertEqual(rec_low["ambient_egress_bytes"], 0)
+
+        # 700..1799 MiB: only Tier 1 routers eligible (LFM3 blocked at 1799 < 1800)
+        rec_1799 = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=1799, disk_mb=20_000, os_kind="android"),
+            models,
+        )
+        self.assertEqual(rec_1799["hwi1_max_runnable_tier"], "tier1_router_270m")
+        self.assertEqual(rec_1799["recommended_model_ids"], ["functiongemma-270m-v5.0-master"])
+        self.assertNotIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_1799["eligible_model_ids"])
+
+        # 1800 MiB exact floor: LFM3 eligible, MedGemma blocked (< 4200)
+        rec_1800 = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=1800, disk_mb=20_000, os_kind="ios"),
+            models,
+        )
+        self.assertEqual(rec_1800["hwi1_max_runnable_tier"], "tier2_coder_lfm3_gsq")
+        self.assertEqual(
+            rec_1800["recommended_model_ids"],
+            ["functiongemma-270m-v5.0-master", "lfm3-1.7b-gsq-iq4_xs_rco"],
+        )
+        self.assertNotIn("medgemma-2-e4b-local", rec_1800["eligible_model_ids"])
+
+        # 4199 MiB: MedGemma still blocked
+        rec_4199 = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=4199, disk_mb=20_000, os_kind="android"),
+            models,
+        )
+        self.assertNotIn("medgemma-2-e4b-local", rec_4199["eligible_model_ids"])
+
+        # 4200 MiB exact floor + sufficient disk: MedGemma eligible
+        rec_4200 = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=4200, disk_mb=6000, os_kind="android"),
+            models,
+        )
+        self.assertEqual(rec_4200["hwi1_max_runnable_tier"], "tier3_vision_sidecar")
+        self.assertEqual(
+            rec_4200["recommended_model_ids"],
+            [
+                "functiongemma-270m-v5.0-master",
+                "lfm3-1.7b-gsq-iq4_xs_rco",
+                "medgemma-2-e4b-local",
+            ],
+        )
+
+        # Disk preflight blocks MedGemma when disk < 5401 MiB unless already installed
+        rec_low_disk = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=6400, disk_mb=3000, os_kind="android"),
+            models,
+        )
+        self.assertIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_low_disk["eligible_model_ids"])
+        self.assertNotIn("medgemma-2-e4b-local", rec_low_disk["eligible_model_ids"])
+
+        rec_installed = catalog.recommend_models(
+            catalog.HardwarePreflightInput(
+                ram_mb=6400,
+                disk_mb=200,
+                os_kind="android",
+                installed_model_ids=("medgemma-2-e4b-local",),
+            ),
+            models,
+        )
+        self.assertIn("medgemma-2-e4b-local", rec_installed["eligible_model_ids"])
+
+        # Thermal critical (3) downshifts to Tier 1 even with 8 GB RAM
+        rec_hot = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=8192, disk_mb=20_000, os_kind="android", thermal_state=3),
+            models,
+        )
+        self.assertEqual(rec_hot["hwi1_max_runnable_tier"], "tier1_router_270m")
+        self.assertEqual(rec_hot["recommended_model_ids"], ["functiongemma-270m-v5.0-master"])
+
+        # Low battery (10%) unplugged blocks LFM3/MedGemma; plugged in allows them
+        rec_low_bat = catalog.recommend_models(
+            catalog.HardwarePreflightInput(
+                ram_mb=7200, disk_mb=20_000, os_kind="android", battery_pct=10, plugged_in=False
+            ),
+            models,
+        )
+        self.assertEqual(rec_low_bat["recommended_model_ids"], ["functiongemma-270m-v5.0-master"])
+
+        rec_plugged = catalog.recommend_models(
+            catalog.HardwarePreflightInput(
+                ram_mb=7200, disk_mb=20_000, os_kind="android", battery_pct=10, plugged_in=True
+            ),
+            models,
+        )
+        self.assertIn("medgemma-2-e4b-local", rec_plugged["recommended_model_ids"])
+
+
+class TestWifiOptInConsentGateAndZeroAmbientEgress(unittest.TestCase):
+    def setUp(self) -> None:
+        self.payload = b"selfware-gguf-payload-" * 512
+        self.model = _make_test_model(self.payload)
+
+    def test_default_consent_state_blocks_with_zero_ambient_egress(self) -> None:
+        default_state = catalog.DownloadConsentState()
+        self.assertTrue(default_state.air_gap_hard_lock)
+        self.assertFalse(default_state.user_explicit_opt_in)
+        self.assertTrue(default_state.wifi_only_consent)
+        self.assertEqual(default_state.network_transport, "offline")
+
+        decision = catalog.evaluate_download_consent(self.model, default_state)
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.decision_code, "blocked:air_gap_hard_lock_active")
+        self.assertEqual(decision.ambient_egress_bytes, 0)
+
+    def test_wifi_opt_in_gate_matrix(self) -> None:
+        # 1. Air-gap locked even with Wi-Fi + user opt-in -> blocked
+        d1 = catalog.evaluate_download_consent(
+            self.model,
+            catalog.DownloadConsentState(
+                air_gap_hard_lock=True,
+                user_explicit_opt_in=True,
+                network_transport="wifi",
+            ),
+        )
+        self.assertFalse(d1.allowed)
+        self.assertEqual(d1.decision_code, "blocked:air_gap_hard_lock_active")
+        self.assertEqual(d1.ambient_egress_bytes, 0)
+
+        # 2. Air-gap unlocked, Wi-Fi connected, but missing explicit user opt-in -> blocked
+        d2 = catalog.evaluate_download_consent(
+            self.model,
+            catalog.DownloadConsentState(
+                air_gap_hard_lock=False,
+                user_explicit_opt_in=False,
+                network_transport="wifi",
+            ),
+        )
+        self.assertFalse(d2.allowed)
+        self.assertEqual(d2.decision_code, "blocked:missing_explicit_user_opt_in")
+        self.assertEqual(d2.ambient_egress_bytes, 0)
+
+        # 3. Cellular denied by default under Wi-Fi opt-in policy
+        d3 = catalog.evaluate_download_consent(
+            self.model,
+            catalog.DownloadConsentState(
+                air_gap_hard_lock=False,
+                user_explicit_opt_in=True,
+                wifi_only_consent=True,
+                network_transport="cellular",
+            ),
+        )
+        self.assertFalse(d3.allowed)
+        self.assertEqual(d3.decision_code, "blocked:wifi_required_cellular_denied")
+        self.assertEqual(d3.ambient_egress_bytes, 0)
+
+        # 4. Offline denied
+        d4 = catalog.evaluate_download_consent(
+            self.model,
+            catalog.DownloadConsentState(
+                air_gap_hard_lock=False,
+                user_explicit_opt_in=True,
+                network_transport="offline",
+            ),
+        )
+        self.assertFalse(d4.allowed)
+        self.assertEqual(d4.decision_code, "blocked:device_offline")
+
+        # 5. Explicit Wi-Fi opt-in + Air-Gap unlocked -> allowed with 0 ambient egress
+        d5 = catalog.evaluate_download_consent(
+            self.model,
+            catalog.DownloadConsentState(
+                air_gap_hard_lock=False,
+                user_explicit_opt_in=True,
+                wifi_only_consent=True,
+                network_transport="wifi",
+            ),
+        )
+        self.assertTrue(d5.allowed)
+        self.assertEqual(d5.decision_code, "allowed:explicit_user_wifi_opt_in")
+        self.assertEqual(d5.ambient_egress_bytes, 0)
+
+        # 6. Explicit cellular override -> allowed
+        d6 = catalog.evaluate_download_consent(
+            self.model,
+            catalog.DownloadConsentState(
+                air_gap_hard_lock=False,
+                user_explicit_opt_in=True,
+                wifi_only_consent=False,
+                allow_cellular_override=True,
+                network_transport="cellular",
+            ),
+        )
+        self.assertTrue(d6.allowed)
+        self.assertEqual(d6.decision_code, "allowed:explicit_user_cellular_override")
+
+    def test_installer_never_calls_network_when_blocked_by_consent_or_preflight(self) -> None:
+        calls: List[int] = []
+
+        def forbidden_fetcher(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            calls.append(start)
+            return 200, self.payload, len(self.payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = catalog.ResumableModelInstaller(pathlib.Path(tmp), fetcher=forbidden_fetcher)
+            hw_ok = catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="ios")
+
+            # Blocked by default Air-Gap Hard Lock
+            res_consent = installer.install_or_resume(
+                self.model,
+                consent=catalog.DownloadConsentState(),
+                hw=hw_ok,
+            )
+            self.assertFalse(res_consent.ok)
+            self.assertEqual(res_consent.status, "blocked_by_consent")
+            self.assertFalse(res_consent.load_permitted)
+            self.assertEqual(res_consent.ambient_egress_bytes, 0)
+            self.assertEqual(installer.ambient_egress_bytes, 0)
+            self.assertEqual(installer.user_initiated_download_bytes, 0)
+            self.assertEqual(calls, [])
+
+            # Consented on Wi-Fi, but blocked by insufficient RAM (< 1800 MiB)
+            wifi_consent = catalog.DownloadConsentState(
+                air_gap_hard_lock=False,
+                user_explicit_opt_in=True,
+                network_transport="wifi",
+            )
+            hw_low_ram = catalog.HardwarePreflightInput(ram_mb=1200, disk_mb=4096, os_kind="ios")
+            res_preflight = installer.install_or_resume(
+                self.model,
+                consent=wifi_consent,
+                hw=hw_low_ram,
+            )
+            self.assertFalse(res_preflight.ok)
+            self.assertEqual(res_preflight.status, "blocked_by_preflight")
+            self.assertEqual(res_preflight.ambient_egress_bytes, 0)
+            self.assertEqual(calls, [])
+
+
+class TestPartialResumeAndSha256TamperQuarantine(unittest.TestCase):
+    def test_verify_file_sha256_pass_tamper_quarantine_and_symlink_reject(self) -> None:
+        payload = b"GGUF\x03\x00\x00\x00" + (b"verified-weight-tensor-" * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            good_file = root / "good.gguf"
+            good_file.write_bytes(payload)
+
+            # 1. Valid file passes (uppercase expected hash also normalized)
+            r_ok = catalog.verify_file_sha256(
+                good_file,
+                expected_sha.upper(),
+                expected_size_bytes=len(payload),
+            )
+            self.assertTrue(r_ok.ok)
+            self.assertEqual(r_ok.status, "verified")
+            self.assertTrue(r_ok.load_permitted)
+            self.assertEqual(r_ok.actual_sha256, expected_sha)
+            self.assertTrue(good_file.is_file())
+
+            # 2. Symlink rejected fail-closed without moving target
+            link_path = root / "symlink.gguf"
+            link_path.symlink_to(good_file)
+            r_sym = catalog.verify_file_sha256(link_path, expected_sha)
+            self.assertFalse(r_sym.ok)
+            self.assertEqual(r_sym.status, "rejected_symlink")
+            self.assertFalse(r_sym.load_permitted)
+            self.assertTrue(good_file.is_file())
+
+            # 3. Tampered file is quarantined & removed from active path
+            tampered_file = root / "tampered.gguf"
+            tampered_bytes = bytearray(payload)
+            tampered_bytes[-1] ^= 0xFF
+            tampered_file.write_bytes(bytes(tampered_bytes))
+
+            r_bad = catalog.verify_file_sha256(
+                tampered_file,
+                expected_sha,
+                expected_size_bytes=len(payload),
+                quarantine_on_mismatch=True,
+            )
+            self.assertFalse(r_bad.ok)
+            self.assertEqual(r_bad.status, "quarantined_tamper_mismatch")
+            self.assertFalse(r_bad.load_permitted)
+            self.assertFalse(tampered_file.exists(), "Tampered file must be moved out of active dir")
+            self.assertIsNotNone(r_bad.quarantined_path)
+            self.assertIsNotNone(r_bad.quarantine_receipt_path)
+            q_file = pathlib.Path(r_bad.quarantined_path or "")
+            q_receipt = pathlib.Path(r_bad.quarantine_receipt_path or "")
+            self.assertTrue(q_file.is_file())
+            self.assertTrue(q_receipt.is_file())
+            receipt_data = json.loads(q_receipt.read_text(encoding="utf-8"))
+            self.assertFalse(receipt_data["load_permitted"])
+            self.assertEqual(receipt_data["expected_sha256"], expected_sha)
+            self.assertEqual(receipt_data["actual_sha256"], r_bad.actual_sha256)
+            self.assertEqual(receipt_data["ambient_egress_bytes"], 0)
+
+    def test_multi_step_partial_download_resume_then_verify_and_idempotent_reload(self) -> None:
+        payload = b"GGUF-RESUMABLE-WEIGHTS-" * 2048  # 47,104 bytes
+        model = _make_test_model(payload)
+        cut1 = 15_000
+        cut2 = 32_000
+        seen_offsets: List[int] = []
+
+        def chunked_fetcher(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            seen_offsets.append(start)
+            if start == 0:
+                return 200, payload[:cut1], len(payload)
+            if start == cut1:
+                return 206, payload[cut1:cut2], len(payload)
+            if start == cut2:
+                return 206, payload[cut2:], len(payload)
+            raise AssertionError(f"unexpected start offset {start}")
+
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        hw_ok = catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="android")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            installer = catalog.ResumableModelInstaller(models_dir, fetcher=chunked_fetcher)
+
+            # Chunk 1 -> partial_paused
+            r1 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertFalse(r1.ok)
+            self.assertEqual(r1.status, "partial_paused")
+            self.assertTrue(r1.resumable)
+            self.assertFalse(r1.load_permitted)
+            self.assertEqual(r1.bytes_written, cut1)
+            self.assertFalse((models_dir / model.filename).exists())
+            resume_state = installer.get_resume_state(model)
+            self.assertIsNotNone(resume_state)
+            self.assertEqual((resume_state or {})["bytes_written"], cut1)
+
+            # Chunk 2 -> resumed from cut1, still partial_paused
+            r2 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertFalse(r2.ok)
+            self.assertEqual(r2.status, "partial_paused")
+            self.assertEqual(r2.resumed_from_byte, cut1)
+            self.assertEqual(r2.bytes_written, cut2)
+            self.assertFalse(r2.load_permitted)
+
+            # Chunk 3 -> completes, verifies SHA-256, promotes atomically
+            r3 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertTrue(r3.ok)
+            self.assertEqual(r3.status, "installed_verified")
+            self.assertTrue(r3.load_permitted)
+            self.assertTrue(r3.sha256_verified)
+            self.assertEqual(r3.resumed_from_byte, cut2)
+            self.assertEqual(r3.ambient_egress_bytes, 0)
+            self.assertEqual(installer.ambient_egress_bytes, 0)
+            self.assertEqual(installer.user_initiated_download_bytes, len(payload))
+            self.assertEqual(seen_offsets, [0, cut1, cut2])
+            self.assertEqual((models_dir / model.filename).read_bytes(), payload)
+            self.assertIsNone(installer.get_resume_state(model))
+
+            # Call 4 -> already installed, verified locally with ZERO network calls
+            r4 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertTrue(r4.ok)
+            self.assertEqual(r4.status, "already_installed_verified")
+            self.assertTrue(r4.load_permitted)
+            self.assertEqual(r4.bytes_transferred_this_call, 0)
+            self.assertEqual(seen_offsets, [0, cut1, cut2])
+
+    def test_resume_when_server_ignores_range_with_200_ok(self) -> None:
+        payload = b"FULL-RESTART-200-OK-" * 1024
+        model = _make_test_model(payload)
+        calls = {"n": 0}
+
+        def non_range_server(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 200, payload[:4096], len(payload)
+            # Server ignores Range header and returns full file with HTTP 200
+            return 200, payload, len(payload)
+
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        hw_ok = catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="ios")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = catalog.ResumableModelInstaller(pathlib.Path(tmp), fetcher=non_range_server)
+            r1 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertEqual(r1.status, "partial_paused")
+
+            r2 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertTrue(r2.ok)
+            self.assertEqual(r2.status, "installed_verified")
+            self.assertEqual(r2.resumed_from_byte, 0)
+            self.assertEqual((pathlib.Path(tmp) / model.filename).read_bytes(), payload)
+
+    def test_tampered_resumed_download_is_quarantined_never_loaded(self) -> None:
+        payload = b"CLEAN-GGUF-PAYLOAD-" * 1024
+        model = _make_test_model(payload)
+        poisoned_tail = bytearray(payload[8192:])
+        poisoned_tail[17] ^= 0x5A
+
+        def poisoned_fetcher(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            if start == 0:
+                return 200, payload[:8192], len(payload)
+            return 206, bytes(poisoned_tail), len(payload)
+
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        hw_ok = catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="android")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            installer = catalog.ResumableModelInstaller(models_dir, fetcher=poisoned_fetcher)
+            r1 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertEqual(r1.status, "partial_paused")
+
+            r2 = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertFalse(r2.ok)
+            self.assertEqual(r2.status, "quarantined_sha256_mismatch")
+            self.assertFalse(r2.load_permitted)
+            self.assertFalse(r2.sha256_verified)
+            self.assertFalse((models_dir / model.filename).exists())
+            self.assertIsNotNone(r2.quarantined_path)
+            self.assertTrue(pathlib.Path(r2.quarantined_path or "").is_file())
+            self.assertIsNone(installer.get_resume_state(model))
+
+    def test_crash_recovery_full_part_file_verifies_without_network_call(self) -> None:
+        payload = b"CRASH-RECOVERED-WEIGHTS-" * 512
+        model = _make_test_model(payload)
+
+        def must_not_call(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            raise AssertionError("fetcher must not be called when full .part is already staged")
+
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        hw_ok = catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="ios")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            staging = models_dir / ".staging"
+            staging.mkdir(parents=True)
+            (staging / f"{model.filename}.part").write_bytes(payload)
+
+            installer = catalog.ResumableModelInstaller(models_dir, fetcher=must_not_call)
+            res = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.status, "installed_verified")
+            self.assertEqual(res.bytes_transferred_this_call, 0)
+            self.assertTrue((models_dir / model.filename).is_file())
+
+    def test_oversized_partial_preexisting_tamper_and_staging_symlink_fail_closed(self) -> None:
+        payload = b"SOVEREIGN-MODEL-BYTES-" * 256
+        model = _make_test_model(payload)
+
+        def must_not_call(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            raise AssertionError("fetcher must not be called on corrupt staging or preexisting tamper")
+
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        hw_ok = catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="android")
+
+        # 1. Oversized .part staging file quarantined without network call
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            staging = models_dir / ".staging"
+            staging.mkdir(parents=True)
+            part = staging / f"{model.filename}.part"
+            part.write_bytes(payload + b"EXTRA_CORRUPT_TAIL")
+
+            installer = catalog.ResumableModelInstaller(models_dir, fetcher=must_not_call)
+            r_over = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertFalse(r_over.ok)
+            self.assertEqual(r_over.status, "quarantined_oversized_partial")
+            self.assertFalse(r_over.load_permitted)
+            self.assertFalse(part.exists())
+            self.assertTrue(pathlib.Path(r_over.quarantined_path or "").is_file())
+
+        # 2. Pre-existing tampered model in models_dir quarantined without network call
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            target = models_dir / model.filename
+            target.write_bytes(b"TAMPERED-ON-DISK" + payload[16:])
+
+            installer = catalog.ResumableModelInstaller(models_dir, fetcher=must_not_call)
+            r_pre = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertFalse(r_pre.ok)
+            self.assertEqual(r_pre.status, "quarantined_existing_tamper")
+            self.assertFalse(r_pre.load_permitted)
+            self.assertFalse(target.exists())
+            self.assertTrue(pathlib.Path(r_pre.quarantined_path or "").is_file())
+
+        # 3. Symlink at .staging/<filename>.part rejected fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            staging = models_dir / ".staging"
+            staging.mkdir(parents=True)
+            victim = models_dir / "victim.txt"
+            victim.write_text("untouched", encoding="utf-8")
+            (staging / f"{model.filename}.part").symlink_to(victim)
+
+            installer = catalog.ResumableModelInstaller(models_dir, fetcher=must_not_call)
+            r_sym = installer.install_or_resume(model, consent=wifi_consent, hw=hw_ok)
+            self.assertFalse(r_sym.ok)
+            self.assertEqual(r_sym.status, "rejected_staging_symlink")
+            self.assertFalse(r_sym.load_permitted)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+
+    def test_verify_file_edge_cases_no_quarantine_missing_dir_and_bad_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            f = root / "sample.gguf"
+            f.write_bytes(b"abc")
+
+            r_no_q = catalog.verify_file_sha256(
+                f,
+                "0" * 64,
+                quarantine_on_mismatch=False,
+            )
+            self.assertFalse(r_no_q.ok)
+            self.assertFalse(r_no_q.load_permitted)
+            self.assertIsNone(r_no_q.quarantined_path)
+            self.assertTrue(f.is_file(), "--no-quarantine must leave original file in place")
+
+            r_missing = catalog.verify_file_sha256(root / "missing.gguf", "0" * 64)
+            self.assertEqual(r_missing.status, "missing_file")
+            self.assertFalse(r_missing.load_permitted)
+
+            r_dir = catalog.verify_file_sha256(root, "0" * 64)
+            self.assertEqual(r_dir.status, "not_regular_file")
+            self.assertFalse(r_dir.load_permitted)
+
+            r_bad_hex = catalog.verify_file_sha256(f, "not-hex")
+            self.assertEqual(r_bad_hex.status, "invalid_expected_sha256")
+            self.assertFalse(r_bad_hex.load_permitted)
+
+
+class TestCliAndIosPrivacyManifest(unittest.TestCase):
+    def test_cli_list_recommend_dh2_rejection_verify_and_export(self) -> None:
+        # 1. --list --json
+        rc, out, err = _run_cli(["--list", "--json"])
+        self.assertEqual(rc, 0, err)
+        listed = json.loads(out)
+        self.assertEqual(listed["ambient_egress_bytes"], 0)
+        self.assertEqual(len(listed["models"]), 4)
+
+        # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json
+        rc, out, err = _run_cli(["--recommend", "--ram-mb", "2100", "--disk-mb", "2048", "--json"])
+        self.assertEqual(rc, 0, err)
+        rec = json.loads(out)
+        self.assertEqual(rec["hwi1_max_runnable_tier"], "tier2_coder_lfm3_gsq")
+        self.assertEqual(rec["ambient_egress_bytes"], 0)
+        self.assertIn("lfm3-1.7b-gsq-iq4_xs_rco", rec["recommended_model_ids"])
+        self.assertNotIn("medgemma-2-e4b-local", rec["recommended_model_ids"])
+
+        # 3. --recommend rejecting q8_0 / f16 / f32 fail-closed
+        for bad_kv in ("q8_0", "f16", "f32"):
+            rc, out, _err = _run_cli(
+                ["--recommend", "--ram-mb", "6400", "--disk-mb", "10000", "--kv", bad_kv, "--json"]
+            )
+            self.assertEqual(rc, 2)
+            err_obj = json.loads(out)
+            self.assertFalse(err_obj["ok"])
+            self.assertEqual(err_obj["error"], "dh2_kv_policy_violation")
+
+        # 4. --verify-file pass and tamper quarantine
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            good = tmp_dir / "valid.gguf"
+            good.write_bytes(b"clean-model-bytes")
+            good_sha = hashlib.sha256(b"clean-model-bytes").hexdigest()
+
+            rc, out, err = _run_cli(
+                ["--verify-file", str(good), "--expected-sha256", good_sha, "--json"]
+            )
+            self.assertEqual(rc, 0, err)
+            v_ok = json.loads(out)
+            self.assertTrue(v_ok["ok"])
+            self.assertTrue(v_ok["load_permitted"])
+
+            bad = tmp_dir / "corrupt.gguf"
+            bad.write_bytes(b"tampered-model-bytes")
+            q_dir = tmp_dir / "custom_quarantine"
+            rc, out, _err = _run_cli(
+                [
+                    "--verify-file",
+                    str(bad),
+                    "--expected-sha256",
+                    good_sha,
+                    "--quarantine-dir",
+                    str(q_dir),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 1)
+            v_bad = json.loads(out)
+            self.assertFalse(v_bad["ok"])
+            self.assertFalse(v_bad["load_permitted"])
+            self.assertEqual(v_bad["status"], "quarantined_tamper_mismatch")
+            self.assertFalse(bad.exists())
+            self.assertTrue(pathlib.Path(v_bad["quarantined_path"]).is_file())
+
+            # 5. --export-manifest-json to stdout AND to file
+            rc, out, err = _run_cli(["--export-manifest-json"])
+            self.assertEqual(rc, 0, err)
+            manifest_stdout = json.loads(out)
+            self.assertEqual(manifest_stdout["model_count"], 4)
+            self.assertEqual(manifest_stdout["privacy_posture"]["ambient_egress_bytes_idle"], 0)
+            self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier2_lfm3_min_ram_mb"], 1800)
+            self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier3_medgemma_min_ram_mb"], 4200)
+
+            manifest_file = tmp_dir / "catalog_manifest.json"
+            rc, _out, err = _run_cli(["--export-manifest-json", str(manifest_file)])
+            self.assertEqual(rc, 0, err)
+            manifest_disk = json.loads(manifest_file.read_text(encoding="utf-8"))
+            self.assertEqual(manifest_disk["model_count"], 4)
+
+            # 6. Human-readable CLI table outputs
+            rc, out_list, err = _run_cli(["--list"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("functiongemma-270m-v5.0-master", out_list)
+            self.assertIn("ambient_egress_bytes=0", out_list)
+
+            rc, out_rec, err = _run_cli(["--recommend", "--ram-mb", "4200", "--disk-mb", "8000"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("medgemma-2-e4b-local", out_rec)
+
+            rc, out_ver, err = _run_cli(
+                ["--verify-file", str(good), "--expected-sha256", good_sha]
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("SHA-256 Verification: PASS", out_ver)
+
+    def test_live_local_summaries_match_pinned_catalog_when_present(self) -> None:
+        v49_sum = catalog.DEFAULT_MLX_RUNS_DIR / "v4_9_sovereign_final_summary.json"
+        v50_sum = catalog.DEFAULT_MLX_RUNS_DIR / "v5_0_master_final_summary.json"
+        if not (v49_sum.is_file() and v50_sum.is_file()):
+            self.skipTest("Local MLX GGUF summaries absent in clean CI checkout")
+        live = {m.model_id: m for m in catalog.load_verified_catalog()}
+        pinned = {
+            m.model_id: m
+            for m in catalog.load_verified_catalog(
+                mlx_runs_dir=pathlib.Path("/nonexistent"),
+                benchmark_summary_path=pathlib.Path("/nonexistent"),
+            )
+        }
+        for mid in catalog.CANONICAL_MODEL_ORDER:
+            self.assertEqual(live[mid].size_bytes, pinned[mid].size_bytes)
+            self.assertEqual(live[mid].sha256, pinned[mid].sha256)
+
+    def test_ios_privacy_info_xcprivacy_is_valid_and_complete(self) -> None:
+        xcprivacy = (
+            REPO_ROOT / "mobile" / "ios" / "SelfwareSubstrateApp" / "Resources" / "PrivacyInfo.xcprivacy"
+        )
+        self.assertTrue(xcprivacy.is_file(), f"Missing iOS PrivacyInfo.xcprivacy at {xcprivacy}")
+
+        parsed = plistlib.loads(xcprivacy.read_bytes())
+        self.assertIs(parsed["NSPrivacyTracking"], False)
+        self.assertEqual(parsed["NSPrivacyTrackingDomains"], [])
+        self.assertEqual(parsed["NSPrivacyCollectedDataTypes"], [])
+
+        apis = {
+            entry["NSPrivacyAccessedAPIType"]: set(entry["NSPrivacyAccessedAPITypeReasons"])
+            for entry in parsed["NSPrivacyAccessedAPITypes"]
+        }
+        self.assertIn("NSPrivacyAccessedAPICategoryUserDefaults", apis)
+        self.assertIn("CA92.1", apis["NSPrivacyAccessedAPICategoryUserDefaults"])
+        self.assertIn("NSPrivacyAccessedAPICategoryDiskSpace", apis)
+        self.assertIn("E174.1", apis["NSPrivacyAccessedAPICategoryDiskSpace"])
+        self.assertIn("NSPrivacyAccessedAPICategoryFileTimestamp", apis)
+        self.assertIn("C617.1", apis["NSPrivacyAccessedAPICategoryFileTimestamp"])
+        self.assertIn("NSPrivacyAccessedAPICategorySystemBootTime", apis)
+        self.assertIn("35F9.1", apis["NSPrivacyAccessedAPICategorySystemBootTime"])
+
+
+class TestMirageUiDefaultBundleVisionModel(unittest.TestCase):
+    def test_mirage_ui_pinned_metadata_license_kv_and_all_12_device_groups(self) -> None:
+        visions = catalog.load_verified_vision_models()
+        self.assertEqual([v.model_id for v in visions], ["mirage-ui-51m-cact-q2"])
+
+        mirage = catalog.get_model_by_id("mirage-ui-51m-cact-q2")
+        self.assertIsNotNone(mirage)
+        assert mirage is not None
+
+        self.assertEqual(mirage.model_id, "mirage-ui-51m-cact-q2")
+        self.assertEqual(mirage.artifact_kind, "vision_encoder")
+        self.assertEqual(mirage.tier, "tier1_vision_default")
+        self.assertEqual(mirage.filename, "mirage.cact")
+        self.assertEqual(mirage.size_bytes, 21_611_043)
+        self.assertEqual(mirage.size_mib, 20.61)
+        self.assertEqual(mirage.license_spdx, "apache-2.0")
+        self.assertEqual(
+            mirage.sha256,
+            "4249a0f7515272ff76b9414bec17d7e7daf84b15b66c7fb4f17fce1e66f9f237",
+        )
+        self.assertEqual(mirage.kv_precision, "n/a_vision_encoder")
+        self.assertEqual(mirage.default_kv_precision, "n/a_vision_encoder")
+        self.assertEqual(mirage.allowed_kv_precisions, ("n/a_vision_encoder",))
+        self.assertTrue(mirage.default_bundle)
+        self.assertTrue(mirage.untrusted_ocr_quarantine_required)
+        self.assertEqual(mirage.cloud_egress_bytes, 0)
+        self.assertEqual(mirage.to_dict()["ambient_egress_bytes_idle"], 0)
+        self.assertEqual(mirage.to_dict()["cloud_egress_bytes"], 0)
+        self.assertEqual(mirage.to_dict()["kv_precision"], "n/a_vision_encoder")
+        self.assertEqual(mirage.upstream_repo, "Cactus-Compute/mirage")
+
+        # Compatible with ALL 12 canonical device groups, explicitly including 2 GB Android & 3 GB iPhone X
+        self.assertEqual(len(mirage.compatible_device_groups), 12)
+        self.assertEqual(
+            set(mirage.compatible_device_groups),
+            set(catalog.ALL_CANONICAL_DEVICE_GROUPS),
+        )
+        self.assertIn("dg5_android_floor_tablet", mirage.compatible_device_groups)
+        self.assertIn("dg2_ios_mid_iphone", mirage.compatible_device_groups)
+        self.assertIn("dg6_android_legacy_nongms", mirage.compatible_device_groups)
+        self.assertIn("dg11_web_webgpu_128m", mirage.compatible_device_groups)
+        self.assertIn("dg12_web_wasm_simd_cpu", mirage.compatible_device_groups)
+
+        # Opt-in include_vision_encoders returns 5 models (4 LLMs + Mirage-UI)
+        full_models = catalog.load_verified_catalog(
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+            include_vision_encoders=True,
+        )
+        self.assertEqual(len(full_models), 5)
+        self.assertEqual(full_models[-1].model_id, "mirage-ui-51m-cact-q2")
+
+    def test_mirage_ui_preflight_all_tiers_and_fail_closed_kv_guard(self) -> None:
+        mirage = catalog.get_model_by_id("mirage-ui-51m-cact-q2")
+        assert mirage is not None
+
+        # 2 GB Android floor (700 MiB available RAM) -> eligible/tight with n/a_vision_encoder
+        ev_2gb_android = catalog.evaluate_model_preflight(
+            mirage,
+            catalog.HardwarePreflightInput(ram_mb=700, disk_mb=600, os_kind="android"),
+        )
+        self.assertTrue(ev_2gb_android.eligible)
+        self.assertEqual(ev_2gb_android.selected_kv_precision, "n/a_vision_encoder")
+
+        # 3 GB iPhone X (1200 MiB Jetsam headroom) -> eligible
+        ev_3gb_iphonex = catalog.evaluate_model_preflight(
+            mirage,
+            catalog.HardwarePreflightInput(ram_mb=1200, disk_mb=2048, os_kind="ios"),
+        )
+        self.assertTrue(ev_3gb_iphonex.eligible)
+        self.assertEqual(ev_3gb_iphonex.status, "eligible")
+        self.assertEqual(ev_3gb_iphonex.selected_kv_precision, "n/a_vision_encoder")
+
+        # < 700 MiB RAM -> blocked fail-closed
+        ev_low_ram = catalog.evaluate_model_preflight(
+            mirage,
+            catalog.HardwarePreflightInput(ram_mb=699, disk_mb=2048, os_kind="android"),
+        )
+        self.assertFalse(ev_low_ram.eligible)
+        self.assertEqual(ev_low_ram.selected_kv_precision, "none_blocked")
+
+        # Thermal critical (3) -> blocked (honest downshift to V1 OS OCR)
+        ev_hot = catalog.evaluate_model_preflight(
+            mirage,
+            catalog.HardwarePreflightInput(ram_mb=4096, disk_mb=4096, os_kind="android", thermal_state=3),
+        )
+        self.assertFalse(ev_hot.eligible)
+
+        # Low unplugged battery (< 15%) -> blocked; plugged in -> eligible
+        ev_low_bat = catalog.evaluate_model_preflight(
+            mirage,
+            catalog.HardwarePreflightInput(
+                ram_mb=4096, disk_mb=4096, os_kind="ios", battery_pct=10, plugged_in=False
+            ),
+        )
+        self.assertFalse(ev_low_bat.eligible)
+        ev_plugged = catalog.evaluate_model_preflight(
+            mirage,
+            catalog.HardwarePreflightInput(
+                ram_mb=4096, disk_mb=4096, os_kind="ios", battery_pct=10, plugged_in=True
+            ),
+        )
+        self.assertTrue(ev_plugged.eligible)
+
+        # Requesting forbidden KV precision still fails closed even on vision encoder
+        for bad_kv in ("q8_0", "f16", "f32", "bf16"):
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                catalog.evaluate_model_preflight(
+                    mirage,
+                    catalog.HardwarePreflightInput(
+                        ram_mb=4096, disk_mb=4096, os_kind="ios", requested_kv_precision=bad_kv
+                    ),
+                )
+
+        # Constructing a vision_encoder model with forbidden or LLM KV precision fails closed
+        for invalid_vision_kv in ("q8_0", "f16", "f32", "gsq_q4_0"):
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                catalog.CatalogModel(
+                    model_id="bad-vision",
+                    display_name="Bad Vision",
+                    tier="tier1_vision_default",
+                    role="test",
+                    filename="bad.cact",
+                    quant_format="CACT-Q2",
+                    size_bytes=1024,
+                    sha256="b" * 64,
+                    min_ram_mb=700,
+                    max_thermal_state=2,
+                    min_battery_pct_unplugged=15,
+                    default_kv_precision=invalid_vision_kv,
+                    allowed_kv_precisions=(invalid_vision_kv,),
+                    download_url="https://huggingface.co/Cactus-Compute/mirage/resolve/main/bad.cact",
+                    checksum_source="test",
+                    artifact_kind="vision_encoder",
+                )
+
+    def test_mirage_cact_resumable_install_and_tamper_quarantine(self) -> None:
+        payload = b"CACT-MIRAGE-UI-51M-" * 512
+        digest = hashlib.sha256(payload).hexdigest()
+        synth_mirage = catalog.CatalogModel(
+            model_id="mirage-ui-test-cact",
+            display_name="Synthetic Mirage CACT",
+            tier="tier1_vision_default",
+            role="test",
+            filename="mirage.cact",
+            quant_format="CACTUS-Q2",
+            size_bytes=len(payload),
+            sha256=digest,
+            min_ram_mb=700,
+            max_thermal_state=2,
+            min_battery_pct_unplugged=15,
+            default_kv_precision="n/a_vision_encoder",
+            allowed_kv_precisions=("n/a_vision_encoder",),
+            download_url="https://huggingface.co/Cactus-Compute/mirage/resolve/main/mirage.cact",
+            checksum_source="unit_test",
+            artifact_kind="vision_encoder",
+            license_spdx="apache-2.0",
+            default_bundle=True,
+            compatible_device_groups=catalog.ALL_CANONICAL_DEVICE_GROUPS,
+        )
+
+        # Default Air-Gap lock blocks download with 0 B egress
+        consent_blocked = catalog.evaluate_download_consent(synth_mirage, catalog.DownloadConsentState())
+        self.assertFalse(consent_blocked.allowed)
+        self.assertEqual(consent_blocked.ambient_egress_bytes, 0)
+
+        # Consented Wi-Fi install succeeds and verifies SHA-256
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        hw_ok = catalog.HardwarePreflightInput(ram_mb=1200, disk_mb=2048, os_kind="android")
+
+        def cact_fetcher(url: str, start: int, total: int) -> Tuple[int, bytes, Optional[int]]:
+            return 200, payload, len(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = catalog.ResumableModelInstaller(pathlib.Path(tmp), fetcher=cact_fetcher)
+            res = installer.install_or_resume(synth_mirage, consent=wifi_consent, hw=hw_ok)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.status, "installed_verified")
+            self.assertTrue(res.load_permitted)
+            self.assertEqual(res.ambient_egress_bytes, 0)
+
+
+class TestStylePackLoraAdaptersAndHardwareDspHeads(unittest.TestCase):
+    def test_canonical_four_style_pack_loras_and_honest_pending_status(self) -> None:
+        adapters = catalog.load_style_pack_lora_adapters()
+        ids = [a.adapter_id for a in adapters]
+        self.assertEqual(
+            ids,
+            [
+                "lora-style-editorial",
+                "lora-style-tactile-industrial",
+                "lora-style-bento-play",
+                "lora-style-a11y-sunlight",
+            ],
+        )
+
+        for adapter in adapters:
+            self.assertEqual(adapter.artifact_kind, "lora_adapter")
+            self.assertEqual(adapter.base_model_id, "functiongemma-270m-v5")
+            self.assertEqual(adapter.base_catalog_model_id, "functiongemma-270m-v5.0-master")
+            self.assertTrue(adapter.requires_safety_anchor)
+            self.assertEqual(adapter.max_size_mb, 8.0)
+            self.assertLessEqual(adapter.estimated_size_mb, 8.0)
+            # Rule 3 honesty: pending GPU training until trained & SHA-256 pinned
+            self.assertEqual(adapter.status, "training_ready_pending_gpu")
+            self.assertIsNone(adapter.sha256)
+            self.assertIsNone(adapter.size_bytes)
+            self.assertFalse(adapter.load_permitted)
+            self.assertFalse(adapter.default_bundle)
+            self.assertEqual(len(adapter.compatible_device_groups), 12)
+            d = adapter.to_dict()
+            self.assertEqual(d["ambient_egress_bytes_idle"], 0)
+            self.assertEqual(d["cloud_egress_bytes"], 0)
+            self.assertFalse(d["load_permitted"])
+
+        self.assertIsNotNone(catalog.get_style_pack_by_id("lora-style-editorial"))
+        self.assertIsNone(catalog.get_style_pack_by_id("lora-style-does-not-exist"))
+
+    def test_style_pack_lora_invariants_fail_closed(self) -> None:
+        # 1. Disabling safety anchor MUST fail closed
+        with self.assertRaises(ValueError):
+            catalog.StylePackLoraAdapter(
+                adapter_id="lora-unsafe",
+                display_name="Unsafe",
+                style_family="unsafe",
+                description="test",
+                requires_safety_anchor=False,
+            )
+
+        # 2. Exceeding 8.0 MiB cap MUST fail closed
+        with self.assertRaises(ValueError):
+            catalog.StylePackLoraAdapter(
+                adapter_id="lora-too-big-cap",
+                display_name="Too Big",
+                style_family="big",
+                description="test",
+                max_size_mb=8.5,
+            )
+        with self.assertRaises(ValueError):
+            catalog.StylePackLoraAdapter(
+                adapter_id="lora-too-big-est",
+                display_name="Too Big",
+                style_family="big",
+                description="test",
+                max_size_mb=8.0,
+                estimated_size_mb=8.1,
+            )
+
+        # 3. Fabricated SHA-256 while still pending GPU MUST fail closed (Rule 3)
+        with self.assertRaises(ValueError):
+            catalog.StylePackLoraAdapter(
+                adapter_id="lora-fake-hash",
+                display_name="Fake Hash",
+                style_family="fake",
+                description="test",
+                status="training_ready_pending_gpu",
+                sha256="c" * 64,
+            )
+
+        # 4. Claiming verified_pinned without valid SHA-256 or with > 8 MiB MUST fail closed
+        with self.assertRaises(ValueError):
+            catalog.StylePackLoraAdapter(
+                adapter_id="lora-missing-hash",
+                display_name="Missing Hash",
+                style_family="missing",
+                description="test",
+                status="verified_pinned",
+                size_bytes=4 * 1024 * 1024,
+                sha256=None,
+            )
+        with self.assertRaises(ValueError):
+            catalog.StylePackLoraAdapter(
+                adapter_id="lora-oversized-pinned",
+                display_name="Oversized Pinned",
+                style_family="oversized",
+                description="test",
+                status="verified_pinned",
+                size_bytes=8 * 1024 * 1024 + 1,
+                sha256="d" * 64,
+            )
+
+        # 5. Forbidden KV precision on LoRA MUST fail closed
+        for bad_kv in ("q8_0", "f16", "f32", "bf16"):
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                catalog.StylePackLoraAdapter(
+                    adapter_id="lora-bad-kv",
+                    display_name="Bad KV",
+                    style_family="bad",
+                    description="test",
+                    kv_precision=bad_kv,
+                )
+
+        # 6. Legitimate post-GPU verified_pinned LoRA within <= 8 MiB passes & allows loading
+        pinned = catalog.StylePackLoraAdapter(
+            adapter_id="lora-style-editorial-trained",
+            display_name="Trained Editorial",
+            style_family="editorial",
+            description="Trained post-GPU test",
+            status="verified_pinned",
+            size_bytes=5_242_880,
+            sha256="e" * 64,
+            download_url="https://models.selfware.design/v0.9.17/lora-style-editorial.gguf",
+        )
+        self.assertTrue(pinned.load_permitted)
+
+    def test_hardware_dsp_heads_enforce_rx_only_rf_policy_fail_closed(self) -> None:
+        heads = catalog.load_hardware_dsp_heads()
+        self.assertEqual(
+            [h.head_id for h in heads],
+            [
+                "dsp-rf-spectrum-rx-classifier-v1",
+                "dsp-acoustic-fft-anomaly-v1",
+                "dsp-imu-vibration-harmonic-v1",
+            ],
+        )
+        rf_head = catalog.get_hardware_dsp_head_by_id("dsp-rf-spectrum-rx-classifier-v1")
+        assert rf_head is not None
+        self.assertEqual(rf_head.rf_policy, "rx_only_receive_only")
+        self.assertFalse(rf_head.transmit_capable)
+        self.assertEqual(rf_head.status, "training_ready_pending_gpu")
+        self.assertFalse(rf_head.load_permitted)
+        self.assertEqual(rf_head.to_dict()["ambient_egress_bytes_idle"], 0)
+
+        # Any TX-capable or non-RX RF policy MUST fail closed with RfPolicyViolationError
+        with self.assertRaises(catalog.RfPolicyViolationError):
+            catalog.HardwareDspHead(
+                head_id="dsp-illegal-tx",
+                display_name="Illegal TX",
+                sensor_modality="rf_sdr_iq",
+                description="must fail",
+                rf_policy="rx_only_receive_only",
+                transmit_capable=True,
+            )
+
+        for forbidden_rf in ("tx_enabled", "transceive", "transmit", "rf_tx", "jamming", "spoofing", ""):
+            with self.assertRaises(catalog.RfPolicyViolationError):
+                catalog.validate_rf_rx_only_policy(forbidden_rf, transmit_capable=False)
+
+
+class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
+    def test_default_bundle_fits_strictly_inside_250_mib_budget(self) -> None:
+        # 1. Full Calm Launch bundle: FunctionGemma v5.0 (181.96 MiB) + Mirage-UI (20.61 MiB) + 30 MiB STT
+        full_budget = catalog.validate_default_bundle_budget(
+            include_optional_offline_stt=True,
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertTrue(full_budget.within_budget)
+        self.assertEqual(full_budget.violations, ())
+        self.assertEqual(full_budget.budget_mib, 250.0)
+        self.assertEqual(full_budget.core_bundle_bytes, 190_794_208 + 21_611_043)
+        self.assertEqual(full_budget.core_bundle_mib, 202.57)
+        self.assertEqual(full_budget.optional_stt_bytes, 30 * 1024 * 1024)
+        self.assertEqual(full_budget.total_mib, 232.57)
+        self.assertLessEqual(full_budget.total_mib, 250.0)
+        self.assertGreater(full_budget.headroom_mib, 17.0)
+        self.assertEqual(full_budget.ambient_egress_bytes, 0)
+
+        # 2. Core bundle without optional STT
+        core_budget = catalog.validate_default_bundle_budget(
+            include_optional_offline_stt=False,
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertTrue(core_budget.within_budget)
+        self.assertEqual(core_budget.total_mib, 202.57)
+        self.assertGreater(core_budget.headroom_mib, 47.0)
+
+        # 3. Decimal 30 MB (~28.61 MiB) STT envelope
+        decimal_stt_budget = catalog.validate_default_bundle_budget(
+            include_optional_offline_stt=True,
+            optional_stt_bytes=catalog.OPTIONAL_TINY_OFFLINE_STT_DECIMAL_MB_BYTES,
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertTrue(decimal_stt_budget.within_budget)
+        self.assertEqual(decimal_stt_budget.total_mib, 231.18)
+
+        # 4. Oversized STT or bundling Tier 2 LFM3 breaks <= 250 MiB fail-closed
+        over_stt = catalog.validate_default_bundle_budget(
+            include_optional_offline_stt=True,
+            optional_stt_bytes=55 * 1024 * 1024,
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertFalse(over_stt.within_budget)
+        self.assertTrue(any("default_bundle_exceeds_budget" in v for v in over_stt.violations))
+
+        over_extra = catalog.validate_default_bundle_budget(
+            include_optional_offline_stt=True,
+            extra_bundled_artifacts=(("lfm3-1.7b-gsq-iq4_xs_rco", 999_984_736),),
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertFalse(over_extra.within_budget)
+
+    def test_cli_validate_default_bundle_and_extended_manifest_fields(self) -> None:
+        # 1. --validate-default-bundle --json PASS (rc=0)
+        rc, out, err = _run_cli(["--validate-default-bundle", "--json"])
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertTrue(data["within_budget"])
+        self.assertLessEqual(data["total_mib"], 250.0)
+        self.assertEqual(data["ambient_egress_bytes"], 0)
+
+        # 2. --validate-default-bundle with impossible ceiling -> FAIL (rc=1)
+        rc_fail, out_fail, _err_fail = _run_cli(
+            ["--validate-default-bundle", "--budget-mib", "190", "--json"]
+        )
+        self.assertEqual(rc_fail, 1)
+        data_fail = json.loads(out_fail)
+        self.assertFalse(data_fail["within_budget"])
+
+        # 3. --list --include-all --json includes mirage-ui-51m-cact-q2, 4 LoRAs, 3 DSP heads
+        rc_all, out_all, err_all = _run_cli(["--list", "--include-all", "--json"])
+        self.assertEqual(rc_all, 0, err_all)
+        listed_all = json.loads(out_all)
+        self.assertEqual(len(listed_all["models"]), 5)
+        self.assertEqual(len(listed_all["vision_models"]), 1)
+        self.assertEqual(len(listed_all["style_pack_lora_adapters"]), 4)
+        self.assertEqual(len(listed_all["hardware_dsp_heads"]), 3)
+
+        # 4. --recommend --include-vision --ram-mb 1200 --disk-mb 2048 --json recommends Mirage-UI on 3 GB iPhone X
+        rc_rec, out_rec, err_rec = _run_cli(
+            ["--recommend", "--include-vision", "--ram-mb", "1200", "--disk-mb", "2048", "--json"]
+        )
+        self.assertEqual(rc_rec, 0, err_rec)
+        rec = json.loads(out_rec)
+        self.assertIn("mirage-ui-51m-cact-q2", rec["recommended_model_ids"])
+        self.assertIn("mirage-ui-51m-cact-q2", rec["eligible_default_vision_model_ids"])
+
+        # 5. --export-manifest-json includes extended sections while keeping model_count == 4
+        rc_exp, out_exp, err_exp = _run_cli(["--export-manifest-json"])
+        self.assertEqual(rc_exp, 0, err_exp)
+        manifest = json.loads(out_exp)
+        self.assertEqual(manifest["model_count"], 4)
+        self.assertEqual(manifest["vision_model_count"], 1)
+        self.assertEqual(manifest["style_pack_lora_count"], 4)
+        self.assertEqual(manifest["hardware_dsp_head_count"], 3)
+        self.assertTrue(manifest["default_bundle_budget"]["within_budget"])
+        self.assertEqual(manifest["privacy_posture"]["rf_hardware_policy"], "rx_only_receive_only")
+
+
+if __name__ == "__main__":
+    unittest.main()

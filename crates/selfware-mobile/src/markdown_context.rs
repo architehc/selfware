@@ -158,7 +158,7 @@ pub enum MarkdownContextError {
         /// Rejected archetype string.
         raw: String,
     },
-    /// `palette` did not match one of the 10 strict canonical `PalettePreset` wire names.
+    /// `palette` did not match one of the 16 strict canonical `PalettePreset` wire names.
     #[error("unknown canonical palette '{raw}'")]
     UnknownPalette {
         /// Rejected palette wire token.
@@ -297,6 +297,12 @@ fn parse_palette_strict(raw: &str) -> Option<PalettePreset> {
         "solar_amber" => Some(PalettePreset::SolarAmber),
         "high_legibility" => Some(PalettePreset::HighLegibility),
         "material_you_seed" => Some(PalettePreset::MaterialYouSeed),
+        "nordic_frost" => Some(PalettePreset::NordicFrost),
+        "matcha_studio" => Some(PalettePreset::MatchaStudio),
+        "terracotta_clay" => Some(PalettePreset::TerracottaClay),
+        "dieter_industrial" => Some(PalettePreset::DieterIndustrial),
+        "cyber_acid" => Some(PalettePreset::CyberAcid),
+        "eink_monochrome" => Some(PalettePreset::EinkMonochrome),
         _ => None,
     }
 }
@@ -2850,9 +2856,9 @@ pub fn normalize_iso8601_utc(raw: &str) -> Result<String, MarkdownContextError> 
         return format_utc_epoch_secs(secs);
     }
 
-    // Require at least `YYYY-MM-DD` (10 ASCII bytes).
+    // Require at least `YYYY-MM-DD` (10 ASCII bytes) and strict ASCII before byte slicing.
     let b = trimmed.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+    if !trimmed.is_ascii() || b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return Err(MarkdownContextError::InvalidTimestamp {
             raw: raw.to_string(),
         });

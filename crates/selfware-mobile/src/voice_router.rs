@@ -15,7 +15,14 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+use tracing::warn;
 
+use crate::grammar::{
+    build_functiongemma_v5_strict_gbnf, format_canonical_fg_call, format_canonical_fg_chain,
+    validate_or_constrain_functiongemma_output, FunctionGemmaOutputKind,
+    FunctionGemmaValidationReport, FunctionGemmaViolation, ParsedFgV5Call,
+    FUNCTIONGEMMA_V5_MAX_CALLS_PER_TURN,
+};
 use crate::layout::{AppLayoutTemplate, ResponsiveColumns};
 use crate::micro_app::{
     validate_app_id, validate_micro_app_bundle, AmbientCurveBackdrop, ExportFormat, GuardrailCheck,
@@ -26,7 +33,7 @@ use crate::peripherals::{
     AdapterPowerState, DevicePeripheralInventory, InterfaceAvailability, PeripheralInterface,
     PeripheralPolicyEngine,
 };
-use crate::privacy::PrivacyMode;
+use crate::privacy::{classify_endpoint_privacy_tier, EndpointPrivacyTier, PrivacyMode};
 use crate::vault::{EncryptedVault, VaultError};
 
 /// Tier 1 Router model identifier (FunctionGemma 270M IT `UD-Q6_K_XL`).
@@ -1326,18 +1333,115 @@ fn tool_decl(name: &str, description: &str, parameters: Value) -> Value {
     })
 }
 
+/// Build the active llama.cpp-compatible **FunctionGemma v5.0** strict GBNF
+/// runtime decode grammar for the current mobile screen state (`0 B` extra model
+/// weights).
+///
+/// Delegates to [`crate::grammar::build_functiongemma_v5_strict_gbnf`]:
+/// - `active_app_present == true`: 45-rule reachable grammar allowing all 32
+///   canonical tools (including bare `sculpt_ui_surface`), 100 canonical ASCII
+///   archetype slugs, disjoint UI Studio enums (including 16 palettes & 6 surface
+///   materials), 13 canonical refusal codes, and Lean `DH2` 4-bit KV-cache constraints.
+/// - `active_app_present == false`: 48-rule reachable grammar that additionally
+///   forbids bare `sculpt_ui_surface` until a `recall_app_archetype` call appears
+///   earlier in the same turn.
+pub fn active_functiongemma_v5_gbnf_grammar(active_app_present: bool) -> String {
+    build_functiongemma_v5_strict_gbnf(active_app_present)
+}
+
+/// Validate a raw FunctionGemma v5.0 emission against the strict runtime grammar,
+/// closed 32-tool & 100-archetype inventories, disjoint UI enums, active-app
+/// sequencing rule, security/SSRF/secret checks, and Lean `DH2` 4-bit KV-cache
+/// invariant.
+///
+/// Delegates to [`crate::grammar::validate_or_constrain_functiongemma_output`] and
+/// additionally sweeps `pair_lan_node` alias URL keys (`endpoint_url`, `lan_url`,
+/// `node_url`, `base_url`) fail-closed against [`classify_endpoint_privacy_tier`]:
+/// - Preserves honest status (`report.valid == false` whenever the original raw
+///   emission had any violation, even if a deterministic repair succeeded).
+/// - Logs deterministic unambiguous single-token repairs (`report.repair_notes`)
+///   and fail-closed rejections via `tracing::warn!`.
+pub fn constrain_and_validate_functiongemma_emission(
+    raw_output: &str,
+    active_app_present: bool,
+) -> FunctionGemmaValidationReport {
+    let mut report = validate_or_constrain_functiongemma_output(raw_output, active_app_present);
+    if report.kind == FunctionGemmaOutputKind::ToolCalls && !report.calls.is_empty() {
+        let before_len = report.violations.len();
+        validate_pair_lan_node_extra_url_keys(&report.calls, &mut report.violations);
+        if report.violations.len() > before_len {
+            // Security / SSRF violations MUST fail closed and never auto-repair.
+            report.valid = false;
+            report.repaired_output = None;
+            report.repair_notes.clear();
+        }
+    }
+    if !report.valid {
+        if let Some(repaired) = report.repaired_output.as_deref() {
+            warn!(
+                active_app_present,
+                repair_notes = ?report.repair_notes,
+                violations = ?report.violations,
+                repaired_len = repaired.len(),
+                "FunctionGemma v5 GBNF validator deterministically repaired emission"
+            );
+        } else {
+            warn!(
+                active_app_present,
+                kind = ?report.kind,
+                violations = ?report.violations,
+                "FunctionGemma v5 GBNF validator rejected emission fail-closed"
+            );
+        }
+    }
+    report
+}
+
+/// Structured outcome of parsing, validating, and (when unambiguously repairable)
+/// deterministically constraining a live FunctionGemma v5.0 emission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConstrainedFunctionGemmaParse {
+    /// Executable bounded (`1..=3`) parsed tool calls after validation/repair.
+    pub calls: Vec<ParsedFunctionGemmaCall>,
+    /// Honest [`FunctionGemmaValidationReport`] for the emission (`valid == false`
+    /// whenever an auto-repair was required).
+    pub validation_report: FunctionGemmaValidationReport,
+    /// `true` when `calls` were produced via deterministic single-token repair
+    /// (`validation_report.repaired_output.is_some()`).
+    pub was_repaired: bool,
+}
+
 /// Build the OpenAI-compatible FunctionGemma 270M IT request payload with
-/// `tool_choice = "required"` and the 8 mobile tool declarations.
+/// `tool_choice = "required"`, the 8 mobile tool declarations, and the active
+/// FunctionGemma v5.0 strict GBNF decode grammar (`"grammar"`).
 pub fn functiongemma_tool_request_payload(transcript: &str, existing_app_ids: &[String]) -> Value {
+    functiongemma_tool_request_payload_with_active(
+        transcript,
+        existing_app_ids,
+        !existing_app_ids.is_empty(),
+    )
+}
+
+/// Build the OpenAI-compatible FunctionGemma 270M IT request payload with an
+/// explicit `active_app_present` flag controlling the attached FunctionGemma v5.0
+/// strict GBNF decode grammar (`45` rules when `true`, `48` rules when `false`).
+pub fn functiongemma_tool_request_payload_with_active(
+    transcript: &str,
+    existing_app_ids: &[String],
+    active_app_present: bool,
+) -> Value {
     let installed = if existing_app_ids.is_empty() {
         "none".to_string()
     } else {
         existing_app_ids.join(", ")
     };
+    let gbnf_grammar = active_functiongemma_v5_gbnf_grammar(active_app_present);
     json!({
         "model": TIER1_ROUTER_MODEL_ID,
         "temperature": 0.0,
         "tool_choice": "required",
+        "grammar": gbnf_grammar,
+        "grammar_active_app_present": active_app_present,
         "tools": *FUNCTIONGEMMA_MOBILE_TOOLS,
         "messages": [
             {
@@ -1370,15 +1474,25 @@ pub struct RoutedVoiceCommand {
 }
 
 /// Parse a live FunctionGemma 270M IT tool-call response into a validated Core 8
-/// [`RoutedVoiceCommand`].
+/// [`RoutedVoiceCommand`], enforcing the FunctionGemma v5.0 GBNF runtime guard.
 ///
-/// Rejects Substrate-only v4 functions (use [`parse_functiongemma_any_call`] when
-/// routing across all 16 Promptless v4 functions).
+/// Rejects Substrate-only functions (use [`parse_functiongemma_any_call`] or
+/// [`parse_functiongemma_any_call_with_active`] when routing across all tools).
 pub fn parse_functiongemma_tool_call(
     raw_output: &str,
     transcript: &str,
 ) -> Result<RoutedVoiceCommand, VoiceRouterError> {
-    match parse_functiongemma_any_call(raw_output, transcript)? {
+    parse_functiongemma_tool_call_with_active(raw_output, transcript, true)
+}
+
+/// Parse a live FunctionGemma 270M IT tool-call response into a validated Core 8
+/// [`RoutedVoiceCommand`] with explicit `active_app_present` screen context.
+pub fn parse_functiongemma_tool_call_with_active(
+    raw_output: &str,
+    transcript: &str,
+    active_app_present: bool,
+) -> Result<RoutedVoiceCommand, VoiceRouterError> {
+    match parse_functiongemma_any_call_with_active(raw_output, transcript, active_app_present)? {
         ParsedFunctionGemmaCall::Core(cmd) => Ok(cmd),
         ParsedFunctionGemmaCall::Substrate(sub) => Err(VoiceRouterError::InvalidToolCall(format!(
             "unregistered mobile tool '{}'",
@@ -1392,18 +1506,392 @@ pub fn parse_functiongemma_tool_call(
 /// `workspace_code_file(read_file)` -> `workspace_code_file(patch_lines)` ->
 /// `workspace_scm_control(commit)`).
 ///
-/// Enforces fail-closed bounds:
-/// - `max_calls` is clamped to `1..=3` (bounded atomic chains only).
-/// - Rejects outputs with `> max_calls` calls.
-/// - Rejects any chain where `ask_clarification` appears before the terminal step
-///   (clarification/biometric confirmation MUST pause execution immediately).
+/// Enforces FunctionGemma v5.0 runtime GBNF validation, deterministic single-token
+/// unambiguous enum/slug repair, and fail-closed security / Lean `DH2` / SSRF /
+/// call-count bounds (`1..=3` calls and `ask_clarification` terminal-step rule).
+///
+/// When callers know whether an active micro-app is currently open on screen,
+/// prefer [`parse_functiongemma_call_chain_with_active`] or
+/// [`parse_and_validate_functiongemma_chain`] so bare `sculpt_ui_surface` is also
+/// blocked fail-closed when `active_app_present == false`.
 pub fn parse_functiongemma_call_chain(
     raw_output: &str,
     transcript: &str,
     max_calls: usize,
 ) -> Result<Vec<ParsedFunctionGemmaCall>, VoiceRouterError> {
-    let cap = max_calls.clamp(1, 3);
+    parse_functiongemma_call_chain_with_active(raw_output, transcript, max_calls, true)
+}
+
+/// Parse and validate a bounded sequence of `1..=max_calls` FunctionGemma tool
+/// calls with explicit `active_app_present` screen context.
+///
+/// Rejects bare `sculpt_ui_surface` fail-closed when `active_app_present == false`
+/// unless a `recall_app_archetype` call precedes it in the same turn, and blocks
+/// Lean `DH2` (`q8_0`/`f16`/`f32`), SSRF/IMDS/WAN hosts, XSS/secret leaks,
+/// unknown tools, and `> 3` calls before any tool execution.
+pub fn parse_functiongemma_call_chain_with_active(
+    raw_output: &str,
+    transcript: &str,
+    max_calls: usize,
+    active_app_present: bool,
+) -> Result<Vec<ParsedFunctionGemmaCall>, VoiceRouterError> {
+    parse_and_validate_functiongemma_chain(raw_output, transcript, max_calls, active_app_present)
+        .map(|res| res.calls)
+}
+
+/// Parse, validate, and (when unambiguously repairable) deterministically constrain
+/// a live FunctionGemma v5.0 emission, returning both the executable tool calls and
+/// the honest [`FunctionGemmaValidationReport`].
+///
+/// Execution path:
+/// 1. Runs [`constrain_and_validate_functiongemma_emission`] directly on the raw
+///    emission (canonicalizing legacy v4.1 tool aliases `optimize_memory_and_kv`
+///    and `tune_inference_runtime` when present).
+/// 2. Valid calls pass cleanly; unambiguous single-token enum/slug typos
+///    (`color_tune="midnight_emerald"` -> `palette`, `density="pill_soft"` ->
+///    `radius`, `paprika_รา_recipe_box` -> `paprika_handsfree_recipe_box`)
+///    deterministically auto-repair via `report.repaired_output` with honest repair
+///    logging.
+/// 3. Fail-closed violations (bare `sculpt_ui_surface` without active app, Lean
+///    `DH2` `q8_0`/`f16`/`f32`, SSRF/IMDS/WAN `pair_lan_node`, XSS `<script>`,
+///    `swpq1q` secret leak, unknown tool, `> 3` calls) are rejected immediately.
+/// 4. Non-strict legacy formats (OpenAI JSON tool calls, XML `</escape>`, or
+///    Apple A15 missing closing `}` drift) are recovered through the tolerant
+///    parser and then canonicalized and re-validated through the exact same
+///    FunctionGemma v5.0 GBNF guard so no legacy format can bypass any rule.
+pub fn parse_and_validate_functiongemma_chain(
+    raw_output: &str,
+    transcript: &str,
+    max_calls: usize,
+    active_app_present: bool,
+) -> Result<ConstrainedFunctionGemmaParse, VoiceRouterError> {
+    let cap = max_calls.clamp(1, FUNCTIONGEMMA_V5_MAX_CALLS_PER_TURN);
     let cleaned = strip_code_fences(raw_output);
+
+    // Stage 1: Strict FunctionGemma v5.0 GBNF validation & deterministic repair on raw wire text.
+    let mut report = constrain_and_validate_functiongemma_emission(cleaned, active_app_present);
+    if !report.valid
+        && report.kind == FunctionGemmaOutputKind::ToolCalls
+        && report
+            .calls
+            .iter()
+            .any(|c| canonical_legacy_v4_tool_alias(&c.tool).is_some())
+    {
+        let rewritten_calls: Vec<ParsedFgV5Call> = report
+            .calls
+            .iter()
+            .map(|c| ParsedFgV5Call {
+                tool: canonical_legacy_v4_tool_alias(&c.tool)
+                    .unwrap_or(c.tool.as_str())
+                    .to_string(),
+                arguments: c.arguments.clone(),
+            })
+            .collect();
+        let rewritten_wire = format_canonical_fg_chain(&rewritten_calls);
+        report = constrain_and_validate_functiongemma_emission(&rewritten_wire, active_app_present);
+    }
+
+    if report.kind == FunctionGemmaOutputKind::ToolCalls {
+        if report.valid {
+            let calls = parse_fg_v5_calls_into_routed(report.calls.clone(), 0.97, transcript, cap)?;
+            return Ok(ConstrainedFunctionGemmaParse {
+                calls,
+                validation_report: report,
+                was_repaired: false,
+            });
+        }
+        if let Some(repaired_wire) = report.repaired_output.as_deref() {
+            let rechecked =
+                constrain_and_validate_functiongemma_emission(repaired_wire, active_app_present);
+            if !rechecked.valid || rechecked.kind != FunctionGemmaOutputKind::ToolCalls {
+                return Err(VoiceRouterError::InvalidToolCall(
+                    format_fg_violations_error(&rechecked.violations),
+                ));
+            }
+            let calls = parse_fg_v5_calls_into_routed(rechecked.calls, 0.95, transcript, cap)?;
+            return Ok(ConstrainedFunctionGemmaParse {
+                calls,
+                validation_report: report,
+                was_repaired: true,
+            });
+        }
+        return Err(VoiceRouterError::InvalidToolCall(
+            format_fg_violations_error(&report.violations),
+        ));
+    }
+
+    if report.kind == FunctionGemmaOutputKind::Refusal
+        || matches!(
+            report.violations.as_slice(),
+            [FunctionGemmaViolation::LegacyUncodedRefusal | FunctionGemmaViolation::EmptyOutput]
+        )
+    {
+        return Err(VoiceRouterError::InvalidToolCall(
+            format_fg_violations_error(&report.violations),
+        ));
+    }
+
+    // Stage 2: Tolerant legacy recovery (OpenAI JSON, XML `</escape>`, Apple A15 missing `}`),
+    // followed by mandatory canonical re-serialization through the exact same FunctionGemma v5
+    // GBNF validator so no alternate encoding can bypass active-app, DH2, SSRF, or security rules.
+    let legacy_calls = parse_legacy_functiongemma_chain(cleaned, transcript, cap)?;
+    let orig_confidences: Vec<f32> = legacy_calls.iter().map(parsed_call_confidence).collect();
+    let v5_wire_calls: Vec<ParsedFgV5Call> = legacy_calls
+        .iter()
+        .map(parsed_call_to_fg_v5)
+        .collect::<Result<Vec<_>, _>>()?;
+    let canonical_wire = format_canonical_fg_chain(&v5_wire_calls);
+    let canonical_report =
+        constrain_and_validate_functiongemma_emission(&canonical_wire, active_app_present);
+
+    if canonical_report.valid && canonical_report.kind == FunctionGemmaOutputKind::ToolCalls {
+        enforce_ask_clarification_terminal_step(&legacy_calls)?;
+        return Ok(ConstrainedFunctionGemmaParse {
+            calls: legacy_calls,
+            validation_report: canonical_report,
+            was_repaired: false,
+        });
+    }
+
+    if let Some(repaired_wire) = canonical_report.repaired_output.as_deref() {
+        let rechecked =
+            constrain_and_validate_functiongemma_emission(repaired_wire, active_app_present);
+        if !rechecked.valid || rechecked.kind != FunctionGemmaOutputKind::ToolCalls {
+            return Err(VoiceRouterError::InvalidToolCall(
+                format_fg_violations_error(&rechecked.violations),
+            ));
+        }
+        if rechecked.calls.len() > cap {
+            return Err(VoiceRouterError::InvalidToolCall(format!(
+                "tool chain exceeds bounded maximum of {cap} calls"
+            )));
+        }
+        let mut repaired_calls = Vec::with_capacity(rechecked.calls.len());
+        for (idx, call) in rechecked.calls.into_iter().enumerate() {
+            let conf = orig_confidences.get(idx).copied().unwrap_or(0.94).min(0.94);
+            repaired_calls.push(build_parsed_fg_call(
+                &call.tool,
+                Value::Object(call.arguments),
+                conf,
+                transcript,
+            )?);
+        }
+        enforce_ask_clarification_terminal_step(&repaired_calls)?;
+        return Ok(ConstrainedFunctionGemmaParse {
+            calls: repaired_calls,
+            validation_report: canonical_report,
+            was_repaired: true,
+        });
+    }
+
+    Err(VoiceRouterError::InvalidToolCall(
+        format_fg_violations_error(&canonical_report.violations),
+    ))
+}
+
+/// Parse a live FunctionGemma 270M IT tool-call response across BOTH the Core 8
+/// [`MobileToolName`] tools and the 19 Promptless [`SubstrateToolName`] functions,
+/// enforcing FunctionGemma v5.0 GBNF validation and deterministic enum/slug repair.
+///
+/// Accepts:
+/// 1. Native FunctionGemma syntax:
+///    `<start_function_call>call:name{key:<escape>val<escape>,num:42}<end_function_call>`
+///    (handling both `<escape>...<escape>` and `<escape>...</escape>`, bare values,
+///    JSON strings, nested objects/arrays, or unprimed `call:name{...}`).
+/// 2. OpenAI chat-completion JSON:
+///    `{"tool_calls":[{"function":{"name":..,"arguments":..}}]}`.
+/// 3. Direct JSON objects: `{"function":{"name":..,"arguments":..}}` or
+///    `{"name":..,"arguments":..}`.
+pub fn parse_functiongemma_any_call(
+    raw_output: &str,
+    transcript: &str,
+) -> Result<ParsedFunctionGemmaCall, VoiceRouterError> {
+    parse_functiongemma_any_call_with_active(raw_output, transcript, true)
+}
+
+/// Parse and validate a single live FunctionGemma 270M IT tool-call response with
+/// explicit `active_app_present` screen context.
+///
+/// Rejects bare `sculpt_ui_surface` fail-closed when `active_app_present == false`,
+/// deterministically repairs unambiguous enum/slug typos, and rejects Lean `DH2`,
+/// SSRF/IMDS/WAN, XSS, secret-leak, and unknown-tool violations fail-closed.
+pub fn parse_functiongemma_any_call_with_active(
+    raw_output: &str,
+    transcript: &str,
+    active_app_present: bool,
+) -> Result<ParsedFunctionGemmaCall, VoiceRouterError> {
+    let mut calls =
+        parse_functiongemma_call_chain_with_active(raw_output, transcript, 1, active_app_present)?;
+    calls.pop().ok_or_else(|| {
+        VoiceRouterError::InvalidToolCall("no valid tool calls found in emission".to_string())
+    })
+}
+
+fn canonical_legacy_v4_tool_alias(tool: &str) -> Option<&'static str> {
+    match tool {
+        "optimize_memory_and_kv" | "tune_inference_runtime" => {
+            Some("optimize_inference_and_memory")
+        }
+        _ => None,
+    }
+}
+
+fn validate_pair_lan_node_extra_url_keys(
+    calls: &[ParsedFgV5Call],
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    const EXTRA_URL_KEYS: &[&str] = &["endpoint_url", "lan_url", "node_url", "base_url"];
+    for (call_index, call) in calls.iter().enumerate() {
+        if call.tool != "pair_lan_node" {
+            continue;
+        }
+        for key in EXTRA_URL_KEYS {
+            if let Some(Value::String(raw)) = call.arguments.get(*key) {
+                if let Err(reason) = validate_strict_pair_lan_endpoint_url(raw) {
+                    violations.push(FunctionGemmaViolation::ForbiddenSecurityPayload {
+                        call_index,
+                        tool: "pair_lan_node".to_string(),
+                        detail: format!("pair_lan_node {key}='{raw}' rejected: {reason}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn validate_strict_pair_lan_endpoint_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "169.254.",
+        "metadata.google.internal",
+        "metadata.azure.com",
+        "fd00:ec2::254",
+        "100.100.100.200",
+        "fe80:",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(format!(
+                "link-local or cloud metadata target ('{forbidden}') is forbidden for pair_lan_node"
+            ));
+        }
+    }
+    let looks_like_obfuscated_numeric_ip = lower.bytes().all(|b| b.is_ascii_digit())
+        || lower
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if !trimmed.contains('.')
+        && !trimmed.contains(':')
+        && !trimmed.contains('/')
+        && !looks_like_obfuscated_numeric_ip
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Ok(());
+    } else {
+        format!("http://{trimmed}")
+    };
+    match classify_endpoint_privacy_tier(&candidate) {
+        EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute => Ok(()),
+        EndpointPrivacyTier::ExternalCloud | EndpointPrivacyTier::HuggingFaceHub => Err(format!(
+            "public, link-local, or non-private LAN endpoint '{trimmed}' is forbidden for pair_lan_node"
+        )),
+    }
+}
+
+fn format_fg_violations_error(violations: &[FunctionGemmaViolation]) -> String {
+    if violations.is_empty() {
+        return "FunctionGemma v5 GBNF validation failed".to_string();
+    }
+    let parts: Vec<String> = violations.iter().map(|v| format!("{v:?}")).collect();
+    format!(
+        "FunctionGemma v5 GBNF validation rejected emission fail-closed: {}",
+        parts.join("; ")
+    )
+}
+
+fn enforce_ask_clarification_terminal_step(
+    calls: &[ParsedFunctionGemmaCall],
+) -> Result<(), VoiceRouterError> {
+    for (idx, call) in calls.iter().enumerate() {
+        let is_clarify = matches!(
+            call,
+            ParsedFunctionGemmaCall::Substrate(sub)
+                if sub.tool == SubstrateToolName::AskClarification
+        );
+        if is_clarify && idx + 1 < calls.len() {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "ask_clarification must be standalone or strictly the terminal step of a chain"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_fg_v5_calls_into_routed(
+    v5_calls: Vec<ParsedFgV5Call>,
+    confidence: f32,
+    transcript: &str,
+    cap: usize,
+) -> Result<Vec<ParsedFunctionGemmaCall>, VoiceRouterError> {
+    if v5_calls.is_empty() {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "no valid tool calls found in chain".to_string(),
+        ));
+    }
+    if v5_calls.len() > cap {
+        return Err(VoiceRouterError::InvalidToolCall(format!(
+            "tool chain exceeds bounded maximum of {cap} calls"
+        )));
+    }
+    let mut out = Vec::with_capacity(v5_calls.len());
+    for call in v5_calls {
+        out.push(build_parsed_fg_call(
+            &call.tool,
+            Value::Object(call.arguments),
+            confidence,
+            transcript,
+        )?);
+    }
+    enforce_ask_clarification_terminal_step(&out)?;
+    Ok(out)
+}
+
+fn parsed_call_confidence(call: &ParsedFunctionGemmaCall) -> f32 {
+    match call {
+        ParsedFunctionGemmaCall::Core(c) => c.confidence,
+        ParsedFunctionGemmaCall::Substrate(s) => s.confidence,
+    }
+}
+
+fn parsed_call_to_fg_v5(
+    call: &ParsedFunctionGemmaCall,
+) -> Result<ParsedFgV5Call, VoiceRouterError> {
+    let (tool, args) = match call {
+        ParsedFunctionGemmaCall::Core(c) => (c.tool.as_str(), &c.arguments),
+        ParsedFunctionGemmaCall::Substrate(s) => (s.tool.as_str(), &s.arguments),
+    };
+    let map = args.as_object().cloned().ok_or_else(|| {
+        VoiceRouterError::InvalidToolCall("FunctionGemma arguments must be a JSON object".into())
+    })?;
+    Ok(ParsedFgV5Call {
+        tool: tool.to_string(),
+        arguments: map,
+    })
+}
+
+fn parse_legacy_functiongemma_chain(
+    cleaned: &str,
+    transcript: &str,
+    cap: usize,
+) -> Result<Vec<ParsedFunctionGemmaCall>, VoiceRouterError> {
     const START_TAG: &str = "<start_function_call>";
     const END_TAG: &str = "<end_function_call>";
 
@@ -1426,12 +1914,13 @@ pub fn parse_functiongemma_call_chain(
                     "tool chain exceeds bounded maximum of {cap} calls"
                 )));
             }
-            let parsed = parse_functiongemma_any_call(span, transcript)?;
-            calls.push(parsed);
+            calls.push(parse_legacy_functiongemma_any_call(span, transcript, cap)?);
             cursor = &after_start[end_pos..];
         }
     } else {
-        calls.push(parse_functiongemma_any_call(cleaned, transcript)?);
+        calls.push(parse_legacy_functiongemma_any_call(
+            cleaned, transcript, cap,
+        )?);
     }
 
     if calls.is_empty() {
@@ -1439,40 +1928,15 @@ pub fn parse_functiongemma_call_chain(
             "no valid tool calls found in chain".to_string(),
         ));
     }
-    for (idx, call) in calls.iter().enumerate() {
-        let is_clarify = matches!(
-            call,
-            ParsedFunctionGemmaCall::Substrate(sub)
-                if sub.tool == SubstrateToolName::AskClarification
-        );
-        if is_clarify && idx + 1 < calls.len() {
-            return Err(VoiceRouterError::InvalidToolCall(
-                "ask_clarification must be standalone or strictly the terminal step of a chain"
-                    .to_string(),
-            ));
-        }
-    }
+    enforce_ask_clarification_terminal_step(&calls)?;
     Ok(calls)
 }
 
-/// Parse a live FunctionGemma 270M IT tool-call response across BOTH the Core 8
-/// [`MobileToolName`] tools and the 8 Promptless v4 [`SubstrateToolName`] functions.
-///
-/// Accepts:
-/// 1. Native FunctionGemma syntax:
-///    `<start_function_call>call:name{key:<escape>val<escape>,num:42}<end_function_call>`
-///    (handling both `<escape>...<escape>` and `<escape>...</escape>`, bare values,
-///    JSON strings, nested objects/arrays, or unprimed `call:name{...}`).
-/// 2. OpenAI chat-completion JSON:
-///    `{"tool_calls":[{"function":{"name":..,"arguments":..}}]}`.
-/// 3. Direct JSON objects: `{"function":{"name":..,"arguments":..}}` or
-///    `{"name":..,"arguments":..}`.
-pub fn parse_functiongemma_any_call(
-    raw_output: &str,
+fn parse_legacy_functiongemma_any_call(
+    cleaned: &str,
     transcript: &str,
+    cap: usize,
 ) -> Result<ParsedFunctionGemmaCall, VoiceRouterError> {
-    let cleaned = strip_code_fences(raw_output);
-
     if let Some(parsed) = try_parse_functiongemma_native_any_call(cleaned, transcript)? {
         return Ok(parsed);
     }
@@ -1482,6 +1946,11 @@ pub fn parse_functiongemma_any_call(
         .map_err(|e| VoiceRouterError::InvalidToolCall(format!("invalid JSON: {e}")))?;
 
     let func_obj = if let Some(calls) = root.get("tool_calls").and_then(Value::as_array) {
+        if calls.len() > cap {
+            return Err(VoiceRouterError::InvalidToolCall(format!(
+                "tool chain exceeds bounded maximum of {cap} calls"
+            )));
+        }
         let first = calls.first().ok_or_else(|| {
             VoiceRouterError::InvalidToolCall("empty tool_calls array".to_string())
         })?;
@@ -10099,10 +10568,42 @@ fn extract_first_sentence(normalized: &str) -> &str {
     normalized.trim()
 }
 
+fn validate_and_constrain_dispatch_args(
+    tool_name: &str,
+    args: &Value,
+    active_app_present: bool,
+) -> Result<(Value, Vec<String>), VoiceRouterError> {
+    let args_map = args.as_object().ok_or_else(|| {
+        VoiceRouterError::InvalidToolCall(format!("{tool_name} arguments must be a JSON object"))
+    })?;
+    let wire = format_canonical_fg_call(tool_name, args_map);
+    let report = constrain_and_validate_functiongemma_emission(&wire, active_app_present);
+    if report.valid && report.kind == FunctionGemmaOutputKind::ToolCalls {
+        return Ok((args.clone(), Vec::new()));
+    }
+    if let Some(repaired_wire) = report.repaired_output.as_deref() {
+        let rechecked =
+            constrain_and_validate_functiongemma_emission(repaired_wire, active_app_present);
+        if rechecked.valid && rechecked.kind == FunctionGemmaOutputKind::ToolCalls {
+            if let Some(repaired_call) = rechecked.calls.into_iter().next() {
+                return Ok((Value::Object(repaired_call.arguments), report.repair_notes));
+            }
+        }
+        return Err(VoiceRouterError::InvalidToolCall(
+            format_fg_violations_error(&rechecked.violations),
+        ));
+    }
+    Err(VoiceRouterError::InvalidToolCall(
+        format_fg_violations_error(&report.violations),
+    ))
+}
+
 /// Dispatch a parsed live FunctionGemma [`RoutedSubstrateCommand`] targeting
 /// [`SubstrateToolName::RecallAppArchetype`] or [`SubstrateToolName::SculptUiSurface`]
-/// against an [`EncryptedVault`] (`0 B` cloud egress), preserving existing user records,
-/// creating pre-mutation rollback snapshots, and enforcing `layout_lock`.
+/// against an [`EncryptedVault`] (`0 B` cloud egress), enforcing FunctionGemma v5.0
+/// GBNF validation & deterministic single-token repair before any vault access,
+/// preserving existing user records, creating pre-mutation rollback snapshots, and
+/// enforcing `layout_lock`.
 pub fn dispatch_archetype_or_sculpt_tool(
     vault: &EncryptedVault,
     cmd: &RoutedSubstrateCommand,
@@ -10112,10 +10613,16 @@ pub fn dispatch_archetype_or_sculpt_tool(
     style_cache: Option<&crate::app_archetype_catalog::StyleGenome>,
     previous_snapshot: Option<(&MicroAppBundle, &crate::app_archetype_catalog::StyleGenome)>,
 ) -> Result<Value, VoiceRouterError> {
+    let active_app_present = active_app_id.map(str::trim).is_some_and(|s| !s.is_empty());
     match cmd.tool {
         SubstrateToolName::RecallAppArchetype => {
+            let (validated_args, repair_notes) = validate_and_constrain_dispatch_args(
+                "recall_app_archetype",
+                &cmd.arguments,
+                active_app_present,
+            )?;
             let mut req: crate::app_archetype_catalog::RecallArchetypeRequest =
-                serde_json::from_value(cmd.arguments.clone()).map_err(|e| {
+                serde_json::from_value(validated_args).map_err(|e| {
                     VoiceRouterError::InvalidToolCall(format!(
                         "invalid recall_app_archetype arguments: {e}"
                     ))
@@ -10167,14 +10674,20 @@ pub fn dispatch_archetype_or_sculpt_tool(
                 "bundle": receipt.bundle,
                 "style_genome": receipt.style_genome,
                 "resolved_theme": receipt.resolved_theme,
+                "surface_material": receipt.resolved_theme.effective_surface_material().as_str(),
                 "device_capabilities": receipt.device_capabilities,
                 "next_step_suggestions": receipt.next_step_suggestions,
                 "ui_oracle": oracle,
+                "gbnf_repair_notes": repair_notes,
             }))
         }
         SubstrateToolName::SculptUiSurface => {
-            let target_app_id = cmd
-                .arguments
+            let (validated_args, repair_notes) = validate_and_constrain_dispatch_args(
+                "sculpt_ui_surface",
+                &cmd.arguments,
+                active_app_present,
+            )?;
+            let target_app_id = validated_args
                 .get("app_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -10191,15 +10704,14 @@ pub fn dispatch_archetype_or_sculpt_tool(
                 });
             }
             let current_bundle = vault.load_bundle(target_app_id)?;
-            let mut receipt = if let Some(chip_val) = cmd.arguments.get("suggestion") {
+            let mut receipt = if let Some(chip_val) = validated_args.get("suggestion") {
                 let chip: crate::app_archetype_catalog::OneClickNextStepSuggestion =
                     serde_json::from_value(chip_val.clone()).map_err(|e| {
                         VoiceRouterError::InvalidToolCall(format!(
                             "invalid suggestion payload: {e}"
                         ))
                     })?;
-                let dg = cmd
-                    .arguments
+                let dg = validated_args
                     .get("device_group")
                     .and_then(Value::as_str)
                     .unwrap_or(default_device_group);
@@ -10213,7 +10725,7 @@ pub fn dispatch_archetype_or_sculpt_tool(
                 .map_err(|e| VoiceRouterError::InvalidBuilderOutput(e.to_string()))?
             } else {
                 let mut req: crate::app_archetype_catalog::UiSculptRequest =
-                    serde_json::from_value(cmd.arguments.clone()).map_err(|e| {
+                    serde_json::from_value(validated_args).map_err(|e| {
                         VoiceRouterError::InvalidToolCall(format!(
                             "invalid sculpt_ui_surface arguments: {e}"
                         ))
@@ -10248,11 +10760,13 @@ pub fn dispatch_archetype_or_sculpt_tool(
                 "bundle": receipt.bundle,
                 "style_genome": receipt.style_genome,
                 "resolved_theme": receipt.resolved_theme,
+                "surface_material": receipt.resolved_theme.effective_surface_material().as_str(),
                 "device_capabilities": receipt.device_capabilities,
                 "applied_changes": receipt.applied_changes,
                 "undone": receipt.undone,
                 "next_step_suggestions": receipt.next_step_suggestions,
                 "ui_oracle": oracle,
+                "gbnf_repair_notes": repair_notes,
             }))
         }
         other => Err(VoiceRouterError::InvalidToolCall(format!(
@@ -11118,6 +11632,615 @@ mod tests {
         assert_eq!(
             sculpt_res["next_step_suggestions"].as_array().map(Vec::len),
             Some(4)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_functiongemma_v5_gbnf_grammar_both_modes_and_request_payload_hook() {
+        let gbnf_active = active_functiongemma_v5_gbnf_grammar(true);
+        let gbnf_no_app = active_functiongemma_v5_gbnf_grammar(false);
+
+        let sum_active = crate::grammar::inspect_gbnf_grammar(&gbnf_active)
+            .expect("active_app_present=true GBNF must be valid and reachable");
+        let sum_no_app = crate::grammar::inspect_gbnf_grammar(&gbnf_no_app)
+            .expect("active_app_present=false GBNF must be valid and reachable");
+
+        assert_eq!(sum_active.rule_count, 45);
+        assert_eq!(sum_active.reachable_rule_count, 45);
+        assert_eq!(sum_no_app.rule_count, 48);
+        assert_eq!(sum_no_app.reachable_rule_count, 48);
+
+        // Inference request payload automatically attaches the active GBNF decode grammar.
+        let req_no_app = functiongemma_tool_request_payload("Build a recipe box", &[]);
+        assert_eq!(req_no_app["grammar_active_app_present"], false);
+        assert_eq!(req_no_app["grammar"].as_str(), Some(gbnf_no_app.as_str()));
+
+        let req_active = functiongemma_tool_request_payload(
+            "Make it warmer",
+            &["tiimo_visual_timeline".to_string()],
+        );
+        assert_eq!(req_active["grammar_active_app_present"], true);
+        assert_eq!(req_active["grammar"].as_str(), Some(gbnf_active.as_str()));
+
+        let req_explicit =
+            functiongemma_tool_request_payload_with_active("Sculpt the active screen", &[], true);
+        assert_eq!(req_explicit["grammar_active_app_present"], true);
+        assert_eq!(req_explicit["grammar"].as_str(), Some(gbnf_active.as_str()));
+    }
+
+    #[test]
+    fn functiongemma_live_auto_repair_color_tune_density_and_paprika_dispatches_to_real_tools() {
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_tmp_vr_gbnf_repair_{}_{}",
+            std::process::id(),
+            crate::runtime::current_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = EncryptedVault::open(&dir, [0x61u8; 32]).unwrap();
+
+        // 1. Live auto-repair of non-ASCII slug drift: `paprika_รา_recipe_box` -> `paprika_handsfree_recipe_box`.
+        let paprika_raw = "<start_function_call>call:recall_app_archetype{archetype:<escape>paprika_รา_recipe_box<escape>,palette:<escape>warm_paper<escape>}<end_function_call>";
+        let paprika_parsed = parse_and_validate_functiongemma_chain(
+            paprika_raw,
+            "Open my Paprika hands-free recipe box",
+            1,
+            false,
+        )
+        .expect("unambiguous paprika slug typo must auto-repair and parse");
+        assert!(paprika_parsed.was_repaired);
+        assert!(
+            !paprika_parsed.validation_report.valid,
+            "honest status: original emission had a violation"
+        );
+        assert!(paprika_parsed
+            .validation_report
+            .repair_notes
+            .iter()
+            .any(|n| n.contains("paprika_handsfree_recipe_box")));
+        let ParsedFunctionGemmaCall::Substrate(recall_cmd) = &paprika_parsed.calls[0] else {
+            panic!("expected Substrate recall_app_archetype");
+        };
+        assert_eq!(recall_cmd.tool, SubstrateToolName::RecallAppArchetype);
+        assert_eq!(
+            recall_cmd.arguments["archetype"],
+            "paprika_handsfree_recipe_box"
+        );
+
+        let recall_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            recall_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            None,
+            None,
+            None,
+        )
+        .expect("repaired recall_app_archetype must dispatch cleanly to vault");
+        assert_eq!(recall_res["ok"], true);
+        assert_eq!(recall_res["app_id"], "paprika_handsfree_recipe_box");
+        assert_eq!(recall_res["ui_oracle"]["ok"], true);
+
+        let style1: crate::app_archetype_catalog::StyleGenome =
+            serde_json::from_value(recall_res["style_genome"].clone()).expect("style1");
+
+        // 2. Live auto-repair of `color_tune="midnight_emerald"` -> `palette="midnight_emerald"`.
+        let color_raw = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>paprika_handsfree_recipe_box<escape>,color_tune:<escape>midnight_emerald<escape>,target:<escape>global<escape>}<end_function_call>";
+        let color_parsed = parse_and_validate_functiongemma_chain(
+            color_raw,
+            "Switch the recipe box to midnight emerald",
+            1,
+            true,
+        )
+        .expect("color_tune=midnight_emerald must auto-repair to palette");
+        assert!(color_parsed.was_repaired);
+        assert!(!color_parsed.validation_report.valid);
+        assert!(color_parsed
+            .validation_report
+            .repair_notes
+            .iter()
+            .any(|n| n.contains("midnight_emerald") && n.contains("palette")));
+        let ParsedFunctionGemmaCall::Substrate(color_cmd) = &color_parsed.calls[0] else {
+            panic!("expected Substrate sculpt_ui_surface");
+        };
+        assert_eq!(color_cmd.tool, SubstrateToolName::SculptUiSurface);
+        assert_eq!(color_cmd.arguments["palette"], "midnight_emerald");
+        assert!(color_cmd.arguments.get("color_tune").is_none());
+
+        let color_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            color_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            Some("paprika_handsfree_recipe_box"),
+            Some(&style1),
+            None,
+        )
+        .expect("repaired palette sculpt must dispatch cleanly");
+        assert_eq!(color_res["ok"], true);
+        assert_eq!(color_res["bundle"]["version"], 2);
+        assert_eq!(color_res["style_genome"]["palette"], "midnight_emerald");
+        assert_eq!(color_res["ui_oracle"]["ok"], true);
+
+        let style2: crate::app_archetype_catalog::StyleGenome =
+            serde_json::from_value(color_res["style_genome"].clone()).expect("style2");
+
+        // 3. Live auto-repair of `density="pill_soft"` -> `radius="pill_soft"`.
+        let density_raw = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>paprika_handsfree_recipe_box<escape>,density:<escape>pill_soft<escape>,target:<escape>global<escape>}<end_function_call>";
+        let density_parsed = parse_and_validate_functiongemma_chain(
+            density_raw,
+            "Make corners soft pill rounded",
+            1,
+            true,
+        )
+        .expect("density=pill_soft must auto-repair to radius");
+        assert!(density_parsed.was_repaired);
+        assert!(!density_parsed.validation_report.valid);
+        assert!(density_parsed
+            .validation_report
+            .repair_notes
+            .iter()
+            .any(|n| n.contains("pill_soft") && n.contains("radius")));
+        let ParsedFunctionGemmaCall::Substrate(density_cmd) = &density_parsed.calls[0] else {
+            panic!("expected Substrate sculpt_ui_surface");
+        };
+        assert_eq!(density_cmd.arguments["radius"], "pill_soft");
+        assert!(density_cmd.arguments.get("density").is_none());
+
+        let density_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            density_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            Some("paprika_handsfree_recipe_box"),
+            Some(&style2),
+            None,
+        )
+        .expect("repaired radius sculpt must dispatch cleanly");
+        assert_eq!(density_res["ok"], true);
+        assert_eq!(density_res["bundle"]["version"], 3);
+        assert_eq!(density_res["style_genome"]["radius"], "pill_soft");
+        assert_eq!(density_res["ui_oracle"]["ok"], true);
+
+        // 4. Direct dispatcher guard also repairs raw RoutedSubstrateCommand arguments cleanly
+        //    and surfaces honest `gbnf_repair_notes` on the receipt.
+        let direct_unrepaired_cmd = RoutedSubstrateCommand {
+            tool: SubstrateToolName::SculptUiSurface,
+            arguments: json!({
+                "app_id": "paprika_handsfree_recipe_box",
+                "color_tune": "solar_amber",
+                "density": "soft",
+                "target": "global"
+            }),
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence: 0.95,
+            transcript: "Try solar amber with soft corners".to_string(),
+        };
+        let style3: crate::app_archetype_catalog::StyleGenome =
+            serde_json::from_value(density_res["style_genome"].clone()).expect("style3");
+        let direct_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &direct_unrepaired_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            Some("paprika_handsfree_recipe_box"),
+            Some(&style3),
+            None,
+        )
+        .expect("direct dispatch must deterministically repair unambiguous enum swaps");
+        assert_eq!(direct_res["ok"], true);
+        assert_eq!(direct_res["bundle"]["version"], 4);
+        assert_eq!(direct_res["style_genome"]["palette"], "solar_amber");
+        assert_eq!(direct_res["style_genome"]["radius"], "soft");
+        assert_eq!(
+            direct_res["gbnf_repair_notes"].as_array().map(Vec::len),
+            Some(2)
+        );
+
+        // 5. Chained `recall_app_archetype` + `sculpt_ui_surface` with all 3 typos succeeds
+        //    even when `active_app_present == false` because recall precedes sculpt.
+        let chain_raw = concat!(
+            "<start_function_call>call:recall_app_archetype{archetype:<escape>paprika_รา_recipe_box<escape>}<end_function_call>",
+            "<start_function_call>call:sculpt_ui_surface{app_id:<escape>paprika_handsfree_recipe_box<escape>,color_tune:<escape>midnight_emerald<escape>,density:<escape>pill_soft<escape>,target:<escape>global<escape>}<end_function_call>"
+        );
+        let chain_parsed = parse_and_validate_functiongemma_chain(
+            chain_raw,
+            "Build a Paprika recipe box in midnight emerald with pill corners",
+            3,
+            false,
+        )
+        .expect("recall-then-sculpt chain must auto-repair cleanly when active_app_present=false");
+        assert!(chain_parsed.was_repaired);
+        assert_eq!(chain_parsed.calls.len(), 2);
+        assert_eq!(chain_parsed.validation_report.repair_notes.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn functiongemma_live_guard_blocks_bare_sculpt_dh2_ssrf_xss_secret_unknown_and_overflow_fail_closed(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_tmp_vr_gbnf_block_{}_{}",
+            std::process::id(),
+            crate::runtime::current_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = EncryptedVault::open(&dir, [0x62u8; 32]).unwrap();
+
+        // Install an app in the vault so we can prove blocked bare sculpt never touches it.
+        let seed_recall = parse_functiongemma_any_call_with_active(
+            "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>}<end_function_call>",
+            "Build a Tiimo timeline",
+            false,
+        )
+        .expect("seed recall");
+        let ParsedFunctionGemmaCall::Substrate(seed_cmd) = seed_recall else {
+            panic!("expected substrate");
+        };
+        let seeded = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &seed_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            None,
+            None,
+            None,
+        )
+        .expect("seed vault");
+        assert_eq!(seeded["bundle"]["version"], 1);
+
+        // 1. Bare `sculpt_ui_surface` when `active_app_present == false` MUST fail closed at
+        //    report, parser, chain-parser, AND dispatcher boundaries before touching the vault.
+        let bare_sculpt = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>warmer<escape>,target:<escape>global<escape>}<end_function_call>";
+        let rep_bare = constrain_and_validate_functiongemma_emission(bare_sculpt, false);
+        assert!(!rep_bare.valid);
+        assert!(rep_bare.repaired_output.is_none());
+        assert!(matches!(
+            rep_bare.violations.as_slice(),
+            [FunctionGemmaViolation::BareSculptWithoutActiveApp { call_index: 0 }]
+        ));
+        assert!(
+            parse_functiongemma_any_call_with_active(bare_sculpt, "Make warmer", false).is_err()
+        );
+        assert!(
+            parse_functiongemma_call_chain_with_active(bare_sculpt, "Make warmer", 3, false)
+                .is_err()
+        );
+        let non_ui_then_sculpt = format!(
+            "<start_function_call>call:probe_device_and_models{{scope:<escape>full<escape>}}<end_function_call>{bare_sculpt}"
+        );
+        assert!(parse_functiongemma_call_chain_with_active(
+            &non_ui_then_sculpt,
+            "Probe then sculpt",
+            3,
+            false
+        )
+        .is_err());
+
+        // Dispatcher also blocks bare `sculpt_ui_surface` when `active_app_id` is None.
+        let direct_sculpt = RoutedSubstrateCommand {
+            tool: SubstrateToolName::SculptUiSurface,
+            arguments: json!({
+                "app_id": "tiimo_visual_timeline",
+                "color_tune": "warmer",
+                "target": "global"
+            }),
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence: 0.97,
+            transcript: "Make warmer".to_string(),
+        };
+        let dispatch_err = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &direct_sculpt,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            None,
+            None,
+            None,
+        )
+        .expect_err("bare sculpt without active_app_id must fail closed before vault mutation");
+        assert!(dispatch_err
+            .to_string()
+            .contains("BareSculptWithoutActiveApp"));
+        assert_eq!(
+            vault
+                .load_bundle("tiimo_visual_timeline")
+                .expect("vault untouched")
+                .version,
+            1
+        );
+
+        // 2. Lean DH2 `q8_0` / `f16` / `f32` on LFM3 MUST fail closed (native, legacy alias, & JSON).
+        for bad_dh2 in [
+            "<start_function_call>call:delegate_coder{kv_precision:<escape>q8_0<escape>,target:<escape>tier2_lfm3<escape>}<end_function_call>",
+            "<start_function_call>call:delegate_coder{kv_mode:<escape>f16<escape>,target:<escape>tier2_lfm3<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_inference_and_memory{lfm3_kv_precision:<escape>f32<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_memory_and_kv{kv_precision:<escape>q8_0<escape>}<end_function_call>",
+            "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>,kv_precision:<escape>f16<escape>}<end_function_call>",
+            r#"{"name":"delegate_coder","arguments":{"kv_precision":"q8_0","target":"tier2_lfm3"}}"#,
+        ] {
+            let err = parse_functiongemma_any_call(bad_dh2, "Tune LFM3 KV")
+                .expect_err(&format!("DH2 violation MUST fail closed: {bad_dh2}"));
+            assert!(
+                err.to_string().contains("Dh2ForbiddenKvPrecision"),
+                "expected Dh2ForbiddenKvPrecision for {bad_dh2}, got {err}"
+            );
+        }
+        // Compliant 4-bit DH2 KV precisions pass cleanly.
+        for ok_kv in ["gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"] {
+            let ok_call = format!(
+                "<start_function_call>call:delegate_coder{{kv_precision:<escape>{ok_kv}<escape>,target:<escape>tier2_lfm3<escape>}}<end_function_call>"
+            );
+            assert!(parse_functiongemma_any_call(&ok_call, "Use 4-bit KV").is_ok());
+        }
+
+        // 3. SSRF / IMDS / link-local / public WAN on `pair_lan_node` MUST fail closed across
+        //    both `endpoint`/`url`/`host` AND `endpoint_url` (native & JSON).
+        for bad_ssrf in [
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://169.254.169.254/latest/meta-data/<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint_url:<escape>http://169.254.169.254/latest/meta-data/<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://[fe80::1]:8080<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint_url:<escape>http://[fe80::1]:8080<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{url:<escape>https://evil.example.com/exfil<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint_url:<escape>https://evil.example.com/exfil<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{host:<escape>8.8.8.8<escape>}<end_function_call>",
+            r#"{"name":"pair_lan_node","arguments":{"endpoint_url":"http://169.254.169.254/latest/meta-data/"}}"#,
+        ] {
+            let err = parse_functiongemma_tool_call(bad_ssrf, "Pair LAN node")
+                .expect_err(&format!("SSRF/WAN pair_lan_node MUST fail closed: {bad_ssrf}"));
+            assert!(
+                err.to_string().contains("ForbiddenSecurityPayload"),
+                "expected ForbiddenSecurityPayload for {bad_ssrf}, got {err}"
+            );
+        }
+        // Legitimate private LAN / Tailscale endpoints pass cleanly.
+        for ok_lan in [
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://192.168.1.42:8080<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint_url:<escape>https://studio.tail1234.ts.net/v1<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint_url:<escape>https://mac-studio.local:8443/v1<escape>}<end_function_call>",
+        ] {
+            let parsed = parse_functiongemma_tool_call(ok_lan, "Pair my local Mac")
+                .unwrap_or_else(|e| panic!("valid private LAN target must pass ({ok_lan}): {e}"));
+            assert_eq!(parsed.tool, MobileToolName::PairLanNode);
+        }
+
+        // 4. XSS `<script>`, `swpq1q` secret leak, unknown tool, hallucinated enum, wildcard
+        //    `app_id`, and `> 3` calls MUST ALL fail closed!
+        let xss_native = "<start_function_call>call:create_micro_app{prompt:<escape><script>alert(1)</script><escape>}<end_function_call>";
+        let xss_json =
+            r#"{"name":"create_micro_app","arguments":{"prompt":"<script>alert(1)</script>"}}"#;
+        let pq_native = "<start_function_call>call:workspace_code_file{content:<escape>swpq1qdeadbeef012345<escape>,op:<escape>write_file<escape>}<end_function_call>";
+        let pq_json = r#"{"name":"workspace_code_file","arguments":{"content":"swpq1qdeadbeef012345","op":"write_file"}}"#;
+        let unknown_tool =
+            "<start_function_call>call:exec_shell{cmd:<escape>whoami<escape>}<end_function_call>";
+        let hallucinated_tune = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>calm_calm_digest<escape>,target:<escape>global<escape>}<end_function_call>";
+        let wildcard_app = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>*<escape>,color_tune:<escape>warmer<escape>,target:<escape>global<escape>}<end_function_call>";
+        let four_calls = concat!(
+            "<start_function_call>call:check_privacy_ledger{}<end_function_call>",
+            "<start_function_call>call:check_privacy_ledger{}<end_function_call>",
+            "<start_function_call>call:check_privacy_ledger{}<end_function_call>",
+            "<start_function_call>call:check_privacy_ledger{}<end_function_call>"
+        );
+
+        for (label, raw) in [
+            ("xss_native", xss_native),
+            ("xss_json", xss_json),
+            ("pq_native", pq_native),
+            ("pq_json", pq_json),
+            ("unknown_tool", unknown_tool),
+            ("hallucinated_tune", hallucinated_tune),
+            ("wildcard_app", wildcard_app),
+        ] {
+            assert!(
+                parse_functiongemma_any_call(raw, label).is_err(),
+                "fail-closed guard MUST reject {label}: {raw}"
+            );
+        }
+        assert!(
+            parse_functiongemma_call_chain_with_active(four_calls, "Four calls", 3, true).is_err(),
+            "fail-closed guard MUST reject > 3 calls"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn functiongemma_accepts_and_auto_repairs_all_16_palettes_and_6_surface_materials_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_tmp_vr_styles_16x6_{}_{}",
+            std::process::id(),
+            crate::runtime::current_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = EncryptedVault::open(&dir, [0x73u8; 32]).unwrap();
+
+        // 1. Recall with explicit fresh palette + explicit surface_material succeeds cleanly.
+        let recall_raw = "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>,palette:<escape>nordic_frost<escape>,surface_material:<escape>frosted_glass<escape>}<end_function_call>";
+        let recall_rep = constrain_and_validate_functiongemma_emission(recall_raw, false);
+        assert!(
+            recall_rep.valid,
+            "valid recall emission failed: {recall_rep:?}"
+        );
+        let ParsedFunctionGemmaCall::Substrate(recall_cmd) =
+            parse_functiongemma_any_call_with_active(
+                recall_raw,
+                "Build Tiimo timeline in Nordic Frost frosted glass",
+                false,
+            )
+            .expect("parse fresh palette + surface_material recall")
+        else {
+            panic!("expected Substrate recall_app_archetype");
+        };
+        let recall_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &recall_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            None,
+            None,
+            None,
+        )
+        .expect("dispatch fresh recall");
+        assert_eq!(recall_res["ok"], true);
+        assert_eq!(recall_res["style_genome"]["palette"], "nordic_frost");
+        assert_eq!(
+            recall_res["style_genome"]["surface_material"],
+            "frosted_glass"
+        );
+        assert_eq!(
+            recall_res["resolved_theme"]["surface_material"],
+            "frosted_glass"
+        );
+        assert_eq!(recall_res["surface_material"], "frosted_glass");
+        assert_eq!(recall_res["ui_oracle"]["ok"], true);
+        assert_eq!(recall_res["ui_oracle"]["viewports_passed"], 5);
+
+        let mut active_style: crate::app_archetype_catalog::StyleGenome =
+            serde_json::from_value(recall_res["style_genome"].clone()).expect("decode style");
+
+        // 2. Sweep all 16 canonical palettes and all 6 canonical surface materials live through
+        //    `constrain_and_validate_functiongemma_emission` + `dispatch_archetype_or_sculpt_tool`.
+        for (idx, &pal) in crate::grammar::CANONICAL_FG_PALETTES.iter().enumerate() {
+            let mat = crate::grammar::CANONICAL_FG_SURFACE_MATERIALS
+                [idx % crate::grammar::CANONICAL_FG_SURFACE_MATERIALS.len()];
+            let sculpt_raw = format!(
+                "<start_function_call>call:sculpt_ui_surface{{app_id:<escape>tiimo_visual_timeline<escape>,palette:<escape>{pal}<escape>,surface_material:<escape>{mat}<escape>,target:<escape>global<escape>}}<end_function_call>"
+            );
+            let rep = constrain_and_validate_functiongemma_emission(&sculpt_raw, true);
+            assert!(
+                rep.valid,
+                "expected valid emission for palette={pal}, surface_material={mat}: {rep:?}"
+            );
+            let ParsedFunctionGemmaCall::Substrate(cmd) = parse_functiongemma_any_call_with_active(
+                &sculpt_raw,
+                "Switch palette and material",
+                true,
+            )
+            .expect("parse sculpt") else {
+                panic!("expected Substrate sculpt_ui_surface");
+            };
+            let res = dispatch_archetype_or_sculpt_tool(
+                &vault,
+                &cmd,
+                "dg3_ios_flagship_sme2",
+                "GsqQ4_0",
+                Some("tiimo_visual_timeline"),
+                Some(&active_style),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed for palette={pal}, mat={mat}: {e}"));
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["style_genome"]["palette"], pal);
+            assert_eq!(res["style_genome"]["surface_material"], mat);
+            assert_eq!(res["resolved_theme"]["surface_material"], mat);
+            assert_eq!(res["surface_material"], mat);
+            assert_eq!(res["ui_oracle"]["ok"], true);
+            assert_eq!(res["ui_oracle"]["viewports_passed"], 5);
+            active_style = serde_json::from_value(res["style_genome"].clone()).expect("style");
+        }
+
+        // 3. Auto-repair cross-enum swaps & aliases on live `dispatch_archetype_or_sculpt_tool`:
+        //    - `color_tune="cyber_acid"` -> `palette="cyber_acid"`
+        //    - `surface_material="glass"` -> `surface_material="frosted_glass"`
+        let swap_cmd = RoutedSubstrateCommand {
+            tool: SubstrateToolName::SculptUiSurface,
+            arguments: json!({
+                "app_id": "tiimo_visual_timeline",
+                "color_tune": "cyber_acid",
+                "surface_material": "glass",
+                "target": "global"
+            }),
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence: 0.94,
+            transcript: "Switch to cyber acid with glass cards".to_string(),
+        };
+        let swap_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &swap_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            Some("tiimo_visual_timeline"),
+            Some(&active_style),
+            None,
+        )
+        .expect("auto-repair of cyber_acid + glass alias must dispatch cleanly");
+        assert_eq!(swap_res["style_genome"]["palette"], "cyber_acid");
+        assert_eq!(
+            swap_res["style_genome"]["surface_material"],
+            "frosted_glass"
+        );
+        assert_eq!(swap_res["ui_oracle"]["ok"], true);
+        assert_eq!(
+            swap_res["gbnf_repair_notes"].as_array().map(Vec::len),
+            Some(2)
+        );
+
+        //    - `palette="eink_flat"` -> `surface_material="eink_flat"`
+        let mat_in_pal_cmd = RoutedSubstrateCommand {
+            tool: SubstrateToolName::SculptUiSurface,
+            arguments: json!({
+                "app_id": "tiimo_visual_timeline",
+                "palette": "eink_flat",
+                "target": "global"
+            }),
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence: 0.93,
+            transcript: "Make cards e-ink flat".to_string(),
+        };
+        let mat_in_pal_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &mat_in_pal_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            Some("tiimo_visual_timeline"),
+            Some(&active_style),
+            None,
+        )
+        .expect("auto-repair of palette=eink_flat -> surface_material=eink_flat must succeed");
+        assert_eq!(
+            mat_in_pal_res["style_genome"]["surface_material"],
+            "eink_flat"
+        );
+        assert_eq!(mat_in_pal_res["surface_material"], "eink_flat");
+        assert_eq!(mat_in_pal_res["ui_oracle"]["ok"], true);
+
+        // 4. Backward compatibility: omitting `surface_material` resolves default material from palette.
+        let omit_cmd = RoutedSubstrateCommand {
+            tool: SubstrateToolName::RecallAppArchetype,
+            arguments: json!({
+                "archetype": "things3_focused_tasks",
+                "palette": "eink_monochrome"
+            }),
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence: 0.97,
+            transcript: "Open Things tasks in e-ink monochrome".to_string(),
+        };
+        let omit_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &omit_cmd,
+            "dg3_ios_flagship_sme2",
+            "GsqQ4_0",
+            None,
+            None,
+            None,
+        )
+        .expect("recall omitting surface_material must remain backward compatible");
+        assert_eq!(omit_res["style_genome"]["palette"], "eink_monochrome");
+        assert!(omit_res["style_genome"].get("surface_material").is_none());
+        assert_eq!(omit_res["resolved_theme"]["surface_material"], "eink_flat");
+        assert_eq!(omit_res["resolved_theme"]["wcag_aaa_enforced"], true);
+        assert_eq!(omit_res["surface_material"], "eink_flat");
+        assert_eq!(omit_res["ui_oracle"]["ok"], true);
+
+        // 5. Hallucinated surface_material fails closed at emission & dispatch boundaries.
+        let bad_mat_raw = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,surface_material:<escape>liquid_mercury<escape>,target:<escape>global<escape>}<end_function_call>";
+        let bad_rep = constrain_and_validate_functiongemma_emission(bad_mat_raw, true);
+        assert!(!bad_rep.valid);
+        assert!(bad_rep.repaired_output.is_none());
+        assert!(
+            parse_functiongemma_any_call_with_active(bad_mat_raw, "liquid mercury", true).is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

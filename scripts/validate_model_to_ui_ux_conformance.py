@@ -219,6 +219,11 @@ FG_V5_FORBIDDEN_SECURITY_PATTERNS: Tuple[str, ...] = (
     "-----begin rsa private key-----",
     "-----begin ec private key-----",
     "-----begin openssh private key-----",
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.azure.com",
+    "fd00:ec2::254",
+    "100.100.100.200",
 )
 
 COLOR_TUNE_ALIASES: Dict[str, str] = {

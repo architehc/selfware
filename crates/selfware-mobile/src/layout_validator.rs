@@ -432,6 +432,9 @@ pub struct LayoutAuditReport {
 pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let trimmed = hex.trim();
     let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !digits.is_ascii() {
+        return None;
+    }
     match digits.len() {
         6 => {
             let r = u8::from_str_radix(&digits[0..2], 16).ok()?;

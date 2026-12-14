@@ -56,16 +56,19 @@
 
 pub mod app_archetype_catalog;
 pub mod assistant;
+pub mod automation_graph;
 pub mod clarification;
 pub mod default_app_scaffolds;
 pub mod delegate_coder;
 pub mod device_probe;
 pub mod engine;
+pub mod experiment_lab;
 pub mod ffi;
 pub mod formal_conformance;
 pub mod grammar;
 pub mod health_diagnostics;
 pub mod jepa_predictor;
+pub mod lan_mtls_sync;
 pub mod layout;
 pub mod layout_validator;
 pub mod local_triggers;
@@ -74,6 +77,7 @@ pub mod masked_diffusion;
 pub mod medical_templates;
 pub mod micro_app;
 pub mod migrations;
+pub mod mirage_vision_adapter;
 pub mod model_compatibility;
 pub mod neural;
 pub mod peripherals;
@@ -83,6 +87,7 @@ pub mod privacy;
 pub mod runtime;
 pub mod social_airlock;
 pub mod sovereign_vfs;
+pub mod speech_transcribe;
 pub mod use_case_catalog;
 pub mod user_prefs;
 pub mod vault;
@@ -102,8 +107,8 @@ pub use app_archetype_catalog::{
     DeviceCapabilityBinding, DeviceCapabilityReport, DeviceSpecificFeature, FontPairGenome,
     FullUiValidationOracleReport, LayoutDensity, OklchColor, OneClickNextStepSuggestion,
     PalettePreset, PerThemeAccents, RecallArchetypeRequest, ResolvedThemeTokens, SculptSession,
-    SemanticSlotName, SemanticSlotsSpec, StyleGenome, ThemeValidationResult, UiObjectAction,
-    UiSculptReceipt, UiSculptRequest, UiSculptTarget, ViewportValidationResult,
+    SemanticSlotName, SemanticSlotsSpec, StyleGenome, SurfaceMaterial, ThemeValidationResult,
+    UiObjectAction, UiSculptReceipt, UiSculptRequest, UiSculptTarget, ViewportValidationResult,
     CANONICAL_ARCHETYPE_COUNT, CANONICAL_FAMILY_COUNT, CANONICAL_ORACLE_VIEWPORT_COUNT,
 };
 pub use assistant::{
@@ -148,6 +153,34 @@ pub use device_probe::{
     VerifiedDeviceProbeReport, VulkanVerificationReport, DEVICE_PROBE_V2_SCHEMA,
     KV_BENCHMARK_TOKENS,
 };
+pub use experiment_lab::{
+    adsb_mode_s_crc24, canonical_starter_experiments, compute_real_dft_spectrum,
+    decode_adsb_1090_frame_digest, decode_ism433_ook_envelope, default_isolation_policy,
+    detect_zscore_anomalies, evaluate_classifier_accuracy_bps, evaluate_exp3,
+    evaluate_experiment_gate, generate_adsb_1090_fixture, generate_bearing_fault_imu_fixture,
+    generate_camera_macro_roi_fixture, generate_ism433_ook_fixture, generate_pcm_acoustic_fixture,
+    generate_video_kinematics_fixture, is_rfc1918_ipv4, quarantine_sensor_payload,
+    render_pipeline_markdown, resolve_source_mode, run_experiment_pipeline, source_executable,
+    starter_audio_acoustic_anomaly_dsp, starter_camera_macro_fewshot_inspector,
+    starter_imu_bearing_vibration_ai, starter_rtl_sdr_adsb_radar, starter_rtl_sdr_ism433_sensors,
+    starter_video_kinematics_motion_lab, train_tiny_classifier_with_guardrails, validate_exp1,
+    validate_exp2, validate_experiment_id, validate_experiment_manifest, validate_isolation_policy,
+    validate_rf1, AdsbModeSFrameDigest, BurnableExperimentSession, BurnableIsolationTier,
+    BurnableSessionReceipt, CameraMacroRoiFrame, DftBin, ExperimentAiTask, ExperimentGateDecision,
+    ExperimentKvPrecision, ExperimentLabError, ExperimentRunReceipt, ExperimentRuntimeTelemetry,
+    ExperimentScorecard, ExperimentSinkPrivilege, ExperimentWorkspaceManifest,
+    ExperimentWorkspaceStore, ImuTriaxialSample, Ism433OokPacket, IsolationPolicy,
+    LabeledFeatureExample, PayloadTaintFlow, PcmAudioWindow, RealDftSpectrum, RfHardwareConfig,
+    SensorBridgeTransport, SensorFrame, SensorFrameRingBuffer, SensorModality, SensorSourceMode,
+    TrainingCheckpointState, TrainingGuardrailOutcome, TrainingLoopOutcome,
+    UntrustedSensorEnvelope, VideoKinematicsTrajectory, ZScoreAnomalyReport, EXPERIMENTS_DIR_NAME,
+    EXPERIMENT_CHECKPOINTS_DIR_NAME, EXPERIMENT_FIXTURES_DIR_NAME, EXPERIMENT_LAB_SCHEMA_VERSION,
+    EXPERIMENT_MANIFEST_FILENAME, EXPERIMENT_METRICS_FILENAME, EXPERIMENT_PIPELINE_MD_FILENAME,
+    LEAN_EXPERIMENT_LAB_CONFORMANCE_ROWS, MAX_RTL_SDR_FREQ_MHZ, MIN_RTL_SDR_FREQ_MHZ,
+    REQUIRED_EXPERIMENT_KV_BITS, TRAINING_MIN_UNPLUGGED_BATTERY_PCT,
+    TRAINING_THERMAL_PAUSE_THRESHOLD, UNTRUSTED_SENSOR_PAYLOAD_CLOSE,
+    UNTRUSTED_SENSOR_PAYLOAD_OPEN,
+};
 pub use ffi::{LifecycleEvent, LifecycleSnapshot, SwMobileHandle, SwMobileTokenCallback};
 pub use formal_conformance::{
     allow_boundary_crossing, apply_canonical_core_op, apply_canonical_sculpt_ops,
@@ -174,7 +207,7 @@ pub use grammar::{
     normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
     ALLOWED_EXPORT_FORMATS, ALLOWED_GUARDRAIL_CHECK_TYPES, ALLOWED_LAYOUT_TEMPLATES,
     ALLOWED_SUMMARY_OPS, ALLOWED_SWL_ACTION_TYPES, ALLOWED_SWL_TRIGGER_TYPES,
-    ALLOWED_UI_NODE_TYPES,
+    ALLOWED_UI_NODE_TYPES, CANONICAL_FG_SURFACE_MATERIALS,
 };
 pub use health_diagnostics::{
     BiomedicalEvidenceItem, CalibrationProfile, DeterministicOverviewBuilder,

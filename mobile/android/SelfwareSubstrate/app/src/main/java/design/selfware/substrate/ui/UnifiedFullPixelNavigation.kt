@@ -12,10 +12,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -72,7 +78,7 @@ fun formatNonBreakingEgressLabel(bytes: Long, suffix: String? = null): String {
 }
 
 /**
- * Canonical 1-tap unified navigation routes for all 4 Sovereign Studios in the Android shell
+ * Canonical 1-tap unified navigation routes for all 6 Sovereign Studios in the Android shell
  * (1:1 cross-platform parity with iOS).
  */
 enum class UnifiedStudioRoute(
@@ -114,10 +120,58 @@ enum class UnifiedStudioRoute(
         badgeLabel = ZERO_BYTES_NBSP,
         cardTestTag = "studio_card_markdown_context_workspace",
         modalTestTag = "studio_sheet_markdown_context_workspace"
+    ),
+    HEARTBEAT_PIPELINE_SYNERGY(
+        wireId = "heartbeat_pipeline_synergy",
+        title = "Heartbeat, Pipeline & Synergies",
+        subtitle = "HEARTBEAT.md L0–L3 · 6-Stage ETL1 Cents · 12 Composable Synergies",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_heartbeat_pipeline_synergy",
+        modalTestTag = "studio_sheet_heartbeat_pipeline_synergy"
+    ),
+    DEEP_ASSISTANT_MIGRATIONS(
+        wireId = "deep_assistant_migrations",
+        title = "Deep Assistant, Permissions & Vault",
+        subtitle = "Best-Intentions · Burnable Confidant · 16 Guides · Vault v2 Rotation",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_deep_assistant_migrations",
+        modalTestTag = "studio_sheet_deep_assistant_migrations"
+    ),
+    AUTOMATION_DATAFLOW(
+        wireId = "automation_dataflow",
+        title = "Automation Data-Flow & Requirements",
+        subtitle = "SADG v1 Cron & Triggers · Dry-Run Tracer · Bijective HEARTBEAT · Kill-Switch",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_automation_dataflow",
+        modalTestTag = "studio_sheet_automation_dataflow"
+    ),
+    VISION_SELF_MAINTENANCE(
+        wireId = "vision_self_maintenance",
+        title = "Live Vision & 16 Self-Help Programs",
+        subtitle = "Mirage-UI 22 MB · 3-Tier VLM Escalation · Burnable Health · DIY & Sensors",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_vision_self_maintenance",
+        modalTestTag = "studio_sheet_vision_self_maintenance"
+    ),
+    HARDWARE_EXPERIMENT_LAB(
+        wireId = "hardware_experiment_lab",
+        title = "Hardware & AI Experiment Lab",
+        subtitle = "RTL-SDR RX · IMU · Audio DSP · Video ROI · Replay AI Sandbox",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_hardware_experiment_lab",
+        modalTestTag = "studio_sheet_hardware_experiment_lab"
+    ),
+    SOVEREIGN_SAAS_COWORK(
+        wireId = "sovereign_saas_cowork",
+        title = "Sovereign SaaS & Cowork (16 Apps)",
+        subtitle = "Zero-Subscription CRM · Meeting Scribe STT · Redliner · $1,371/mo Saved",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_sovereign_saas_cowork",
+        modalTestTag = "studio_sheet_sovereign_saas_cowork"
     );
 
     companion object {
-        const val STUDIO_COUNT: Int = 4
+        const val STUDIO_COUNT: Int = 10
 
         fun fromWireId(wireId: String?): UnifiedStudioRoute? {
             if (wireId.isNullOrBlank()) return null
@@ -237,6 +291,12 @@ private fun studioRouteIcon(route: UnifiedStudioRoute): ImageVector = when (rout
     UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH -> Icons.Default.Shield
     UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ -> Icons.Default.Memory
     UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE -> Icons.Default.Description
+    UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY -> Icons.Default.MonitorHeart
+    UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS -> Icons.Default.VerifiedUser
+    UnifiedStudioRoute.AUTOMATION_DATAFLOW -> Icons.Default.AccountTree
+    UnifiedStudioRoute.VISION_SELF_MAINTENANCE -> Icons.Default.CenterFocusStrong
+    UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB -> Icons.Default.Sensors
+    UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK -> Icons.Default.Work
 }
 
 /**

@@ -1534,7 +1534,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         const=str(DEFAULT_SENSORY_BENCH_PATH),
         default=None,
         metavar="JSONL_PATH",
-        help="Validate bench_e2e_sensory_v1.jsonl (schema, 17/17 anchors, 6/6 layers, 0% overlap, 0 PII).",
+        help="Validate bench_e2e_sensory_v1.jsonl (schema, 17/17 anchors, 6/6 layers, 0%% overlap, 0 PII).",
     )
     mode.add_argument(
         "--simulate-gate",

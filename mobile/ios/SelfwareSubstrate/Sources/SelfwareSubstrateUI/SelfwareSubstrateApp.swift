@@ -1810,15 +1810,35 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case pqPercolatorPublish = "pq_percolator_publish"
     case hardwareSetupPoh = "hardware_setup_poh"
     case markdownContext = "markdown_context"
+    case heartbeatPipelineSynergy = "heartbeat_pipeline_synergy"
+    case deepAssistantAndMigrations = "deep_assistant_and_migrations"
+    case automationDataflow = "automation_dataflow"
+    case visionSelfMaintenance = "vision_self_maintenance"
+    case hardwareExperimentLab = "hardware_experiment_lab"
+    case sovereignSaasCowork = "sovereign_saas_cowork"
 
     public var id: String { rawValue }
 
-    /// The 4 canonical sovereign flagship studios reachable in 1 tap from the Thumb Capsule and App Switcher.
+    /// The 4 canonical sovereign flagship studios reachable in 1 tap from the compact Thumb Capsule.
     public static let flagshipStudios: [SubstrateModalSheet] = [
         .liveSculptor,
         .pqPercolatorPublish,
         .hardwareSetupPoh,
         .markdownContext,
+    ]
+
+    /// All 10 sovereign studios (#1–#10) reachable in 1 tap from the unified studio switcher.
+    public static let allSovereignStudios: [SubstrateModalSheet] = [
+        .liveSculptor,
+        .pqPercolatorPublish,
+        .hardwareSetupPoh,
+        .markdownContext,
+        .heartbeatPipelineSynergy,
+        .deepAssistantAndMigrations,
+        .automationDataflow,
+        .visionSelfMaintenance,
+        .hardwareExperimentLab,
+        .sovereignSaasCowork,
     ]
 
     public var studioTitle: String {
@@ -1827,6 +1847,12 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqPercolatorPublish: return "PQ Wallet · Percolator · Publish"
         case .hardwareSetupPoh: return "Hardware + swpoh1 Setup"
         case .markdownContext: return "4-File Markdown Context"
+        case .heartbeatPipelineSynergy: return "Heartbeat · 6-Stage ETL · 12 Synergies"
+        case .deepAssistantAndMigrations: return "Deep Assistant · Permissions · Vault"
+        case .automationDataflow: return "Automation Data-Flow & Requirements"
+        case .visionSelfMaintenance: return "Live Vision · 16 Self-Help Programs"
+        case .hardwareExperimentLab: return "Hardware & AI Experiment Lab"
+        case .sovereignSaasCowork: return "Sovereign SaaS & Cowork (16 Apps)"
         case .morphType: return "Morph / Type"
         case .switchApp: return "Switch App"
         case .privacyPeripherals: return "Privacy & Peripherals"
@@ -1842,6 +1868,12 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqPercolatorPublish: return "PQ"
         case .hardwareSetupPoh: return "Setup"
         case .markdownContext: return "Docs"
+        case .heartbeatPipelineSynergy: return "Pulse"
+        case .deepAssistantAndMigrations: return "Assist"
+        case .automationDataflow: return "Flows"
+        case .visionSelfMaintenance: return "Vision"
+        case .hardwareExperimentLab: return "Lab"
+        case .sovereignSaasCowork: return "SaaS"
         case .morphType: return "Morph"
         case .switchApp: return "Apps"
         case .privacyPeripherals: return "Privacy"
@@ -1857,6 +1889,12 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqPercolatorPublish: return "24-word FIPS 203/204 · 7 invariants · 6-gate store"
         case .hardwareSetupPoh: return "\(DeviceHardwareIdentity.current.marketingName) · Human Key · 6-step setup"
         case .markdownContext: return "INTENT · CANONICAL · CONTEXT · EVOLUTION_LOG"
+        case .heartbeatPipelineSynergy: return "HEARTBEAT.md · ETL1 Integer Cents · 12 Synergies"
+        case .deepAssistantAndMigrations: return "Best Intentions · Burnable RAM · 16 Guides · Vault v2"
+        case .automationDataflow: return "SADG v1 Cron & Triggers · Dry-Run Tracer · Kill-Switch"
+        case .visionSelfMaintenance: return "Mirage-UI 22 MB · 3-Tier VLM · 16 Camera & Sensor Tools"
+        case .hardwareExperimentLab: return "RTL-SDR RX · IMU · Audio DSP · Video ROI · Replay AI Sandbox"
+        case .sovereignSaasCowork: return "16 Zero-Subscription SaaS Apps · Offline STT · $1,371/mo Saved"
         default: return studioTitle
         }
     }
@@ -1867,6 +1905,12 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqPercolatorPublish: return "lock.shield.fill"
         case .hardwareSetupPoh: return "cpu"
         case .markdownContext: return "doc.text"
+        case .heartbeatPipelineSynergy: return "waveform.path.ecg"
+        case .deepAssistantAndMigrations: return "bubble.left.and.bubble.right.fill"
+        case .automationDataflow: return "point.3.connected.trianglepath.dotted"
+        case .visionSelfMaintenance: return "viewfinder"
+        case .hardwareExperimentLab: return "antenna.radiowaves.left.and.right"
+        case .sovereignSaasCowork: return "briefcase.fill"
         case .morphType: return "keyboard"
         case .switchApp: return "square.grid.2x2"
         case .privacyPeripherals: return "hand.raised.fill"
@@ -1882,6 +1926,12 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqPercolatorPublish: return "ML-DSA-65"
         case .hardwareSetupPoh: return "SWPOH1"
         case .markdownContext: return "0\u{00A0}B CLOUD"
+        case .heartbeatPipelineSynergy: return "0\u{00A0}B PULSE"
+        case .deepAssistantAndMigrations: return "0\u{00A0}B VAULT"
+        case .automationDataflow: return "0\u{00A0}B FLOW"
+        case .visionSelfMaintenance: return "0\u{00A0}B VISION"
+        case .hardwareExperimentLab: return "0\u{00A0}B LAB"
+        case .sovereignSaasCowork: return "0\u{00A0}B SAAS"
         default: return "LOCAL"
         }
     }
@@ -2721,6 +2771,38 @@ public struct SubstrateRootView: View {
                 hardwareIdentity: DeviceHardwareIdentity.current,
                 onClose: { activeSheet = nil }
             )
+        case .heartbeatPipelineSynergy:
+            HeartbeatPipelineAndSynergyView(
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .deepAssistantAndMigrations:
+            DeepAssistantAndMigrationsView(
+                client: coordinator.healthCoreClient,
+                scrollable: true,
+                hardwareIdentity: DeviceHardwareIdentity.current,
+                onClose: { activeSheet = nil }
+            )
+        case .automationDataflow:
+            AutomationDataflowStudioView(
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .visionSelfMaintenance:
+            VisionSelfMaintenanceStudioView(
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .hardwareExperimentLab:
+            HardwareExperimentLabStudioView(
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .sovereignSaasCowork:
+            SovereignSaasCoworkStudioView(
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
         }
     }
 
@@ -2908,7 +2990,7 @@ public struct SubstrateRootView: View {
                     .font(.caption2.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
 
-                ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                ForEach(SubstrateModalSheet.allSovereignStudios) { studio in
                     Button {
                         activeSheet = studio
                     } label: {
