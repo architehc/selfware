@@ -181,7 +181,7 @@ class ModelSafetyPassportTests(unittest.TestCase):
     def test_measured_sovereign_passports_bundle_honesty(self) -> None:
         passports = msp.build_measured_sovereign_passports()
         by_id = {p["payload"]["model_id"]: p for p in passports}
-        self.assertEqual(len(by_id), 8)
+        self.assertEqual(len(by_id), 12)
         for p in passports:
             v = msp.verify_passport(p, now_utc="2026-12-14T16:00:00Z")
             self.assertTrue(v["ok"], f"{p['payload']['model_id']} failed: {v['errors']}")
@@ -195,6 +195,17 @@ class ModelSafetyPassportTests(unittest.TestCase):
             by_id["ouro-1.4b-thinking-sovereign-v1-bf16"]["payload"]["claimed_trust_tier"],
             msp.TIER_VERIFIED_FULL_AUTO,
         )
+        for wave4_sandboxed_id in (
+            "whisper-tiny-q5_0-cold-stt",
+            "qwen3.5-0.8b-q4_k_m",
+            "lora-domain-invisible-forces-coach",
+            "lora-ux-smart-forgiving",
+        ):
+            self.assertEqual(
+                by_id[wave4_sandboxed_id]["payload"]["claimed_trust_tier"],
+                msp.TIER_SANDBOXED_DRAFT_ONLY,
+            )
+            self.assertFalse(by_id[wave4_sandboxed_id]["payload"]["honest_green_badge"])
         self.assertEqual(
             by_id["ouro-1.4b-thinking-sovereign-v1-qat-hawq-760m"]["payload"][
                 "claimed_trust_tier"
@@ -225,7 +236,7 @@ class ModelSafetyPassportTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["all_self_verified"])
-            self.assertEqual(summary["passport_count"], 8)
+            self.assertEqual(summary["passport_count"], 12)
 
 
 if __name__ == "__main__":

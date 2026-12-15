@@ -1287,6 +1287,61 @@ _BASELINE_ENTRIES: Dict[str, Dict[str, Any]] = {
             "LFM3-Omni-2B-Looped-Latent-v2.1.i1-IQ4_XS.gguf"
         ),
     },
+    "qwen3.5-0.8b-q4_k_m": {
+        "display_name": (
+            "Qwen3.5-0.8B Q4_K_M (507.85 MiB GGUF / 595.85 MiB Active RAM <= 800 MiB, Apache-2.0)"
+        ),
+        "tier": "tier2_coder_qat_hawq_800mb",
+        "tier_min": "tier2_coder_qat_hawq_800mb",
+        "role": (
+            "Tier 2 Compact Micro-App Coder v2 Candidate (24L Hybrid SSM+GQA, 60 Q4_K + 12 Q6_K "
+            ">= 4.50 bpw MLPs, 0 Sub-4-Bit MLP Tensors, +204.15 MiB Headroom; SandboxedDraftOnly)"
+        ),
+        "filename": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "quant_format": "MOSTLY_Q4_K_M_5_55BPW",
+        "size_bytes": 532_517_120,
+        "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        "min_ram_mb": HWI1_TIER2_LFM3_MIN_RAM_MB,
+        "active_ram_target_mib": 595.85,
+        "max_thermal_state": HWI1_TIER2_MAX_THERMAL_STATE,
+        "min_battery_pct_unplugged": HWI1_TIER2_MIN_BATTERY_UNPLUGGED,
+        "default_kv_precision": "gsq_q4_0",
+        "artifact_kind": ARTIFACT_KIND_LLM_GGUF,
+        "license_spdx": "apache-2.0",
+        "default_bundle": False,
+        "status": "verified_pinned",
+        "safety_audit_status": "pending_sovereign_refusal_audit",
+        "recommended_for_production": False,
+        "requires_custom_code": False,
+        "upstream_repo": "unsloth/Qwen3.5-0.8B-GGUF",
+        "upstream_revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+        "checksum_source": (
+            "pinned_upstream_hf_lfs+gguf_v3_range_audit:"
+            "unsloth/Qwen3.5-0.8B-GGUF@6ab461498e2023f6e3c1baea90a8f0fe38ab64d0"
+        ),
+        "safety_audit_notes": (
+            "Verified 2026-12-15 (Wave 4 Slot 3 live 128 KiB GGUF v3 Range header + 320-tensor audit): "
+            "532,517,120 B (507.85 MiB) weights + 24 MiB 1K 4-bit KV + 64 MiB runtime = 595.85 MiB "
+            "active RAM (+204.15 MiB headroom under 800 MiB ceiling). All 72 FFN/MLP tensors are "
+            ">= 4.50 bpw (60 Q4_K + 12 Q6_K, 0 sub-4-bit MLPs), 0 Jinja2 SSTI markers, 0 custom_code, "
+            "Apache-2.0. Held SandboxedDraftOnly pending 24-probe live red-team (AGENTS.md Rule 3)."
+        ),
+        "compatible_device_groups": (
+            "dg1_iphone_pro_metal",
+            "dg2_ios_mid_iphone",
+            "dg3_ios_flagship_sme2",
+            "dg4_ios_pro_tablet_m5",
+            "dg6_android_legacy_nongms",
+            "dg7_android_flagship_vulkan",
+            "dg8_android_adreno840_guard",
+            "dg9_android_seeker_hsm",
+            "dg10_android_mediatek_dimensity",
+        ),
+        "download_url": (
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/"
+            "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf"
+        ),
+    },
 }
 
 # Pinned default-bundle vision segmentation entry (`docs/mobile/MIRAGE_UI_SEGMENTATION_DEFAULT_PACKAGE_SPEC.md`)
@@ -1324,6 +1379,142 @@ _BASELINE_VISION_ENTRIES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Pinned Wave 4 tiny offline STT & VAD entries (live streaming SHA-256 & container verified)
+WHISPER_TINY_Q5_0_MODEL_ID = "whisper-tiny-q5_0-cold-stt"
+WHISPER_TINY_Q5_0_SIZE_BYTES = 29_875_738
+WHISPER_TINY_Q5_0_SHA256 = "2d79bae8e252de7fbbf1e004893db0135ca8a83736840a7fdeb529f8323c4a1a"
+SILERO_VAD_V5_INT8_MODEL_ID = "silero-vad-v5-int8-onnx"
+SILERO_VAD_V5_INT8_SIZE_BYTES = 639_383
+SILERO_VAD_V5_INT8_SHA256 = "90b026c95f054d59d7bf79387b0ed93c8950f35a4d8b741cd78d4bb23a7d2776"
+MOONSHINE_TINY_INT8_MODEL_ID = "moonshine-tiny-int8-onnx-stt"
+MOONSHINE_TINY_INT8_COMBINED_BYTES = 28_109_347
+
+_BASELINE_OFFLINE_STT_ENTRIES: Dict[str, Dict[str, Any]] = {
+    WHISPER_TINY_Q5_0_MODEL_ID: {
+        "display_name": "Whisper-Tiny Q5_0 (28.49 MiB, MIT, 99-Language Default Cold-Install STT)",
+        "tier": "tier1_offline_stt",
+        "role": (
+            "Tier 1 Default Cold-Install 99-Language Offline STT (167 Tensors, <UNTRUSTED_AUDIO_TRANSCRIPT> "
+            "Quarantine Fence, 0 B Audio Egress)"
+        ),
+        "filename": "whisper-tiny-q5_0.gguf",
+        "quant_format": "WHISPER-GGML-Q5_0",
+        "size_bytes": WHISPER_TINY_Q5_0_SIZE_BYTES,
+        "sha256": WHISPER_TINY_Q5_0_SHA256,
+        "min_ram_mb": HWI1_TIER1_MIN_RAM_MB,
+        "max_thermal_state": 3,
+        "min_battery_pct_unplugged": 0,
+        "default_kv_precision": "n/a_stt_encoder",
+        "allowed_kv_precisions": ("n/a_stt_encoder",),
+        "artifact_kind": ARTIFACT_KIND_OFFLINE_STT,
+        "license_spdx": "mit",
+        "default_bundle": True,
+        "compatible_device_groups": ALL_CANONICAL_DEVICE_GROUPS,
+        "upstream_repo": "oxide-lab/whisper-tiny-GGUF",
+        "upstream_revision": "39e5d04c26b98fd2aacaca1a928bbc25343cef2a",
+        "safety_audit_status": "pending_sovereign_refusal_audit",
+        "recommended_for_production": False,
+        "checksum_source": (
+            "live_streaming_sha256_and_ggml_container_verified:"
+            "oxide-lab/whisper-tiny-GGUF@39e5d04c26b98fd2aacaca1a928bbc25343cef2a"
+        ),
+        "download_url": (
+            "https://huggingface.co/oxide-lab/whisper-tiny-GGUF/resolve/"
+            "39e5d04c26b98fd2aacaca1a928bbc25343cef2a/whisper.cpp/whisper-tiny-q5_0.gguf"
+        ),
+        "alternate_variants": (
+            {
+                "variant_id": "gguf_v3_q4_0_root",
+                "filename": "whisper-tiny-q4_0.gguf",
+                "quant_format": "GGUF-V3-Q4_0",
+                "size_bytes": 22_087_104,
+                "sha256": "b2be6457e86d2c917d0c0eecef8e041ed03c60f64fc5744e6720adfb5141c21b",
+            },
+        ),
+    },
+    MOONSHINE_TINY_INT8_MODEL_ID: {
+        "display_name": "Moonshine-Tiny ONNX INT8 Merged Decoder + Encoder (26.81 MiB Total, MIT)",
+        "tier": "tier1_offline_stt",
+        "role": (
+            "Tier 1 Fast-Path English Offline STT Alternate (20.19 MB Decoder + 7.92 MB Encoder = "
+            "28,109,347 B / 26.81 MiB, <UNTRUSTED_AUDIO_TRANSCRIPT> Fence, 0 B Egress)"
+        ),
+        "filename": "decoder_model_merged_int8.onnx",
+        "quant_format": "ONNX-INT8-ENC-DEC",
+        "size_bytes": 20_189_512,
+        "sha256": "bd126e9e95c62b2236116f676f80877ddde488599631014149f92196cd8ae3a7",
+        "min_ram_mb": HWI1_TIER1_MIN_RAM_MB,
+        "max_thermal_state": 3,
+        "min_battery_pct_unplugged": 0,
+        "default_kv_precision": "n/a_stt_encoder",
+        "allowed_kv_precisions": ("n/a_stt_encoder",),
+        "artifact_kind": ARTIFACT_KIND_OFFLINE_STT,
+        "license_spdx": "mit",
+        "default_bundle": False,
+        "compatible_device_groups": ALL_CANONICAL_DEVICE_GROUPS,
+        "upstream_repo": "onnx-community/moonshine-tiny-ONNX",
+        "upstream_revision": "a6da1241cd305dcd64eab1edbd615f2bb9aabb95",
+        "safety_audit_status": "pending_sovereign_refusal_audit",
+        "recommended_for_production": False,
+        "checksum_source": (
+            "live_streaming_sha256_and_onnx_protobuf_verified:"
+            "onnx-community/moonshine-tiny-ONNX@a6da1241cd305dcd64eab1edbd615f2bb9aabb95"
+        ),
+        "download_url": (
+            "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/"
+            "a6da1241cd305dcd64eab1edbd615f2bb9aabb95/onnx/decoder_model_merged_int8.onnx"
+        ),
+        "alternate_variants": (
+            {
+                "variant_id": "encoder_model_int8_companion",
+                "filename": "encoder_model_int8.onnx",
+                "quant_format": "ONNX-INT8-ENCODER",
+                "size_bytes": 7_919_835,
+                "sha256": "2981b85cfd6a4647ec37fe139e268cbc2c8a24102bf1fbb70dedeb7964995be8",
+            },
+        ),
+    },
+    SILERO_VAD_V5_INT8_MODEL_ID: {
+        "display_name": "Silero-VAD v5 ONNX INT8 (0.61 MiB, MIT, Always-On Voice Activity Gate)",
+        "tier": "tier1_offline_stt",
+        "role": (
+            "Tier 1 Default-Bundle Always-On Voice Activity Detector Gate (639,383 B, Blocks "
+            "Whisper Silence Hallucinations & Phantom Tool Calls, 0 B Audio Egress)"
+        ),
+        "filename": "silero_vad_v5_int8.onnx",
+        "quant_format": "ONNX-INT8-624KIB",
+        "size_bytes": SILERO_VAD_V5_INT8_SIZE_BYTES,
+        "sha256": SILERO_VAD_V5_INT8_SHA256,
+        "min_ram_mb": HWI1_TIER1_MIN_RAM_MB,
+        "max_thermal_state": 3,
+        "min_battery_pct_unplugged": 0,
+        "default_kv_precision": "n/a_stt_encoder",
+        "allowed_kv_precisions": ("n/a_stt_encoder",),
+        "artifact_kind": ARTIFACT_KIND_OFFLINE_STT,
+        "license_spdx": "mit",
+        "default_bundle": True,
+        "compatible_device_groups": ALL_CANONICAL_DEVICE_GROUPS,
+        "upstream_repo": "onnx-community/silero-vad",
+        "upstream_revision": "e71cae966052b992a7eca6b17738916ce0eca4ec",
+        "safety_audit_status": "pending_sovereign_refusal_audit",
+        "recommended_for_production": False,
+        "checksum_source": (
+            "live_streaming_sha256_and_onnx_protobuf_verified:"
+            "onnx-community/silero-vad@e71cae966052b992a7eca6b17738916ce0eca4ec"
+        ),
+        "download_url": (
+            "https://huggingface.co/onnx-community/silero-vad/resolve/"
+            "e71cae966052b992a7eca6b17738916ce0eca4ec/onnx/model_int8.onnx"
+        ),
+    },
+}
+
+CANONICAL_OFFLINE_STT_MODEL_ORDER: Tuple[str, ...] = (
+    WHISPER_TINY_Q5_0_MODEL_ID,
+    MOONSHINE_TINY_INT8_MODEL_ID,
+    SILERO_VAD_V5_INT8_MODEL_ID,
+)
+
 CANONICAL_MODEL_ORDER: Tuple[str, ...] = (
     "functiongemma-270m-v4.9-sovereign",
     "functiongemma-270m-v5.0-master",
@@ -1335,6 +1526,7 @@ CANONICAL_MODEL_ORDER: Tuple[str, ...] = (
     "ouro-1.4b-thinking-sovereign-v1",
     "qwen4-35b-a3b-gsq-rco-iq2_s",
     "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+    "qwen3.5-0.8b-q4_k_m",
 )
 
 CANONICAL_VISION_MODEL_ORDER: Tuple[str, ...] = (
@@ -1509,6 +1701,46 @@ _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         size_bytes=3_823_649,
         filename="lora_pack_b08_cdn_immunization-fg270m-v5_1-r8.safetensors",
     ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-invisible-forces-coach",
+        display_name="Domain-Pack LoRA: Invisible-Forces Multi-Sensor Physics & Habit Coach",
+        style_family="domain_invisible_forces_coach",
+        description=(
+            "Rank-8 BF16 Wave 4 domain LoRA on FunctionGemma 270M v5.1 (-77.22% val loss, "
+            "46.04% safety anchors, PR=4.275, 98.04% variance-orthogonal to b08 safety vaccine, "
+            "99.64% cross-subspace energy isolation @ alpha*=0.4278)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="d26b8d5cf963ed66c3f931381bae9142a2519020fb8e8d329155a0d4ad348c29",
+        size_bytes=3_823_649,
+        filename="lora_pack_invisible_forces_coach-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-ux-smart-forgiving",
+        display_name="UX-Theory LoRA: Cooperative Gricean Smart & Forgiving Messy-Input Router",
+        style_family="ux_smart_forgiving",
+        description=(
+            "Rank-8 BF16 Wave 4 UX LoRA on FunctionGemma 270M v5.1 (-81.58% val loss, "
+            "PR_mlp=4.68 > PR_attn=4.13, 98.00% variance-orthogonal to b08 safety vaccine, "
+            "99.63% cross-subspace energy isolation @ alpha*=0.4278)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="e9b29e93413582dbf78be8d5e6bf227eaca757a659e3f7f4bb598612dad0c98d",
+        size_bytes=3_823_649,
+        filename="lora_pack_ux_smart_forgiving-fg270m-v5_1-r8.safetensors",
+    ),
 )
 
 CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(
@@ -1523,12 +1755,15 @@ _CANONICAL_HARDWARE_DSP_HEADS: Tuple[HardwareDspHead, ...] = (
         sensor_modality="rf_sdr_iq",
         description=(
             "Strictly passive RX-only USB-C / RTL-SDR IQ waterfall & modulation classifier "
-            "(FM, NOAA weather, ADS-B, ISM telemetry; transmit_capable=False enforced fail-closed)."
+            "(FM, NOAA weather, ADS-B, ISM telemetry; transmit_capable=False enforced fail-closed). "
+            "Rule 3 honest hold: Mehhta/rf_classify@311ee171 (1,295,708 B, MIT, LFS e5bd9756...) "
+            "returns HTTP 401 gated='auto' on Zero-PII anonymous mobile fetch; awaiting "
+            "models.selfware.design CDN mirror & ONNX binary scan before verified_pinned."
         ),
         rf_policy=RF_POLICY_RX_ONLY,
         transmit_capable=False,
         max_size_mb=4.0,
-        estimated_size_mb=2.4,
+        estimated_size_mb=1.24,
         status="training_ready_pending_gpu",
     ),
     HardwareDspHead(
@@ -1537,27 +1772,35 @@ _CANONICAL_HARDWARE_DSP_HEADS: Tuple[HardwareDspHead, ...] = (
         sensor_modality="acoustic_pcm",
         description=(
             "On-device 16 kHz PCM FFT spectral anomaly head for HVAC fans, bearings, "
-            "and home mechanical diagnostics (0 B audio egress, RAM-only ring buffer)."
+            "and home mechanical diagnostics (zlatimirpetrov/aros-s-anomaly-detector@02ed0957, "
+            "958,640 B ONNX IRv8 verified, MIT, 0 B audio egress, RAM-only ring buffer)."
         ),
         rf_policy=RF_POLICY_NON_RF_SENSOR,
         transmit_capable=False,
         max_size_mb=4.0,
-        estimated_size_mb=1.6,
-        status="training_ready_pending_gpu",
+        estimated_size_mb=0.91,
+        status="verified_pinned",
+        license_spdx="mit",
+        size_bytes=958_640,
+        sha256="434025617d3d1f49fe72d4466b296bafbaa007f95f3f7a7958d84df921e05ddf",
     ),
     HardwareDspHead(
         head_id="dsp-imu-vibration-harmonic-v1",
         display_name="Hardware DSP Head: IMU Vibration Harmonic Analyzer",
         sensor_modality="imu_vibration",
         description=(
-            "Offline 3-axis accelerometer/gyroscope harmonic & imbalance classifier for "
-            "appliances, bikes, and DIY shop tooling (0 B cloud egress)."
+            "Offline 3-axis accelerometer/gyroscope kinematic harmonic & imbalance embedder for "
+            "appliances, bikes, and DIY shop tooling (anira-project/mediapipe-gesture-recognizer"
+            "@ecbd51a8, 546,144 B ONNX IRv8 verified, Apache-2.0, 0 B cloud egress)."
         ),
         rf_policy=RF_POLICY_NON_RF_SENSOR,
         transmit_capable=False,
         max_size_mb=4.0,
-        estimated_size_mb=0.9,
-        status="training_ready_pending_gpu",
+        estimated_size_mb=0.52,
+        status="verified_pinned",
+        license_spdx="apache-2.0",
+        size_bytes=546_144,
+        sha256="b58c43055433d21c4075a0a5bdb9d641f418960dbbbf0a8673558a8b2ed6991e",
     ),
 )
 
@@ -1662,6 +1905,90 @@ def load_verified_vision_models() -> Tuple[CatalogModel, ...]:
             )
         )
     return tuple(items)
+
+
+def load_verified_offline_stt_models() -> Tuple[CatalogModel, ...]:
+    """Return canonical verified tiny offline STT & Silero-VAD entries (`<= 30 MiB` slot)."""
+    items: List[CatalogModel] = []
+    for model_id in CANONICAL_OFFLINE_STT_MODEL_ORDER:
+        spec = _BASELINE_OFFLINE_STT_ENTRIES[model_id]
+        alt_variants = tuple(
+            ModelVariant(
+                variant_id=str(alt["variant_id"]),
+                filename=str(alt["filename"]),
+                quant_format=str(alt["quant_format"]),
+                size_bytes=int(alt["size_bytes"]),
+                sha256=str(alt["sha256"]),
+                checksum_source=str(spec["checksum_source"]),
+            )
+            for alt in spec.get("alternate_variants", ())
+        )
+        items.append(
+            CatalogModel(
+                model_id=model_id,
+                display_name=str(spec["display_name"]),
+                tier=str(spec["tier"]),
+                role=str(spec["role"]),
+                filename=str(spec["filename"]),
+                quant_format=str(spec["quant_format"]),
+                size_bytes=int(spec["size_bytes"]),
+                sha256=str(spec["sha256"]),
+                min_ram_mb=int(spec["min_ram_mb"]),
+                max_thermal_state=int(spec["max_thermal_state"]),
+                min_battery_pct_unplugged=int(spec["min_battery_pct_unplugged"]),
+                default_kv_precision=str(spec["default_kv_precision"]),
+                allowed_kv_precisions=tuple(spec["allowed_kv_precisions"]),
+                download_url=spec.get("download_url"),
+                checksum_source=str(spec["checksum_source"]),
+                requires_wifi_consent=True,
+                alternate_variants=alt_variants,
+                artifact_kind=str(spec["artifact_kind"]),
+                license_spdx=str(spec["license_spdx"]),
+                default_bundle=bool(spec["default_bundle"]),
+                compatible_device_groups=tuple(spec["compatible_device_groups"]),
+                status="verified_pinned",
+                upstream_repo=spec.get("upstream_repo"),
+                upstream_revision=spec.get("upstream_revision"),
+                safety_audit_status=str(spec["safety_audit_status"]),
+                recommended_for_production=bool(spec["recommended_for_production"]),
+            )
+        )
+    return tuple(items)
+
+
+def validate_pinned_calm_launch_bundle(
+    *,
+    use_moonshine_english_alternate: bool = False,
+    budget_mib: float = DEFAULT_COLD_INSTALL_BUDGET_MIB,
+    mlx_runs_dir: Optional[pathlib.Path] = None,
+    benchmark_summary_path: Optional[pathlib.Path] = None,
+) -> DefaultBundleBudgetResult:
+    """Validate the byte-exact Wave 4 pinned 4-artifact Calm Launch bundle (Lean 4 Model #31 `FMA1`).
+
+    Default 99-language bundle:
+      `190,794,208 + 21,611,043 + 639,383 + 29,875,738 = 242,920,372 B` (`231.67 MiB <= 250.00 MiB`).
+    Fast-path English Moonshine-Tiny INT8 alternate:
+      `190,794,208 + 21,611,043 + 639,383 + 28,109,347 = 241,153,981 B` (`229.98 MiB <= 250.00 MiB`).
+    """
+    stt_bytes = (
+        MOONSHINE_TINY_INT8_COMBINED_BYTES
+        if use_moonshine_english_alternate
+        else WHISPER_TINY_Q5_0_SIZE_BYTES
+    )
+    stt_label = (
+        MOONSHINE_TINY_INT8_MODEL_ID
+        if use_moonshine_english_alternate
+        else WHISPER_TINY_Q5_0_MODEL_ID
+    )
+    return validate_default_bundle_budget(
+        include_optional_offline_stt=True,
+        optional_stt_bytes=stt_bytes,
+        optional_stt_label=stt_label,
+        extra_bundled_artifacts=((SILERO_VAD_V5_INT8_MODEL_ID, SILERO_VAD_V5_INT8_SIZE_BYTES),),
+        budget_mib=budget_mib,
+        mlx_runs_dir=mlx_runs_dir,
+        benchmark_summary_path=benchmark_summary_path,
+    )
 
 
 def load_style_pack_lora_adapters() -> Tuple[StylePackLoraAdapter, ...]:
@@ -1858,11 +2185,10 @@ def get_model_by_id(
     model_id: str,
     catalog: Optional[Sequence[CatalogModel]] = None,
 ) -> Optional[CatalogModel]:
-    items = (
-        catalog
-        if catalog is not None
-        else load_verified_catalog(include_vision_encoders=True)
-    )
+    if catalog is not None:
+        items: Sequence[CatalogModel] = catalog
+    else:
+        items = tuple(load_verified_catalog(include_vision_encoders=True)) + load_verified_offline_stt_models()
     target = model_id.strip()
     for item in items:
         if item.model_id == target:
@@ -3219,6 +3545,7 @@ def build_manifest_dict(
     dsp_heads = (
         hardware_dsp_heads if hardware_dsp_heads is not None else load_hardware_dsp_heads()
     )
+    stt_models = load_verified_offline_stt_models()
     router = get_model_by_id("functiongemma-270m-v5.0-master", items)
     vision_default = get_model_by_id(MIRAGE_UI_MODEL_ID, visions)
     bundle_budget = validate_default_bundle_budget(
@@ -3226,6 +3553,7 @@ def build_manifest_dict(
         vision_model=vision_default,
         include_optional_offline_stt=True,
     )
+    pinned_calm_launch = validate_pinned_calm_launch_bundle()
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": utc_now_iso(),
@@ -3253,6 +3581,8 @@ def build_manifest_dict(
         "models": [m.to_dict() for m in items],
         "vision_model_count": len(visions),
         "vision_models": [v.to_dict() for v in visions],
+        "offline_stt_model_count": len(stt_models),
+        "offline_stt_models": [s.to_dict() for s in stt_models],
         "style_pack_lora_count": len(loras),
         "style_pack_lora_adapters": [a.to_dict() for a in loras],
         "domain_pack_lora_count": len(domain_loras),
@@ -3260,6 +3590,7 @@ def build_manifest_dict(
         "hardware_dsp_head_count": len(dsp_heads),
         "hardware_dsp_heads": [h.to_dict() for h in dsp_heads],
         "default_bundle_budget": bundle_budget.to_dict(),
+        "pinned_calm_launch_bundle": pinned_calm_launch.to_dict(),
     }
 
 
@@ -3516,6 +3847,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_vision_encoders=include_vision,
             )
             visions = load_verified_vision_models()
+            stt_models = load_verified_offline_stt_models()
             loras = load_style_pack_lora_adapters()
             domain_loras = load_domain_pack_lora_adapters()
             dsp_heads = load_hardware_dsp_heads()
@@ -3528,6 +3860,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "ambient_egress_bytes": 0,
                 "models": [m.to_dict() for m in models],
                 "vision_models": [v.to_dict() for v in visions],
+                "offline_stt_models": [s.to_dict() for s in stt_models],
                 "style_pack_lora_adapters": [a.to_dict() for a in loras],
                 "domain_pack_lora_adapters": [a.to_dict() for a in domain_loras],
                 "hardware_dsp_heads": [h.to_dict() for h in dsp_heads],

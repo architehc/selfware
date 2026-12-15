@@ -49,6 +49,9 @@
 //!   `CONTEXT.md`, `EVOLUTION_LOG.md`), hard taint firewall, idempotent canonical SI/currency
 //!   normalizer, and Bubble-Safe blueprint sanitizer locked row-for-row against all 30 Lean 4
 //!   `MC1`–`MC4` conformance rows (`770 + 30 = 800` total Lean conformance rows).
+//! - [`frontier_top5_microapps`]: Top-5 `SR1` Pareto-ranked Frontier Sensor/Habit Micro-Apps
+//!   (`S = 0.9405..0.9720`) and `SWQR1` Multi-QR `SWPQP1` (`ML-DSA-65` + salted Merkle) offline
+//!   proof codec (`0 B` cloud egress).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -65,6 +68,7 @@ pub mod engine;
 pub mod experiment_lab;
 pub mod ffi;
 pub mod formal_conformance;
+pub mod frontier_top5_microapps;
 pub mod grammar;
 pub mod health_diagnostics;
 pub mod invisible_forces;
@@ -204,6 +208,27 @@ pub use formal_conformance::{
     NextStepChipId, NextStepChipPillar, NextStepChipRail, OracleStageOutcome, PersonalizationEvent,
     QuantizedContrastResult, SovereignBubbleState, SovereignPersistentMemory, SovereignStorageSink,
     MAX_GENE_SPLICE_DEPTH, MOBILE_DECODE_TOKEN_BUDGET,
+};
+pub use frontier_top5_microapps::{
+    decode_base64url_nopad, encode_base64url_nopad, encode_swpqp1_to_qr_frames,
+    evaluate_ble_comovement_persistence, evaluate_low_ram_dg5_dg6_survival_plan,
+    evaluate_readonly_nfc_haptic_checkpoint, evaluate_rolling_shutter_pwm_flicker,
+    evaluate_zero_recording_acoustic_pomodoro, execute_swpqp1_qr_roundtrip_action,
+    hmac_sha256_ephemeral, issue_demo_swpqp1_wire_proof, verify_public_proof_offline,
+    verify_swpqp1_qr_frames_offline, verify_swpqp1_qr_frames_offline_at, AcousticPomodoroReport,
+    AcousticPomodoroRequest, BleComovementReport, BleComovementRequest,
+    BleEmitterPersistenceSummary, BleSightingSample, CheckpointCaptureChannel,
+    FocusMaskingNoiseColor, FrontierMicroAppError, Ieee1789ComfortBand, LowRamSurvivalPlanReport,
+    LowRamSurvivalPlanRequest, PqPublicProof, ReadonlyNfcCheckpointReport,
+    ReadonlyNfcCheckpointRequest, RollingShutterPwmReport, RollingShutterPwmRequest,
+    Swpqp1QrActionRequest, Swqr1OfflineVerifyReport, DEFAULT_PWM_MAX_FREQ_HZ,
+    DEFAULT_PWM_MIN_FREQ_HZ, DEFAULT_SWQR1_MAX_CHARS_PER_QR, EYES_FREE_HAPTIC_CADENCE_MS,
+    LOW_RAM_LOCKED_KV_PRECISION, LOW_RAM_SURVIVAL_MAX_MIB, LOW_RAM_SURVIVAL_MIN_MIB,
+    MAX_ACOUSTIC_POMODORO_SAMPLES, MAX_BLE_SIGHTINGS, MAX_NFC_COACHING_WORDS,
+    MAX_NFC_TAG_TEXT_BYTES, MAX_POMODORO_NUDGES_PER_DAY, MAX_ROLLING_SHUTTER_ROWS,
+    MAX_SWQR1_FRAMES, MIN_COMOVEMENT_DISPLACEMENT_ZONES, MIN_COMOVEMENT_SPAN_MINUTES,
+    NIOSH_SAFE_LISTENING_CEILING_DBA, SWQR1_FRAME_MAGIC, UNTRUSTED_BLE_ADV_CLOSE,
+    UNTRUSTED_BLE_ADV_OPEN, UNTRUSTED_NFC_NDEF_CLOSE, UNTRUSTED_NFC_NDEF_OPEN,
 };
 pub use grammar::{
     normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,

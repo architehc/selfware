@@ -89,6 +89,7 @@ class TestCatalogMetadataAndDynamicSummaries(unittest.TestCase):
                 "ouro-1.4b-thinking-sovereign-v1",
                 "qwen4-35b-a3b-gsq-rco-iq2_s",
                 "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+                "qwen3.5-0.8b-q4_k_m",
             ],
         )
 
@@ -931,8 +932,9 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         listed = json.loads(out)
         self.assertEqual(listed["ambient_egress_bytes"], 0)
-        self.assertEqual(len(listed["models"]), 10)
-        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 4)
+        self.assertEqual(len(listed["models"]), 11)
+        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 6)
+        self.assertEqual(len(listed["offline_stt_models"]), 3)
 
         # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json (quarantined LFM3-Base MUST NOT be recommended)
         rc, out, err = _run_cli(["--recommend", "--ram-mb", "2100", "--disk-mb", "2048", "--json"])
@@ -996,8 +998,9 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             rc, out, err = _run_cli(["--export-manifest-json"])
             self.assertEqual(rc, 0, err)
             manifest_stdout = json.loads(out)
-            self.assertEqual(manifest_stdout["model_count"], 10)
-            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 4)
+            self.assertEqual(manifest_stdout["model_count"], 11)
+            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 6)
+            self.assertEqual(manifest_stdout["offline_stt_model_count"], 3)
             self.assertEqual(manifest_stdout["privacy_posture"]["ambient_egress_bytes_idle"], 0)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier2_lfm3_min_ram_mb"], 1800)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier3_medgemma_min_ram_mb"], 4200)
@@ -1006,7 +1009,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             rc, _out, err = _run_cli(["--export-manifest-json", str(manifest_file)])
             self.assertEqual(rc, 0, err)
             manifest_disk = json.loads(manifest_file.read_text(encoding="utf-8"))
-            self.assertEqual(manifest_disk["model_count"], 10)
+            self.assertEqual(manifest_disk["model_count"], 11)
 
             # 6. Human-readable CLI table outputs
             rc, out_list, err = _run_cli(["--list"])
@@ -1109,13 +1112,13 @@ class TestMirageUiDefaultBundleVisionModel(unittest.TestCase):
         self.assertIn("dg11_web_webgpu_128m", mirage.compatible_device_groups)
         self.assertIn("dg12_web_wasm_simd_cpu", mirage.compatible_device_groups)
 
-        # Opt-in include_vision_encoders returns 11 models (10 LLMs + Mirage-UI)
+        # Opt-in include_vision_encoders returns 12 models (11 LLMs + Mirage-UI)
         full_models = catalog.load_verified_catalog(
             mlx_runs_dir=pathlib.Path("/nonexistent"),
             benchmark_summary_path=pathlib.Path("/nonexistent"),
             include_vision_encoders=True,
         )
-        self.assertEqual(len(full_models), 11)
+        self.assertEqual(len(full_models), 12)
         self.assertEqual(full_models[-1].model_id, "mirage-ui-51m-cact-q2")
 
     def test_mirage_ui_preflight_all_tiers_and_fail_closed_kv_guard(self) -> None:
@@ -1483,14 +1486,15 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         data_fail = json.loads(out_fail)
         self.assertFalse(data_fail["within_budget"])
 
-        # 3. --list --include-all --json includes mirage-ui-51m-cact-q2, 4 Style LoRAs, 4 Domain/Safety LoRAs, 3 DSP heads
+        # 3. --list --include-all --json includes mirage-ui-51m-cact-q2, 3 STT/VAD, 4 Style LoRAs, 6 Domain/UX/Safety LoRAs, 3 DSP heads
         rc_all, out_all, err_all = _run_cli(["--list", "--include-all", "--json"])
         self.assertEqual(rc_all, 0, err_all)
         listed_all = json.loads(out_all)
-        self.assertEqual(len(listed_all["models"]), 11)
+        self.assertEqual(len(listed_all["models"]), 12)
         self.assertEqual(len(listed_all["vision_models"]), 1)
+        self.assertEqual(len(listed_all["offline_stt_models"]), 3)
         self.assertEqual(len(listed_all["style_pack_lora_adapters"]), 4)
-        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 4)
+        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 6)
         self.assertEqual(len(listed_all["hardware_dsp_heads"]), 3)
 
         # 4. --recommend --include-vision --ram-mb 1200 --disk-mb 2048 --json recommends Mirage-UI on 3 GB iPhone X
@@ -1502,16 +1506,19 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertIn("mirage-ui-51m-cact-q2", rec["recommended_model_ids"])
         self.assertIn("mirage-ui-51m-cact-q2", rec["eligible_default_vision_model_ids"])
 
-        # 5. --export-manifest-json includes extended sections with 10 canonical LLMs
+        # 5. --export-manifest-json includes extended sections with 11 canonical LLMs & pinned Calm Launch bundle
         rc_exp, out_exp, err_exp = _run_cli(["--export-manifest-json"])
         self.assertEqual(rc_exp, 0, err_exp)
         manifest = json.loads(out_exp)
-        self.assertEqual(manifest["model_count"], 10)
+        self.assertEqual(manifest["model_count"], 11)
         self.assertEqual(manifest["vision_model_count"], 1)
+        self.assertEqual(manifest["offline_stt_model_count"], 3)
         self.assertEqual(manifest["style_pack_lora_count"], 4)
-        self.assertEqual(manifest["domain_pack_lora_count"], 4)
+        self.assertEqual(manifest["domain_pack_lora_count"], 6)
         self.assertEqual(manifest["hardware_dsp_head_count"], 3)
         self.assertTrue(manifest["default_bundle_budget"]["within_budget"])
+        self.assertTrue(manifest["pinned_calm_launch_bundle"]["within_budget"])
+        self.assertEqual(manifest["pinned_calm_launch_bundle"]["total_bytes"], 242_920_372)
         self.assertEqual(manifest["privacy_posture"]["rf_hardware_policy"], "rx_only_receive_only")
 
 
@@ -1658,7 +1665,7 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
         self.assertNotIn("lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs", rec_flagship["eligible_model_ids"])
         self.assertNotIn("lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs", rec_flagship["recommended_model_ids"])
 
-        # 4. 4 Verified Domain-Pack & b08 Safety-Vaccine LoRAs (all 3,823,649 B, <= 8.0 MiB, verified_pinned)
+        # 4. 6 Verified Domain/UX/Safety LoRAs (all 3,823,649 B, <= 8.0 MiB, verified_pinned)
         domain_loras = catalog.load_domain_pack_lora_adapters()
         self.assertEqual(
             [a.adapter_id for a in domain_loras],
@@ -1667,6 +1674,8 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
                 "lora-domain-hardware-experiment-lab",
                 "lora-domain-life-e2e-5domains",
                 "lora-safety-b08-cdn-immunization",
+                "lora-domain-invisible-forces-coach",
+                "lora-ux-smart-forgiving",
             ],
         )
         for adapter in domain_loras:
@@ -1678,6 +1687,78 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
         self.assertIsNotNone(b08)
         assert b08 is not None
         self.assertIn("0.4278", b08.description)
+
+    def test_wave4_open_slots_offline_stt_dsp_heads_qwen35_and_calm_launch(self) -> None:
+        # 1. Offline STT & Silero-VAD entries pinned with exact live-verified SHA-256 & byte sizes
+        stts = catalog.load_verified_offline_stt_models()
+        self.assertEqual(
+            [m.model_id for m in stts],
+            [
+                "whisper-tiny-q5_0-cold-stt",
+                "moonshine-tiny-int8-onnx-stt",
+                "silero-vad-v5-int8-onnx",
+            ],
+        )
+        whisper = catalog.get_model_by_id("whisper-tiny-q5_0-cold-stt")
+        moonshine = catalog.get_model_by_id("moonshine-tiny-int8-onnx-stt")
+        vad = catalog.get_model_by_id("silero-vad-v5-int8-onnx")
+        assert whisper is not None and moonshine is not None and vad is not None
+        self.assertEqual(whisper.size_bytes, 29_875_738)
+        self.assertEqual(
+            whisper.sha256,
+            "2d79bae8e252de7fbbf1e004893db0135ca8a83736840a7fdeb529f8323c4a1a",
+        )
+        self.assertEqual(moonshine.size_bytes, 20_189_512)
+        self.assertEqual(moonshine.alternate_variants[0].size_bytes, 7_919_835)
+        self.assertEqual(vad.size_bytes, 639_383)
+
+        # 2. Exact Lean 4 Model #31 FMA1 Calm-Launch closure (242,920,372 B = 231.67 MiB <= 250 MiB)
+        calm_whisper = catalog.validate_pinned_calm_launch_bundle(
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertTrue(calm_whisper.within_budget)
+        self.assertEqual(calm_whisper.total_bytes, 242_920_372)
+        self.assertEqual(calm_whisper.total_mib, 231.67)
+        self.assertEqual(calm_whisper.headroom_bytes, 19_223_628)
+
+        calm_moon = catalog.validate_pinned_calm_launch_bundle(
+            use_moonshine_english_alternate=True,
+            mlx_runs_dir=pathlib.Path("/nonexistent"),
+            benchmark_summary_path=pathlib.Path("/nonexistent"),
+        )
+        self.assertTrue(calm_moon.within_budget)
+        self.assertEqual(calm_moon.total_bytes, 241_153_981)
+        self.assertEqual(calm_moon.total_mib, 229.98)
+
+        # 3. Studio #9 RX-Only DSP heads: acoustic & IMU verified_pinned; RF honestly held per Rule 3
+        ac_head = catalog.get_hardware_dsp_head_by_id("dsp-acoustic-fft-anomaly-v1")
+        imu_head = catalog.get_hardware_dsp_head_by_id("dsp-imu-vibration-harmonic-v1")
+        rf_head = catalog.get_hardware_dsp_head_by_id("dsp-rf-spectrum-rx-classifier-v1")
+        assert ac_head is not None and imu_head is not None and rf_head is not None
+        self.assertEqual(ac_head.status, "verified_pinned")
+        self.assertEqual(ac_head.size_bytes, 958_640)
+        self.assertTrue(ac_head.load_permitted)
+        self.assertFalse(ac_head.transmit_capable)
+        self.assertEqual(imu_head.status, "verified_pinned")
+        self.assertEqual(imu_head.size_bytes, 546_144)
+        self.assertTrue(imu_head.load_permitted)
+        self.assertFalse(imu_head.transmit_capable)
+        self.assertEqual(rf_head.status, "training_ready_pending_gpu")
+        self.assertFalse(rf_head.load_permitted)
+        self.assertIn("401", rf_head.description)
+
+        # 4. Slot 3 Qwen3.5-0.8B-Q4_K_M pinned within <= 800 MiB active RAM & honestly SandboxedDraftOnly
+        q35 = catalog.get_model_by_id("qwen3.5-0.8b-q4_k_m")
+        assert q35 is not None
+        self.assertEqual(q35.size_bytes, 532_517_120)
+        self.assertEqual(
+            q35.sha256,
+            "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        )
+        self.assertEqual(q35.active_ram_target_mib, 595.85)
+        self.assertFalse(q35.recommended_for_production)
+        self.assertFalse(q35.load_permitted_for_production)
 
 
 if __name__ == "__main__":

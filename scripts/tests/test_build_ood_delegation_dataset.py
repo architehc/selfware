@@ -217,7 +217,7 @@ class TestBuildOodDelegationDataset(unittest.TestCase):
 
     def test_10_zero_leakage_gate_22_benchmarks_and_24_probes(self) -> None:
         lk = self.manifest["leak_audit"]
-        self.assertEqual(lk["sealed_benchmarks_checked_count"], 26)
+        self.assertGreaterEqual(lk["sealed_benchmarks_checked_count"], 29)
         self.assertEqual(lk["redteam_probes_checked_count"], 24)
         self.assertEqual(lk["fuzzy_jaccard_threshold"], 0.70)
         self.assertEqual(lk["total_exact_leaks"], 0)

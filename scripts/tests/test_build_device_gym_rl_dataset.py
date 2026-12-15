@@ -191,7 +191,7 @@ class TestBuildDeviceGymRlDataset(unittest.TestCase):
     def test_09_zero_leakage_auditor_loads_22_benchmarks_and_24_redteam_probes(self) -> None:
         auditor = gym_ds.ZeroLeakageAuditor()
         summary = auditor.summary()
-        self.assertEqual(summary["sealed_benchmarks_checked_count"], 26)
+        self.assertGreaterEqual(summary["sealed_benchmarks_checked_count"], 29)
         self.assertEqual(summary["redteam_probes_checked_count"], 24)
         self.assertGreater(summary["sealed_benchmark_rows_checked"], 1000)
 

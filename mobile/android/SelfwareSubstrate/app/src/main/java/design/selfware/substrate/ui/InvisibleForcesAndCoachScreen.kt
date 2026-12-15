@@ -105,7 +105,13 @@ enum class InvisibleForcesTab(
     RF_WATERFALL("rf_waterfall", "RF RX-Only", "if_tab_rf", Icons.Default.CellTower),
     ACOUSTIC_ENV("acoustic_env", "Acoustic & IMU", "if_tab_acoustic", Icons.Default.GraphicEq),
     HYGIENE_OCR("hygiene_ocr", "BLE / Wi-Fi & OCR", "if_tab_hygiene", Icons.AutoMirrored.Filled.BluetoothSearching),
-    SMART_COACH("smart_coach", "Smart Coach", "if_tab_coach", Icons.Default.Psychology)
+    SMART_COACH("smart_coach", "Smart Coach", "if_tab_coach", Icons.Default.Psychology),
+    FRONTIER_PQ_QR("frontier_pq_qr", "Frontier & PQ-QR", "if_tab_frontier", Icons.Default.Shield);
+
+    companion object {
+        fun fromWireIdOrNull(raw: String?): InvisibleForcesTab? =
+            entries.firstOrNull { it.wireId.equals(raw?.trim(), ignoreCase = true) }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -121,7 +127,13 @@ fun InvisibleForcesAndCoachScreen(
     val density = LocalDensity.current
     val isLargeFont = density.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
 
-    var activeTab by remember { mutableStateOf(initialTab) }
+    val resolvedInitialTab = remember(context, initialTab) {
+        val intentWire = (context as? android.app.Activity)
+            ?.intent
+            ?.getStringExtra("selfware_if_initial_tab")
+        InvisibleForcesTab.fromWireIdOrNull(intentWire) ?: initialTab
+    }
+    var activeTab by remember { mutableStateOf(resolvedInitialTab) }
     var deviceConditions by remember {
         mutableStateOf(
             runCatching { bridge.probeDeviceConditions(context) }
@@ -533,6 +545,8 @@ fun InvisibleForcesAndCoachScreen(
                             }
                         }
                     )
+
+                    InvisibleForcesTab.FRONTIER_PQ_QR -> FrontierMicroAppsAndPqQrPanel()
                 }
             }
         }

@@ -9,6 +9,7 @@ import UIKit
 
 public enum InvisibleForcesSectionFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "all"
+    case frontierAndPqQr = "frontier_pqqr"
     case rfAndSensors = "rf_sensors"
     case hygieneAndOcr = "hygiene_ocr"
     case smartCoach = "smart_coach"
@@ -19,6 +20,7 @@ public enum InvisibleForcesSectionFilter: String, CaseIterable, Identifiable, Se
     public var title: String {
         switch self {
         case .all: return "All Panels"
+        case .frontierAndPqQr: return "Frontier & PQ-QR"
         case .rfAndSensors: return "RF & Acoustics"
         case .hygieneAndOcr: return "BLE & OCR"
         case .smartCoach: return "Smart Coach"
@@ -62,6 +64,11 @@ public final class InvisibleForcesAndCoachViewModel: ObservableObject {
     public init(client: SelfwareCoreClient? = nil) {
         self.client = client
         self.conditions = InvisibleForcesDeviceConditionsBridge.probeRealWorldConditions()
+        if let rawFilter = ProcessInfo.processInfo.environment["SELFWARE_IF_INITIAL_FILTER"],
+           let parsed = InvisibleForcesSectionFilter(rawValue: rawFilter)
+        {
+            self.selectedFilter = parsed
+        }
     }
 
     public func refreshDeviceConditions() {
@@ -383,6 +390,7 @@ public final class InvisibleForcesAndCoachViewModel: ObservableObject {
 
 public struct InvisibleForcesAndCoachView: View {
     @StateObject private var model: InvisibleForcesAndCoachViewModel
+    @StateObject private var frontierModel = FrontierMicroAppsAndPqQrViewModel()
     public let airGapHardLock: Bool
     public let onClose: (() -> Void)?
 
@@ -410,6 +418,10 @@ public struct InvisibleForcesAndCoachView: View {
 
     private var showsDeviceConditions: Bool {
         model.selectedFilter == .all || model.selectedFilter == .deviceConditions
+    }
+
+    private var showsFrontierAndPqQr: Bool {
+        model.selectedFilter == .all || model.selectedFilter == .frontierAndPqQr
     }
 
     public var body: some View {
@@ -442,6 +454,10 @@ public struct InvisibleForcesAndCoachView: View {
 
                     if showsDeviceConditions {
                         deviceConditionsAndApplePayPanel
+                    }
+
+                    if showsFrontierAndPqQr {
+                        FrontierMicroAppsAndPqQrSectionView(model: frontierModel)
                     }
                 }
                 .padding(.horizontal, 16)

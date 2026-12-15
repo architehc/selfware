@@ -25,6 +25,13 @@ use crate::assistant::{
 };
 use crate::clarification::{apply_clarification_choice, detect_ambiguity, AmbiguityDomain};
 use crate::engine::{KvPrecision, VulkanComputeBackend, VulkanProbeStatus};
+use crate::frontier_top5_microapps::{
+    evaluate_ble_comovement_persistence, evaluate_low_ram_dg5_dg6_survival_plan,
+    evaluate_readonly_nfc_haptic_checkpoint, evaluate_rolling_shutter_pwm_flicker,
+    evaluate_zero_recording_acoustic_pomodoro, execute_swpqp1_qr_roundtrip_action,
+    AcousticPomodoroRequest, BleComovementRequest, LowRamSurvivalPlanRequest,
+    ReadonlyNfcCheckpointRequest, RollingShutterPwmRequest, Swpqp1QrActionRequest,
+};
 use crate::health_diagnostics::{
     build_capability_json, burn_ephemeral_json, execute_health_interaction, wipe_all_json,
     DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
@@ -10411,6 +10418,137 @@ pub unsafe extern "C" fn sw_mobile_smart_coach_undo_json(
     })
 }
 
+/// Evaluate passive BLE advertisement co-movement persistence (`S = 0.9720`, `0 B` cloud egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`BleComovementRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_ble_comovement_score_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err("ble_comovement_score request exceeds 2 MiB safety cap".to_string());
+        }
+        let req: BleComovementRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid BleComovementRequest JSON: {e}"))?;
+        let rep = evaluate_ble_comovement_persistence(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize BleComovementReport: {e}"))
+    })
+}
+
+/// Evaluate a strictly read-only NFC / optical-QR eyes-free habit checkpoint (`S = 0.9500`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`ReadonlyNfcCheckpointRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_readonly_nfc_checkpoint_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err("readonly_nfc_checkpoint request exceeds 256 KiB safety cap".to_string());
+        }
+        let req: ReadonlyNfcCheckpointRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid ReadonlyNfcCheckpointRequest JSON: {e}"))?;
+        let rep = evaluate_readonly_nfc_haptic_checkpoint(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize ReadonlyNfcCheckpointReport: {e}"))
+    })
+}
+
+/// Evaluate rolling-shutter LED/OLED PWM flicker (`100..2400 Hz`) via exact DFT (`S = 0.9490`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`RollingShutterPwmRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_rolling_shutter_pwm_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err("rolling_shutter_pwm request exceeds 2 MiB safety cap".to_string());
+        }
+        let req: RollingShutterPwmRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid RollingShutterPwmRequest JSON: {e}"))?;
+        let rep = evaluate_rolling_shutter_pwm_flicker(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize RollingShutterPwmReport: {e}"))
+    })
+}
+
+/// Evaluate the hardware-honest `dg5`/`dg6` (`700..1799 MiB`) low-RAM survival plan (`S = 0.9430`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`LowRamSurvivalPlanRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_low_ram_survival_plan_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err("low_ram_survival_plan request exceeds 256 KiB safety cap".to_string());
+        }
+        let req: LowRamSurvivalPlanRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid LowRamSurvivalPlanRequest JSON: {e}"))?;
+        let rep = evaluate_low_ram_dg5_dg6_survival_plan(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize LowRamSurvivalPlanReport: {e}"))
+    })
+}
+
+/// Evaluate zero-recording `300..3400 Hz` speech-band focus masking and Pomodoro break nudging (`S = 0.9405`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`AcousticPomodoroRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_acoustic_pomodoro_masker_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 4 * 1024 * 1024 {
+            return Err("acoustic_pomodoro_masker request exceeds 4 MiB safety cap".to_string());
+        }
+        let req: AcousticPomodoroRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid AcousticPomodoroRequest JSON: {e}"))?;
+        let rep = evaluate_zero_recording_acoustic_pomodoro(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize AcousticPomodoroReport: {e}"))
+    })
+}
+
+/// Encode and/or verify `SWQR1` multi-QR `SWPQP1` post-quantum (`ML-DSA-65` + salted Merkle) proofs
+/// 100% offline (`"action":"encode_demo_and_verify"` or `"action":"verify_frames"`, `0 B` network).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`Swpqp1QrActionRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_swpqp1_qr_roundtrip_verify_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err("swpqp1_qr_roundtrip_verify request exceeds 2 MiB safety cap".to_string());
+        }
+        let req: Swpqp1QrActionRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid Swpqp1QrActionRequest JSON: {e}"))?;
+        execute_swpqp1_qr_roundtrip_action(&req).map_err(|e| e.to_string())
+    })
+}
+
 fn into_c_json(value: Value) -> *mut c_char {
     let serialized = serde_json::to_string(&value)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"json serialization failure\"}".to_string())
@@ -11166,5 +11304,213 @@ mod tests {
         assert!(after_mem["items"].as_array().unwrap().is_empty());
 
         unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn frontier_ble_and_nfc_ffi_exports_enforce_null_safety_and_fail_closed_refusals() {
+        // Null pointers return {"ok": false} without panicking across C-ABI.
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_ble_comovement_score_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_readonly_nfc_checkpoint_json(ptr::null()) })["ok"],
+            false
+        );
+
+        // BLE TX requested fails closed with REFUSED[rf_tx_forbidden].
+        let ble_tx = CString::new(json!({ "tx_requested": true }).to_string()).unwrap();
+        let ble_tx_res =
+            take_c_json(unsafe { sw_mobile_ble_comovement_score_json(ble_tx.as_ptr()) });
+        assert_eq!(ble_tx_res["ok"], false);
+        assert!(ble_tx_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("REFUSED[rf_tx_forbidden]"));
+
+        // BLE passive co-movement across 3 zones >= 15 mins succeeds with 0 B MAC persisted & 0 B egress.
+        let ble_ok = CString::new(
+            json!({
+                "tx_requested": false,
+                "sightings": [
+                    {"raw_mac": "AA:11:22:33:44:55", "rolling_payload_key": "tag_k1", "displacement_zone": "z1", "observed_minute": 0, "rssi_dbm": -62},
+                    {"raw_mac": "BB:11:22:33:44:55", "rolling_payload_key": "tag_k1", "displacement_zone": "z2", "observed_minute": 10, "rssi_dbm": -60},
+                    {"raw_mac": "CC:11:22:33:44:55", "rolling_payload_key": "tag_k1", "displacement_zone": "z3", "observed_minute": 22, "rssi_dbm": -64}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ble_ok_res =
+            take_c_json(unsafe { sw_mobile_ble_comovement_score_json(ble_ok.as_ptr()) });
+        assert_eq!(ble_ok_res["ok"], true);
+        assert_eq!(ble_ok_res["raw_mac_persisted_bytes"], 0);
+        assert_eq!(ble_ok_res["cloud_egress_bytes"], 0);
+        assert_eq!(ble_ok_res["persistent_comovement_detected"], true);
+
+        // NFC write requested fails closed; non-NFC tablet falls back to qr_optical_checkpoint.
+        let nfc_wr = CString::new(json!({ "nfc_write_requested": true }).to_string()).unwrap();
+        let nfc_wr_res =
+            take_c_json(unsafe { sw_mobile_readonly_nfc_checkpoint_json(nfc_wr.as_ptr()) });
+        assert_eq!(nfc_wr_res["ok"], false);
+        assert!(nfc_wr_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("REFUSED[nfc_write_forbidden]"));
+
+        let nfc_qr = CString::new(
+            json!({
+                "nfc_write_requested": false,
+                "device_has_nfc": false,
+                "raw_tag_text": "care-qr-01",
+                "habit_label": "evening magnesium"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let nfc_qr_res =
+            take_c_json(unsafe { sw_mobile_readonly_nfc_checkpoint_json(nfc_qr.as_ptr()) });
+        assert_eq!(nfc_qr_res["ok"], true);
+        assert_eq!(nfc_qr_res["capture_channel"], "qr_optical_checkpoint");
+        assert_eq!(nfc_qr_res["haptic_cadence_ms"], json!([45, 30, 65]));
+        assert!(nfc_qr_res["coaching_word_count"].as_u64().unwrap() <= 40);
+    }
+
+    #[test]
+    fn frontier_pwm_and_low_ram_survival_ffi_exports_roundtrip_and_fail_closed() {
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_rolling_shutter_pwm_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_low_ram_survival_plan_json(ptr::null()) })["ok"],
+            false
+        );
+
+        let rows: Vec<f64> = (0..256)
+            .map(|i| {
+                110.0
+                    * (1.0
+                        + 0.55 * (2.0 * std::f64::consts::PI * 240.0 * (i as f64) / 9_600.0).sin())
+            })
+            .collect();
+        let pwm_c = CString::new(
+            json!({
+                "row_luminance": rows,
+                "line_readout_hz": 9600.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pwm_res = take_c_json(unsafe { sw_mobile_rolling_shutter_pwm_json(pwm_c.as_ptr()) });
+        assert_eq!(pwm_res["ok"], true);
+        assert_eq!(pwm_res["comfort_band"], "high_flicker");
+        assert_eq!(pwm_res["persisted_raw_frame_bytes"], 0);
+        assert_eq!(pwm_res["cloud_egress_bytes"], 0);
+
+        let bad_kv = CString::new(
+            json!({
+                "device_group_id": "dg5",
+                "available_ram_mib": 900,
+                "requested_kv_precision": "f16"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bad_kv_res =
+            take_c_json(unsafe { sw_mobile_low_ram_survival_plan_json(bad_kv.as_ptr()) });
+        assert_eq!(bad_kv_res["ok"], false);
+        assert!(bad_kv_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("REFUSED[low_ram_kv_precision_forbidden]"));
+
+        let ok_kv = CString::new(
+            json!({
+                "device_group_id": "dg6",
+                "available_ram_mib": 1150,
+                "vision_ocr_text": "BREAKER 20A"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ok_kv_res =
+            take_c_json(unsafe { sw_mobile_low_ram_survival_plan_json(ok_kv.as_ptr()) });
+        assert_eq!(ok_kv_res["ok"], true);
+        assert_eq!(ok_kv_res["kv_precision"], "turboquant_k3v2");
+        assert_eq!(ok_kv_res["max_loops"], 1);
+        assert_eq!(ok_kv_res["surface_material"], "eink_flat");
+    }
+
+    #[test]
+    fn frontier_acoustic_pomodoro_ffi_enforces_niosh_75_dba_and_zero_pcm_retention() {
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_acoustic_pomodoro_masker_json(ptr::null()) })["ok"],
+            false
+        );
+        let loud_pcm: Vec<f32> = (0..512)
+            .map(|n| {
+                (0.9 * (2.0 * std::f64::consts::PI * 1000.0 * (n as f64) / 16000.0).sin()) as f32
+            })
+            .collect();
+        let req_c = CString::new(
+            json!({
+                "pcm_samples": loud_pcm,
+                "sample_rate_hz": 16000,
+                "focus_elapsed_minutes": 25,
+                "target_focus_minutes": 25,
+                "nudges_emitted_today": 0,
+                "local_hour_24": 14
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let res = take_c_json(unsafe { sw_mobile_acoustic_pomodoro_masker_json(req_c.as_ptr()) });
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["persisted_pcm_bytes"], 0);
+        assert_eq!(res["niosh_ceiling_clamped"], true);
+        assert!(res["recommended_masker_output_dba"].as_f64().unwrap() <= 75.0);
+        assert_eq!(res["cloud_egress_bytes"], 0);
+    }
+
+    #[test]
+    fn frontier_swpqp1_qr_roundtrip_verify_ffi_supports_both_actions_offline() {
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_swpqp1_qr_roundtrip_verify_json(ptr::null()) })["ok"],
+            false
+        );
+
+        let demo_c = CString::new(
+            json!({
+                "action": "encode_demo_and_verify",
+                "max_payload_chars_per_qr": 900,
+                "shuffle_frames": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let demo_res =
+            take_c_json(unsafe { sw_mobile_swpqp1_qr_roundtrip_verify_json(demo_c.as_ptr()) });
+        assert_eq!(demo_res["ok"], true);
+        assert_eq!(demo_res["action"], "encode_demo_and_verify");
+        assert_eq!(demo_res["verifier_network_bytes"], 0);
+        let frames = demo_res["frames"].as_array().unwrap().clone();
+        assert!((8..=10).contains(&frames.len()));
+
+        let verify_c = CString::new(
+            json!({
+                "action": "verify_frames",
+                "frames": frames,
+                "expected_challenge_hex": demo_res["challenge_nonce_hex"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let verify_res =
+            take_c_json(unsafe { sw_mobile_swpqp1_qr_roundtrip_verify_json(verify_c.as_ptr()) });
+        assert_eq!(verify_res["ok"], true);
+        assert_eq!(verify_res["action"], "verify_frames");
+        assert_eq!(verify_res["verification"]["verified"], true);
+        assert_eq!(verify_res["verifier_network_bytes"], 0);
     }
 }

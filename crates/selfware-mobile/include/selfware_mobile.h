@@ -1286,6 +1286,69 @@ char *sw_mobile_smart_coach_undo_json(
     const char *action_id_utf8
 );
 
+/**
+ * Evaluate passive BLE advertisement co-movement persistence (`S = 0.9720`, `tx_requested == true`
+ * fails closed, ephemeral `Zeroizing<[u8; 32]>` HMAC-SHA256 salt, `<UNTRUSTED_BLE_ADV>` quarantine,
+ * stationary-neighbor suppression under `< 3` zones or `< 15` minutes, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_ble_comovement_score_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Evaluate a strictly read-only NFC / optical-QR eyes-free habit checkpoint (`S = 0.9500`,
+ * `nfc_write_requested == true` fails closed, `<UNTRUSTED_NFC_NDEF>` quarantine, honest non-NFC
+ * `qr_optical_checkpoint` fallback, `[45, 30, 65]` ms haptic cadence, `<= 40`-word Grice reply,
+ * reversible `undo_token`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_readonly_nfc_checkpoint_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Evaluate rolling-shutter row-luminance LED/OLED PWM flicker (`100..2400 Hz`) via exact DFT
+ * (`S = 0.9490`, strict Nyquist `2 * max_freq_hz <= line_readout_hz`, IEEE 1789 comfort band,
+ * `0 B` persisted camera frames, `HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_rolling_shutter_pwm_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Evaluate the hardware-honest `dg5`/`dg6` (`700..1799 MiB` available RAM) low-RAM survival plan
+ * (`S = 0.9430`, locks `turboquant_k3v2`, rejects `f16`/`bf16`/`q8_0` fail-closed, clamps
+ * `max_loops = 1`, selects `eink_flat` compact layout, quarantines `<UNTRUSTED_VISION_OCR>`
+ * locally, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_low_ram_survival_plan_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Evaluate zero-recording `300..3400 Hz` speech-band vs broadband dBA acoustic focus masking
+ * and forgiving ultradian Pomodoro break nudges (`S = 0.9405`, `Zeroizing<Vec<f32>>` RAM buffer,
+ * `persisted_pcm_bytes == 0`, NIOSH `<= 75 dBA` safe ceiling, quiet hours & `<= 3/day` cap,
+ * `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_acoustic_pomodoro_masker_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Encode and/or verify `SWQR1` multi-QR (`8..10` frames, `<= 900` chars each) `SWPQP1`
+ * post-quantum selective-disclosure proofs (`ML-DSA-65` + `0x00`/`0x01`/`0x02` salted Merkle)
+ * 100% offline (`"action":"encode_demo_and_verify"` or `"action":"verify_frames"`, `0 B` network).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_swpqp1_qr_roundtrip_verify_json(
+    const char *request_json_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif
