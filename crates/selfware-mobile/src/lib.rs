@@ -52,6 +52,10 @@
 //! - [`frontier_top5_microapps`]: Top-5 `SR1` Pareto-ranked Frontier Sensor/Habit Micro-Apps
 //!   (`S = 0.9405..0.9720`) and `SWQR1` Multi-QR `SWPQP1` (`ML-DSA-65` + salted Merkle) offline
 //!   proof codec (`0 B` cloud egress).
+//! - [`frontier_wave5_microapps`]: Wave 5 `SR1` Pareto-ranked Frontier Micro-Apps (`#06,#08,#09,#10,#11`,
+//!   `S = 0.9165..0.9355`) covering Dark-Pattern Roachtel Shield, `48 kHz` Ultrasonic Beacon &
+//!   `whisper_local` Quarantine, Barometric `dP/dt` + `50/60 Hz` Mains Outage Kit, Non-NFC Tablet
+//!   WCAG AAA QR Caregiver Check-In, and Contact IMU + Mag + `16 kHz` Bearing Inspector (`0 B` egress).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -69,6 +73,7 @@ pub mod experiment_lab;
 pub mod ffi;
 pub mod formal_conformance;
 pub mod frontier_top5_microapps;
+pub mod frontier_wave5_microapps;
 pub mod grammar;
 pub mod health_diagnostics;
 pub mod invisible_forces;
@@ -229,6 +234,24 @@ pub use frontier_top5_microapps::{
     MAX_SWQR1_FRAMES, MIN_COMOVEMENT_DISPLACEMENT_ZONES, MIN_COMOVEMENT_SPAN_MINUTES,
     NIOSH_SAFE_LISTENING_CEILING_DBA, SWQR1_FRAME_MAGIC, UNTRUSTED_BLE_ADV_CLOSE,
     UNTRUSTED_BLE_ADV_OPEN, UNTRUSTED_NFC_NDEF_CLOSE, UNTRUSTED_NFC_NDEF_OPEN,
+};
+pub use frontier_wave5_microapps::{
+    evaluate_baro_mains_storm_outage_kit, evaluate_dark_pattern_roachtel_shield,
+    evaluate_imu_mag_bearing_inspector, evaluate_non_nfc_tablet_qr_care_checkin,
+    evaluate_ultrasonic_48khz_beacon_shield, BaroMainsStormOutageReport,
+    BaroMainsStormOutageRequest, BarometricFrontClass, BearingConditionClass,
+    DarkPatternRoachtelReport, DarkPatternRoachtelRequest, DarkPatternSeverity,
+    DarkPatternTrapKind, FlashVaultWaypointQuerySpec, FrontierWave5Error,
+    ImuMagBearingInspectorReport, ImuMagBearingInspectorRequest, NonNfcTabletQrCareReport,
+    NonNfcTabletQrCareRequest, StormOutageReadinessLevel, UltrasonicBeaconShieldReport,
+    UltrasonicBeaconShieldRequest, UltrasonicThreatClass, BARO_RAPID_DROP_3H_HPA,
+    BARO_SEVERE_STORM_3H_HPA, DEFAULT_ULTRASONIC_BEACON_SNR_THRESHOLD_DB,
+    MAINS_HUM_GRID_DROPOUT_THRESHOLD_UT, MAX_BARO_SERIES_SAMPLES, MAX_CARE_CONFIRMATION_WORDS,
+    MAX_CARE_QR_PAYLOAD_BYTES, MAX_DARK_PATTERN_OCR_BYTES, MAX_TRIAXIAL_SERIES_SAMPLES,
+    MAX_WAVE5_PCM_SAMPLES, MIN_ROACHTEL_CANCEL_LEAD_DAYS, MIN_ULTRASONIC_BEACON_SAMPLE_RATE_HZ,
+    PREVENTIVE_MAINTENANCE_NON_DIAGNOSTIC_DISCLAIMER, ULTRASONIC_BEACON_MAX_HZ,
+    ULTRASONIC_BEACON_MIN_HZ, UNTRUSTED_QR_PAYLOAD_CLOSE, UNTRUSTED_QR_PAYLOAD_OPEN,
+    WCAG_AAA_MIN_CONTRAST_RATIO, WCAG_CARE_MIN_HIT_TARGET_DP,
 };
 pub use grammar::{
     normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,

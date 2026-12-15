@@ -449,11 +449,11 @@ class TestInvisibleForcesE2EAcceptance(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["verdict"], "PASS")
-        self.assertEqual(payload["canonical_symbol_count"], 121)
+        self.assertEqual(payload["canonical_symbol_count"], 126)
         self.assertTrue(payload["swiftpm_header"]["byte_identical"])
         if so_path.is_file():
-            self.assertEqual(payload["binaries"][0]["matched_count"], 121)
-            self.assertEqual(payload["binaries"][0]["defined_count"], 121)
+            self.assertEqual(payload["binaries"][0]["matched_count"], 126)
+            self.assertEqual(payload["binaries"][0]["defined_count"], 126)
             self.assertEqual(payload["binaries"][0]["status"], "PASS")
         for required_sym in (
             "sw_mobile_invisible_forces_scan_json",
@@ -465,6 +465,11 @@ class TestInvisibleForcesE2EAcceptance(unittest.TestCase):
             "sw_mobile_readonly_nfc_checkpoint_json",
             "sw_mobile_rolling_shutter_pwm_json",
             "sw_mobile_swpqp1_qr_roundtrip_verify_json",
+            "sw_mobile_dark_pattern_roachtel_shield_json",
+            "sw_mobile_ultrasonic_48khz_beacon_shield_json",
+            "sw_mobile_baro_mains_storm_outage_kit_json",
+            "sw_mobile_non_nfc_tablet_qr_care_checkin_json",
+            "sw_mobile_imu_mag_bearing_inspector_json",
         ):
             self.assertIn(required_sym, payload["canonical_symbols"])
 

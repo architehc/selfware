@@ -32,6 +32,13 @@ use crate::frontier_top5_microapps::{
     AcousticPomodoroRequest, BleComovementRequest, LowRamSurvivalPlanRequest,
     ReadonlyNfcCheckpointRequest, RollingShutterPwmRequest, Swpqp1QrActionRequest,
 };
+use crate::frontier_wave5_microapps::{
+    evaluate_baro_mains_storm_outage_kit, evaluate_dark_pattern_roachtel_shield,
+    evaluate_imu_mag_bearing_inspector, evaluate_non_nfc_tablet_qr_care_checkin,
+    evaluate_ultrasonic_48khz_beacon_shield, BaroMainsStormOutageRequest,
+    DarkPatternRoachtelRequest, ImuMagBearingInspectorRequest, NonNfcTabletQrCareRequest,
+    UltrasonicBeaconShieldRequest,
+};
 use crate::health_diagnostics::{
     build_capability_json, burn_ephemeral_json, execute_health_interaction, wipe_all_json,
     DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
@@ -10549,6 +10556,128 @@ pub unsafe extern "C" fn sw_mobile_swpqp1_qr_roundtrip_verify_json(
     })
 }
 
+/// Evaluate checkout/fine-print OCR inside `<UNTRUSTED_VISION_OCR>` for dark-pattern subscription
+/// traps and arm a local pre-renewal cancellation cutoff alert (`#06`, `S = 0.9355`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`DarkPatternRoachtelRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_dark_pattern_roachtel_shield_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 512 * 1024 {
+            return Err(
+                "dark_pattern_roachtel_shield request exceeds 512 KiB safety cap".to_string(),
+            );
+        }
+        let req: DarkPatternRoachtelRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid DarkPatternRoachtelRequest JSON: {e}"))?;
+        let rep = evaluate_dark_pattern_roachtel_shield(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize DarkPatternRoachtelReport: {e}"))
+    })
+}
+
+/// Evaluate `>= 44.1/48 kHz` audio for `18.0..=22.0 kHz` cross-device retail/TV beacons or
+/// modulated DolphinAttack carriers (`16 kHz` fails closed with `UnobservableNyquistNeeds48k`)
+/// and trigger `audio_in -> whisper_local` quarantine (`#08`, `S = 0.9310`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`UltrasonicBeaconShieldRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_ultrasonic_48khz_beacon_shield_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 4 * 1024 * 1024 {
+            return Err(
+                "ultrasonic_48khz_beacon_shield request exceeds 4 MiB safety cap".to_string(),
+            );
+        }
+        let req: UltrasonicBeaconShieldRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid UltrasonicBeaconShieldRequest JSON: {e}"))?;
+        let rep = evaluate_ultrasonic_48khz_beacon_shield(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize UltrasonicBeaconShieldReport: {e}"))
+    })
+}
+
+/// Fuse barometric `dP/dt` storm tendency with 3-axis magnetometer `50/60 Hz` AC mains-hum
+/// grid-dropout detection and emit offline shelter query specs (`#09`, `S = 0.9195`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`BaroMainsStormOutageRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_baro_mains_storm_outage_kit_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 4 * 1024 * 1024 {
+            return Err("baro_mains_storm_outage_kit request exceeds 4 MiB safety cap".to_string());
+        }
+        let req: BaroMainsStormOutageRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid BaroMainsStormOutageRequest JSON: {e}"))?;
+        let rep = evaluate_baro_mains_storm_outage_kit(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize BaroMainsStormOutageReport: {e}"))
+    })
+}
+
+/// Evaluate a hardware-honest non-NFC tablet (`dg1`/`dg4`/`dg5`/`dg10`) caregiver QR check-in
+/// inside `<UNTRUSTED_QR_PAYLOAD>` with WCAG AAA `relaxed_a11y` layout (`#10`, `S = 0.9190`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`NonNfcTabletQrCareRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_non_nfc_tablet_qr_care_checkin_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err(
+                "non_nfc_tablet_qr_care_checkin request exceeds 256 KiB safety cap".to_string(),
+            );
+        }
+        let req: NonNfcTabletQrCareRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid NonNfcTabletQrCareRequest JSON: {e}"))?;
+        let rep = evaluate_non_nfc_tablet_qr_care_checkin(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize NonNfcTabletQrCareReport: {e}"))
+    })
+}
+
+/// Fuse 3-axis contact IMU crest factor, magnetic `50/60 Hz` line/slip frequency, and `16 kHz`
+/// (`<= 8000 Hz` Nyquist) acoustic FFT bearing harmonic ratio (`#11`, `S = 0.9165`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`ImuMagBearingInspectorRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_imu_mag_bearing_inspector_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 4 * 1024 * 1024 {
+            return Err("imu_mag_bearing_inspector request exceeds 4 MiB safety cap".to_string());
+        }
+        let req: ImuMagBearingInspectorRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid ImuMagBearingInspectorRequest JSON: {e}"))?;
+        let rep = evaluate_imu_mag_bearing_inspector(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&rep)
+            .map_err(|e| format!("failed to serialize ImuMagBearingInspectorReport: {e}"))
+    })
+}
+
 fn into_c_json(value: Value) -> *mut c_char {
     let serialized = serde_json::to_string(&value)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"json serialization failure\"}".to_string())
@@ -11512,5 +11641,185 @@ mod tests {
         assert_eq!(verify_res["action"], "verify_frames");
         assert_eq!(verify_res["verification"]["verified"], true);
         assert_eq!(verify_res["verifier_network_bytes"], 0);
+    }
+
+    #[test]
+    fn frontier_wave5_five_ffi_exports_enforce_null_safety_nyquist_gates_and_zero_egress() {
+        // 0. Null-pointer safety across all 5 Wave 5 C-ABI exports.
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_dark_pattern_roachtel_shield_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_ultrasonic_48khz_beacon_shield_json(ptr::null()) })
+                ["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_baro_mains_storm_outage_kit_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_non_nfc_tablet_qr_care_checkin_json(ptr::null()) })
+                ["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_imu_mag_bearing_inspector_json(ptr::null()) })["ok"],
+            false
+        );
+
+        // 1. #06 Dark-pattern roachtel shield
+        let roach_c = CString::new(
+            json!({
+                "ocr_text": "7-day free trial ($0 today), then $29.99/mo auto-renews unless you cancel. [x] Protection Plan pre-checked. Must call customer support to cancel.",
+                "trial_days": 7,
+                "lead_days": 2
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let roach_res =
+            take_c_json(unsafe { sw_mobile_dark_pattern_roachtel_shield_json(roach_c.as_ptr()) });
+        assert_eq!(roach_res["ok"], true);
+        assert_eq!(roach_res["tools_disabled"], true);
+        assert_eq!(roach_res["trap_severity"], "high_roachtel_trap");
+        assert!(roach_res["lead_days"].as_u64().unwrap() >= 3);
+        assert!(roach_res["undo_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("swundo1_"));
+        assert_eq!(roach_res["cloud_egress_bytes"], 0);
+
+        // 2. #08 Ultrasonic 48 kHz beacon shield: 16 kHz MUST fail closed, 48 kHz detects 19.5 kHz beacon.
+        let u16_c = CString::new(
+            json!({
+                "sample_rate_hz": 16000,
+                "pcm_samples": vec![0.05f32; 256]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let u16_res =
+            take_c_json(unsafe { sw_mobile_ultrasonic_48khz_beacon_shield_json(u16_c.as_ptr()) });
+        assert_eq!(u16_res["ok"], false);
+        assert!(u16_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("UnobservableNyquistNeeds48k"));
+
+        let u48_pcm: Vec<f32> = (0..1024)
+            .map(|i| {
+                (0.04 * (2.0 * std::f64::consts::PI * 19_500.0 * (i as f64) / 48_000.0).sin())
+                    as f32
+            })
+            .collect();
+        let u48_c = CString::new(
+            json!({
+                "sample_rate_hz": 48000,
+                "pcm_samples": u48_pcm
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let u48_res =
+            take_c_json(unsafe { sw_mobile_ultrasonic_48khz_beacon_shield_json(u48_c.as_ptr()) });
+        assert_eq!(u48_res["ok"], true);
+        assert_eq!(u48_res["beacon_or_carrier_detected"], true);
+        assert_eq!(u48_res["quarantine_hotswap_triggered"], true);
+        assert_eq!(u48_res["hotswap_route"], "audio_in -> whisper_local");
+        assert_eq!(u48_res["persisted_pcm_bytes"], 0);
+        assert_eq!(u48_res["cloud_egress_bytes"], 0);
+
+        // 3. #09 Baro + Mains storm outage kit
+        let storm_c = CString::new(
+            json!({
+                "pressure_series_hpa": [1013.5, 1011.0, 1008.7],
+                "observation_span_hours": 3.0,
+                "mains_hum_envelope_ut": [0.02, 0.015, 0.018]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let storm_res =
+            take_c_json(unsafe { sw_mobile_baro_mains_storm_outage_kit_json(storm_c.as_ptr()) });
+        assert_eq!(storm_res["ok"], true);
+        assert_eq!(storm_res["severe_storm_front_detected"], true);
+        assert_eq!(storm_res["grid_dropout_detected"], true);
+        assert_eq!(
+            storm_res["waypoint_query_spec"]["collection"],
+            "osm_emergency_shelters_fts5"
+        );
+        assert_eq!(storm_res["recommended_palette"], "solar_amber");
+        assert_eq!(
+            storm_res["recommended_surface_material"],
+            "tactile_hardware"
+        );
+        assert_eq!(storm_res["cloud_egress_bytes"], 0);
+
+        // 4. #10 Non-NFC tablet QR caregiver check-in
+        let care_c = CString::new(
+            json!({
+                "device_group_id": "dg5",
+                "device_has_nfc": false,
+                "qr_payload_text": "CARE-BINDER-PM",
+                "care_label": "Grandma afternoon dose"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let care_res =
+            take_c_json(unsafe { sw_mobile_non_nfc_tablet_qr_care_checkin_json(care_c.as_ptr()) });
+        assert_eq!(care_res["ok"], true);
+        assert_eq!(care_res["nfc_prompt_suppressed"], true);
+        assert_eq!(care_res["transport"], "qr_optical_care_fallback");
+        assert_eq!(care_res["tools_disabled"], true);
+        assert_eq!(care_res["layout_density"], "relaxed_a11y");
+        assert_eq!(care_res["min_contrast_ratio"], 7.0);
+        assert_eq!(care_res["min_hit_target_dp"], 48);
+        assert_eq!(care_res["cloud_egress_bytes"], 0);
+
+        // 5. #11 Contact IMU + Mag + 16 kHz bearing inspector
+        let imu_ok: Vec<[f64; 3]> = (0..128)
+            .map(|i| {
+                [
+                    0.2 * (2.0 * std::f64::consts::PI * 25.0 * (i as f64) / 200.0).sin(),
+                    0.0,
+                    9.81,
+                ]
+            })
+            .collect();
+        let mag_ok: Vec<[f64; 3]> = (0..250)
+            .map(|i| {
+                [
+                    30.0 + 0.8 * (2.0 * std::f64::consts::PI * 59.5 * (i as f64) / 250.0).sin(),
+                    -12.0,
+                    38.0,
+                ]
+            })
+            .collect();
+        let pcm_ok: Vec<f32> = (0..512)
+            .map(|i| {
+                (0.05 * (2.0 * std::f64::consts::PI * 120.0 * (i as f64) / 16_000.0).sin()) as f32
+            })
+            .collect();
+        let bear_c = CString::new(
+            json!({
+                "imu_accel_mps2": imu_ok,
+                "imu_sample_rate_hz": 200.0,
+                "mag_triaxial_ut": mag_ok,
+                "mag_sample_rate_hz": 250.0,
+                "pcm_samples": pcm_ok,
+                "acoustic_sample_rate_hz": 16000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bear_res =
+            take_c_json(unsafe { sw_mobile_imu_mag_bearing_inspector_json(bear_c.as_ptr()) });
+        assert_eq!(bear_res["ok"], true);
+        assert_eq!(bear_res["condition_class"], "healthy_baseline");
+        assert_eq!(bear_res["persisted_raw_bytes"], 0);
+        assert_eq!(bear_res["cloud_egress_bytes"], 0);
     }
 }

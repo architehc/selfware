@@ -1349,6 +1349,63 @@ char *sw_mobile_swpqp1_qr_roundtrip_verify_json(
     const char *request_json_utf8
 );
 
+/**
+ * Evaluate checkout/fine-print OCR inside `<UNTRUSTED_VISION_OCR>` (`tools_disabled: true`) for
+ * hidden auto-renewal, trial-to-paid traps, pre-checked upsells, and roachtel cancel asymmetry,
+ * arming a local pre-renewal cancellation cutoff alert (`#06`, `S = 0.9355`, `lead_days >= 3`,
+ * reversible `swundo1_*` `undo_token`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_dark_pattern_roachtel_shield_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Evaluate `>= 44.1/48 kHz` audio over `Zeroizing<Vec<f32>>` (`persisted_pcm_bytes == 0`) for
+ * narrowband `18.0..22.0 kHz` cross-device retail/TV beacons or modulated DolphinAttack carriers
+ * (`16 kHz` fails closed with `UnobservableNyquistNeeds48k`; `snr_db >= 12.0` triggers
+ * `audio_in -> whisper_local` quarantine hot-swap; `#08`, `S = 0.9310`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_ultrasonic_48khz_beacon_shield_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Fuse barometric pressure tendency (`dp_3h_hpa <= -2.0` rapid drop / `<= -4.0` severe storm front)
+ * with 3-axis magnetometer `50/60 Hz` AC mains-hum envelope (`mains_hum_ut < 0.08` grid-dropout
+ * detection) inside `Zeroizing` buffers, emitting an offline readiness checklist and flash-vault
+ * `osm_emergency_shelters_fts5` waypoint query spec (`#09`, `S = 0.9195`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_baro_mains_storm_outage_kit_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Evaluate a hardware-honest caregiver check-in for non-NFC tablets (`dg1`, `dg4`, `dg5`, `dg10`),
+ * suppressing fake NFC prompts (`nfc_prompt_suppressed: true`, `transport: "qr_optical_care_fallback"`),
+ * quarantining QR payloads inside `<UNTRUSTED_QR_PAYLOAD>` (`tools_disabled: true`), enforcing
+ * WCAG AAA `relaxed_a11y` (`min_contrast_ratio: 7.0`, `min_hit_target_dp: 48`), and emitting a
+ * reversible `swundo1_*` receipt (`#10`, `S = 0.9190`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_non_nfc_tablet_qr_care_checkin_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Fuse 3-axis contact IMU crest factor (`peak / rms`), magnetic `50/60 Hz` line/slip frequency,
+ * and `16 kHz` (`<= 8000 Hz` Nyquist) acoustic FFT bearing harmonic ratio inside `Zeroizing`
+ * buffers (`persisted_raw_bytes == 0`), classifying `healthy_baseline`, `early_lubrication_wear`,
+ * or `imbalance_or_bearing_fault` with a mandatory non-diagnostic preventive maintenance disclaimer
+ * (`#11`, `S = 0.9165`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_imu_mag_bearing_inspector_json(
+    const char *request_json_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

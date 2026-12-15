@@ -1567,5 +1567,6 @@ fun FrontierMicroAppsAndPqQrPanel(
                 )
             }
         )
+        FrontierWave5ShieldAndOutageSection()
     }
 }

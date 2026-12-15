@@ -198,12 +198,16 @@ import design.selfware.substrate.ui.UnifiedStudioRoute
 import design.selfware.substrate.ui.UnifiedStudioSwitcherSection
 import design.selfware.substrate.ui.ViewportMetrics
 import design.selfware.substrate.ui.HardwareExperimentLabStudioScreen
+import design.selfware.substrate.ui.SingularityJourneyLauncherCard
 import design.selfware.substrate.ui.SovereignFlowyLoadingGalleryScreen
 import design.selfware.substrate.ui.SovereignFlowyLoadingScreen
 import design.selfware.substrate.ui.SovereignLoadingCanvasStyle
 import design.selfware.substrate.ui.SovereignLoadingRouter
+import design.selfware.substrate.ui.SovereignModelHealthLauncherCard
+import design.selfware.substrate.ui.SovereignModelHealthSheet
 import design.selfware.substrate.ui.SovereignRuntimeWaitingPhase
 import design.selfware.substrate.ui.SovereignSaasCoworkStudioScreen
+import design.selfware.substrate.ui.SovereignSingularityJourneySheet
 import design.selfware.substrate.ui.VisionSelfMaintenanceStudioScreen
 import design.selfware.substrate.ui.WorkspaceScmSheet
 import design.selfware.substrate.ui.ZERO_BYTES_NBSP
@@ -303,6 +307,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var showLoadingGallerySheet by mutableStateOf(false)
     private var previewLoadingCanvasStyle by mutableStateOf<SovereignLoadingCanvasStyle?>(null)
     private var showInvisibleForcesSheet by mutableStateOf(false)
+    private var showSingularityJourneySheet by mutableStateOf(false)
+    private var showModelHealthSheet by mutableStateOf(false)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -420,6 +426,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (intent?.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) == true) {
             showInvisibleForcesSheet = true
         }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false) == true) {
+            showSingularityJourneySheet = true
+        }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false) == true) {
+            showModelHealthSheet = true
+        }
         UnifiedStudioRoute.fromWireId(intent?.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
             activeStudioRoute = route
         }
@@ -523,98 +535,87 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
 
-                    // Unified 1-Tap Sovereign Studio Overlays (Studios #1–#6: Sculptor, PQ Wallet + Percolator + Publish, Hardware & swpoh1, 4-File Markdown Context, Heartbeat + Pipeline + Synergies, Deep Assistant + 16 Permissions + Vault v2)
+                    // Unified 1-Tap Sovereign Studio Overlays (Studios #1–#10)
+                    // Wrap in an outer Box with `route.modalTestTag` so child screens retain their own root `.testTag(...)` without Compose semantics shadowing.
                     BackHandler(enabled = activeStudioRoute != null) {
                         activeStudioRoute = null
                     }
-                    when (activeStudioRoute) {
-                        UnifiedStudioRoute.LIVE_UI_SCULPTOR -> {
-                            LiveUiSculptorSheet(
-                                isDualPane = false,
-                                onDismiss = { activeStudioRoute = null },
-                                modifier = Modifier.testTag(UnifiedStudioRoute.LIVE_UI_SCULPTOR.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH -> {
-                            PqWalletPercolatorAndPublishScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ -> {
-                            val liveHardwareState = remember {
-                                HardwareSetupAndHumanPqState.forLiveAndroidHost(this@MainActivity)
+                    activeStudioRoute?.let { route ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag(route.modalTestTag)
+                        ) {
+                            when (route) {
+                                UnifiedStudioRoute.LIVE_UI_SCULPTOR -> {
+                                    LiveUiSculptorSheet(
+                                        isDualPane = false,
+                                        onDismiss = { activeStudioRoute = null }
+                                    )
+                                }
+                                UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH -> {
+                                    PqWalletPercolatorAndPublishScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ -> {
+                                    val liveHardwareState = remember {
+                                        HardwareSetupAndHumanPqState.forLiveAndroidHost(this@MainActivity)
+                                    }
+                                    HardwareSetupAndHumanPqScreen(
+                                        initialState = liveHardwareState,
+                                        onClose = { activeStudioRoute = null },
+                                        onNextStepAction = { action ->
+                                            activeStudioRoute = UnifiedStudioRoute.fromSetupNextStep(action)
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE -> {
+                                    MarkdownContextWorkspaceScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY -> {
+                                    HeartbeatPipelineAndSynergyScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS -> {
+                                    DeepAssistantAndMigrationsScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.AUTOMATION_DATAFLOW -> {
+                                    AutomationDataflowStudioScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.VISION_SELF_MAINTENANCE -> {
+                                    VisionSelfMaintenanceStudioScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB -> {
+                                    HardwareExperimentLabStudioScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK -> {
+                                    SovereignSaasCoworkStudioScreen(
+                                        onClose = { activeStudioRoute = null },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
                             }
-                            HardwareSetupAndHumanPqScreen(
-                                initialState = liveHardwareState,
-                                onClose = { activeStudioRoute = null },
-                                onNextStepAction = { action ->
-                                    activeStudioRoute = UnifiedStudioRoute.fromSetupNextStep(action)
-                                },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ.modalTestTag)
-                            )
                         }
-                        UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE -> {
-                            MarkdownContextWorkspaceScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY -> {
-                            HeartbeatPipelineAndSynergyScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS -> {
-                            DeepAssistantAndMigrationsScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.AUTOMATION_DATAFLOW -> {
-                            AutomationDataflowStudioScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.AUTOMATION_DATAFLOW.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.VISION_SELF_MAINTENANCE -> {
-                            VisionSelfMaintenanceStudioScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.VISION_SELF_MAINTENANCE.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB -> {
-                            HardwareExperimentLabStudioScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB.modalTestTag)
-                            )
-                        }
-                        UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK -> {
-                            SovereignSaasCoworkStudioScreen(
-                                onClose = { activeStudioRoute = null },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag(UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK.modalTestTag)
-                            )
-                        }
-                        null -> Unit
                     }
 
                     // All-6 Live Artistic Flowy Loading Canvases Preview Gallery (intent-extra / BrowserStack QA)
@@ -653,6 +654,28 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         )
                     }
 
+                    // Self-Singularity & Privacy Progression Overlay
+                    BackHandler(enabled = showSingularityJourneySheet) {
+                        showSingularityJourneySheet = false
+                    }
+                    if (showSingularityJourneySheet) {
+                        SovereignSingularityJourneySheet(
+                            reduceMotion = isThermalThrottled,
+                            onClose = { showSingularityJourneySheet = false }
+                        )
+                    }
+
+                    // 10-Axis Model Doctor & Safety Passports Overlay
+                    BackHandler(enabled = showModelHealthSheet) {
+                        showModelHealthSheet = false
+                    }
+                    if (showModelHealthSheet) {
+                        SovereignModelHealthSheet(
+                            reduceMotion = isThermalThrottled,
+                            onClose = { showModelHealthSheet = false }
+                        )
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -679,16 +702,46 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val requestedRoute = UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))
+        val requestedGallery = shouldOpenLoadingGalleryFromIntentExtras(
+            intent.getBooleanExtra(EXTRA_OPEN_LOADING_GALLERY, false),
+            intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE),
+            intent.getStringExtra(EXTRA_PREVIEW_LOADING_STYLE)
+        )
+        val hasExplicitOverlayTarget = requestedRoute != null ||
+            requestedGallery ||
+            intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) ||
+            intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) ||
+            intent.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false) ||
+            intent.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false)
+        if (hasExplicitOverlayTarget) {
+            activeStudioRoute = null
+            showLoadingGallerySheet = false
+            showInvisibleForcesSheet = false
+            showSingularityJourneySheet = false
+            showModelHealthSheet = false
+            showHealthDiagnosticsSheet = false
+        }
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
             showHealthDiagnosticsSheet = true
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false)) {
             showInvisibleForcesSheet = true
         }
-        UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
-            activeStudioRoute = route
+        if (intent.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false)) {
+            showSingularityJourneySheet = true
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false)) {
+            showModelHealthSheet = true
+        }
+        if (requestedRoute != null) {
+            activeStudioRoute = requestedRoute
         }
         applyLoadingGalleryIntent(intent)
+    }
+
+    fun dispatchTourIntent(intent: Intent) {
+        onNewIntent(intent)
     }
 
     private fun applyLoadingGalleryIntent(launchIntent: Intent?) {
@@ -1996,6 +2049,24 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     onClick = {
                         onUserInteracted()
                         onOpenInvisibleForces()
+                    }
+                )
+
+                // Self-Singularity & Privacy Progression entry card
+                SingularityJourneyLauncherCard(
+                    accentColor = accentColor,
+                    onClick = {
+                        onUserInteracted()
+                        showSingularityJourneySheet = true
+                    }
+                )
+
+                // 10-Axis Model Doctor & Safety Passports entry card
+                SovereignModelHealthLauncherCard(
+                    accentColor = accentColor,
+                    onClick = {
+                        onUserInteracted()
+                        showModelHealthSheet = true
                     }
                 )
 
@@ -3455,6 +3526,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     companion object {
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
         const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"
+        const val EXTRA_OPEN_SINGULARITY_JOURNEY = "open_singularity_journey"
+        const val EXTRA_OPEN_MODEL_HEALTH = "open_model_health"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
         const val EXTRA_OPEN_LOADING_GALLERY = "open_loading_gallery"
         const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"

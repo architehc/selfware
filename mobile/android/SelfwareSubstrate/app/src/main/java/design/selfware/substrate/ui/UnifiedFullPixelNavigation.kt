@@ -530,3 +530,151 @@ fun InvisibleForcesAndCoachLauncherCard(
         }
     }
 }
+
+/**
+ * 1-Tap Launcher Card for Self-Singularity & Privacy Progression (`SovereignSingularityJourneySheet`),
+ * additive entry point preserving `UnifiedStudioRoute.STUDIO_COUNT == 10`.
+ */
+@Composable
+fun SingularityJourneyLauncherCard(
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("singularity_journey_entry_card")
+            .semantics {
+                role = Role.Button
+                contentDescription = "Self-Singularity & Privacy Journey. Dual-Ring Privacy & Compute Unlocks, 5 Post-Quantum Proofs"
+            }
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Self-Singularity & Privacy Journey",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = ltrToken("Dual-Ring Privacy & Agency · Mechanistic Compute · 5 PQ Proofs"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!stackBadges) {
+                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                }
+            }
+            if (stackBadges) {
+                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+            }
+        }
+    }
+}
+
+/**
+ * 1-Tap Launcher Card for the 10-Axis Model Doctor & Safety Passports (`SovereignModelHealthSheet`),
+ * additive entry point preserving `UnifiedStudioRoute.STUDIO_COUNT == 10`.
+ */
+@Composable
+fun SovereignModelHealthLauncherCard(
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("model_health_doctor_entry_card")
+            .semantics {
+                role = Role.Button
+                contentDescription = "10-Axis Model Doctor & swpass-v1 Passports. Sleeper & Abliteration Shield, Looped Depth Guard"
+            }
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VerifiedUser,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "10-Axis Model Doctor & Safety Passports",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = ltrToken("swpass-v1 Trust Shield · Looped L=1..4 Clamp · Quarantine Airlock"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!stackBadges) {
+                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                }
+            }
+            if (stackBadges) {
+                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+            }
+        }
+    }
+}

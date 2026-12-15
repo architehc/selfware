@@ -843,12 +843,14 @@ public final class FrontierMicroAppsAndPqQrViewModel: ObservableObject {
     @Published public var nfcState: FrontierNfcCheckpointState
     @Published public var pwmReport: FrontierPwmFlickerReport
     @Published public var pomodoroState: FrontierAcousticPomodoroState
+    public let wave5Model: FrontierWave5ShieldAndOutageViewModel
 
     private let initialFreeRamMib: Int64
 
     public init(initialFreeRamMib: Int64? = nil) {
         let ram = initialFreeRamMib ?? FrontierLowRamTurboQuantEvaluator.probeDeviceFreeRamMib()
         self.initialFreeRamMib = ram
+        self.wave5Model = FrontierWave5ShieldAndOutageViewModel()
         self.lowRamState = FrontierLowRamTurboQuantEvaluator.evaluate(
             measuredFreeRamMib: ram,
             simulateDg5Survival: false
@@ -1000,6 +1002,7 @@ public struct FrontierMicroAppsAndPqQrSectionView: View {
             nfcCheckpointCard
             pwmFlickerCard
             acousticPomodoroCard
+            FrontierWave5ShieldAndOutageSection(model: model.wave5Model)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("frontier_microapps_and_pqqr_panel")

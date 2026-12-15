@@ -1741,6 +1741,27 @@ _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         size_bytes=3_823_649,
         filename="lora_pack_ux_smart_forgiving-fg270m-v5_1-r8.safetensors",
     ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-selfware-functions",
+        display_name="Domain-Pack LoRA: Selfware CLI, Native Engine, 60-Tool Agent & Mobile Bridge",
+        style_family="domain_selfware_functions",
+        description=(
+            "Rank-8 BF16 Wave 5 domain LoRA on FunctionGemma 270M v5.1 (-73.66% val loss, "
+            "-64.05% OOD bench NLL, 46.67% safety anchors, PR=4.412, 97.97% variance-orthogonal "
+            "to b08 safety vaccine, 99.63% cross-subspace energy isolation @ alpha*=0.4278 "
+            "across 80/80 Selfware AST capability units)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="4804667df7e8b59c5ceb4ce0ee0c59bd3ec830e18545b5a24792f22c12073186",
+        size_bytes=3_823_649,
+        filename="lora_pack_selfware_functions-fg270m-v5_1-r8.safetensors",
+    ),
 )
 
 CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(
@@ -1755,16 +1776,18 @@ _CANONICAL_HARDWARE_DSP_HEADS: Tuple[HardwareDspHead, ...] = (
         sensor_modality="rf_sdr_iq",
         description=(
             "Strictly passive RX-only USB-C / RTL-SDR IQ waterfall & modulation classifier "
-            "(FM, NOAA weather, ADS-B, ISM telemetry; transmit_capable=False enforced fail-closed). "
-            "Rule 3 honest hold: Mehhta/rf_classify@311ee171 (1,295,708 B, MIT, LFS e5bd9756...) "
-            "returns HTTP 401 gated='auto' on Zero-PII anonymous mobile fetch; awaiting "
-            "models.selfware.design CDN mirror & ONNX binary scan before verified_pinned."
+            "(24.0-1766.0 MHz: FM, NOAA 162 MHz, ADS-B 1090 MHz, Sub-GHz ISM OOK/FSK, broadband RFI; "
+            "sovereign_rf_rx_iq_classifier_v1.onnx 69,506 B ONNX IRv8 verified, Apache-2.0, "
+            "30/30 class accuracy, transmit_capable=False enforced fail-closed, 0 B cloud egress)."
         ),
         rf_policy=RF_POLICY_RX_ONLY,
         transmit_capable=False,
         max_size_mb=4.0,
-        estimated_size_mb=1.24,
-        status="training_ready_pending_gpu",
+        estimated_size_mb=0.07,
+        status="verified_pinned",
+        license_spdx="apache-2.0",
+        size_bytes=69_506,
+        sha256="f6dac31eca27925cf6f47267d3849efe9533e87a0d8122a325bad4a8894bf6ef",
     ),
     HardwareDspHead(
         head_id="dsp-acoustic-fft-anomaly-v1",

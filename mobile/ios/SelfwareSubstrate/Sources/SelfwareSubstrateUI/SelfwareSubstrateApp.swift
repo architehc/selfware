@@ -2017,6 +2017,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case sovereignSaasCowork = "sovereign_saas_cowork"
     case loadingGallery = "loading_gallery"
     case invisibleForcesCoach = "invisible_forces_coach"
+    case singularityJourney = "singularity_journey"
+    case modelHealth = "model_health"
 
     public var id: String { rawValue }
 
@@ -2039,6 +2041,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case "switch": return .switchApp
         case "loading_gallery": return .loadingGallery
         case "invisible_forces_coach", "invisible_forces": return .invisibleForcesCoach
+        case "singularity_journey", "singularity": return .singularityJourney
+        case "model_health", "model_doctor": return .modelHealth
         default: return Self(rawValue: raw)
         }
     }
@@ -2085,6 +2089,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqWallet: return "PQ Sovereign Wallet"
         case .loadingGallery: return "Sovereign Flowy Canvases"
         case .invisibleForcesCoach: return "Invisible Forces & Smart Coach"
+        case .singularityJourney: return "Self-Singularity & Privacy Journey"
+        case .modelHealth: return "10-Axis Model Doctor & Safety Passports"
         }
     }
 
@@ -2108,6 +2114,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqWallet: return "Wallet"
         case .loadingGallery: return "Canvases"
         case .invisibleForcesCoach: return "Forces"
+        case .singularityJourney: return "Singularity"
+        case .modelHealth: return "Doctor"
         }
     }
 
@@ -2125,6 +2133,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignSaasCowork: return "16 Zero-Subscription SaaS Apps · Offline STT · $1,371/mo Saved"
         case .loadingGallery: return "6 Live Native Generative Waiting Canvases · 0 B Cloud"
         case .invisibleForcesCoach: return "RX-Only RF · Nyquist FFT · Quarantine · Forgiving Coach · Apple Pay"
+        case .singularityJourney: return "Dual-Ring Privacy & Agency · Mechanistic Compute · 5 PQ Proofs"
+        case .modelHealth: return "swpass-v1 Trust Shield · Looped L=1..4 Clamp · Quarantine Airlock"
         default: return studioTitle
         }
     }
@@ -2149,6 +2159,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .pqWallet: return "key.fill"
         case .loadingGallery: return "sparkles"
         case .invisibleForcesCoach: return "waveform.badge.magnifyingglass"
+        case .singularityJourney: return "crown.fill"
+        case .modelHealth: return "stethoscope"
         }
     }
 
@@ -2166,6 +2178,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignSaasCowork: return "0\u{00A0}B SAAS"
         case .loadingGallery: return "6 CANVASES"
         case .invisibleForcesCoach: return "0\u{00A0}B SENSORS"
+        case .singularityJourney: return "0\u{00A0}B RANK"
+        case .modelHealth: return "SWPASS-V1"
         default: return "LOCAL"
         }
     }
@@ -3065,6 +3079,14 @@ public struct SubstrateRootView: View {
                 airGapHardLock: coordinator.airGapHardLock,
                 onClose: { activeSheet = nil }
             )
+        case .singularityJourney:
+            SovereignSingularityJourneySheet(
+                onClose: { activeSheet = nil }
+            )
+        case .modelHealth:
+            SovereignModelHealthSheet(
+                onClose: { activeSheet = nil }
+            )
         }
     }
 
@@ -3237,7 +3259,7 @@ public struct SubstrateRootView: View {
             .accessibilityIdentifier("app_switcher_scroll_view")
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
 
@@ -3249,6 +3271,48 @@ public struct SubstrateRootView: View {
 
     private var appSwitcherListContent: some View {
         VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("SOVEREIGN RANK & MODEL TRUST")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+
+                ForEach([SubstrateModalSheet.singularityJourney, SubstrateModalSheet.modelHealth]) { extraSheet in
+                    Button {
+                        activeSheet = extraSheet
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: extraSheet.studioSfSymbol)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(extraSheet.studioTitle)
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Text(extraSheet.studioSubtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(SelfwarePalette.textSecondary)
+                            }
+                            Spacer(minLength: 4)
+                            HonestStatusBadge(extraSheet.studioBadgeLabel, level: .verified)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .background(SelfwarePalette.panel)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .reportHigTouchTarget(id: "switcher_\(extraSheet.rawValue)")
+                    .accessibilityIdentifier("switcher_\(extraSheet.rawValue)")
+                    .accessibilityLabel("Launch \(extraSheet.studioTitle)")
+                }
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 Text("SOVEREIGN STUDIOS (1-TAP)")
                     .font(.caption2.monospaced().weight(.bold))

@@ -80,18 +80,22 @@ struct SelfwareSubstrateIOSAppEntry: App {
 
         // Also support BrowserStack real-device preview routes in Release builds (0 B cloud).
         let launchEnv = ProcessInfo.processInfo.environment
-        if sheet == nil {
-            switch SubstrateModalSheet.fromLaunchEnvironment(launchEnv) {
+        if sheet == nil, let resolvedRoute = SubstrateModalSheet.fromLaunchEnvironment(launchEnv) {
+            switch resolvedRoute {
+            case .privacyPeripherals:
+                coord.refreshPeripheralAudit()
+            case .models:
+                coord.evaluateModelCompatibility(verifySha256: true)
+            case .switchApp:
+                coord.refreshMedicalTemplates()
             case .loadingGallery:
                 if let rawStyle = launchEnv["SELFWARE_SIM_LOADING_STYLE"] {
                     coord.previewLoadingCanvasStyle = SovereignLoadingCanvasStyle.fromWireId(rawStyle)
                 }
-                sheet = .loadingGallery
-            case .invisibleForcesCoach:
-                sheet = .invisibleForcesCoach
             default:
                 break
             }
+            sheet = resolvedRoute
         }
 
         self._coordinator = StateObject(wrappedValue: coord)
