@@ -406,6 +406,19 @@ def resolve_canonical_dataset_files(
         va = [dataset_dir / "sft_multiturn_valid.jsonl"] if (dataset_dir / "sft_multiturn_valid.jsonl").exists() else []
         gr = [dataset_dir / "grpo_groups.jsonl"] if (dataset_dir / "grpo_groups.jsonl").exists() else []
         return tr, va, [], [], gr
+    if name == "kaleido_daynight_sft_v1":
+        tr = [
+            dataset_dir / fn
+            for fn in ("fg_router_train.jsonl", "tier2_ui_builder_sft.jsonl")
+            if (dataset_dir / fn).exists()
+        ]
+        va = [dataset_dir / "fg_router_valid.jsonl"] if (dataset_dir / "fg_router_valid.jsonl").exists() else []
+        dp = (
+            [dataset_dir / "dpo_aesthetic_antislop_pairs.jsonl"]
+            if (dataset_dir / "dpo_aesthetic_antislop_pairs.jsonl").exists()
+            else []
+        )
+        return tr, va, [], dp, []
 
     tr, va, od, dp, gr = [], [], [], [], []
     for cand in ("train.jsonl", "train_mlx.jsonl", "train_master_mlx.jsonl", "sft_train.jsonl"):

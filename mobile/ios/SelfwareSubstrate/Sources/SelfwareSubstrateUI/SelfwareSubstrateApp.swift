@@ -120,6 +120,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var activeWaitingDetail: String? = nil
     /// Optional focused style pre-selected when opening `.loadingGallery` via `SELFWARE_SIM_LOADING_STYLE`.
     @Published public var previewLoadingCanvasStyle: SovereignLoadingCanvasStyle? = nil
+    /// Optional focused Nano Banana kinetic waitscreen scene pre-selected via `SELFWARE_SIM_NANO_SCENE`.
+    @Published public var previewNanoBananaScene: NanoBananaWaitScene? = nil
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -2019,6 +2021,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case invisibleForcesCoach = "invisible_forces_coach"
     case singularityJourney = "singularity_journey"
     case modelHealth = "model_health"
+    case endpointEnablement = "endpoint_enablement"
+    case kaleidoDayNight = "kaleido_day_night"
+    case nocturneNight = "nocturne_night"
+    case nanoBananaWait = "nano_banana_wait"
 
     public var id: String { rawValue }
 
@@ -2043,6 +2049,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case "invisible_forces_coach", "invisible_forces": return .invisibleForcesCoach
         case "singularity_journey", "singularity": return .singularityJourney
         case "model_health", "model_doctor": return .modelHealth
+        case "endpoint_enablement", "enablement": return .endpointEnablement
+        case "kaleido_day_night", "kaleido_day", "kaleido": return .kaleidoDayNight
+        case "nocturne_night", "kaleido_night", "nocturne": return .nocturneNight
+        case "nano_banana_wait", "nano_banana", "wait_screen": return .nanoBananaWait
         default: return Self(rawValue: raw)
         }
     }
@@ -2091,6 +2101,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .invisibleForcesCoach: return "Invisible Forces & Smart Coach"
         case .singularityJourney: return "Self-Singularity & Privacy Journey"
         case .modelHealth: return "10-Axis Model Doctor & Safety Passports"
+        case .endpointEnablement: return "Endpoint & Local-Stack Enablement"
+        case .kaleidoDayNight: return "Kaleido Day & Nocturne Night Folios"
+        case .nocturneNight: return "Nocturne Intaglio Night Folio"
+        case .nanoBananaWait: return "Nano Banana Kinetic Wait-Screens"
         }
     }
 
@@ -2116,6 +2130,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .invisibleForcesCoach: return "Forces"
         case .singularityJourney: return "Singularity"
         case .modelHealth: return "Doctor"
+        case .endpointEnablement: return "Endpoints"
+        case .kaleidoDayNight: return "Kaleido"
+        case .nocturneNight: return "Nocturne"
+        case .nanoBananaWait: return "Kinetic"
         }
     }
 
@@ -2135,6 +2153,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .invisibleForcesCoach: return "RX-Only RF · Nyquist FFT · Quarantine · Forgiving Coach · Apple Pay"
         case .singularityJourney: return "Dual-Ring Privacy & Agency · Mechanistic Compute · 5 PQ Proofs"
         case .modelHealth: return "swpass-v1 Trust Shield · Looped L=1..4 Clamp · Quarantine Airlock"
+        case .endpointEnablement: return "6-Tier Radar · 1-Tap Local Spawner · OpenRouter ZDR · selfware.toml"
+        case .kaleidoDayNight, .nocturneNight: return "Sharp 0-2px Color E-Ink · 17.1:1 Day / 14.1:1 Night WCAG AAA"
+        case .nanoBananaWait: return "Fox Wax-Press · Nocturne Astrolabe · Tensor Prism Chronograph"
         default: return studioTitle
         }
     }
@@ -2161,6 +2182,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .invisibleForcesCoach: return "waveform.badge.magnifyingglass"
         case .singularityJourney: return "crown.fill"
         case .modelHealth: return "stethoscope"
+        case .endpointEnablement: return "server.rack"
+        case .kaleidoDayNight: return "book.pages.fill"
+        case .nocturneNight: return "moon.stars.fill"
+        case .nanoBananaWait: return "seal.fill"
         }
     }
 
@@ -2180,7 +2205,21 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .invisibleForcesCoach: return "0\u{00A0}B SENSORS"
         case .singularityJourney: return "0\u{00A0}B RANK"
         case .modelHealth: return "SWPASS-V1"
+        case .endpointEnablement: return "ZDR AIRLOCK"
+        case .kaleidoDayNight, .nocturneNight: return "AAA E-INK"
+        case .nanoBananaWait: return "120\u{00A0}HZ"
         default: return "LOCAL"
+        }
+    }
+
+    /// P1 iPadOS Rule 5 sweep: multi-pane studios & full-canvas sheets adopt `.presentationSizing(.page)` on iOS 18+
+    /// so `13" iPad Air` renders a wide full-page sheet (`>= 680pt`) instead of a boxed `540x620pt` FormSheet.
+    public var usesAdaptivePageSheetSizing: Bool {
+        switch self {
+        case .morphType, .switchApp:
+            return false
+        default:
+            return true
         }
     }
 }
@@ -2803,8 +2842,14 @@ public struct SubstrateRootView: View {
         }
         .tint(coordinator.dynamicAccentColor)
         .sheet(item: $activeSheet) { sheet in
-            modalSheetContent(sheet)
-                .tint(coordinator.dynamicAccentColor)
+            if sheet.usesAdaptivePageSheetSizing {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+                    .selfwareAdaptivePageSheetSizing()
+            } else {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+            }
         }
         .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
             HealthDiagnosticsView(
@@ -3087,6 +3132,32 @@ public struct SubstrateRootView: View {
             SovereignModelHealthSheet(
                 onClose: { activeSheet = nil }
             )
+        case .endpointEnablement:
+            EndpointEnablementStudioSheet(
+                client: coordinator.healthCoreClient,
+                airGapHardLock: coordinator.airGapHardLock,
+                onClose: { activeSheet = nil }
+            )
+        case .kaleidoDayNight:
+            KaleidoArchivalDayNightStudioSheet(
+                initialMode: .archivalDay,
+                onClose: { activeSheet = nil }
+            )
+        case .nocturneNight:
+            KaleidoArchivalDayNightStudioSheet(
+                initialMode: .nocturneNight,
+                onClose: { activeSheet = nil }
+            )
+        case .nanoBananaWait:
+            NanoBananaWaitScreenStudioView(
+                initialScene: coordinator.previewNanoBananaScene ?? .kaleidoFoxWaxPressDay,
+                reduceMotionOverride: calmMode ? true : nil,
+                thermalCritical: coordinator.thermalLevel == .critical,
+                onClose: {
+                    coordinator.previewNanoBananaScene = nil
+                    activeSheet = nil
+                }
+            )
         }
     }
 
@@ -3276,7 +3347,13 @@ public struct SubstrateRootView: View {
                     .font(.caption2.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
 
-                ForEach([SubstrateModalSheet.singularityJourney, SubstrateModalSheet.modelHealth]) { extraSheet in
+                ForEach([
+                    SubstrateModalSheet.singularityJourney,
+                    SubstrateModalSheet.modelHealth,
+                    SubstrateModalSheet.endpointEnablement,
+                    SubstrateModalSheet.kaleidoDayNight,
+                    SubstrateModalSheet.nanoBananaWait,
+                ]) { extraSheet in
                     Button {
                         activeSheet = extraSheet
                     } label: {

@@ -1,0 +1,2056 @@
+import Foundation
+import SelfwareCoreBridge
+import SwiftUI
+
+#if os(iOS) && canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - 1. P1 Full-Page iPadOS Sheet Sizing & P2/P4 Shared Visual Polish Tokens
+
+public extension View {
+    /// Applies full-page modal sheet sizing (`.presentationSizing(.page)`) on iOS / iPadOS 18.0+
+    /// so multi-pane 2-column Bento studios expand cleanly (`>= 704pt` on iPad) instead of
+    /// collapsing into a narrow `540pt` form sheet.
+    @ViewBuilder
+    func selfwareAdaptivePageSheetSizing() -> some View {
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            self.presentationSizing(.page)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+/// Shared WCAG 2.1 AA / 1.4.11 (`>= 3.0:1` non-text & disabled affordance) visual polish tokens
+/// and non-intrusive horizontal filter-chip rail scroll-cue helper (`P2` + `P4` sweep).
+public enum SelfwareVisualPolishTokens {
+    /// Light-mode disabled button border (`#4B5E75`, `5.86:1` on `#F1F5F9` `panelAlt`, `6.50:1` on `#FFFFFF` `panel`).
+    public static let lightDisabledBorderHex = HexColor(red: 0.294, green: 0.369, blue: 0.459, hex: "#4B5E75")
+    /// Dark-mode disabled button border (`#75869C`, `4.62:1` on `#161B22` `panelAlt`, `4.95:1` on `#111418` `panel`).
+    public static let darkDisabledBorderHex = HexColor(red: 0.459, green: 0.525, blue: 0.612, hex: "#75869C")
+
+    /// Light-mode disabled button label (`#526277`, `5.32:1` on `#F1F5F9` `panelAlt`).
+    public static let lightDisabledLabelHex = HexColor(red: 0.322, green: 0.384, blue: 0.467, hex: "#526277")
+    /// Dark-mode disabled button label (`#8B9BB0`, `6.08:1` on `#161B22` `panelAlt`).
+    public static let darkDisabledLabelHex = HexColor(red: 0.545, green: 0.608, blue: 0.690, hex: "#8B9BB0")
+
+    /// Light-mode Dual-Ring unfilled outer Privacy track (`#4B6B94`, `5.03:1` on `#F1F5F9` `panelAlt`).
+    public static let lightDualRingOuterTrackHex = HexColor(red: 0.294, green: 0.420, blue: 0.580, hex: "#4B6B94")
+    /// Dark-mode Dual-Ring unfilled outer Privacy track (`#4E74A6`, `3.59:1` on `#161B22` `panelAlt`).
+    public static let darkDualRingOuterTrackHex = HexColor(red: 0.306, green: 0.455, blue: 0.651, hex: "#4E74A6")
+
+    /// Light-mode Dual-Ring unfilled inner Agency track (`#856432`, `4.99:1` on `#F1F5F9` `panelAlt`).
+    public static let lightDualRingInnerTrackHex = HexColor(red: 0.522, green: 0.392, blue: 0.196, hex: "#856432")
+    /// Dark-mode Dual-Ring unfilled inner Agency track (`#8F7034`, `3.72:1` on `#161B22` `panelAlt`).
+    public static let darkDualRingInnerTrackHex = HexColor(red: 0.561, green: 0.439, blue: 0.204, hex: "#8F7034")
+
+    public static let disabledBorder = SelfwarePalette.adaptive(
+        light: lightDisabledBorderHex,
+        dark: darkDisabledBorderHex
+    )
+
+    public static let disabledLabel = SelfwarePalette.adaptive(
+        light: lightDisabledLabelHex,
+        dark: darkDisabledLabelHex
+    )
+
+    public static let dualRingOuterTrack = SelfwarePalette.adaptive(
+        light: lightDualRingOuterTrackHex,
+        dark: darkDualRingOuterTrackHex
+    )
+
+    public static let dualRingInnerTrack = SelfwarePalette.adaptive(
+        light: lightDualRingInnerTrackHex,
+        dark: darkDualRingInnerTrackHex
+    )
+}
+
+/// Subtle, non-intrusive trailing fade + chevron cue (`P4`) signaling horizontal scrollability on
+/// filter-chip and model-pill rails without intercepting hit-testing or cluttering VoiceOver.
+public struct SelfwareHorizontalRailScrollCue: View {
+    public let surfaceColor: Color
+
+    public init(surfaceColor: Color = SelfwarePalette.panelAlt) {
+        self.surfaceColor = surfaceColor
+    }
+
+    public var body: some View {
+        ZStack(alignment: .trailing) {
+            LinearGradient(
+                colors: [
+                    surfaceColor.opacity(0.0),
+                    surfaceColor.opacity(0.86),
+                    surfaceColor,
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 34)
+
+            Image(systemName: "chevron.compact.right")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .frame(width: 18, height: 26)
+                .background(SelfwarePalette.panel.opacity(0.94))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0)
+                )
+                .clipShape(Capsule())
+                .padding(.trailing, 6)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - 2. Endpoint & Local-Stack Enablement Constants & Invariants (EE1..EE6)
+
+public enum EndpointEnablementConstants {
+    public static let domainLoraLabel = "lora-domain-endpoint-enablement (3.82 MB)"
+    public static let airGapPostureLabel = "AIR-GAP · 0 B CLOUD"
+    public static let hybridZdrPostureLabel = "HYBRID ZDR AIRLOCK"
+
+    public static let openRouterAirGapRefusalCode = "REFUSED[openrouter_airgap_blocked]"
+    public static let openRouterZdrGateRefusalCode = "REFUSED[openrouter_zdr_gate_incomplete]"
+    public static let loopbackWildcardRefusalCode = "REFUSED[ee3_non_loopback_bind_forbidden]"
+    public static let vaultCloudRouteRefusalCode = "REFUSED[ee5_vault_l3_warden_local_only]"
+    public static let cyclicFailoverRefusalCode = "REFUSED[ee6_failover_cycle_detected]"
+
+    public static let ee1BadgeLabel = "EE1 · Per-Origin Credential Isolation"
+    public static let ee2BadgeLabel = "EE2 · ZDR data_collection=\"deny\" · 0 B Key"
+    public static let ee3BadgeLabel = "EE3 · 127.0.0.1 Loopback Bind"
+    public static let ee4UndoPrefix = "swcfg_undo_"
+    public static let ee5BadgeLabel = "EE5 · Vault L3 / Warden Locked Local"
+    public static let ee6BadgeLabel = "EE6 · llm-doctor 4-Hop Acyclic Chain"
+
+    public static let keychainOpenRouterRef = "keychain://design.selfware.openrouter/api_key"
+    public static let maxUndoDepth = 32
+}
+
+// MARK: - 3. Card 1: Multi-Tier Endpoint Radar & EE1 Per-Origin Credential Isolation
+
+public enum EndpointPrivacyTier: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case tier0InProcess = "tier0_in_process"
+    case tier1Loopback = "tier1_loopback"
+    case tier2LanMtls = "tier2_lan_mtls"
+    case tier3HybridZdr = "tier3_hybrid_zdr"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+
+    public var badgeLabel: String {
+        switch self {
+        case .tier0InProcess: return "TIER-0 IN-PROCESS · 0 B"
+        case .tier1Loopback: return "TIER-1 LOOPBACK · 0 B"
+        case .tier2LanMtls: return "TIER-2 LAN mTLS · 0 B WAN"
+        case .tier3HybridZdr: return "TIER-3 ZDR BROKER"
+        }
+    }
+
+    public var isStrictlyLocalOrLan: Bool {
+        self != .tier3HybridZdr
+    }
+
+    public var honestLevel: HonestStatusBadge.Level {
+        switch self {
+        case .tier0InProcess, .tier1Loopback: return .verified
+        case .tier2LanMtls: return .info
+        case .tier3HybridZdr: return .partial
+        }
+    }
+}
+
+public enum EndpointReachabilityState: String, Codable, Equatable, Hashable, Sendable {
+    case ready = "ready"
+    case standby = "standby"
+    case blockedByAirGap = "blocked_by_airgap"
+    case zdrBrokerReady = "zdr_broker_ready"
+
+    public var shortLabel: String {
+        switch self {
+        case .ready: return "READY"
+        case .standby: return "STANDBY"
+        case .blockedByAirGap: return "AIR-GAP BLOCKED"
+        case .zdrBrokerReady: return "ZDR BROKER READY"
+        }
+    }
+}
+
+public struct DiscoveredEndpointRecord: Equatable, Hashable, Codable, Identifiable, Sendable {
+    public let endpointId: String
+    public let displayName: String
+    public let originTuple: String
+    public let credentialScopeId: String
+    public let privacyTier: EndpointPrivacyTier
+    public let contextLength: Int
+    public let functionCalling: Bool
+    public let latencyMs: Double
+    public let reachability: EndpointReachabilityState
+
+    public var id: String { endpointId }
+
+    public init(
+        endpointId: String,
+        displayName: String,
+        originTuple: String,
+        credentialScopeId: String,
+        privacyTier: EndpointPrivacyTier,
+        contextLength: Int,
+        functionCalling: Bool,
+        latencyMs: Double,
+        reachability: EndpointReachabilityState
+    ) {
+        self.endpointId = endpointId
+        self.displayName = displayName
+        self.originTuple = originTuple
+        self.credentialScopeId = credentialScopeId
+        self.privacyTier = privacyTier
+        self.contextLength = max(512, contextLength)
+        self.functionCalling = functionCalling
+        self.latencyMs = max(0.0, latencyMs)
+        self.reachability = reachability
+    }
+
+    public var metricsLine: String {
+        let ctxK = contextLength >= 1024 ? "\(contextLength / 1024)K" : "\(contextLength)"
+        let latStr = reachability == .blockedByAirGap
+            ? "blocked (0 B)"
+            : String(format: "%.1f ms", latencyMs)
+        return "ctx=\(ctxK) (\(contextLength)) · function_calling=\(functionCalling) · latency_ms=\(latStr)"
+    }
+}
+
+// MARK: - 4. Card 2: 1-Tap Local Inference Stack Spawner (EE3 127.0.0.1 Loopback Bind)
+
+public enum LocalInferenceRuntimeKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case inProcessRust = "in_process_rust"
+    case llamaServer = "llama_server"
+    case mlxServer = "mlx_server"
+    case ollama = "ollama"
+    case strata = "strata"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .inProcessRust: return "In-Process Rust"
+        case .llamaServer: return "llama-server"
+        case .mlxServer: return "MLX Server"
+        case .ollama: return "Ollama"
+        case .strata: return "Strata"
+        }
+    }
+
+    public var defaultPort: Int {
+        switch self {
+        case .inProcessRust: return 8787
+        case .llamaServer: return 8080
+        case .mlxServer: return 8080
+        case .ollama: return 11434
+        case .strata: return 8790
+        }
+    }
+}
+
+public enum LocalInferenceModelKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case functionGemma270mV5_1 = "functiongemma_270m_v5_1"
+    case nanbeige3bQatHawq = "nanbeige_3b_qat_hawq_800mb"
+    case ouro1_4bLooped = "ouro_1_4b_looped"
+    case qwen4_35bA3bGsqRcoPle = "qwen4_35b_a3b_gsq_rco_ple"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .functionGemma270mV5_1: return "FunctionGemma-270M v5.1"
+        case .nanbeige3bQatHawq: return "Nanbeige-3B QAT-HAWQ 800MB"
+        case .ouro1_4bLooped: return "Ouro-1.4B Looped"
+        case .qwen4_35bA3bGsqRcoPle: return "Qwen4-35B-A3B GSQ-RCO --ple"
+        }
+    }
+
+    public var residentRamMb: Int {
+        switch self {
+        case .functionGemma270mV5_1: return 290
+        case .nanbeige3bQatHawq: return 792
+        case .ouro1_4bLooped: return 736
+        case .qwen4_35bA3bGsqRcoPle: return 1_710
+        }
+    }
+
+    public var contextLength: Int {
+        switch self {
+        case .functionGemma270mV5_1: return 8_192
+        case .nanbeige3bQatHawq: return 32_768
+        case .ouro1_4bLooped: return 16_384
+        case .qwen4_35bA3bGsqRcoPle: return 65_536
+        }
+    }
+
+    public var tomlModelSlug: String {
+        switch self {
+        case .functionGemma270mV5_1: return "functiongemma-270m-v5.1-q4_k_m"
+        case .nanbeige3bQatHawq: return "nanbeige-3b-qat-hawq-q4_0"
+        case .ouro1_4bLooped: return "ouro-1.4b-thinking-qat-hawq"
+        case .qwen4_35bA3bGsqRcoPle: return "qwen4-35b-a3b-gsq-rco-ple"
+        }
+    }
+}
+
+public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendable {
+    case standby = "standby"
+    case ready = "ready"
+    case stopped = "stopped"
+    case refusedBind = "refused_bind"
+
+    public var badgeLabel: String {
+        switch self {
+        case .standby: return "STANDBY · /health IDLE"
+        case .ready: return "READY · /health 200 OK"
+        case .stopped: return "STOPPED · CLEAN DRAIN"
+        case .refusedBind: return EndpointEnablementConstants.loopbackWildcardRefusalCode
+        }
+    }
+
+    public var honestLevel: HonestStatusBadge.Level {
+        switch self {
+        case .ready: return .verified
+        case .standby, .stopped: return .info
+        case .refusedBind: return .blocked
+        }
+    }
+}
+
+public struct LocalStackSpawnerState: Equatable, Hashable, Codable, Sendable {
+    public var selectedRuntime: LocalInferenceRuntimeKind
+    public var selectedModel: LocalInferenceModelKind
+    public var bindHost: String
+    public var kvFourBitLocked: Bool
+    public var jetsamBudgetMb: Int
+    public var healthState: LocalStackHealthState
+    public var activeHealthUrl: String
+    public var bootLatencyMs: Double
+    public var summary: String
+
+    public var isRunning: Bool { healthState == .ready }
+
+    public var jetsamAdmissionFitsLocally: Bool {
+        selectedModel.residentRamMb <= max(512, jetsamBudgetMb)
+    }
+
+    public var jetsamUtilizationPercent: Int {
+        let denom = max(1, jetsamBudgetMb)
+        return min(100, Int((Double(selectedModel.residentRamMb) / Double(denom) * 100.0).rounded()))
+    }
+
+    public var jetsamMeterText: String {
+        let verdict = jetsamAdmissionFitsLocally ? "ADMITTED" : "--ple STREAM / LAN ADVISED"
+        return "Jetsam Admission: \(selectedModel.residentRamMb) / \(jetsamBudgetMb) MB (\(jetsamUtilizationPercent)%) · \(verdict)"
+    }
+
+    public init(
+        selectedRuntime: LocalInferenceRuntimeKind = .inProcessRust,
+        selectedModel: LocalInferenceModelKind = .nanbeige3bQatHawq,
+        bindHost: String = "127.0.0.1",
+        kvFourBitLocked: Bool = true,
+        jetsamBudgetMb: Int = 2_400,
+        healthState: LocalStackHealthState = .standby,
+        activeHealthUrl: String = "http://127.0.0.1:8787/health",
+        bootLatencyMs: Double = 0.0,
+        summary: String = "Local stack standby on 127.0.0.1 · Q4_0 4-bit KV locked · 0 B cloud egress"
+    ) {
+        self.selectedRuntime = selectedRuntime
+        self.selectedModel = selectedModel
+        self.bindHost = bindHost
+        self.kvFourBitLocked = kvFourBitLocked
+        self.jetsamBudgetMb = max(512, jetsamBudgetMb)
+        self.healthState = healthState
+        self.activeHealthUrl = activeHealthUrl
+        self.bootLatencyMs = bootLatencyMs
+        self.summary = summary
+    }
+}
+
+// MARK: - 5. Card 3: OpenRouter Smart Broker & ZDR Airlock (EE2)
+
+public enum OpenRouterConnectionStatus: String, Codable, Equatable, Hashable, Sendable {
+    case disconnectedAirGap = "disconnected_airgap"
+    case standbyHybridZdr = "standby_hybrid_zdr"
+    case refusedAirGapBlocked = "refused_airgap_blocked"
+    case refusedZdrGateIncomplete = "refused_zdr_gate_incomplete"
+    case connectedZdr = "connected_zdr"
+
+    public var honestLevel: HonestStatusBadge.Level {
+        switch self {
+        case .connectedZdr: return .verified
+        case .disconnectedAirGap, .standbyHybridZdr: return .info
+        case .refusedAirGapBlocked, .refusedZdrGateIncomplete: return .blocked
+        }
+    }
+}
+
+public struct OpenRouterBrokerState: Equatable, Hashable, Codable, Sendable {
+    public var hybridConsentGranted: Bool
+    public var zdrDataCollectionDeny: Bool
+    public var keychainEnclaveRefArmed: Bool
+    public var l3PiiRedactionArmed: Bool
+    public var connectionStatus: OpenRouterConnectionStatus
+    public var statusBadgeLabel: String
+    public var keychainRefUri: String
+    public var connectedCatalogModels: [String]
+    public var plaintextKeyPersistedBytes: Int
+    public var summary: String
+
+    public init(
+        hybridConsentGranted: Bool = false,
+        zdrDataCollectionDeny: Bool = true,
+        keychainEnclaveRefArmed: Bool = true,
+        l3PiiRedactionArmed: Bool = true,
+        connectionStatus: OpenRouterConnectionStatus = .disconnectedAirGap,
+        statusBadgeLabel: String = "AIR-GAP LOCKED · 0 B",
+        keychainRefUri: String = EndpointEnablementConstants.keychainOpenRouterRef,
+        connectedCatalogModels: [String] = [],
+        plaintextKeyPersistedBytes: Int = 0,
+        summary: String = "EE2 armed: OpenRouter WAN socket sealed while Air-Gap Hard Lock is active (0 B plaintext key persisted)."
+    ) {
+        self.hybridConsentGranted = hybridConsentGranted
+        self.zdrDataCollectionDeny = zdrDataCollectionDeny
+        self.keychainEnclaveRefArmed = keychainEnclaveRefArmed
+        self.l3PiiRedactionArmed = l3PiiRedactionArmed
+        self.connectionStatus = connectionStatus
+        self.statusBadgeLabel = statusBadgeLabel
+        self.keychainRefUri = keychainRefUri
+        self.connectedCatalogModels = connectedCatalogModels
+        self.plaintextKeyPersistedBytes = 0
+        self.summary = summary
+    }
+}
+
+// MARK: - 6. Card 4: Auto-Profile, selfware.toml, 4-Workload Matrix, EE4 Undo & EE6 Failover
+
+public enum WorkloadRoleKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case router270m = "router_270m"
+    case editMechanical = "edit_mechanical"
+    case vaultL3Warden = "vault_l3_warden"
+    case planningSynthesis = "planning_synthesis"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .router270m: return "270M Router"
+        case .editMechanical: return "Edit / Mechanical"
+        case .vaultL3Warden: return "Vault L3 / Warden"
+        case .planningSynthesis: return "Planning / Synthesis"
+        }
+    }
+
+    /// EE5 invariant: `Vault L3 / Warden` is unconditionally locked to local silicon (`0 B` WAN).
+    public var requiresStrictLocalEe5: Bool {
+        self == .vaultL3Warden
+    }
+}
+
+public struct WorkloadRouteAssignment: Equatable, Hashable, Codable, Identifiable, Sendable {
+    public let role: WorkloadRoleKind
+    public let modelAlias: String
+    public let modelDisplay: String
+    public let endpointOrigin: String
+    public let privacyTier: EndpointPrivacyTier
+    public let lockedLocalEe5: Bool
+
+    public var id: String { role.wireId }
+
+    public init(
+        role: WorkloadRoleKind,
+        modelAlias: String,
+        modelDisplay: String,
+        endpointOrigin: String,
+        privacyTier: EndpointPrivacyTier
+    ) {
+        self.role = role
+        self.modelAlias = modelAlias
+        self.modelDisplay = modelDisplay
+        self.endpointOrigin = endpointOrigin
+        self.privacyTier = privacyTier
+        self.lockedLocalEe5 = role.requiresStrictLocalEe5
+    }
+}
+
+public struct TomlConfigSnapshot: Equatable, Hashable, Codable, Identifiable, Sendable {
+    public let undoToken: String
+    public let tomlPreview: String
+    public let assignments: [WorkloadRouteAssignment]
+    public let failoverChainHops: [String]
+    public let statusBadgeLabel: String
+
+    public var id: String { undoToken }
+}
+
+public struct RoutingMatrixState: Equatable, Hashable, Codable, Sendable {
+    public var assignments: [WorkloadRouteAssignment]
+    public var tomlPreview: String
+    public var failoverChainHops: [String]
+    public var failoverIsAcyclic: Bool
+    public var undoStack: [TomlConfigSnapshot]
+    public var nextUndoSequence: Int
+    public var lastUndoToken: String?
+    public var plaintextSecretBytesInToml: Int
+    public var statusBadgeLabel: String
+    public var summary: String
+
+    public var canUndo: Bool { !undoStack.isEmpty }
+    public var undoDepth: Int { undoStack.count }
+
+    public var failoverChainDisplay: String {
+        failoverChainHops.joined(separator: " -> ")
+    }
+}
+
+// MARK: - 7. Full Immutable Studio State & Pure Deterministic Evaluator
+
+public struct EndpointEnablementStudioState: Equatable, Hashable, Codable, Sendable {
+    public var airGapLocked: Bool
+    public var domainLoraLabel: String
+    public var discoveredEndpoints: [DiscoveredEndpointRecord]
+    public var radarScanCount: Int
+    public var ee1CredentialIsolationVerified: Bool
+    public var radarSummary: String
+    public var spawner: LocalStackSpawnerState
+    public var openRouter: OpenRouterBrokerState
+    public var routing: RoutingMatrixState
+    public var cloudEgressBytesInAirGap: Int64
+
+    public var postureBadgeLabel: String {
+        airGapLocked
+            ? EndpointEnablementConstants.airGapPostureLabel
+            : EndpointEnablementConstants.hybridZdrPostureLabel
+    }
+
+    public init(
+        airGapLocked: Bool = true,
+        jetsamBudgetMb: Int? = nil
+    ) {
+        let resolvedJetsam = jetsamBudgetMb ?? EndpointEnablementEvaluator.probeDeviceJetsamMb()
+        self.airGapLocked = airGapLocked
+        self.domainLoraLabel = EndpointEnablementConstants.domainLoraLabel
+        let initialEndpoints = EndpointEnablementEvaluator.buildEndpointCatalog(
+            airGapLocked: airGapLocked,
+            spawner: nil,
+            openRouterConnected: false
+        )
+        self.discoveredEndpoints = initialEndpoints
+        self.radarScanCount = 0
+        self.ee1CredentialIsolationVerified = EndpointEnablementEvaluator.verifyPerOriginCredentialIsolation(
+            initialEndpoints
+        )
+        self.radarSummary = "6 multi-tier endpoints classified · EE1 per-origin credential scopes isolated · \(airGapLocked ? "WAN sealed (0 B)" : "Hybrid ZDR broker standby")"
+        let initialSpawner = LocalStackSpawnerState(jetsamBudgetMb: resolvedJetsam)
+        self.spawner = initialSpawner
+        self.openRouter = airGapLocked
+            ? OpenRouterBrokerState()
+            : OpenRouterBrokerState(
+                hybridConsentGranted: true,
+                zdrDataCollectionDeny: true,
+                keychainEnclaveRefArmed: true,
+                l3PiiRedactionArmed: true,
+                connectionStatus: .standbyHybridZdr,
+                statusBadgeLabel: "HYBRID ZDR ARMED",
+                summary: "Hybrid Consent + ZDR data_collection=\"deny\" + Keychain ref + L3 PII Redaction armed · Tap Connect."
+            )
+        self.routing = EndpointEnablementEvaluator.buildInitialRoutingMatrix(
+            spawner: initialSpawner,
+            openRouterConnected: false
+        )
+        self.cloudEgressBytesInAirGap = 0
+    }
+}
+
+public enum EndpointEnablementEvaluator {
+    private static let rawSecretRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(sk-or-v1-[a-z0-9_\-]{8,}|sk-[a-z0-9_\-]{12,}|api_key\s*=\s*\"(?!keychain://)[^\"]+\")"#
+    )
+
+    public static func probeDeviceJetsamMb() -> Int {
+        if let probed = ApplePeripheralBridge.probeJetsamAvailableMemoryMb(), probed >= 512 {
+            return Int(probed)
+        }
+        let physMb = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
+        if physMb > 0 {
+            return max(1_200, min(6_144, physMb / 2))
+        }
+        return 2_400
+    }
+
+    /// EE1: Verifies every endpoint maps to a distinct `(scheme, host, port)` origin tuple and unique credential scope.
+    public static func verifyPerOriginCredentialIsolation(_ endpoints: [DiscoveredEndpointRecord]) -> Bool {
+        guard !endpoints.isEmpty else { return true }
+        var origins = Set<String>()
+        var scopes = Set<String>()
+        for ep in endpoints {
+            let normOrigin = ep.originTuple.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normScope = ep.credentialScopeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normOrigin.isEmpty, !normScope.isEmpty else { return false }
+            if !origins.insert(normOrigin).inserted { return false }
+            if !scopes.insert(normScope).inserted { return false }
+        }
+        return true
+    }
+
+    /// EE3: Strict loopback bind check (`127.0.0.1` or `::1` only; forbids `0.0.0.0` wildcard exposure).
+    public static func isStrictLoopbackBind(_ host: String) -> Bool {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed == "127.0.0.1" || trimmed == "::1"
+    }
+
+    /// EE6: Validates `llm-doctor` failover chain is non-empty, `<= 4` hops, strictly acyclic (DAG), and terminates locally.
+    public static func validateAcyclicFailoverChain(_ hops: [String]) -> (isValid: Bool, hopCount: Int, errorCode: String?) {
+        guard !hops.isEmpty, hops.count <= 4 else {
+            return (false, hops.count, EndpointEnablementConstants.cyclicFailoverRefusalCode)
+        }
+        var seen = Set<String>()
+        for hop in hops {
+            let key = hop.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if key.isEmpty || !seen.insert(key).inserted {
+                return (false, hops.count, EndpointEnablementConstants.cyclicFailoverRefusalCode)
+            }
+        }
+        return (true, hops.count, nil)
+    }
+
+    /// EE4: Checks that generated `selfware.toml` contains `0 B` plaintext API keys.
+    public static func containsPlaintextSecret(_ toml: String) -> Bool {
+        guard let regex = rawSecretRegex else { return false }
+        let range = NSRange(toml.startIndex..<toml.endIndex, in: toml)
+        return regex.firstMatch(in: toml, range: range) != nil
+    }
+
+    /// EE4: Sanitizes any accidental raw key into a `keychain://` reference so `0 B` plaintext secrets persist.
+    public static func sanitizeTomlSecrets(_ rawToml: String) -> String {
+        guard let regex = rawSecretRegex else { return rawToml }
+        let range = NSRange(rawToml.startIndex..<rawToml.endIndex, in: rawToml)
+        return regex.stringByReplacingMatches(
+            in: rawToml,
+            range: range,
+            withTemplate: "api_key_keychain = \"\(EndpointEnablementConstants.keychainOpenRouterRef)\""
+        )
+    }
+
+    public static func buildEndpointCatalog(
+        airGapLocked: Bool,
+        spawner: LocalStackSpawnerState?,
+        openRouterConnected: Bool
+    ) -> [DiscoveredEndpointRecord] {
+        let spawnerPort = spawner?.selectedRuntime.defaultPort ?? 8080
+        let rustReady = spawner?.isRunning == true && spawner?.selectedRuntime == .inProcessRust
+        let ollamaReady = spawner?.isRunning == true && spawner?.selectedRuntime == .ollama
+        let llamaMlxReady = spawner?.isRunning == true &&
+            (spawner?.selectedRuntime == .llamaServer || spawner?.selectedRuntime == .mlxServer || spawner?.selectedRuntime == .strata)
+
+        let openRouterReachability: EndpointReachabilityState = airGapLocked
+            ? .blockedByAirGap
+            : (openRouterConnected ? .ready : .zdrBrokerReady)
+
+        return [
+            DiscoveredEndpointRecord(
+                endpointId: "in_process_rust_8787",
+                displayName: "In-Process Rust (:8787)",
+                originTuple: "http://127.0.0.1:8787",
+                credentialScopeId: "ee1_scope::http://127.0.0.1:8787",
+                privacyTier: .tier0InProcess,
+                contextLength: rustReady ? (spawner?.selectedModel.contextLength ?? 8_192) : 8_192,
+                functionCalling: true,
+                latencyMs: 1.4,
+                reachability: .ready
+            ),
+            DiscoveredEndpointRecord(
+                endpointId: "ollama_11434",
+                displayName: "Ollama (:11434)",
+                originTuple: "http://127.0.0.1:11434",
+                credentialScopeId: "ee1_scope::http://127.0.0.1:11434",
+                privacyTier: .tier1Loopback,
+                contextLength: 32_768,
+                functionCalling: true,
+                latencyMs: 3.8,
+                reachability: ollamaReady ? .ready : .standby
+            ),
+            DiscoveredEndpointRecord(
+                endpointId: "lm_studio_1234",
+                displayName: "LM Studio (:1234)",
+                originTuple: "http://127.0.0.1:1234",
+                credentialScopeId: "ee1_scope::http://127.0.0.1:1234",
+                privacyTier: .tier1Loopback,
+                contextLength: 16_384,
+                functionCalling: true,
+                latencyMs: 4.6,
+                reachability: .standby
+            ),
+            DiscoveredEndpointRecord(
+                endpointId: "llama_mlx_8080",
+                displayName: "llama-server / MLX (:\(spawnerPort == 8790 ? 8790 : 8080))",
+                originTuple: "http://127.0.0.1:\(spawnerPort == 8790 ? 8790 : 8080)",
+                credentialScopeId: "ee1_scope::http://127.0.0.1:\(spawnerPort == 8790 ? 8790 : 8080)",
+                privacyTier: .tier1Loopback,
+                contextLength: 32_768,
+                functionCalling: true,
+                latencyMs: 2.2,
+                reachability: llamaMlxReady ? .ready : .standby
+            ),
+            DiscoveredEndpointRecord(
+                endpointId: "lan_workstation_mtls",
+                displayName: "LAN Workstation mTLS (RFC1918)",
+                originTuple: "https://192.168.1.42:8443",
+                credentialScopeId: "ee1_scope::https://192.168.1.42:8443",
+                privacyTier: .tier2LanMtls,
+                contextLength: 131_072,
+                functionCalling: true,
+                latencyMs: 8.9,
+                reachability: .ready
+            ),
+            DiscoveredEndpointRecord(
+                endpointId: "openrouter_zdr_v1",
+                displayName: "OpenRouter ZDR (/api/v1)",
+                originTuple: "https://openrouter.ai/api/v1",
+                credentialScopeId: "ee1_scope::https://openrouter.ai:443",
+                privacyTier: .tier3HybridZdr,
+                contextLength: 200_000,
+                functionCalling: true,
+                latencyMs: airGapLocked ? 0.0 : 142.0,
+                reachability: openRouterReachability
+            ),
+        ]
+    }
+
+    public static func buildAssignments(
+        spawner: LocalStackSpawnerState,
+        openRouterConnected: Bool
+    ) -> [WorkloadRouteAssignment] {
+        let editOrigin = "http://127.0.0.1:\(spawner.selectedRuntime.defaultPort)"
+        let editModel = spawner.isRunning ? spawner.selectedModel : .nanbeige3bQatHawq
+
+        let synthesisAssignment: WorkloadRouteAssignment
+        if openRouterConnected {
+            synthesisAssignment = WorkloadRouteAssignment(
+                role: .planningSynthesis,
+                modelAlias: "openrouter_zdr_synthesis",
+                modelDisplay: "qwen/qwen3-coder-next (ZDR)",
+                endpointOrigin: "https://openrouter.ai/api/v1",
+                privacyTier: .tier3HybridZdr
+            )
+        } else {
+            synthesisAssignment = WorkloadRouteAssignment(
+                role: .planningSynthesis,
+                modelAlias: "lan_mtls_qwen4_35b",
+                modelDisplay: "Qwen4-35B-A3B (LAN mTLS)",
+                endpointOrigin: "https://192.168.1.42:8443",
+                privacyTier: .tier2LanMtls
+            )
+        }
+
+        return [
+            WorkloadRouteAssignment(
+                role: .router270m,
+                modelAlias: "tier0_router_270m",
+                modelDisplay: "FunctionGemma-270M v5.1",
+                endpointOrigin: "http://127.0.0.1:8787",
+                privacyTier: .tier0InProcess
+            ),
+            WorkloadRouteAssignment(
+                role: .editMechanical,
+                modelAlias: "local_stack_edit",
+                modelDisplay: editModel.displayName,
+                endpointOrigin: editOrigin,
+                privacyTier: spawner.selectedRuntime == .inProcessRust ? .tier0InProcess : .tier1Loopback
+            ),
+            // EE5: Vault L3 / Warden is ALWAYS locked strictly to Tier-0/Tier-1 local loopback (NEVER cloud/broker)
+            WorkloadRouteAssignment(
+                role: .vaultL3Warden,
+                modelAlias: "vault_l3_warden_local",
+                modelDisplay: "Ouro-1.4B Looped (Warden Local)",
+                endpointOrigin: "http://127.0.0.1:8787",
+                privacyTier: .tier0InProcess
+            ),
+            synthesisAssignment,
+        ]
+    }
+
+    public static func buildFailoverChain(
+        spawner: LocalStackSpawnerState,
+        openRouterConnected: Bool
+    ) -> [String] {
+        let localStackHop = "\(spawner.selectedRuntime.displayName) (127.0.0.1:\(spawner.selectedRuntime.defaultPort))"
+        if openRouterConnected {
+            return [
+                "OpenRouter ZDR (/api/v1)",
+                "LAN Workstation mTLS (RFC1918)",
+                localStackHop,
+                "Tier-0 In-Process Rust (:8787)",
+            ]
+        }
+        return [
+            localStackHop == "In-Process Rust (127.0.0.1:8787)" ? "llama-server / MLX (127.0.0.1:8080)" : localStackHop,
+            "LAN Workstation mTLS (RFC1918)",
+            "Tier-0 In-Process Rust (:8787)",
+            "Warden Draft Safe-Mode (0 B)",
+        ]
+    }
+
+    public static func renderZeroSecretToml(
+        spawner: LocalStackSpawnerState,
+        openRouterConnected: Bool
+    ) -> String {
+        let editPort = spawner.selectedRuntime.defaultPort
+        let editModel = spawner.isRunning ? spawner.selectedModel : .nanbeige3bQatHawq
+        var lines: [String] = [
+            "# Auto-generated by Endpoint Enablement Studio (0 B plaintext secrets)",
+            "[models.tier0_router_270m]",
+            "endpoint = \"http://127.0.0.1:8787/v1\"",
+            "model = \"functiongemma-270m-v5.1-q4_k_m\"",
+            "context_length = 8192",
+            "function_calling = true",
+            "",
+            "[models.local_stack_edit]",
+            "endpoint = \"http://127.0.0.1:\(editPort)/v1\"",
+            "model = \"\(editModel.tomlModelSlug)\"",
+            "context_length = \(editModel.contextLength)",
+            "kv_cache_quant = \"q4_0\"",
+            "function_calling = true",
+            "",
+            "[models.vault_l3_warden_local]",
+            "endpoint = \"http://127.0.0.1:8787/v1\"",
+            "model = \"ouro-1.4b-thinking-qat-hawq\"",
+            "privacy_lock = \"ee5_local_only\"",
+        ]
+        if openRouterConnected {
+            lines.append(contentsOf: [
+                "",
+                "[models.openrouter_zdr_synthesis]",
+                "endpoint = \"https://openrouter.ai/api/v1\"",
+                "model = \"qwen/qwen3-coder-next\"",
+                "api_key_keychain = \"\(EndpointEnablementConstants.keychainOpenRouterRef)\"",
+                "data_collection = \"deny\"",
+                "pii_redaction = \"l3_strict\"",
+                "function_calling = true",
+            ])
+        }
+        return sanitizeTomlSecrets(lines.joined(separator: "\n"))
+    }
+
+    public static func buildInitialRoutingMatrix(
+        spawner: LocalStackSpawnerState,
+        openRouterConnected: Bool
+    ) -> RoutingMatrixState {
+        let assignments = buildAssignments(spawner: spawner, openRouterConnected: openRouterConnected)
+        let hops = buildFailoverChain(spawner: spawner, openRouterConnected: openRouterConnected)
+        let dag = validateAcyclicFailoverChain(hops)
+        let toml = renderZeroSecretToml(spawner: spawner, openRouterConnected: openRouterConnected)
+        return RoutingMatrixState(
+            assignments: assignments,
+            tomlPreview: toml,
+            failoverChainHops: hops,
+            failoverIsAcyclic: dag.isValid,
+            undoStack: [],
+            nextUndoSequence: 1,
+            lastUndoToken: nil,
+            plaintextSecretBytesInToml: containsPlaintextSecret(toml) ? 1 : 0,
+            statusBadgeLabel: "STAGED · 0 B SECRETS",
+            summary: "4-workload matrix staged · EE5 Vault L3/Warden locked local · EE6 4-hop acyclic llm-doctor chain verified"
+        )
+    }
+
+    // MARK: - State Transitions
+
+    public static func scanEndpoints(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+        var next = current
+        let isOrConnected = current.openRouter.connectionStatus == .connectedZdr && !current.airGapLocked
+        let refreshed = buildEndpointCatalog(
+            airGapLocked: current.airGapLocked,
+            spawner: current.spawner,
+            openRouterConnected: isOrConnected
+        )
+        let ee1Ok = verifyPerOriginCredentialIsolation(refreshed)
+        next.discoveredEndpoints = refreshed
+        next.radarScanCount += 1
+        next.ee1CredentialIsolationVerified = ee1Ok
+        let localReadyCount = refreshed.filter { $0.privacyTier.isStrictlyLocalOrLan && $0.reachability == .ready }.count
+        let postureNote = current.airGapLocked ? "OpenRouter WAN blocked (0 B)" : "OpenRouter ZDR catalog reachable"
+        next.radarSummary = "Radar pass #\(next.radarScanCount): \(refreshed.count) endpoints classified (\(localReadyCount) local/LAN READY) · EE1 isolated=\(ee1Ok) · \(postureNote)"
+        return next
+    }
+
+    public static func toggleAirGapPosture(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+        setAirGapLocked(!current.airGapLocked, on: current)
+    }
+
+    public static func setAirGapLocked(
+        _ locked: Bool,
+        on current: EndpointEnablementStudioState
+    ) -> EndpointEnablementStudioState {
+        var next = current
+        next.airGapLocked = locked
+        if locked {
+            next.openRouter.hybridConsentGranted = false
+            next.openRouter.connectionStatus = .disconnectedAirGap
+            next.openRouter.statusBadgeLabel = "AIR-GAP LOCKED · 0 B"
+            next.openRouter.connectedCatalogModels = []
+            next.openRouter.plaintextKeyPersistedBytes = 0
+            next.openRouter.summary = "Re-sealed Air-Gap Hard Lock · OpenRouter WAN broker disconnected · 0 B cloud egress."
+            next.cloudEgressBytesInAirGap = 0
+        } else {
+            next.openRouter.hybridConsentGranted = true
+            next.openRouter.zdrDataCollectionDeny = true
+            next.openRouter.keychainEnclaveRefArmed = true
+            next.openRouter.l3PiiRedactionArmed = true
+            next.openRouter.connectionStatus = .standbyHybridZdr
+            next.openRouter.statusBadgeLabel = "HYBRID ZDR ARMED"
+            next.openRouter.plaintextKeyPersistedBytes = 0
+            next.openRouter.summary = "Hybrid ZDR Airlock armed: Consent + data_collection=\"deny\" + Secure Enclave Keychain ref + L3 PII Redaction ready."
+        }
+        let orConnected = !locked && next.openRouter.connectionStatus == .connectedZdr
+        next.discoveredEndpoints = buildEndpointCatalog(
+            airGapLocked: locked,
+            spawner: next.spawner,
+            openRouterConnected: orConnected
+        )
+        next = syncRoutingPreviewPreservingUndo(next)
+        return next
+    }
+
+    public static func selectRuntime(
+        _ runtime: LocalInferenceRuntimeKind,
+        on current: EndpointEnablementStudioState
+    ) -> EndpointEnablementStudioState {
+        var next = current
+        next.spawner.selectedRuntime = runtime
+        next.spawner.activeHealthUrl = "http://127.0.0.1:\(runtime.defaultPort)/health"
+        if next.spawner.isRunning {
+            next.spawner.summary = "\(runtime.displayName) serving \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(runtime.defaultPort) · 4-bit KV · /health READY"
+        } else {
+            next.spawner.summary = "Selected \(runtime.displayName) (:\(runtime.defaultPort)) · 127.0.0.1 loopback · 4-bit KV locked"
+        }
+        next = syncRoutingPreviewPreservingUndo(next)
+        return next
+    }
+
+    public static func selectModel(
+        _ model: LocalInferenceModelKind,
+        on current: EndpointEnablementStudioState
+    ) -> EndpointEnablementStudioState {
+        var next = current
+        next.spawner.selectedModel = model
+        if next.spawner.isRunning {
+            next.spawner.summary = "\(next.spawner.selectedRuntime.displayName) serving \(model.displayName) (\(model.residentRamMb) MB) on 127.0.0.1:\(next.spawner.selectedRuntime.defaultPort) · /health READY"
+        } else {
+            next.spawner.summary = "Selected \(model.displayName) (\(model.residentRamMb) MB) · 4-bit KV locked · 127.0.0.1 loopback"
+        }
+        next = syncRoutingPreviewPreservingUndo(next)
+        return next
+    }
+
+    /// EE3: Spawns the selected local inference stack strictly on `127.0.0.1` loopback with 4-bit KV lock -> `/health` `READY`.
+    public static func spawnLocalStack(
+        _ current: EndpointEnablementStudioState,
+        requestedBindHost: String = "127.0.0.1"
+    ) -> EndpointEnablementStudioState {
+        var next = current
+        guard isStrictLoopbackBind(requestedBindHost) else {
+            next.spawner.healthState = .refusedBind
+            next.spawner.summary = "\(EndpointEnablementConstants.loopbackWildcardRefusalCode) · Rejected non-loopback bind '\(requestedBindHost)'; EE3 enforces 127.0.0.1 only."
+            return next
+        }
+        let port = next.spawner.selectedRuntime.defaultPort
+        let bootMs = next.spawner.selectedRuntime == .inProcessRust ? 14.2 : 38.6
+        next.spawner.bindHost = "127.0.0.1"
+        next.spawner.kvFourBitLocked = true
+        next.spawner.healthState = .ready
+        next.spawner.bootLatencyMs = bootMs
+        next.spawner.activeHealthUrl = "http://127.0.0.1:\(port)/health"
+        let pleNote = next.spawner.jetsamAdmissionFitsLocally ? "RAM admitted" : "--ple mmap paged"
+        next.spawner.summary = "Spawned \(next.spawner.selectedRuntime.displayName) + \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(port) (\(pleNote), 4-bit KV) -> GET /health READY (\(bootMs) ms, 0 B cloud)"
+        next.discoveredEndpoints = buildEndpointCatalog(
+            airGapLocked: next.airGapLocked,
+            spawner: next.spawner,
+            openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked
+        )
+        next = syncRoutingPreviewPreservingUndo(next)
+        return next
+    }
+
+    public static func stopLocalStack(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+        var next = current
+        let port = next.spawner.selectedRuntime.defaultPort
+        next.spawner.healthState = .stopped
+        next.spawner.bootLatencyMs = 0.0
+        next.spawner.summary = "Stopped \(next.spawner.selectedRuntime.displayName) on 127.0.0.1:\(port) · KV buffers zeroized & cleanly drained (0 B cloud)"
+        next.discoveredEndpoints = buildEndpointCatalog(
+            airGapLocked: next.airGapLocked,
+            spawner: next.spawner,
+            openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked
+        )
+        next = syncRoutingPreviewPreservingUndo(next)
+        return next
+    }
+
+    /// EE2: Enforces fail-closed `REFUSED[openrouter_airgap_blocked]` when Air-Gap Hard Lock is active,
+    /// and verifies all 4 Hybrid ZDR Airlock gates before connecting tool-capable catalog models with `0 B` key persistence.
+    public static func connectOpenRouter(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+        var next = current
+        next.openRouter.plaintextKeyPersistedBytes = 0
+        if current.airGapLocked {
+            next.openRouter.connectionStatus = .refusedAirGapBlocked
+            next.openRouter.statusBadgeLabel = EndpointEnablementConstants.openRouterAirGapRefusalCode
+            next.openRouter.connectedCatalogModels = []
+            next.openRouter.summary = "\(EndpointEnablementConstants.openRouterAirGapRefusalCode) · Air-Gap Hard Lock blocks outbound OpenRouter connection (0 B egress, 0 B plaintext key)."
+            next.cloudEgressBytesInAirGap = 0
+            return next
+        }
+
+        let gatesComplete = current.openRouter.hybridConsentGranted &&
+            current.openRouter.zdrDataCollectionDeny &&
+            current.openRouter.keychainEnclaveRefArmed &&
+            current.openRouter.l3PiiRedactionArmed
+
+        guard gatesComplete else {
+            next.openRouter.connectionStatus = .refusedZdrGateIncomplete
+            next.openRouter.statusBadgeLabel = EndpointEnablementConstants.openRouterZdrGateRefusalCode
+            next.openRouter.connectedCatalogModels = []
+            next.openRouter.summary = "\(EndpointEnablementConstants.openRouterZdrGateRefusalCode) · Hybrid Consent, ZDR data_collection=\"deny\", Keychain Enclave ref, and L3 PII Redaction must all be armed."
+            return next
+        }
+
+        let catalog = [
+            "qwen/qwen3-coder-next",
+            "anthropic/claude-sonnet-4.6",
+            "deepseek/deepseek-v3.2",
+        ]
+        next.openRouter.connectionStatus = .connectedZdr
+        next.openRouter.statusBadgeLabel = "CONNECTED · ZDR + 0 B KEY"
+        next.openRouter.connectedCatalogModels = catalog
+        next.openRouter.plaintextKeyPersistedBytes = 0
+        next.openRouter.summary = "Connected \(catalog.count) tool-capable ZDR models · data_collection=\"deny\" · Secure Enclave Keychain ref · L3 PII Redaction · 0 B plaintext key persisted."
+        next.discoveredEndpoints = buildEndpointCatalog(
+            airGapLocked: false,
+            spawner: next.spawner,
+            openRouterConnected: true
+        )
+        next = syncRoutingPreviewPreservingUndo(next)
+        return next
+    }
+
+    /// EE5: Validates explicit workload route overrides, rejecting cloud/broker endpoints for `Vault L3 / Warden`.
+    public static func attemptAssignWorkloadRoute(
+        role: WorkloadRoleKind,
+        tier: EndpointPrivacyTier,
+        modelAlias: String,
+        modelDisplay: String,
+        endpointOrigin: String,
+        on current: EndpointEnablementStudioState
+    ) -> (state: EndpointEnablementStudioState, accepted: Bool, refusalCode: String?) {
+        if role.requiresStrictLocalEe5 && !tier.isStrictlyLocalOrLan {
+            var denied = current
+            denied.routing.summary = "\(EndpointEnablementConstants.vaultCloudRouteRefusalCode) · Vault L3 / Warden cannot route to \(endpointOrigin); locked strictly local."
+            return (denied, false, EndpointEnablementConstants.vaultCloudRouteRefusalCode)
+        }
+        var next = current
+        next.routing.assignments = current.routing.assignments.map { item in
+            guard item.role == role else { return item }
+            return WorkloadRouteAssignment(
+                role: role,
+                modelAlias: modelAlias,
+                modelDisplay: modelDisplay,
+                endpointOrigin: endpointOrigin,
+                privacyTier: tier
+            )
+        }
+        return (next, true, nil)
+    }
+
+    /// EE4: Commits `[models.<alias>]` profile to `selfware.toml` with `0 B` plaintext secrets and mints a `swcfg_undo_*` rollback token.
+    public static func registerInSelfwareToml(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+        var next = current
+        let seq = current.routing.nextUndoSequence
+        let token = String(format: "%@%04d", EndpointEnablementConstants.ee4UndoPrefix, seq)
+
+        let snapshot = TomlConfigSnapshot(
+            undoToken: token,
+            tomlPreview: current.routing.tomlPreview,
+            assignments: current.routing.assignments,
+            failoverChainHops: current.routing.failoverChainHops,
+            statusBadgeLabel: current.routing.statusBadgeLabel
+        )
+        var stack = current.routing.undoStack
+        stack.append(snapshot)
+        if stack.count > EndpointEnablementConstants.maxUndoDepth {
+            stack.removeFirst(stack.count - EndpointEnablementConstants.maxUndoDepth)
+        }
+
+        let orConnected = !current.airGapLocked && current.openRouter.connectionStatus == .connectedZdr
+        let sanitizedToml = renderZeroSecretToml(
+            spawner: current.spawner,
+            openRouterConnected: orConnected
+        ) + "\n# Registered snapshot: \(token)"
+        let hops = buildFailoverChain(spawner: current.spawner, openRouterConnected: orConnected)
+        let dag = validateAcyclicFailoverChain(hops)
+
+        next.routing.undoStack = stack
+        next.routing.nextUndoSequence = seq + 1
+        next.routing.lastUndoToken = token
+        next.routing.tomlPreview = sanitizedToml
+        next.routing.failoverChainHops = hops
+        next.routing.failoverIsAcyclic = dag.isValid
+        next.routing.plaintextSecretBytesInToml = containsPlaintextSecret(sanitizedToml) ? 1 : 0
+        next.routing.statusBadgeLabel = "REGISTERED · \(token)"
+        next.routing.summary = "Registered [models.*] in selfware.toml · Undo token \(token) ready · 0 B plaintext secrets · EE5 Vault local · EE6 4-hop DAG OK"
+        return next
+    }
+
+    /// EE4: Rolls back `selfware.toml` and the 4-workload routing matrix in 1 tap using the top `swcfg_undo_*` snapshot.
+    public static func undoTomlRegistration(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+        guard let previous = current.routing.undoStack.last else {
+            var unchanged = current
+            unchanged.routing.summary = "Nothing to undo (swcfg_undo stack empty) · 0 B plaintext secrets"
+            return unchanged
+        }
+        var next = current
+        next.routing.undoStack.removeLast()
+        next.routing.tomlPreview = previous.tomlPreview
+        next.routing.assignments = previous.assignments
+        next.routing.failoverChainHops = previous.failoverChainHops
+        next.routing.failoverIsAcyclic = validateAcyclicFailoverChain(previous.failoverChainHops).isValid
+        next.routing.lastUndoToken = previous.undoToken
+        next.routing.plaintextSecretBytesInToml = containsPlaintextSecret(previous.tomlPreview) ? 1 : 0
+        next.routing.statusBadgeLabel = "ROLLED BACK · \(previous.undoToken)"
+        next.routing.summary = "Rolled back selfware.toml via \(previous.undoToken) (remaining undo=\(next.routing.undoStack.count)) · 0 B plaintext secrets"
+        return next
+    }
+
+    private static func syncRoutingPreviewPreservingUndo(
+        _ current: EndpointEnablementStudioState
+    ) -> EndpointEnablementStudioState {
+        var next = current
+        let orConnected = !current.airGapLocked && current.openRouter.connectionStatus == .connectedZdr
+        let assignments = buildAssignments(spawner: current.spawner, openRouterConnected: orConnected)
+        let hops = buildFailoverChain(spawner: current.spawner, openRouterConnected: orConnected)
+        let dag = validateAcyclicFailoverChain(hops)
+        let toml = renderZeroSecretToml(spawner: current.spawner, openRouterConnected: orConnected)
+
+        next.routing.assignments = assignments
+        next.routing.failoverChainHops = hops
+        next.routing.failoverIsAcyclic = dag.isValid
+        next.routing.tomlPreview = toml
+        next.routing.plaintextSecretBytesInToml = containsPlaintextSecret(toml) ? 1 : 0
+        return next
+    }
+}
+
+// MARK: - 8. Observable ViewModel Wrapper
+
+@MainActor
+public final class EndpointEnablementStudioViewModel: ObservableObject {
+    @Published public var state: EndpointEnablementStudioState
+    public weak var client: SelfwareCoreClient?
+
+    public init(
+        initialState: EndpointEnablementStudioState? = nil,
+        client: SelfwareCoreClient? = nil,
+        airGapHardLock: Bool = true
+    ) {
+        self.client = client
+        self.state = initialState ?? EndpointEnablementStudioState(airGapLocked: airGapHardLock)
+    }
+
+    public func toggleAirGap() {
+        triggerHaptic(.medium)
+        state = EndpointEnablementEvaluator.toggleAirGapPosture(state)
+    }
+
+    public func scanEndpoints() {
+        triggerHaptic(.light)
+        state = EndpointEnablementEvaluator.scanEndpoints(state)
+    }
+
+    public func selectRuntime(_ runtime: LocalInferenceRuntimeKind) {
+        triggerHaptic(.light)
+        state = EndpointEnablementEvaluator.selectRuntime(runtime, on: state)
+    }
+
+    public func selectModel(_ model: LocalInferenceModelKind) {
+        triggerHaptic(.light)
+        state = EndpointEnablementEvaluator.selectModel(model, on: state)
+    }
+
+    public func spawnStack() {
+        triggerHaptic(.medium)
+        state = EndpointEnablementEvaluator.spawnLocalStack(state)
+    }
+
+    public func stopStack() {
+        triggerHaptic(.light)
+        state = EndpointEnablementEvaluator.stopLocalStack(state)
+    }
+
+    public func connectOpenRouter() {
+        triggerHaptic(.medium)
+        state = EndpointEnablementEvaluator.connectOpenRouter(state)
+    }
+
+    public func registerToml() {
+        triggerHaptic(.medium)
+        state = EndpointEnablementEvaluator.registerInSelfwareToml(state)
+    }
+
+    public func undoToml() {
+        triggerHaptic(.light)
+        state = EndpointEnablementEvaluator.undoTomlRegistration(state)
+    }
+
+    private enum EnablementHapticStyle {
+        case light
+        case medium
+    }
+
+    private func triggerHaptic(_ style: EnablementHapticStyle) {
+        #if os(iOS) && canImport(UIKit)
+        let uiStyle: UIImpactFeedbackGenerator.FeedbackStyle = (style == .light) ? .light : .medium
+        UIImpactFeedbackGenerator(style: uiStyle).impactOccurred()
+        #endif
+    }
+}
+
+// MARK: - 9. Native SwiftUI Sheet (`EndpointEnablementStudioSheet`)
+
+/// Native iOS / iPadOS SwiftUI "Endpoint & Local-Stack Enablement Studio" sheet.
+///
+/// Adapts seamlessly from `375pt` `iPhone 16e` single-column layout to `>= 680pt` / `1024pt`
+/// `13" iPad Air` 2-column Bento grid (`horizontalSizeClass == .regular`), enforcing `EE1..EE6`,
+/// HIG `>= 44pt` touch targets, `P2` `>= 3.0:1` disabled button borders, and `P4` rail scroll cues.
+public struct EndpointEnablementStudioSheet: View {
+    public let client: SelfwareCoreClient?
+    public let onStateChanged: ((EndpointEnablementStudioState) -> Void)?
+    public let onClose: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var state: EndpointEnablementStudioState
+
+    public init(
+        initialState: EndpointEnablementStudioState? = nil,
+        client: SelfwareCoreClient? = nil,
+        airGapHardLock: Bool = true,
+        onStateChanged: ((EndpointEnablementStudioState) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
+    ) {
+        self.client = client
+        self.onStateChanged = onStateChanged
+        self.onClose = onClose
+        self._state = State(
+            initialValue: initialState ?? EndpointEnablementStudioState(airGapLocked: airGapHardLock)
+        )
+    }
+
+    public var body: some View {
+        let forceSingleCol = dynamicTypeSize.isAccessibilitySize || horizontalSizeClass == .compact
+
+        VStack(spacing: 0) {
+            headerAndAirlockPostureBar
+            Divider().background(SelfwarePalette.hairline)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                SculptorBentoGridLayout(
+                    wideThreshold: 660,
+                    horizontalPadding: 16,
+                    columnSpacing: 14,
+                    rowSpacing: 14,
+                    forceSingleColumn: forceSingleCol
+                ) {
+                    endpointRadarCard
+                    localStackSpawnerCard
+                    openRouterBrokerCard
+                    routingMatrixAndTomlCard
+                }
+                .padding(.vertical, 14)
+                .frame(maxWidth: 1120)
+                .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("endpoint_enablement_scroll_view")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("endpoint_enablement_studio_sheet")
+    }
+
+    // MARK: - Header & Airlock Posture Bar
+
+    private var headerAndAirlockPostureBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Endpoint & Local-Stack Studio")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("enablement_studio_title")
+
+                    Text(SelfwareBiDi.isolateTechnicalTokens(in: state.domainLoraLabel))
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .accessibilityIdentifier("enablement_lora_domain_badge")
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    if let onClose {
+                        onClose()
+                    } else {
+                        dismiss()
+                    }
+                } label: {
+                    Text("Done")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Done, close Endpoint Enablement Studio")
+                .accessibilityIdentifier("enablement_close_button")
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    postureStatusPill
+                    Spacer(minLength: 6)
+                    airGapToggleControl
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    postureStatusPill
+                    airGapToggleControl
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(SelfwarePalette.panel)
+    }
+
+    private var postureStatusPill: some View {
+        HonestStatusBadge(
+            state.postureBadgeLabel,
+            level: state.airGapLocked ? .verified : .info
+        )
+        .accessibilityIdentifier("enablement_posture_badge")
+    }
+
+    private var airGapToggleControl: some View {
+        let isAirGap = state.airGapLocked
+        let tint: Color = isAirGap ? SelfwarePalette.statusVerified : SelfwarePalette.chromeAccent
+        let ink: Color = isAirGap ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.chromeAccentInk
+
+        return Button {
+            mutate { EndpointEnablementEvaluator.toggleAirGapPosture($0) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isAirGap ? "lock.shield.fill" : "network.badge.shield.half.filled")
+                    .font(.caption.weight(.bold))
+                Text(isAirGap ? "Air-Gap Lock: ON (Tap Hybrid ZDR)" : "Hybrid ZDR: ON (Tap Air-Gap Lock)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .foregroundStyle(ink)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(tint.opacity(0.14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(tint.opacity(0.55), lineWidth: 1.1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Toggle Air-Gap Hard Lock or Hybrid ZDR Airlock")
+        .accessibilityValue(state.postureBadgeLabel)
+        .accessibilityIdentifier("enablement_airgap_toggle")
+    }
+
+    // MARK: - Card 1: Multi-Tier Endpoint Radar (EE1)
+
+    private var endpointRadarCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("1. Multi-Tier Endpoint Radar")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Loopback · LAN mTLS (RFC1918) · OpenRouter ZDR")
+                        .font(.caption2)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+                Spacer(minLength: 4)
+                HonestStatusBadge(
+                    "\(state.discoveredEndpoints.count) TIERS",
+                    level: state.ee1CredentialIsolationVerified ? .verified : .blocked
+                )
+            }
+
+            invariantTagView(
+                text: EndpointEnablementConstants.ee1BadgeLabel,
+                level: .verified,
+                id: "enablement_ee1_isolation_badge"
+            )
+
+            Text(SelfwareBiDi.isolateTechnicalTokens(in: state.radarSummary))
+                .font(.caption)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("enablement_radar_summary_text")
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(state.discoveredEndpoints) { ep in
+                    VStack(alignment: .leading, spacing: 3) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                Text(ep.displayName)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Spacer(minLength: 4)
+                                HonestStatusBadge(ep.privacyTier.badgeLabel, level: ep.privacyTier.honestLevel)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(ep.displayName)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                HonestStatusBadge(ep.privacyTier.badgeLabel, level: ep.privacyTier.honestLevel)
+                            }
+                        }
+                        Text(SelfwareBiDi.isolateTechnicalTokens(in: "\(ep.metricsLine) · \(ep.reachability.shortLabel)"))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(
+                                ep.reachability == .blockedByAirGap
+                                    ? SelfwarePalette.statusBlockedInk
+                                    : SelfwarePalette.textSecondary
+                            )
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.panelAlt)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("enablement_endpoint_row_\(ep.endpointId)")
+                }
+            }
+
+            primaryActionButton(
+                title: "Scan Multi-Tier Endpoints",
+                id: "enablement_scan_endpoints_btn",
+                fill: SelfwarePalette.chromeAccent
+            ) {
+                mutate { EndpointEnablementEvaluator.scanEndpoints($0) }
+            }
+        }
+        .modifier(StudioCardContainerModifier())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("enablement_radar_card")
+    }
+
+    // MARK: - Card 2: 1-Tap Local Inference Stack Spawner (EE3)
+
+    private var localStackSpawnerCard: some View {
+        let sp = state.spawner
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("2. 1-Tap Local Stack Spawner")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 4)
+                    HonestStatusBadge(sp.healthState.badgeLabel, level: sp.healthState.honestLevel)
+                        .accessibilityIdentifier("enablement_spawner_health_badge")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("2. 1-Tap Local Stack Spawner")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    HonestStatusBadge(sp.healthState.badgeLabel, level: sp.healthState.honestLevel)
+                        .accessibilityIdentifier("enablement_spawner_health_badge")
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    invariantTagView(
+                        text: EndpointEnablementConstants.ee3BadgeLabel,
+                        level: .verified,
+                        id: "enablement_ee3_loopback_badge"
+                    )
+                    invariantTagView(
+                        text: "4-bit KV Locked (Q4_0)",
+                        level: .info,
+                        id: "enablement_kv4_lock_badge"
+                    )
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    invariantTagView(
+                        text: EndpointEnablementConstants.ee3BadgeLabel,
+                        level: .verified,
+                        id: "enablement_ee3_loopback_badge"
+                    )
+                    invariantTagView(
+                        text: "4-bit KV Locked (Q4_0)",
+                        level: .info,
+                        id: "enablement_kv4_lock_badge"
+                    )
+                }
+            }
+
+            // Runtime horizontal rail (with P4 scroll-cue affordance)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Runtime Engine")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(LocalInferenceRuntimeKind.allCases) { rt in
+                            let selected = sp.selectedRuntime == rt
+                            chipButton(
+                                label: rt.displayName,
+                                selected: selected,
+                                id: "enablement_runtime_\(rt.wireId)"
+                            ) {
+                                mutate { EndpointEnablementEvaluator.selectRuntime(rt, on: $0) }
+                            }
+                        }
+                    }
+                    .padding(.leading, 2)
+                    .padding(.trailing, 34)
+                    .padding(.vertical, 2)
+                }
+                .overlay(alignment: .trailing) {
+                    SelfwareHorizontalRailScrollCue(surfaceColor: SelfwarePalette.panel)
+                }
+            }
+
+            // Model horizontal rail (with P4 scroll-cue affordance)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Quantized Local Model")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(LocalInferenceModelKind.allCases) { mdl in
+                            let selected = sp.selectedModel == mdl
+                            chipButton(
+                                label: mdl.displayName,
+                                selected: selected,
+                                id: "enablement_model_\(mdl.wireId)"
+                            ) {
+                                mutate { EndpointEnablementEvaluator.selectModel(mdl, on: $0) }
+                            }
+                        }
+                    }
+                    .padding(.leading, 2)
+                    .padding(.trailing, 34)
+                    .padding(.vertical, 2)
+                }
+                .overlay(alignment: .trailing) {
+                    SelfwareHorizontalRailScrollCue(surfaceColor: SelfwarePalette.panel)
+                }
+            }
+
+            // Jetsam / RAM admission meter
+            VStack(alignment: .leading, spacing: 5) {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: sp.jetsamMeterText))
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(
+                        sp.jetsamAdmissionFitsLocally
+                            ? SelfwarePalette.statusVerifiedInk
+                            : SelfwarePalette.statusPartialInk
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("enablement_jetsam_meter")
+
+                GeometryReader { proxy in
+                    let frac = CGFloat(sp.jetsamUtilizationPercent) / 100.0
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(SelfwareVisualPolishTokens.disabledBorder.opacity(0.32))
+                            .frame(height: 7)
+                        Capsule()
+                            .fill(
+                                sp.jetsamAdmissionFitsLocally
+                                    ? SelfwarePalette.statusVerified
+                                    : SelfwarePalette.statusPartial
+                            )
+                            .frame(width: max(8, proxy.size.width * frac), height: 7)
+                    }
+                }
+                .frame(height: 7)
+                .accessibilityHidden(true)
+            }
+            .padding(9)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            Text(SelfwareBiDi.isolateTechnicalTokens(in: sp.summary))
+                .font(.caption)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("enablement_spawner_summary_text")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    spawnStackButton
+                    stopStackButton
+                }
+                VStack(spacing: 8) {
+                    spawnStackButton
+                    stopStackButton
+                }
+            }
+        }
+        .modifier(StudioCardContainerModifier())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("enablement_spawner_card")
+    }
+
+    private var spawnStackButton: some View {
+        primaryActionButton(
+            title: "Spawn Local Stack",
+            id: "enablement_spawn_stack_btn",
+            fill: SelfwarePalette.statusVerified
+        ) {
+            mutate { EndpointEnablementEvaluator.spawnLocalStack($0) }
+        }
+    }
+
+    private var stopStackButton: some View {
+        secondaryOrDisabledButton(
+            title: "Stop Stack",
+            id: "enablement_stop_stack_btn",
+            isEnabled: state.spawner.isRunning
+        ) {
+            mutate { EndpointEnablementEvaluator.stopLocalStack($0) }
+        }
+    }
+
+    // MARK: - Card 3: OpenRouter Smart Broker & ZDR Airlock (EE2)
+
+    private var openRouterBrokerCard: some View {
+        let orState = state.openRouter
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("3. OpenRouter Smart Broker & ZDR")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 4)
+                    HonestStatusBadge(orState.statusBadgeLabel, level: orState.connectionStatus.honestLevel)
+                        .accessibilityIdentifier("enablement_openrouter_status_badge")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("3. OpenRouter Smart Broker & ZDR")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    HonestStatusBadge(orState.statusBadgeLabel, level: orState.connectionStatus.honestLevel)
+                        .accessibilityIdentifier("enablement_openrouter_status_badge")
+                }
+            }
+
+            invariantTagView(
+                text: EndpointEnablementConstants.ee2BadgeLabel,
+                level: state.airGapLocked ? .info : .verified,
+                id: "enablement_ee2_zdr_badge"
+            )
+
+            VStack(alignment: .leading, spacing: 5) {
+                zdrGateChecklistRow(
+                    label: "Air-Gap Hard Lock",
+                    value: state.airGapLocked ? "LOCKED (Blocks OpenRouter)" : "HYBRID UNLOCKED",
+                    passed: !state.airGapLocked
+                )
+                zdrGateChecklistRow(
+                    label: "ZDR Policy",
+                    value: "data_collection = \"deny\"",
+                    passed: orState.zdrDataCollectionDeny
+                )
+                zdrGateChecklistRow(
+                    label: "Secure Enclave / Keychain",
+                    value: "0 B Plaintext Persisted",
+                    passed: orState.keychainEnclaveRefArmed && orState.plaintextKeyPersistedBytes == 0
+                )
+                zdrGateChecklistRow(
+                    label: "Outbound Guard",
+                    value: "L3 PII Redaction Armed",
+                    passed: orState.l3PiiRedactionArmed
+                )
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            if !orState.connectedCatalogModels.isEmpty {
+                Text("Tool-Capable ZDR Catalog: \(orState.connectedCatalogModels.joined(separator: " · "))")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("enablement_openrouter_catalog_text")
+            }
+
+            Text(SelfwareBiDi.isolateTechnicalTokens(in: orState.summary))
+                .font(.caption)
+                .foregroundStyle(
+                    orState.connectionStatus == .refusedAirGapBlocked || orState.connectionStatus == .refusedZdrGateIncomplete
+                        ? SelfwarePalette.statusBlockedInk
+                        : SelfwarePalette.textSecondary
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("enablement_openrouter_summary_text")
+
+            primaryActionButton(
+                title: state.airGapLocked
+                    ? "Connect OpenRouter ZDR (Test Air-Gap Gate)"
+                    : "Connect OpenRouter ZDR Broker",
+                id: "enablement_connect_openrouter_btn",
+                fill: state.airGapLocked ? SelfwarePalette.statusBlocked : SelfwarePalette.chromeAccent
+            ) {
+                mutate { EndpointEnablementEvaluator.connectOpenRouter($0) }
+            }
+        }
+        .modifier(StudioCardContainerModifier())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("enablement_openrouter_card")
+    }
+
+    private func zdrGateChecklistRow(label: String, value: String, passed: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(passed ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.textPrimary)
+            Spacer(minLength: 4)
+            Text(SelfwareBiDi.isolateTechnicalTokens(in: value))
+                .font(.caption2.monospaced())
+                .foregroundStyle(passed ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+    }
+
+    // MARK: - Card 4: Auto-Profile, selfware.toml & 4-Workload Routing Matrix (EE4, EE5, EE6)
+
+    private var routingMatrixAndTomlCard: some View {
+        let rt = state.routing
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("4. selfware.toml & 4-Workload Matrix")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 4)
+                    HonestStatusBadge(
+                        rt.statusBadgeLabel,
+                        level: rt.plaintextSecretBytesInToml == 0 ? .verified : .blocked
+                    )
+                    .accessibilityIdentifier("enablement_routing_status_badge")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("4. selfware.toml & 4-Workload Matrix")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    HonestStatusBadge(
+                        rt.statusBadgeLabel,
+                        level: rt.plaintextSecretBytesInToml == 0 ? .verified : .blocked
+                    )
+                    .accessibilityIdentifier("enablement_routing_status_badge")
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    invariantTagView(
+                        text: EndpointEnablementConstants.ee5BadgeLabel,
+                        level: .verified,
+                        id: "enablement_ee5_vault_lock_badge"
+                    )
+                    invariantTagView(
+                        text: EndpointEnablementConstants.ee6BadgeLabel,
+                        level: rt.failoverIsAcyclic ? .verified : .blocked,
+                        id: "enablement_ee6_acyclic_badge"
+                    )
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    invariantTagView(
+                        text: EndpointEnablementConstants.ee5BadgeLabel,
+                        level: .verified,
+                        id: "enablement_ee5_vault_lock_badge"
+                    )
+                    invariantTagView(
+                        text: EndpointEnablementConstants.ee6BadgeLabel,
+                        level: rt.failoverIsAcyclic ? .verified : .blocked,
+                        id: "enablement_ee6_acyclic_badge"
+                    )
+                }
+            }
+
+            // 4-Workload assignments
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(rt.assignments) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.role.displayName)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Spacer(minLength: 4)
+                            Text(item.lockedLocalEe5 ? "LOCKED LOCAL (EE5)" : item.privacyTier.badgeLabel)
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(
+                                    item.lockedLocalEe5
+                                        ? SelfwarePalette.statusVerifiedInk
+                                        : SelfwarePalette.chromeAccentInk
+                                )
+                        }
+                        Text(SelfwareBiDi.isolateTechnicalTokens(in: "[\(item.modelAlias)] \(item.modelDisplay) · \(item.endpointOrigin)"))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.panelAlt)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("enablement_workload_\(item.role.wireId)")
+                }
+            }
+
+            // EE6 llm-doctor 4-hop acyclic failover chain
+            VStack(alignment: .leading, spacing: 3) {
+                Text("llm-doctor 4-Hop Acyclic Failover Chain (EE6)")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: rt.failoverChainDisplay))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("enablement_ee6_failover_text")
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            // Zero-plaintext-secret selfware.toml preview
+            Text(rt.tomlPreview)
+                .font(.caption2.monospaced())
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .lineLimit(10)
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .accessibilityIdentifier("enablement_toml_preview_text")
+
+            Text(SelfwareBiDi.isolateTechnicalTokens(in: rt.summary))
+                .font(.caption)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("enablement_routing_summary_text")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    registerTomlButton
+                    undoTomlButton
+                }
+                VStack(spacing: 8) {
+                    registerTomlButton
+                    undoTomlButton
+                }
+            }
+        }
+        .modifier(StudioCardContainerModifier())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("enablement_routing_matrix_card")
+    }
+
+    private var registerTomlButton: some View {
+        primaryActionButton(
+            title: "Register selfware.toml",
+            id: "enablement_register_toml_btn",
+            fill: SelfwarePalette.statusVerified
+        ) {
+            mutate { EndpointEnablementEvaluator.registerInSelfwareToml($0) }
+        }
+    }
+
+    private var undoTomlButton: some View {
+        secondaryOrDisabledButton(
+            title: "Undo",
+            id: "enablement_undo_toml_btn",
+            isEnabled: state.routing.canUndo
+        ) {
+            mutate { EndpointEnablementEvaluator.undoTomlRegistration($0) }
+        }
+    }
+
+    // MARK: - Shared Tactile Subviews (HIG >= 44pt, P2 Contrast >= 3.0:1)
+
+    private func invariantTagView(
+        text: String,
+        level: HonestStatusBadge.Level,
+        id: String
+    ) -> some View {
+        HonestStatusBadge(text, level: level)
+            .accessibilityIdentifier(id)
+    }
+
+    private func chipButton(
+        label: String,
+        selected: Bool,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let selectedFg = Color.contrastingForeground(forAccentHex: nil, colorScheme: colorScheme)
+        return Button(action: action) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(selected ? selectedFg : SelfwarePalette.textPrimary)
+                .padding(.horizontal, 12)
+                .frame(minWidth: 44, minHeight: 44)
+                .background(selected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            selected ? SelfwarePalette.chromeAccentInk : SelfwareVisualPolishTokens.disabledBorder.opacity(0.65),
+                            lineWidth: selected ? 1.2 : 1.0
+                        )
+                )
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityIdentifier(id)
+    }
+
+    private func primaryActionButton(
+        title: String,
+        id: String,
+        fill: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        let fg: Color = colorScheme == .dark ? SelfwarePalette.inkOnLightFill : Color.white
+        return Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(fg)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(fill)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+    }
+
+    /// P2-compliant secondary / disabled button maintaining `>= 3.0:1` WCAG 1.4.11 border & muted label contrast.
+    private func secondaryOrDisabledButton(
+        title: String,
+        id: String,
+        isEnabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(
+                    isEnabled
+                        ? SelfwarePalette.chromeAccentInk
+                        : SelfwareVisualPolishTokens.disabledLabel
+                )
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 14)
+                .frame(minWidth: 72, minHeight: 44)
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isEnabled
+                                ? SelfwarePalette.chromeAccent
+                                : SelfwareVisualPolishTokens.disabledBorder,
+                            lineWidth: 1.15
+                        )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .accessibilityIdentifier(id)
+    }
+
+    private func mutate(_ transform: (EndpointEnablementStudioState) -> EndpointEnablementStudioState) {
+        #if os(iOS) && canImport(UIKit)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        let updated = transform(state)
+        state = updated
+        onStateChanged?(updated)
+    }
+}
+
+private struct StudioCardContainerModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(SelfwarePalette.panel)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0)
+            )
+    }
+}

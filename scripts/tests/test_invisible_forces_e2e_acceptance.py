@@ -449,11 +449,11 @@ class TestInvisibleForcesE2EAcceptance(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["verdict"], "PASS")
-        self.assertEqual(payload["canonical_symbol_count"], 126)
+        self.assertEqual(payload["canonical_symbol_count"], 132)
         self.assertTrue(payload["swiftpm_header"]["byte_identical"])
         if so_path.is_file():
-            self.assertEqual(payload["binaries"][0]["matched_count"], 126)
-            self.assertEqual(payload["binaries"][0]["defined_count"], 126)
+            self.assertEqual(payload["binaries"][0]["matched_count"], 132)
+            self.assertEqual(payload["binaries"][0]["defined_count"], 132)
             self.assertEqual(payload["binaries"][0]["status"], "PASS")
         for required_sym in (
             "sw_mobile_invisible_forces_scan_json",

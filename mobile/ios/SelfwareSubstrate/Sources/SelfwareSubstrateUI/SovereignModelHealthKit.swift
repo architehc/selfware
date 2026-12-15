@@ -1394,8 +1394,12 @@ public struct SovereignModelHealthSheet: View {
                     .accessibilityIdentifier("model_health_profile_\(profile.profileId)")
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, 16)
+            .padding(.trailing, 42)
             .padding(.vertical, 8)
+        }
+        .overlay(alignment: .trailing) {
+            SelfwareHorizontalRailScrollCue(surfaceColor: SelfwarePalette.panelAlt)
         }
         .background(SelfwarePalette.panelAlt)
     }

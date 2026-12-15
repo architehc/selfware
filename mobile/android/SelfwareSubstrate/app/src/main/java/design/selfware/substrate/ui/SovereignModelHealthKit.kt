@@ -1204,17 +1204,18 @@ fun SovereignModelHealthSheet(
     val badge = activeReport.derivedBadge
     val haptic = LocalHapticFeedback.current
 
+    val profileScrollState = rememberScrollState()
+
     Surface(
         color = SelfwareColors.Canvas,
         contentColor = SelfwareColors.TextPrimary,
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("sovereign_model_health_sheet")
+        modifier = modifier.fillMaxSize()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
+                .testTag("sovereign_model_health_sheet")
         ) {
             Row(
                 modifier = Modifier
@@ -1277,38 +1278,55 @@ fun SovereignModelHealthSheet(
 
             HorizontalDivider(color = SelfwareColors.Hairline)
 
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
             ) {
-                profiles.forEach { profile ->
-                    val selected = profile.profileId == activeReport.profileId
-                    FilterChip(
-                        selected = selected,
-                        onClick = { activeReport = profile },
-                        label = {
-                            Text(
-                                text = profile.modelName,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = SelfwareColors.Panel,
-                            labelColor = SelfwareColors.TextPrimary,
-                            selectedContainerColor = SelfwareColors.Accent,
-                            selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(profileScrollState)
+                        .padding(
+                            start = 16.dp,
+                            end = if (profileScrollState.canScrollForward) 44.dp else 16.dp,
+                            top = 8.dp,
+                            bottom = 8.dp
                         ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("model_health_profile_${profile.profileId}")
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    profiles.forEach { profile ->
+                        val selected = profile.profileId == activeReport.profileId
+                        FilterChip(
+                            selected = selected,
+                            onClick = { activeReport = profile },
+                            label = {
+                                Text(
+                                    text = profile.modelName,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = SelfwareColors.Panel,
+                                labelColor = SelfwareColors.TextPrimary,
+                                selectedContainerColor = SelfwareColors.Accent,
+                                selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("model_health_profile_${profile.profileId}")
+                        )
+                    }
+                }
+                if (profileScrollState.canScrollForward) {
+                    HorizontalRailScrollCueBadge(
+                        backgroundColor = SelfwareColors.PanelAlt,
+                        testTag = "model_health_profile_scroll_cue",
+                        modifier = Modifier.align(Alignment.CenterEnd)
                     )
                 }
             }

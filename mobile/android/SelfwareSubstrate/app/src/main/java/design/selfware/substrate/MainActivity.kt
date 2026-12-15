@@ -197,7 +197,13 @@ import design.selfware.substrate.ui.SubstrateRenderer
 import design.selfware.substrate.ui.UnifiedStudioRoute
 import design.selfware.substrate.ui.UnifiedStudioSwitcherSection
 import design.selfware.substrate.ui.ViewportMetrics
+import design.selfware.substrate.ui.EndpointEnablementLauncherCard
+import design.selfware.substrate.ui.EndpointEnablementStudioScreen
 import design.selfware.substrate.ui.HardwareExperimentLabStudioScreen
+import design.selfware.substrate.ui.KaleidoArchivalDayNightStudioScreen
+import design.selfware.substrate.ui.KaleidoEditionMode
+import design.selfware.substrate.ui.NanoBananaWaitScene
+import design.selfware.substrate.ui.NanoBananaWaitScreenStudioSheet
 import design.selfware.substrate.ui.SingularityJourneyLauncherCard
 import design.selfware.substrate.ui.SovereignFlowyLoadingGalleryScreen
 import design.selfware.substrate.ui.SovereignFlowyLoadingScreen
@@ -309,6 +315,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var showInvisibleForcesSheet by mutableStateOf(false)
     private var showSingularityJourneySheet by mutableStateOf(false)
     private var showModelHealthSheet by mutableStateOf(false)
+    private var showEndpointEnablementSheet by mutableStateOf(false)
+    private var showKaleidoDayNightSheet by mutableStateOf(false)
+    private var initialKaleidoMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
+    private var showNanoBananaWaitSheet by mutableStateOf(false)
+    private var initialNanoBananaScene by mutableStateOf(NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -431,6 +442,21 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
         if (intent?.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false) == true) {
             showModelHealthSheet = true
+        }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_ENDPOINT_ENABLEMENT, false) == true) {
+            showEndpointEnablementSheet = true
+        }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) == true ||
+            !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
+        ) {
+            initialKaleidoMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            showKaleidoDayNightSheet = true
+        }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_NANO_BANANA_WAIT, false) == true ||
+            !intent?.getStringExtra(EXTRA_NANO_BANANA_SCENE).isNullOrBlank()
+        ) {
+            initialNanoBananaScene = resolveNanoBananaSceneExtra(intent?.getStringExtra(EXTRA_NANO_BANANA_SCENE))
+            showNanoBananaWaitSheet = true
         }
         UnifiedStudioRoute.fromWireId(intent?.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
             activeStudioRoute = route
@@ -676,6 +702,59 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         )
                     }
 
+                    // Wave 6A: Zero-Config Endpoint & Local-Stack Enablement Studio Overlay
+                    BackHandler(enabled = showEndpointEnablementSheet) {
+                        showEndpointEnablementSheet = false
+                    }
+                    if (showEndpointEnablementSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_endpoint_enablement")
+                        ) {
+                            EndpointEnablementStudioScreen(
+                                reduceMotion = reduceMotionEnabled || isThermalThrottled,
+                                onClose = { showEndpointEnablementSheet = false }
+                            )
+                        }
+                    }
+
+                    // Wave 6B: Kaleido Archival Day & Nocturne Intaglio Night Color E-Ink Studio Overlay
+                    BackHandler(enabled = showKaleidoDayNightSheet) {
+                        showKaleidoDayNightSheet = false
+                    }
+                    if (showKaleidoDayNightSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_kaleido_day_night")
+                        ) {
+                            KaleidoArchivalDayNightStudioScreen(
+                                initialMode = initialKaleidoMode,
+                                onClose = { showKaleidoDayNightSheet = false }
+                            )
+                        }
+                    }
+
+                    // Wave 6C: Nano Banana 3 Flashy Horological Kinetic Wait-Screen Studio Overlay
+                    BackHandler(enabled = showNanoBananaWaitSheet) {
+                        showNanoBananaWaitSheet = false
+                    }
+                    if (showNanoBananaWaitSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_nano_banana_wait")
+                        ) {
+                            NanoBananaWaitScreenStudioSheet(
+                                initialScene = initialNanoBananaScene,
+                                reduceMotionOverride = if (reduceMotionEnabled) true else null,
+                                thermalCritical = isThermalThrottled,
+                                onClose = { showNanoBananaWaitSheet = false }
+                            )
+                        }
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -708,18 +787,28 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE),
             intent.getStringExtra(EXTRA_PREVIEW_LOADING_STYLE)
         )
+        val requestedKaleido = intent.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) ||
+            !intent.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
+        val requestedNanoBanana = intent.getBooleanExtra(EXTRA_OPEN_NANO_BANANA_WAIT, false) ||
+            !intent.getStringExtra(EXTRA_NANO_BANANA_SCENE).isNullOrBlank()
         val hasExplicitOverlayTarget = requestedRoute != null ||
             requestedGallery ||
+            requestedKaleido ||
+            requestedNanoBanana ||
             intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false) ||
-            intent.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false)
+            intent.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false) ||
+            intent.getBooleanExtra(EXTRA_OPEN_ENDPOINT_ENABLEMENT, false)
         if (hasExplicitOverlayTarget) {
             activeStudioRoute = null
             showLoadingGallerySheet = false
             showInvisibleForcesSheet = false
             showSingularityJourneySheet = false
             showModelHealthSheet = false
+            showEndpointEnablementSheet = false
+            showKaleidoDayNightSheet = false
+            showNanoBananaWaitSheet = false
             showHealthDiagnosticsSheet = false
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
@@ -733,6 +822,17 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_MODEL_HEALTH, false)) {
             showModelHealthSheet = true
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_ENDPOINT_ENABLEMENT, false)) {
+            showEndpointEnablementSheet = true
+        }
+        if (requestedKaleido) {
+            initialKaleidoMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            showKaleidoDayNightSheet = true
+        }
+        if (requestedNanoBanana) {
+            initialNanoBananaScene = resolveNanoBananaSceneExtra(intent.getStringExtra(EXTRA_NANO_BANANA_SCENE))
+            showNanoBananaWaitSheet = true
         }
         if (requestedRoute != null) {
             activeStudioRoute = requestedRoute
@@ -2069,6 +2169,111 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         showModelHealthSheet = true
                     }
                 )
+
+                // Wave 6A: Zero-Config Endpoint & Local-Stack Enablement entry card
+                EndpointEnablementLauncherCard(
+                    accentColor = accentColor,
+                    onClick = {
+                        onUserInteracted()
+                        showEndpointEnablementSheet = true
+                    }
+                )
+
+                // Wave 6B: Kaleido Color E-Ink Day & Nocturne Intaglio Night entry card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("kaleido_day_night_entry_card")
+                        .clickable {
+                            onUserInteracted()
+                            initialKaleidoMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            showKaleidoDayNightSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Kaleido Day & Nocturne Night Folios",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "Sharp 0-2px Color E-Ink · 17.1:1 Day / 14.1:1 Night WCAG AAA",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        if (!stackHomeCardBadges) {
+                            HonestStatusBadge("AAA E-INK", HonestStatusLevel.VERIFIED)
+                        }
+                    }
+                }
+
+                // Wave 6C: Nano Banana 3 Flashy Horological Kinetic Wait-Screen Studio entry card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("nano_banana_wait_entry_card")
+                        .clickable {
+                            onUserInteracted()
+                            initialNanoBananaScene = NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+                            showNanoBananaWaitSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Nano Banana Kinetic Wait-Screens",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "Fox Wax-Press · Nocturne Astrolabe · Tensor Prism Chronograph",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        if (!stackHomeCardBadges) {
+                            HonestStatusBadge("120 HZ", HonestStatusLevel.VERIFIED)
+                        }
+                    }
+                }
 
                 // 1-Tap Unified Studio Navigation Cards (all 4 newest studios wired into main shell)
                 UnifiedStudioSwitcherSection(
@@ -3528,10 +3733,36 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"
         const val EXTRA_OPEN_SINGULARITY_JOURNEY = "open_singularity_journey"
         const val EXTRA_OPEN_MODEL_HEALTH = "open_model_health"
+        const val EXTRA_OPEN_ENDPOINT_ENABLEMENT = "open_endpoint_enablement"
+        const val EXTRA_OPEN_KALEIDO_DAY_NIGHT = "open_kaleido_day_night"
+        const val EXTRA_KALEIDO_MODE = "kaleido_mode"
+        const val EXTRA_OPEN_NANO_BANANA_WAIT = "open_nano_banana_wait"
+        const val EXTRA_NANO_BANANA_SCENE = "nano_banana_scene"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
         const val EXTRA_OPEN_LOADING_GALLERY = "open_loading_gallery"
         const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"
         const val ROUTE_LOADING_GALLERY = "loading_gallery"
+
+        internal fun resolveKaleidoModeExtra(raw: String?): KaleidoEditionMode {
+            val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
+            return if (cleaned == "night" || cleaned == "nocturne_night" || cleaned == "nocturne") {
+                KaleidoEditionMode.NOCTURNE_NIGHT
+            } else {
+                KaleidoEditionMode.ARCHIVAL_DAY
+            }
+        }
+
+        internal fun resolveNanoBananaSceneExtra(raw: String?): NanoBananaWaitScene {
+            val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
+            return when (cleaned) {
+                "night", "astrolabe", "nocturne_astrolabe_fox_night" ->
+                    NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT
+                "prism", "hydration", "tensor_prism_chronograph" ->
+                    NanoBananaWaitScene.TENSOR_PRISM_CHRONOGRAPH
+                else ->
+                    NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+            }
+        }
 
         internal fun shouldOpenLoadingGalleryFromIntentExtras(
             openLoadingGalleryExtra: Boolean,

@@ -1,0 +1,139 @@
+{
+  "schema_version": "selfware.kaleido_daynight_and_enablement_sft.v1",
+  "pack_id": "kaleido-daynight-and-enablement-sft-v1",
+  "seed": 20261215,
+  "rank": 8,
+  "alpha": 16,
+  "router_student_model": "FunctionGemma-270M",
+  "tier2_builder_models": [
+    "Nanbeige-3B QAT-HAWQ",
+    "Ouro-1.4B",
+    "Qwen4-35B-A3B"
+  ],
+  "ui_frameworks": [
+    "react19_html_css",
+    "jetpack_compose",
+    "swiftui"
+  ],
+  "components_covered": [
+    "endpoint_enablement_radar",
+    "local_stack_spawner",
+    "openrouter_zdr_broker",
+    "pomodoro_chronometer",
+    "expense_ledger",
+    "pq_certificate",
+    "habit_press",
+    "automation_dag"
+  ],
+  "languages_covered": [
+    "en",
+    "es",
+    "de",
+    "fr",
+    "ja",
+    "cs"
+  ],
+  "canonical_device_groups": [
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu"
+  ],
+  "dh2_4bit_only": true,
+  "allowed_kv_precisions": [
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2"
+  ],
+  "anchor_share_pct": 45.0,
+  "exact_leaks": 0,
+  "fuzzy_leaks": 0,
+  "design_editions": {
+    "kaleido_archival_day": {
+      "edition": "kaleido_archival_day",
+      "label": "Kaleido Archival Day",
+      "bg_canvas": "#F4EFE4",
+      "bg_plate": "#EEE7D7",
+      "ink_primary": "#161513",
+      "ink_secondary": "#38342E",
+      "border_rule": "#1B1917",
+      "btn_bg": "#161513",
+      "btn_fg": "#F4EFE4",
+      "accents": [
+        [
+          "cinnabar",
+          "#A62B22"
+        ],
+        [
+          "prussian_cobalt",
+          "#19445C"
+        ],
+        [
+          "verdigris",
+          "#1E5647"
+        ],
+        [
+          "ochre_brass",
+          "#6E4B11"
+        ]
+      ]
+    },
+    "nocturne_intaglio_night": {
+      "edition": "nocturne_intaglio_night",
+      "label": "Nocturne Intaglio Night",
+      "bg_canvas": "#101210",
+      "bg_plate": "#191C19",
+      "ink_primary": "#ECE6D8",
+      "ink_secondary": "#C4BCA8",
+      "border_rule": "#7A6C4D",
+      "btn_bg": "#DFB45A",
+      "btn_fg": "#101210",
+      "accents": [
+        [
+          "horological_gold",
+          "#DFB45A"
+        ],
+        [
+          "ember",
+          "#E06D58"
+        ],
+        [
+          "celadon",
+          "#72BEAA"
+        ]
+      ]
+    }
+  },
+  "counts": {
+    "fg_router_train": 480,
+    "fg_router_valid": 120,
+    "tier2_ui_builder_sft": 320,
+    "total_sft": 920,
+    "dpo_aesthetic_antislop_pairs": 200,
+    "dpo_pairs": 200,
+    "total_verified_corpus_rows": 1120,
+    "sealed_bench_48": 48
+  },
+  "sha256_checksums": {
+    "fg_router_train.jsonl": "6a5bb747b97169bdd1834ab2d3b6c8e8c199f772f3349b3206b68f68ded32cab",
+    "fg_router_valid.jsonl": "9bde143f573fa46b0a52fb0ab07bcfee8c6bbb05ba3b934740bd189bbbdd39d2",
+    "tier2_ui_builder_sft.jsonl": "b6924df6a0f9816d17f4b17a72c1991c8bb0d565ccf0443fe19073f555eb2359",
+    "dpo_aesthetic_antislop_pairs.jsonl": "cb3b660add83057d1469cc0a2e3f37d93b231f9940f2d2120a94cdea11589d1f",
+    "bench_kaleido_daynight_design_sft_48.jsonl": "788a7e2ebdd7831ba9e502fb63f4d42c061854d6c063e441e6898a0f671a05f2"
+  },
+  "egress_bytes": 0,
+  "validation_status": "PASS",
+  "leakage_audit": {
+    "exact_leaks": 0,
+    "fuzzy_leaks_ge_070": 0,
+    "sealed_benchmarks_checked_count": 32
+  }
+}

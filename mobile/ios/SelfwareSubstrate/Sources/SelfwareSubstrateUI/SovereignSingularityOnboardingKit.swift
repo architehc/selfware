@@ -1240,16 +1240,27 @@ public struct DualRingSovereigntyMeterView: View {
 
     public var outerPrivacyColor: Color {
         if milestones.hasHonestBreach {
-            return HexColor.parse(SovereigntyMilestones.breachAccentHex, fallback: .steelCobaltFallback).swiftUIColor
+            return SelfwarePalette.statusBlocked
         }
         if milestones.isGreenPrivacyShieldEarned {
-            return HexColor.parse("#34D399", fallback: .steelCobaltFallback).swiftUIColor
+            return SelfwarePalette.statusVerified
         }
-        return HexColor.parse("#60A5FA", fallback: .steelCobaltFallback).swiftUIColor
+        return SelfwarePalette.chromeAccentInk
     }
 
     public var innerAgencyColor: Color {
-        HexColor.parse("#FBBF24", fallback: .steelCobaltFallback).swiftUIColor
+        SelfwarePalette.adaptive(
+            light: HexColor(red: 0.706, green: 0.325, blue: 0.035, hex: "#B45309"),
+            dark: HexColor(red: 0.984, green: 0.749, blue: 0.141, hex: "#FBBF24")
+        )
+    }
+
+    public var outerTrackColor: Color {
+        SelfwareVisualPolishTokens.dualRingOuterTrack
+    }
+
+    public var innerTrackColor: Color {
+        SelfwareVisualPolishTokens.dualRingInnerTrack
     }
 
     public var body: some View {
@@ -1270,10 +1281,14 @@ public struct DualRingSovereigntyMeterView: View {
                     return path
                 }
 
-                ctx.stroke(arcPath(radius: outerR, fraction: 1.0), with: .color(outerPrivacyColor.opacity(0.18)), style: StrokeStyle(lineWidth: 7.5, lineCap: .round))
-                ctx.stroke(arcPath(radius: outerR, fraction: pFrac), with: .color(outerPrivacyColor), style: StrokeStyle(lineWidth: 7.5, lineCap: .round))
-                ctx.stroke(arcPath(radius: innerR, fraction: 1.0), with: .color(innerAgencyColor.opacity(0.18)), style: StrokeStyle(lineWidth: 6.5, lineCap: .round))
-                ctx.stroke(arcPath(radius: innerR, fraction: cFrac), with: .color(innerAgencyColor), style: StrokeStyle(lineWidth: 6.5, lineCap: .round))
+                ctx.stroke(arcPath(radius: outerR, fraction: 1.0), with: .color(outerTrackColor), style: StrokeStyle(lineWidth: 7.5, lineCap: .round))
+                if pFrac > 0 {
+                    ctx.stroke(arcPath(radius: outerR, fraction: pFrac), with: .color(outerPrivacyColor), style: StrokeStyle(lineWidth: 7.5, lineCap: .round))
+                }
+                ctx.stroke(arcPath(radius: innerR, fraction: 1.0), with: .color(innerTrackColor), style: StrokeStyle(lineWidth: 6.5, lineCap: .round))
+                if cFrac > 0 {
+                    ctx.stroke(arcPath(radius: innerR, fraction: cFrac), with: .color(innerAgencyColor), style: StrokeStyle(lineWidth: 6.5, lineCap: .round))
+                }
             }
             .frame(width: 88, height: 88)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: milestones.privacyScore)
@@ -1439,8 +1454,12 @@ public struct SovereignSingularityJourneySheet: View {
                     .accessibilityIdentifier("singularity_preset_\(preset.presetId)")
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, 16)
+            .padding(.trailing, 42)
             .padding(.vertical, 8)
+        }
+        .overlay(alignment: .trailing) {
+            SelfwareHorizontalRailScrollCue(surfaceColor: SelfwarePalette.panelAlt)
         }
         .background(SelfwarePalette.panelAlt)
     }
@@ -1475,7 +1494,11 @@ public struct SovereignSingularityJourneySheet: View {
             DualRingSovereigntyMeterView(milestones: activeMilestones)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(SelfwarePalette.panel.opacity(0.92))
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0)
+                )
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .padding(16)
@@ -1558,7 +1581,10 @@ public struct SovereignSingularityJourneySheet: View {
                             .padding(.horizontal, 14)
                             .frame(minWidth: 64, minHeight: 44)
                             .background(SelfwarePalette.panelAlt)
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(SelfwareVisualPolishTokens.disabledBorder, lineWidth: 1.1)
+                            )
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -1573,11 +1599,23 @@ public struct SovereignSingularityJourneySheet: View {
                 } label: {
                     Text("Undo")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(onboardingState.canUndo ? SelfwarePalette.chromeAccentInk : SelfwarePalette.textSecondary.opacity(0.5))
+                        .foregroundStyle(
+                            onboardingState.canUndo
+                                ? SelfwarePalette.chromeAccentInk
+                                : SelfwareVisualPolishTokens.disabledLabel
+                        )
                         .padding(.horizontal, 14)
                         .frame(minWidth: 64, minHeight: 44)
                         .background(SelfwarePalette.panelAlt)
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    onboardingState.canUndo
+                                        ? SelfwarePalette.chromeAccent
+                                        : SelfwareVisualPolishTokens.disabledBorder,
+                                    lineWidth: 1.15
+                                )
+                        )
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -1695,6 +1733,10 @@ public struct SovereignSingularityJourneySheet: View {
                         .accessibilityIdentifier("singularity_proof_pill_\(domain.wireId)")
                     }
                 }
+                .padding(.trailing, 34)
+            }
+            .overlay(alignment: .trailing) {
+                SelfwareHorizontalRailScrollCue(surfaceColor: SelfwarePalette.panel)
             }
 
             VStack(alignment: .leading, spacing: 4) {

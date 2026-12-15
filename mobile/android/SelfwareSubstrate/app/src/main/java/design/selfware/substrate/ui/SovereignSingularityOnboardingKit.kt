@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -1034,18 +1035,129 @@ fun FoxWaxSealView(
     }
 }
 
+/**
+ * WCAG 1.4.11 (`>= 3.0:1` non-text contrast) resolved ring progress and unfilled track colors
+ * across both Light (`SelfwarePalette.Light`) and Dark (`SelfwarePalette.Dark`) surfaces (`P2`).
+ */
+@Immutable
+data class DualRingResolvedColors(
+    val outerProgress: Color,
+    val outerTrack: Color,
+    val innerProgress: Color,
+    val innerTrack: Color
+)
+
+fun resolveDualRingColors(
+    milestones: SovereigntyMilestones,
+    palette: SelfwarePalette
+): DualRingResolvedColors = if (palette.isDark) {
+    val outerProgress = when {
+        milestones.hasHonestBreach -> Color(HexColor.parseArgb(SovereigntyMilestones.BREACH_ACCENT_HEX, HexColor.COBALT_ARGB))
+        milestones.isGreenPrivacyShieldEarned -> Color(HexColor.parseArgb("#34D399", HexColor.COBALT_ARGB))
+        else -> Color(HexColor.parseArgb("#60A5FA", HexColor.COBALT_ARGB))
+    }
+    val outerTrack = when {
+        milestones.hasHonestBreach -> Color(0xFFB8566A)
+        milestones.isGreenPrivacyShieldEarned -> Color(0xFF2E8B6A)
+        else -> Color(0xFF4A78BD)
+    }
+    DualRingResolvedColors(
+        outerProgress = outerProgress,
+        outerTrack = outerTrack,
+        innerProgress = Color(HexColor.parseArgb("#FBBF24", HexColor.COBALT_ARGB)),
+        innerTrack = Color(0xFF9E7719)
+    )
+} else {
+    val outerProgress = when {
+        milestones.hasHonestBreach -> Color(0xFFBE123C)
+        milestones.isGreenPrivacyShieldEarned -> Color(0xFF047857)
+        else -> Color(0xFF1D4ED8)
+    }
+    val outerTrack = when {
+        milestones.hasHonestBreach -> Color(0xFF9E4B61)
+        milestones.isGreenPrivacyShieldEarned -> Color(0xFF3E7A65)
+        else -> Color(0xFF5B7399)
+    }
+    DualRingResolvedColors(
+        outerProgress = outerProgress,
+        outerTrack = outerTrack,
+        innerProgress = Color(0xFF92400E),
+        innerTrack = Color(0xFF8F6838)
+    )
+}
+
+/**
+ * Resolves WCAG 1.4.11 (`>= 3.0:1`) border color and WCAG AA (`>= 4.5:1`) label color for
+ * enabled and disabled `"Undo"` / secondary outlined controls (`P2`).
+ */
+fun resolveOnboardingUndoBorderColor(palette: SelfwarePalette, enabled: Boolean): Color =
+    if (enabled) palette.accent else Color(0xFF64748B)
+
+fun resolveOnboardingUndoLabelColor(palette: SelfwarePalette, enabled: Boolean): Color =
+    if (enabled) palette.textPrimary else palette.textMuted
+
+/**
+ * Subtle non-clipping, non-clickable horizontal rail scroll affordance cue (`P4`) displayed when
+ * `ScrollState.canScrollForward` is true on compact `360dp` phones.
+ */
+@Composable
+internal fun HorizontalRailScrollCueBadge(
+    backgroundColor: Color,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        backgroundColor.copy(alpha = 0.92f),
+                        backgroundColor
+                    )
+                )
+            )
+            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+            .semantics { contentDescription = "More options available by scrolling right" }
+            .testTag(testTag),
+        contentAlignment = Alignment.CenterEnd
+    ) {
+        Text(
+            text = "→",
+            color = SelfwareColors.TextPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(SelfwareColors.Panel)
+                .border(1.2.dp, SelfwareColors.StatusNeutral, CircleShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
+
+/** Alias preserving compatibility with `SovereignDualRingMeter` references. */
+@Composable
+fun SovereignDualRingMeter(
+    milestones: SovereigntyMilestones,
+    modifier: Modifier = Modifier
+) {
+    DualRingSovereigntyMeter(milestones = milestones, modifier = modifier)
+}
+
 /** Dual concentric ring meter rendering **Privacy Shield (`0–100`) × Builder Agency (`0–100`)**. */
 @Composable
 fun DualRingSovereigntyMeter(
     milestones: SovereigntyMilestones,
     modifier: Modifier = Modifier
 ) {
-    val outerColor = when {
-        milestones.hasHonestBreach -> Color(HexColor.parseArgb(SovereigntyMilestones.BREACH_ACCENT_HEX, HexColor.COBALT_ARGB))
-        milestones.isGreenPrivacyShieldEarned -> Color(HexColor.parseArgb("#34D399", HexColor.COBALT_ARGB))
-        else -> Color(HexColor.parseArgb("#60A5FA", HexColor.COBALT_ARGB))
-    }
-    val innerColor = Color(HexColor.parseArgb("#FBBF24", HexColor.COBALT_ARGB))
+    val ringColors = resolveDualRingColors(
+        milestones = milestones,
+        palette = LocalSelfwarePalette.current
+    )
 
     Row(
         modifier = modifier
@@ -1062,21 +1174,58 @@ fun DualRingSovereigntyMeter(
             val outerStroke = Stroke(width = 7.5.dp.toPx(), cap = StrokeCap.Round)
             val innerStroke = Stroke(width = 6.5.dp.toPx(), cap = StrokeCap.Round)
 
-            fun drawRing(radiusRatio: Float, fraction: Float, color: Color, stroke: Stroke) {
+            fun drawRing(
+                radiusRatio: Float,
+                fraction: Float,
+                trackColor: Color,
+                progressColor: Color,
+                stroke: Stroke
+            ) {
                 val r = minDim * radiusRatio
                 val topLeft = Offset((size.width - r * 2f) * 0.5f, (size.height - r * 2f) * 0.5f)
                 val arcSize = Size(r * 2f, r * 2f)
-                drawArc(color = color.copy(alpha = 0.18f), startAngle = -90f, sweepAngle = 360f, useCenter = false, topLeft = topLeft, size = arcSize, style = stroke)
-                drawArc(color = color, startAngle = -90f, sweepAngle = 360f * fraction.coerceIn(0f, 1f), useCenter = false, topLeft = topLeft, size = arcSize, style = stroke)
+                val clamped = fraction.coerceIn(0f, 1f)
+                drawArc(
+                    color = trackColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = stroke
+                )
+                if (clamped > 0f) {
+                    drawArc(
+                        color = progressColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f * clamped,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = stroke
+                    )
+                }
             }
 
-            drawRing(0.43f, milestones.privacyScore / 100f, outerColor, outerStroke)
-            drawRing(0.29f, milestones.capabilityScore / 100f, innerColor, innerStroke)
+            drawRing(
+                radiusRatio = 0.43f,
+                fraction = milestones.privacyScore / 100f,
+                trackColor = ringColors.outerTrack,
+                progressColor = ringColors.outerProgress,
+                stroke = outerStroke
+            )
+            drawRing(
+                radiusRatio = 0.29f,
+                fraction = milestones.capabilityScore / 100f,
+                trackColor = ringColors.innerTrack,
+                progressColor = ringColors.innerProgress,
+                stroke = innerStroke
+            )
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(outerColor))
+                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(ringColors.outerProgress))
                 Text(
                     text = ltrToken("Privacy Shield: ${milestones.privacyScore}/100"),
                     color = SelfwareColors.TextPrimary,
@@ -1086,7 +1235,7 @@ fun DualRingSovereigntyMeter(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(innerColor))
+                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(ringColors.innerProgress))
                 Text(
                     text = ltrToken("Builder Agency: ${milestones.capabilityScore}/100"),
                     color = SelfwareColors.TextPrimary,
@@ -1136,14 +1285,19 @@ fun SovereignSingularityJourneySheet(
 
     val rank = activeMilestones.derivedRank
 
+    val presetScrollState = rememberScrollState()
+
     Surface(
         color = SelfwareColors.Canvas,
-        modifier = modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .testTag("singularity_journey_sheet")
+        contentColor = SelfwareColors.TextPrimary,
+        modifier = modifier.fillMaxSize()
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .testTag("singularity_journey_sheet")
+        ) {
             // Header bar
             Row(
                 modifier = Modifier
@@ -1183,58 +1337,81 @@ fun SovereignSingularityJourneySheet(
                     }
                 )
                 if (onClose != null) {
+                    val doneInk = accessibleAccentInk(
+                        accent = SelfwareColors.Accent,
+                        background = SelfwareColors.Panel,
+                        isDark = SelfwareColors.IsDark
+                    )
                     TextButton(
                         onClick = onClose,
                         modifier = Modifier
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("singularity_journey_close_button")
                     ) {
-                        Text(text = "Done", fontWeight = FontWeight.SemiBold, color = SelfwareColors.Accent)
+                        Text(text = "Done", fontWeight = FontWeight.SemiBold, color = doneInk)
                     }
                 }
             }
 
             HorizontalDivider(color = SelfwareColors.Hairline)
 
-            // Preset selector strip
-            Row(
+            // Preset selector strip with P4 horizontal scroll affordance cue
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                presets.forEach { preset ->
-                    val selected = preset.presetId == activePresetId
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            activePresetId = preset.presetId
-                            baseMilestones = preset.milestones
-                            onboardingState = preset.onboardingState
-                            activeMilestones = preset.onboardingState.applyingTo(preset.milestones)
-                            computeTelemetry = preset.computeTelemetry
-                            latentTelemetry = preset.latentTelemetry
-                        },
-                        label = {
-                            Text(
-                                text = preset.label,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = SelfwareColors.Panel,
-                            labelColor = SelfwareColors.TextPrimary,
-                            selectedContainerColor = SelfwareColors.Accent,
-                            selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(presetScrollState)
+                        .padding(
+                            start = 16.dp,
+                            end = if (presetScrollState.canScrollForward) 44.dp else 16.dp,
+                            top = 8.dp,
+                            bottom = 8.dp
                         ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("singularity_preset_${preset.presetId}")
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    presets.forEach { preset ->
+                        val selected = preset.presetId == activePresetId
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                activePresetId = preset.presetId
+                                baseMilestones = preset.milestones
+                                onboardingState = preset.onboardingState
+                                activeMilestones = preset.onboardingState.applyingTo(preset.milestones)
+                                computeTelemetry = preset.computeTelemetry
+                                latentTelemetry = preset.latentTelemetry
+                            },
+                            label = {
+                                Text(
+                                    text = preset.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = SelfwareColors.Panel,
+                                labelColor = SelfwareColors.TextPrimary,
+                                selectedContainerColor = SelfwareColors.Accent,
+                                selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("singularity_preset_${preset.presetId}")
+                        )
+                    }
+                }
+                if (presetScrollState.canScrollForward) {
+                    HorizontalRailScrollCueBadge(
+                        backgroundColor = SelfwareColors.PanelAlt,
+                        testTag = "singularity_preset_scroll_cue",
+                        modifier = Modifier.align(Alignment.CenterEnd)
                     )
                 }
             }
@@ -1451,7 +1628,11 @@ private fun FirstBreathOnboardingCard(
                 OutlinedButton(
                     onClick = onSkipStep,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    border = BorderStroke(1.2.dp, SelfwareColors.StatusNeutral),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SelfwareColors.PanelAlt,
+                        contentColor = SelfwareColors.TextPrimary
+                    ),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("singularity_onboarding_skip_btn")
@@ -1459,16 +1640,25 @@ private fun FirstBreathOnboardingCard(
                     Text(text = "Skip", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SelfwareColors.TextPrimary)
                 }
             }
+            val palette = LocalSelfwarePalette.current
+            val undoBorderColor = resolveOnboardingUndoBorderColor(palette, onboardingState.canUndo)
+            val undoLabelColor = resolveOnboardingUndoLabelColor(palette, onboardingState.canUndo)
             OutlinedButton(
                 onClick = onUndo,
                 enabled = onboardingState.canUndo,
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                border = BorderStroke(1.2.dp, undoBorderColor),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SelfwareColors.PanelAlt,
+                    contentColor = undoLabelColor,
+                    disabledContainerColor = SelfwareColors.PanelAlt,
+                    disabledContentColor = undoLabelColor
+                ),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("singularity_onboarding_undo_btn")
             ) {
-                Text(text = "Undo", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(text = "Undo", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = undoLabelColor)
             }
         }
     }
@@ -1590,43 +1780,56 @@ private fun CryptoProofPillsCard(
             modifier = Modifier.semantics { heading() }
         )
 
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SovereignCryptoProofDomain.entries.forEach { domain ->
-                val r = CryptoProofReceipt.evaluate(domain, milestones)
-                val isSelected = domain == selectedDomain
-                val tint = when (r.status) {
-                    CryptoProofStatus.VERIFIED -> SelfwareColors.StatusVerified
-                    CryptoProofStatus.BREACH_BLOCKED -> SelfwareColors.StatusBlocked
-                    CryptoProofStatus.PENDING_SETUP -> SelfwareColors.Accent
+        val proofScrollState = rememberScrollState()
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(proofScrollState)
+                    .padding(end = if (proofScrollState.canScrollForward) 40.dp else 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SovereignCryptoProofDomain.entries.forEach { domain ->
+                    val r = CryptoProofReceipt.evaluate(domain, milestones)
+                    val isSelected = domain == selectedDomain
+                    val tint = when (r.status) {
+                        CryptoProofStatus.VERIFIED -> SelfwareColors.StatusVerified
+                        CryptoProofStatus.BREACH_BLOCKED -> SelfwareColors.StatusBlocked
+                        CryptoProofStatus.PENDING_SETUP -> SelfwareColors.Accent
+                    }
+                    Row(
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clip(CircleShape)
+                            .background(if (isSelected) tint.copy(alpha = 0.16f) else SelfwareColors.PanelAlt)
+                            .border(if (isSelected) 1.4.dp else 1.dp, if (isSelected) tint else SelfwareColors.StatusNeutral, CircleShape)
+                            .clickable { onSelectDomain(domain) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Button
+                                contentDescription = "${domain.pillLabel}, ${r.status.shortBadge}"
+                            }
+                            .testTag("singularity_proof_pill_${domain.wireId}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(tint))
+                        Text(
+                            text = ltrToken(domain.pillLabel),
+                            color = SelfwareColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
                 }
-                Row(
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .clip(CircleShape)
-                        .background(if (isSelected) tint.copy(alpha = 0.16f) else SelfwareColors.PanelAlt)
-                        .border(if (isSelected) 1.4.dp else 1.dp, if (isSelected) tint else SelfwareColors.Hairline, CircleShape)
-                        .clickable { onSelectDomain(domain) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                        .semantics(mergeDescendants = true) {
-                            role = Role.Button
-                            contentDescription = "${domain.pillLabel}, ${r.status.shortBadge}"
-                        }
-                        .testTag("singularity_proof_pill_${domain.wireId}"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(tint))
-                    Text(
-                        text = ltrToken(domain.pillLabel),
-                        color = SelfwareColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
+            }
+            if (proofScrollState.canScrollForward) {
+                HorizontalRailScrollCueBadge(
+                    backgroundColor = SelfwareColors.Panel,
+                    testTag = "singularity_proof_scroll_cue",
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                )
             }
         }
         CryptoProofInspectorPanel(receipt = receipt)

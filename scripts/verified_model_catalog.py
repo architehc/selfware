@@ -1762,6 +1762,48 @@ _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         size_bytes=3_823_649,
         filename="lora_pack_selfware_functions-fg270m-v5_1-r8.safetensors",
     ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-endpoint-enablement",
+        display_name="Domain-Pack LoRA: Zero-Config Endpoint Radar, Local Stack Spawner & OpenRouter ZDR",
+        style_family="domain_endpoint_enablement",
+        description=(
+            "Rank-8 BF16 Wave 6 domain LoRA on FunctionGemma 270M v5.1 (-77.75% val loss, "
+            "-77.94% sealed OOD bench NLL, 45.00% v6 anchors + 48-tool v7 grammar, PR=4.244, "
+            "97.97% variance-orthogonal to b08 safety vaccine, 99.63% cross-subspace energy "
+            "isolation @ alpha*=0.4278)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="d6de0448cf655a4f754775352837581b152fc711ea5324e2e3584e4c30b116b8",
+        size_bytes=3_823_649,
+        filename="lora_pack_endpoint_enablement-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-style-kaleido-eink-daynight",
+        display_name="Style+Design LoRA: Kaleido Archival Day & Nocturne Intaglio Night Color E-Ink",
+        style_family="kaleido_eink_daynight",
+        description=(
+            "Rank-8 BF16 Wave 6 sharp-edge Color E-Ink Day/Night LoRA on FunctionGemma 270M v5.1 "
+            "(-98.21% val loss, -99.51% OOD eval48 NLL, 24/24 100% live selfware_ui_oracle 5-viewport "
+            "radius='sharp' WCAG AAA conformance, PR=4.587 with PR_mlp=4.97 > PR_attn=4.30, "
+            "97.99% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="db3681d421ab45dcf025d8385b1158fdc6868db8fb23ae317a115ea0c04f9bab",
+        size_bytes=3_823_649,
+        filename="lora_pack_kaleido_eink_daynight-fg270m-v5_1-r8.safetensors",
+    ),
 )
 
 CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(

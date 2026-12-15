@@ -24,6 +24,14 @@ use crate::assistant::{
     AssistantTurnRequest, DEFAULT_BURNABLE_THREAD_TTL_SECS,
 };
 use crate::clarification::{apply_clarification_choice, detect_ambiguity, AmbiguityDomain};
+use crate::endpoint_local_stack_enablement::{
+    evaluate_bind_workload_routing_matrix, evaluate_configure_and_register_endpoint,
+    evaluate_connect_openrouter_catalog, evaluate_discover_and_probe_endpoints,
+    evaluate_spawn_local_inference_stack, evaluate_verify_endpoint_doctor_and_failover,
+    BindWorkloadRoutingMatrixRequest, ConfigureAndRegisterEndpointRequest,
+    ConnectOpenRouterCatalogRequest, DiscoverAndProbeEndpointsRequest, EndpointEnablementError,
+    SpawnLocalInferenceStackRequest, VerifyEndpointDoctorAndFailoverRequest,
+};
 use crate::engine::{KvPrecision, VulkanComputeBackend, VulkanProbeStatus};
 use crate::frontier_top5_microapps::{
     evaluate_ble_comovement_persistence, evaluate_low_ram_dg5_dg6_survival_plan,
@@ -10678,6 +10686,191 @@ pub unsafe extern "C" fn sw_mobile_imu_mag_bearing_inspector_json(
     })
 }
 
+fn enablement_err_to_json(err: EndpointEnablementError) -> Value {
+    json!({
+        "ok": false,
+        "error_code": err.error_code(),
+        "error_variant": err.variant_name(),
+        "error": err.to_string(),
+        "cloud_egress_bytes": 0,
+    })
+}
+
+/// Discover, classify, and score candidate LLM endpoints (`Ollama :11434`, `LM Studio :1234`,
+/// `llama.cpp / MLX :8080`, `vLLM :8000`, `SGLang :30000`, `Bundled FunctionGemma :8787`, mTLS
+/// RFC1918 / Tailscale LAN peers, `https://openrouter.ai/api/v1`, `https://router.huggingface.co/v1`)
+/// with strict `EE1` per-origin API-key isolation and spoofing/IMDS blocking (`0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`DiscoverAndProbeEndpointsRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_discover_and_probe_endpoints_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 512 * 1024 {
+            return Err(
+                "discover_and_probe_endpoints request exceeds 512 KiB safety cap".to_string(),
+            );
+        }
+        let req: DiscoverAndProbeEndpointsRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid DiscoverAndProbeEndpointsRequest JSON: {e}"))?;
+        match evaluate_discover_and_probe_endpoints(&req) {
+            Ok(rep) => serde_json::to_value(&rep)
+                .map_err(|e| format!("failed to serialize DiscoverAndProbeEndpointsReport: {e}")),
+            Err(err) => Ok(enablement_err_to_json(err)),
+        }
+    })
+}
+
+/// Plan and build a hardware-aware local inference stack command/config across `in_process_rust`
+/// (`selfware-rust-native`), `llama_server`, `mlx_lm_server`, `ollama_serve`, and `strata_engine`
+/// (`EE3`: `127.0.0.1:<port>` loopback bind, RAM budget gate, `<= 8192 MiB` 4-bit KV, optional
+/// `--ple` & `--mmproj`, and `thermal_level >= 3` downshift/refusal; `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`SpawnLocalInferenceStackRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_spawn_local_inference_stack_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err(
+                "spawn_local_inference_stack request exceeds 256 KiB safety cap".to_string(),
+            );
+        }
+        let req: SpawnLocalInferenceStackRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid SpawnLocalInferenceStackRequest JSON: {e}"))?;
+        match evaluate_spawn_local_inference_stack(&req) {
+            Ok(rep) => serde_json::to_value(&rep)
+                .map_err(|e| format!("failed to serialize SpawnLocalInferenceStackReport: {e}")),
+            Err(err) => Ok(enablement_err_to_json(err)),
+        }
+    })
+}
+
+/// Connect and filter the OpenRouter Zero-Data-Retention (`data_collection == "deny"`) catalog
+/// (`EE2`: fails closed with `OpenRouterAirgapBlocked` on `airgap_hard_lock` or missing user
+/// consent, holds key material in `Zeroizing<String>`, filters `tool_calling == true` &
+/// budget/context bounds, and attaches mandatory L3 PII redaction policy).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`ConnectOpenRouterCatalogRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_connect_openrouter_catalog_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 1024 * 1024 {
+            return Err("connect_openrouter_catalog request exceeds 1 MiB safety cap".to_string());
+        }
+        let req: ConnectOpenRouterCatalogRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid ConnectOpenRouterCatalogRequest JSON: {e}"))?;
+        match evaluate_connect_openrouter_catalog(&req) {
+            Ok(rep) => serde_json::to_value(&rep)
+                .map_err(|e| format!("failed to serialize ConnectOpenRouterCatalogReport: {e}")),
+            Err(err) => Ok(enablement_err_to_json(err)),
+        }
+    })
+}
+
+/// Generate a validated `` `[models.<alias>]` `` TOML snippet + mobile vault endpoint profile with
+/// family-tuned sampling defaults (`Qwen` / `FunctionGemma` / `Ouro` / `Nanbeige` / `Llama`),
+/// failing closed on any plaintext secret in TOML (`plaintext_secret_bytes == 0`) and emitting a
+/// deterministic `swcfg_undo_<hash>` rollback token (`EE4`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`ConfigureAndRegisterEndpointRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_configure_and_register_endpoint_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err(
+                "configure_and_register_endpoint request exceeds 256 KiB safety cap".to_string(),
+            );
+        }
+        let req: ConfigureAndRegisterEndpointRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid ConfigureAndRegisterEndpointRequest JSON: {e}"))?;
+        match evaluate_configure_and_register_endpoint(&req) {
+            Ok(rep) => serde_json::to_value(&rep).map_err(|e| {
+                format!("failed to serialize ConfigureAndRegisterEndpointReport: {e}")
+            }),
+            Err(err) => Ok(enablement_err_to_json(err)),
+        }
+    })
+}
+
+/// Bind verified endpoints across the 7 canonical workload slots (`router_270m`, `mechanical`,
+/// `edit`, `planning`, `synthesis`, `private_vault_l3`, `warden_verify`), rejecting
+/// `ExternalCloud` on `private_vault_l3` or `warden_verify` with `WorkloadPrivacyViolation`
+/// (`EE5`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`BindWorkloadRoutingMatrixRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_bind_workload_routing_matrix_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err(
+                "bind_workload_routing_matrix request exceeds 256 KiB safety cap".to_string(),
+            );
+        }
+        let req: BindWorkloadRoutingMatrixRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid BindWorkloadRoutingMatrixRequest JSON: {e}"))?;
+        match evaluate_bind_workload_routing_matrix(&req) {
+            Ok(rep) => serde_json::to_value(&rep)
+                .map_err(|e| format!("failed to serialize BindWorkloadRoutingMatrixReport: {e}")),
+            Err(err) => Ok(enablement_err_to_json(err)),
+        }
+    })
+}
+
+/// Validate `llm-doctor` smoke telemetry (`health_ok`, `models_ok`, `tool_call_ok`,
+/// `sse_stream_ok`, `measured_tok_per_s`), verify cycle-free ordered failover chains
+/// (`Local Stack -> LAN Workstation -> Consented OpenRouter ZDR -> Bundled 270M Offline`), and
+/// guarantee non-empty offline loopback termination (`EE6`, `0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`VerifyEndpointDoctorAndFailoverRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_verify_endpoint_doctor_and_failover_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 256 * 1024 {
+            return Err(
+                "verify_endpoint_doctor_and_failover request exceeds 256 KiB safety cap"
+                    .to_string(),
+            );
+        }
+        let req: VerifyEndpointDoctorAndFailoverRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid VerifyEndpointDoctorAndFailoverRequest JSON: {e}"))?;
+        match evaluate_verify_endpoint_doctor_and_failover(&req) {
+            Ok(rep) => serde_json::to_value(&rep).map_err(|e| {
+                format!("failed to serialize VerifyEndpointDoctorAndFailoverReport: {e}")
+            }),
+            Err(err) => Ok(enablement_err_to_json(err)),
+        }
+    })
+}
+
 fn into_c_json(value: Value) -> *mut c_char {
     let serialized = serde_json::to_string(&value)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"json serialization failure\"}".to_string())
@@ -11821,5 +12014,249 @@ mod tests {
         assert_eq!(bear_res["condition_class"], "healthy_baseline");
         assert_eq!(bear_res["persisted_raw_bytes"], 0);
         assert_eq!(bear_res["cloud_egress_bytes"], 0);
+    }
+
+    #[test]
+    fn wave6_six_endpoint_and_local_stack_enablement_ffi_exports_enforce_ee1_to_ee6() {
+        // 0. Null-pointer safety across all 6 Wave 6 C-ABI exports.
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_discover_and_probe_endpoints_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_spawn_local_inference_stack_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_connect_openrouter_catalog_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_configure_and_register_endpoint_json(ptr::null()) })
+                ["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_bind_workload_routing_matrix_json(ptr::null()) })["ok"],
+            false
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_verify_endpoint_doctor_and_failover_json(ptr::null()) })
+                ["ok"],
+            false
+        );
+
+        // 1. EE1: Discover & probe endpoints + per-origin API-key isolation + IMDS/spoof blocking.
+        let probe_c = CString::new(
+            json!({
+                "openrouter_api_key": "sk-or-v1-ffi-secret-key-alpha",
+                "huggingface_api_key": "hf_ffi_secret_token_beta",
+                "candidates": [
+                    {"url": "http://127.0.0.1:8787/v1"},
+                    {"url": "http://127.0.0.1:11434/v1"},
+                    {"url": "mtls://192.168.1.25:8443/v1", "mtls_verified": true},
+                    {"url": "https://openrouter.ai/api/v1"},
+                    {"url": "https://router.huggingface.co/v1"},
+                    {"url": "https://localhost.evil.com/v1"},
+                    {"url": "http://user:pass@127.0.0.1:8080/v1"},
+                    {"url": "http://169.254.169.254/latest/meta-data/"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let probe_res =
+            take_c_json(unsafe { sw_mobile_discover_and_probe_endpoints_json(probe_c.as_ptr()) });
+        assert_eq!(probe_res["ok"], true);
+        assert_eq!(probe_res["usable_count"], 5);
+        assert_eq!(probe_res["blocked_count"], 3);
+        assert_eq!(probe_res["cross_origin_key_leaks"], 0);
+        assert_eq!(probe_res["persisted_plaintext_key_bytes"], 0);
+        assert_eq!(probe_res["endpoints"][0]["api_key_attached"], false);
+        assert_eq!(probe_res["endpoints"][2]["api_key_attached"], false);
+        assert_eq!(probe_res["endpoints"][3]["api_key_attached"], true);
+        assert_eq!(probe_res["endpoints"][4]["api_key_attached"], true);
+        assert!(!probe_res.to_string().contains("sk-or-v1-ffi-secret"));
+        assert!(!probe_res.to_string().contains("hf_ffi_secret"));
+
+        // 2. EE3: Spawn local inference stack (OOM -> LocalStackRamExceeded, valid -> 127.0.0.1 + 4-bit KV).
+        let oom_c = CString::new(
+            json!({
+                "engine_kind": "llama_server",
+                "total_ram_mb": 8192,
+                "available_ram_mb": 2048,
+                "model_ram_mb": 1800,
+                "kv_ram_mb": 256,
+                "safety_margin_mb": 512
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let oom_res =
+            take_c_json(unsafe { sw_mobile_spawn_local_inference_stack_json(oom_c.as_ptr()) });
+        assert_eq!(oom_res["ok"], false);
+        assert_eq!(oom_res["error_variant"], "LocalStackRamExceeded");
+
+        let stack_c = CString::new(
+            json!({
+                "engine_kind": "in_process_rust",
+                "total_ram_mb": 8192,
+                "available_ram_mb": 4096,
+                "model_ram_mb": 980,
+                "kv_ram_mb": 256,
+                "safety_margin_mb": 512,
+                "enable_ple_ngram_ssd_mmap": true,
+                "mmproj_path": "models/mmproj-F16.gguf",
+                "thermal_level": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stack_res =
+            take_c_json(unsafe { sw_mobile_spawn_local_inference_stack_json(stack_c.as_ptr()) });
+        assert_eq!(stack_res["ok"], true);
+        assert_eq!(stack_res["canonical_engine_id"], "selfware-rust-native");
+        assert_eq!(stack_res["bind_addr"], "127.0.0.1:8787");
+        assert_eq!(stack_res["low_ram_4bit_kv_enforced"], true);
+        assert_eq!(stack_res["ple_ngram_ssd_mmap_enabled"], true);
+        assert_eq!(stack_res["mmproj_enabled"], true);
+
+        // 3. EE2: OpenRouter ZDR airlock (airgap_hard_lock -> OpenRouterAirgapBlocked, consented ZDR -> ok).
+        let or_block_c = CString::new(
+            json!({
+                "airgap_hard_lock": true,
+                "user_airlock_consented": true,
+                "data_collection": "deny",
+                "api_key": "sk-or-v1-ephemeral-airlock-key"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let or_block_res =
+            take_c_json(unsafe { sw_mobile_connect_openrouter_catalog_json(or_block_c.as_ptr()) });
+        assert_eq!(or_block_res["ok"], false);
+        assert_eq!(or_block_res["error_variant"], "OpenRouterAirgapBlocked");
+
+        let or_ok_c = CString::new(
+            json!({
+                "airgap_hard_lock": false,
+                "user_airlock_consented": true,
+                "data_collection": "deny",
+                "api_key": "sk-or-v1-ephemeral-airlock-key"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let or_ok_res =
+            take_c_json(unsafe { sw_mobile_connect_openrouter_catalog_json(or_ok_c.as_ptr()) });
+        assert_eq!(or_ok_res["ok"], true);
+        assert_eq!(or_ok_res["persisted_plaintext_key_bytes"], 0);
+        assert_eq!(or_ok_res["key_storage"], "os_keychain_or_strongbox");
+        assert_eq!(or_ok_res["provider_routing"]["data_collection"], "deny");
+        assert_eq!(or_ok_res["l3_pii_redaction_policy"]["enabled"], true);
+
+        // 4. EE4: Configure & register [models.<alias>] TOML + swcfg_undo_<hash>.
+        let cfg_c = CString::new(
+            json!({
+                "alias": "local_ouro",
+                "endpoint_url": "http://127.0.0.1:8080/v1",
+                "model_id": "Ouro-1.4B-4step-GSQ",
+                "revision_seq": 3
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg_res =
+            take_c_json(unsafe { sw_mobile_configure_and_register_endpoint_json(cfg_c.as_ptr()) });
+        assert_eq!(cfg_res["ok"], true);
+        assert_eq!(cfg_res["plaintext_secret_bytes"], 0);
+        assert!(cfg_res["toml_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("[models.local_ouro]"));
+        assert!(cfg_res["rollback_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("swcfg_undo_"));
+
+        // 5. EE5: Bind 7-slot workload routing matrix + reject ExternalCloud on private_vault_l3.
+        let matrix_bad_c = CString::new(
+            json!({
+                "verified_endpoints": [
+                    {"alias": "bundled_270m", "endpoint_url": "http://127.0.0.1:8787/v1", "model_id": "functiongemma-270m-it"},
+                    {"alias": "or_cloud", "endpoint_url": "https://openrouter.ai/api/v1", "model_id": "qwen/qwen3-coder-30b-a3b-instruct"}
+                ],
+                "slot_assignments": {
+                    "warden_verify": "or_cloud"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let matrix_bad_res = take_c_json(unsafe {
+            sw_mobile_bind_workload_routing_matrix_json(matrix_bad_c.as_ptr())
+        });
+        assert_eq!(matrix_bad_res["ok"], false);
+        assert_eq!(matrix_bad_res["error_variant"], "WorkloadPrivacyViolation");
+
+        let matrix_ok_c = CString::new(
+            json!({
+                "verified_endpoints": [
+                    {"alias": "bundled_270m", "endpoint_url": "http://127.0.0.1:8787/v1", "model_id": "functiongemma-270m-it"},
+                    {"alias": "or_cloud", "endpoint_url": "https://openrouter.ai/api/v1", "model_id": "qwen/qwen3-coder-30b-a3b-instruct"}
+                ],
+                "slot_assignments": {
+                    "router_270m": "bundled_270m",
+                    "private_vault_l3": "bundled_270m",
+                    "warden_verify": "bundled_270m",
+                    "planning": "or_cloud"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let matrix_ok_res = take_c_json(unsafe {
+            sw_mobile_bind_workload_routing_matrix_json(matrix_ok_c.as_ptr())
+        });
+        assert_eq!(matrix_ok_res["ok"], true);
+        assert_eq!(matrix_ok_res["bound_slot_count"], 7);
+
+        // 6. EE6: Verify llm-doctor smoke checks & cycle-free offline-loopback failover chain.
+        let doc_c = CString::new(
+            json!({
+                "nodes": [
+                    {
+                        "alias": "local_mlx",
+                        "endpoint_url": "http://127.0.0.1:8080/v1",
+                        "stage": "local_stack",
+                        "health_ok": true,
+                        "models_ok": true,
+                        "tool_call_ok": true,
+                        "sse_stream_ok": true,
+                        "measured_tok_per_s": 41.2,
+                        "next_fallback_alias": "bundled_270m"
+                    },
+                    {
+                        "alias": "bundled_270m",
+                        "endpoint_url": "http://127.0.0.1:8787/v1",
+                        "stage": "bundled270m_offline",
+                        "health_ok": true,
+                        "models_ok": true,
+                        "tool_call_ok": true,
+                        "sse_stream_ok": true,
+                        "measured_tok_per_s": 58.0
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let doc_res = take_c_json(unsafe {
+            sw_mobile_verify_endpoint_doctor_and_failover_json(doc_c.as_ptr())
+        });
+        assert_eq!(doc_res["ok"], true);
+        assert_eq!(doc_res["cycle_free"], true);
+        assert_eq!(doc_res["offline_loopback_termination_guaranteed"], true);
+        assert_eq!(doc_res["terminal_offline_loopback_alias"], "bundled_270m");
     }
 }

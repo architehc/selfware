@@ -502,10 +502,11 @@ class TestBuildV0917ReleaseBundleAndPrReadiness(unittest.TestCase):
 
     def test_20_hf_synthetic_corpus_card_and_pr_changelog_agents_rules(self) -> None:
         dcard = (self._out_dir / "HF_SYNTHETIC_CORPUS_CARD.md").read_text(encoding="utf-8")
+        pt = self._manifest["synthetic_corpus"]["post_wave4_totals"]
         self.assertTrue(dcard.startswith("---\nlicense: apache-2.0\n"))
-        self.assertIn("1,057,364", dcard)
-        self.assertIn("17,280", dcard)
-        self.assertIn("16,188", dcard)
+        self.assertIn(f"{pt['sft_total_rows']:,}", dcard)
+        self.assertIn(f"{pt['dpo_preference_pairs']:,}", dcard)
+        self.assertIn(f"{pt['grpo_rollout_candidates']:,}", dcard)
         self.assertIn("33.3%", dcard)
         self.assertIn("fg_v5_3_lean4_cegar_dpo", dcard)
 

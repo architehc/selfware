@@ -1,0 +1,325 @@
+package design.selfware.substrate
+
+import design.selfware.substrate.ui.EndpointEnablementConstants
+import design.selfware.substrate.ui.EndpointEnablementEvaluator
+import design.selfware.substrate.ui.EndpointEnablementStudioState
+import design.selfware.substrate.ui.EndpointPrivacyTier
+import design.selfware.substrate.ui.FrontierAaaTokens
+import design.selfware.substrate.ui.LocalStackHealthStatus
+import design.selfware.substrate.ui.LocalStackRuntime
+import design.selfware.substrate.ui.QuantizedCheckpointProfile
+import design.selfware.substrate.ui.SelfwarePalette
+import design.selfware.substrate.ui.SovereignJourneyPreset
+import design.selfware.substrate.ui.SovereigntyMilestones
+import design.selfware.substrate.ui.WorkloadRoutingRole
+import design.selfware.substrate.ui.resolveDualRingColors
+import design.selfware.substrate.ui.resolveOnboardingUndoBorderColor
+import design.selfware.substrate.ui.resolveOnboardingUndoLabelColor
+import design.selfware.substrate.ui.wcagContrastRatio
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EndpointEnablementStudioUnitTest {
+
+    @Test
+    fun defaultStateBootsInZeroCloudAirGapWithDomainLoraAndSixTierRadar() {
+        val state = EndpointEnablementStudioState()
+        assertTrue(state.airGapHardLock)
+        assertEquals(EndpointEnablementConstants.AIRGAP_POSTURE_BADGE, state.postureBadgeLabel)
+        assertEquals(
+            "lora-domain-endpoint-enablement · 3.82 MB",
+            state.activeDomainLoraBadge
+        )
+        assertEquals(0L, state.cloudEgressBytes)
+        assertEquals(6, state.endpoints.size)
+
+        val names = state.endpoints.map { it.displayName }
+        assertTrue(names.any { it.contains("In-Process Rust (:8787)") })
+        assertTrue(names.any { it.contains("Ollama (:11434)") })
+        assertTrue(names.any { it.contains("LM Studio (:1234)") })
+        assertTrue(names.any { it.contains("llama-server / MLX (:8080)") })
+        assertTrue(names.any { it.contains("LAN vLLM / SGLang (RFC1918 mTLS)") })
+        assertTrue(names.any { it.contains("OpenRouter ZDR (/api/v1)") })
+
+        val orEntry = state.endpoints.first { it.wireId == "openrouter_zdr_cloud" }
+        assertFalse(orEntry.reachableInCurrentMode)
+        assertEquals(EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK, orEntry.privacyTier)
+        assertTrue(orEntry.statusNote.contains(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL))
+
+        val rescanned = EndpointEnablementEvaluator.scanEndpoints(state)
+        assertEquals(2, rescanned.scanCount)
+        assertEquals(0L, rescanned.cloudEgressBytes)
+    }
+
+    @Test
+    fun ee1PerOriginKeyIsolationBlocksCrossOriginCloudKeyForwardingToLoopbackOrLan() {
+        assertTrue(
+            EndpointEnablementEvaluator.verifyPerOriginKeyIsolation(
+                credentialEndpointUrl = "https://openrouter.ai/api/v1",
+                targetEndpointUrl = "https://openrouter.ai:443/api/v1/chat/completions"
+            )
+        )
+        assertTrue(
+            EndpointEnablementEvaluator.verifyPerOriginKeyIsolation(
+                credentialEndpointUrl = "http://127.0.0.1:11434/v1",
+                targetEndpointUrl = "http://127.0.0.1:11434/v1/models"
+            )
+        )
+        // Cloud StrongBox credential MUST NEVER be sent to local loopback or LAN peers
+        assertFalse(
+            EndpointEnablementEvaluator.verifyPerOriginKeyIsolation(
+                credentialEndpointUrl = "https://openrouter.ai/api/v1",
+                targetEndpointUrl = "http://127.0.0.1:8787/v1"
+            )
+        )
+        assertFalse(
+            EndpointEnablementEvaluator.verifyPerOriginKeyIsolation(
+                credentialEndpointUrl = "https://openrouter.ai/api/v1",
+                targetEndpointUrl = "http://127.0.0.1:11434/v1"
+            )
+        )
+        assertFalse(
+            EndpointEnablementEvaluator.verifyPerOriginKeyIsolation(
+                credentialEndpointUrl = "https://openrouter.ai/api/v1",
+                targetEndpointUrl = "https://192.168.10.42:8443/v1"
+            )
+        )
+        // Different loopback ports are distinct origins
+        assertFalse(
+            EndpointEnablementEvaluator.verifyPerOriginKeyIsolation(
+                credentialEndpointUrl = "http://127.0.0.1:8080/v1",
+                targetEndpointUrl = "http://127.0.0.1:1234/v1"
+            )
+        )
+    }
+
+    @Test
+    fun ee3LocalInferenceSpawnerEnforcesLoopbackBindRamAdmissionAndFourBitKvLock() {
+        assertEquals(5, LocalStackRuntime.entries.size)
+        assertEquals(4, QuantizedCheckpointProfile.entries.size)
+
+        var state = EndpointEnablementStudioState()
+        state = EndpointEnablementEvaluator.selectRuntime(state, LocalStackRuntime.LLAMA_SERVER)
+        state = EndpointEnablementEvaluator.selectCheckpoint(state, QuantizedCheckpointProfile.OURO_1_4B_LOOPED)
+        assertEquals(LocalStackRuntime.LLAMA_SERVER, state.selectedRuntime)
+        assertEquals(QuantizedCheckpointProfile.OURO_1_4B_LOOPED, state.selectedCheckpoint)
+        assertTrue(state.isRamAdmitted)
+
+        // EE3: Wildcard 0.0.0.0 bind MUST fail closed
+        val wildcardRejected = EndpointEnablementEvaluator.spawnLocalStack(state, requestedBindHost = "0.0.0.0")
+        assertEquals(LocalStackHealthStatus.REFUSED_GUARD, wildcardRejected.stackHealthStatus)
+        assertTrue(wildcardRejected.stackSummary.contains(EndpointEnablementConstants.SPAWNER_NON_LOOPBACK_REFUSAL))
+
+        // RAM budget exceeded MUST fail closed
+        val lowRamState = state.copy(
+            selectedCheckpoint = QuantizedCheckpointProfile.QWEN4_35B_A3B_GSQ_RCO_PLE,
+            ramBudgetMiB = 1024
+        )
+        val oomRejected = EndpointEnablementEvaluator.spawnLocalStack(lowRamState)
+        assertEquals(LocalStackHealthStatus.REFUSED_GUARD, oomRejected.stackHealthStatus)
+        assertTrue(oomRejected.stackSummary.contains("REFUSED[spawner_ram_admission_exceeded]"))
+
+        // Valid 127.0.0.1 loopback boot reaches /health READY with 0 B cloud egress
+        val spawned = EndpointEnablementEvaluator.spawnLocalStack(state)
+        assertEquals(LocalStackHealthStatus.HEALTH_READY, spawned.stackHealthStatus)
+        assertEquals("127.0.0.1", spawned.stackBindHost)
+        assertTrue(spawned.stackSummary.contains("/health READY on 127.0.0.1:8080"))
+        assertTrue(spawned.stackSummary.contains("4-bit TurboQuant/GSQ KV"))
+        assertEquals(0L, spawned.cloudEgressBytes)
+
+        val stopped = EndpointEnablementEvaluator.stopLocalStack(spawned)
+        assertEquals(LocalStackHealthStatus.STOPPED, stopped.stackHealthStatus)
+        assertTrue(stopped.stackSummary.contains("0 MiB resident"))
+    }
+
+    @Test
+    fun ee2OpenRouterZdrAirlockFailsClosedUnderAirGapAndRequiresAllFourSecurityGates() {
+        var state = EndpointEnablementStudioState()
+        assertEquals(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL, state.openRouterRefusalCode)
+        assertFalse(state.openRouterUnlocked)
+
+        // Attempting connection while Air-Gap Hard Lock is ON fails closed
+        state = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
+        assertFalse(state.openRouterUnlocked)
+        assertEquals(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL, state.openRouterRefusalCode)
+        assertTrue(state.openRouterCatalog.isEmpty())
+
+        // Switch to Hybrid Airlock Mode, then verify each of the 4 gates is individually enforced
+        state = EndpointEnablementEvaluator.setAirGapHardLock(state, airGapLocked = false)
+        assertFalse(state.airGapHardLock)
+        assertEquals(EndpointEnablementConstants.HYBRID_ZDR_POSTURE_BADGE, state.postureBadgeLabel)
+
+        val noZdr = EndpointEnablementEvaluator.connectOpenRouterBroker(
+            EndpointEnablementEvaluator.updateOpenRouterGates(state, zdrDataCollectionDeny = false)
+        )
+        assertFalse(noZdr.openRouterUnlocked)
+        assertEquals(EndpointEnablementConstants.OPENROUTER_ZDR_REFUSAL, noZdr.openRouterRefusalCode)
+
+        val noStrongBox = EndpointEnablementEvaluator.connectOpenRouterBroker(
+            EndpointEnablementEvaluator.updateOpenRouterGates(state, strongBoxKeystoreSealed = false)
+        )
+        assertFalse(noStrongBox.openRouterUnlocked)
+        assertEquals(EndpointEnablementConstants.OPENROUTER_STRONGBOX_REFUSAL, noStrongBox.openRouterRefusalCode)
+
+        val noRedaction = EndpointEnablementEvaluator.connectOpenRouterBroker(
+            EndpointEnablementEvaluator.updateOpenRouterGates(state, l3PiiRedactionEnabled = false)
+        )
+        assertFalse(noRedaction.openRouterUnlocked)
+        assertEquals(EndpointEnablementConstants.OPENROUTER_L3_REDACTION_REFUSAL, noRedaction.openRouterRefusalCode)
+
+        // With all 4 ZDR gates satisfied, broker unlocks verified tool-capable catalog with 0 plaintext keys
+        val unlocked = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
+        assertTrue(unlocked.openRouterUnlocked)
+        assertNull(unlocked.openRouterRefusalCode)
+        assertTrue(unlocked.openRouterCatalog.isNotEmpty())
+        assertTrue(unlocked.openRouterCatalog.all { it.supportsFunctionCalling && it.zdrVerified })
+        assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(unlocked.tomlPreview))
+        assertTrue(unlocked.tomlPreview.contains("data_collection = \"deny\""))
+        assertTrue(unlocked.tomlPreview.contains(EndpointEnablementConstants.STRONGBOX_KEY_REF))
+
+        // Re-sealing Air-Gap Hard Lock immediately revokes OpenRouter ZDR catalog
+        val resealed = EndpointEnablementEvaluator.setAirGapHardLock(unlocked, airGapLocked = true)
+        assertTrue(resealed.airGapHardLock)
+        assertFalse(resealed.openRouterUnlocked)
+        assertEquals(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL, resealed.openRouterRefusalCode)
+        assertTrue(resealed.openRouterCatalog.isEmpty())
+    }
+
+    @Test
+    fun ee4Ee5Ee6TomlZeroPlaintextSecretsSwcfgUndoRollbackVaultL3PinningAndFourHopFailover() {
+        // Secret detector catches plaintext keys and passes StrongBox references
+        assertTrue(EndpointEnablementEvaluator.containsPlaintextSecret("api_key = \"sk-or-v1-secret123456789\""))
+        assertTrue(EndpointEnablementEvaluator.containsPlaintextSecret("Authorization: Bearer abcdef0123456789"))
+
+        var state = EndpointEnablementStudioState()
+        val initialToml = state.tomlPreview
+        assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(initialToml))
+
+        // EE5: Vault L3 / Warden and 270M Router MUST reject cloud targets even when ZDR is unlocked
+        assertEquals(
+            EndpointEnablementConstants.VAULT_L3_CLOUD_ROUTE_REFUSAL,
+            EndpointEnablementEvaluator.validateRoleTargetPrivacy(
+                WorkloadRoutingRole.VAULT_L3_WARDEN,
+                EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK
+            )
+        )
+        assertEquals(
+            EndpointEnablementConstants.VAULT_L3_CLOUD_ROUTE_REFUSAL,
+            EndpointEnablementEvaluator.validateRoleTargetPrivacy(
+                WorkloadRoutingRole.ROUTER_270M,
+                EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK
+            )
+        )
+        assertNull(
+            EndpointEnablementEvaluator.validateRoleTargetPrivacy(
+                WorkloadRoutingRole.PLANNING_SYNTHESIS,
+                EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK
+            )
+        )
+
+        // Register snapshot #1 (swcfg_undo_0001)
+        state = EndpointEnablementEvaluator.registerTomlProfile(state)
+        assertEquals(1, state.undoDepth)
+        assertEquals("swcfg_undo_0001", state.lastUndoReceiptId)
+        assertTrue(state.routingStatusBadgeLabel.contains("swcfg_undo_0001"))
+
+        // Mutate state to Hybrid ZDR unlocked + Strata + Qwen4-35B-A3B --ple
+        state = EndpointEnablementEvaluator.setAirGapHardLock(state, airGapLocked = false)
+        state = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
+        state = EndpointEnablementEvaluator.selectRuntime(state, LocalStackRuntime.STRATA)
+        state = EndpointEnablementEvaluator.selectCheckpoint(
+            state,
+            QuantizedCheckpointProfile.QWEN4_35B_A3B_GSQ_RCO_PLE
+        )
+        assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(state.tomlPreview))
+        assertTrue(state.tomlPreview.contains("[models.openrouter_zdr]"))
+
+        // Even with ZDR unlocked, Vault L3 / Warden remains pinned to LOCAL_LOOPBACK (EE5)
+        val vaultBinding = state.roleBindings.first { it.role == WorkloadRoutingRole.VAULT_L3_WARDEN }
+        assertEquals(EndpointPrivacyTier.LOCAL_LOOPBACK, vaultBinding.privacyTier)
+        assertTrue(vaultBinding.invariantTag.contains("EE5"))
+
+        // EE6: 4-hop llm-doctor failover chain
+        assertEquals(4, state.failoverChain.size)
+        assertTrue(state.failoverChain[0].contains("Hop 1: In-Process Rust"))
+        assertTrue(state.failoverChain[1].contains("Hop 2: Strata"))
+        assertTrue(state.failoverChain[2].contains("Hop 3: Paired LAN RFC1918 mTLS"))
+        assertTrue(state.failoverChain[3].contains("Hop 4: OpenRouter ZDR"))
+
+        // EE4: 1-tap swcfg_undo_0001 rollback restores exact prior selfware.toml & bindings
+        val rolledBack = EndpointEnablementEvaluator.undoLastTomlRegistration(state)
+        assertEquals(0, rolledBack.undoDepth)
+        assertEquals(initialToml, rolledBack.tomlPreview)
+        assertTrue(rolledBack.routingStatusBadgeLabel.contains("ROLLED BACK · swcfg_undo_0001"))
+    }
+
+    @Test
+    fun responsiveDualPaneBentoActivatesAt600dpAndCollapsesUnderLargeFontScale() {
+        assertFalse(EndpointEnablementEvaluator.shouldUseDualPaneBento(360f, fontScale = 1.0f))
+        assertFalse(EndpointEnablementEvaluator.shouldUseDualPaneBento(412f, fontScale = 1.0f))
+        assertTrue(EndpointEnablementEvaluator.shouldUseDualPaneBento(600f, fontScale = 1.0f))
+        assertTrue(EndpointEnablementEvaluator.shouldUseDualPaneBento(720f, fontScale = 1.0f))
+        assertTrue(EndpointEnablementEvaluator.shouldUseDualPaneBento(1024f, fontScale = 1.0f))
+        assertFalse(EndpointEnablementEvaluator.shouldUseDualPaneBento(600f, fontScale = 2.0f))
+    }
+
+    @Test
+    fun p2VisualPolishDualRingUnfilledTrackAndDisabledUndoClearWcagContrastInLightAndDark() {
+        val palettes = listOf(SelfwarePalette.Light, SelfwarePalette.Dark)
+        val sampleMilestones = listOf(
+            SovereigntyMilestones(), // Lv.1 0/100
+            SovereignJourneyPreset.breachCappedQuarantine.milestones, // Breach Cap <=Lv.3
+            SovereignJourneyPreset.selfSingularityMaster.milestones // Lv.7 100/100
+        )
+
+        for (palette in palettes) {
+            for (ms in sampleMilestones) {
+                val colors = resolveDualRingColors(ms, palette)
+                val outerTrackOnAlt = wcagContrastRatio(colors.outerTrack, palette.panelAlt)
+                val innerTrackOnAlt = wcagContrastRatio(colors.innerTrack, palette.panelAlt)
+                val outerTrackOnPanel = wcagContrastRatio(colors.outerTrack, palette.panel)
+                val innerTrackOnPanel = wcagContrastRatio(colors.innerTrack, palette.panel)
+                assertTrue(
+                    "Outer unfilled track contrast on panelAlt (${palette.isDark}) = $outerTrackOnAlt < 3.0",
+                    outerTrackOnAlt >= 3.0
+                )
+                assertTrue(
+                    "Inner unfilled track contrast on panelAlt (${palette.isDark}) = $innerTrackOnAlt < 3.0",
+                    innerTrackOnAlt >= 3.0
+                )
+                assertTrue(outerTrackOnPanel >= 3.0)
+                assertTrue(innerTrackOnPanel >= 3.0)
+                assertTrue(wcagContrastRatio(colors.outerProgress, palette.panelAlt) >= 4.5)
+                assertTrue(wcagContrastRatio(colors.innerProgress, palette.panelAlt) >= 4.5)
+            }
+
+            // Disabled & enabled Undo border (>= 3.0:1) and label (>= 4.5:1) legibility
+            for (enabled in listOf(false, true)) {
+                val borderColor = resolveOnboardingUndoBorderColor(palette, enabled)
+                val labelColor = resolveOnboardingUndoLabelColor(palette, enabled)
+                val borderOnPanel = wcagContrastRatio(borderColor, palette.panel)
+                val borderOnPanelAlt = wcagContrastRatio(borderColor, palette.panelAlt)
+                val labelOnPanelAlt = wcagContrastRatio(labelColor, palette.panelAlt)
+                assertTrue(
+                    "Undo border (enabled=$enabled, dark=${palette.isDark}) = $borderOnPanel < 3.0",
+                    borderOnPanel >= 3.0
+                )
+                assertTrue(borderOnPanelAlt >= 3.0)
+                assertTrue(
+                    "Undo label (enabled=$enabled, dark=${palette.isDark}) = $labelOnPanelAlt < 4.5",
+                    labelOnPanelAlt >= 4.5
+                )
+            }
+        }
+
+        // Frontier AAA action button fills clear >= 7.0:1 with InkWhite
+        for (fill in FrontierAaaTokens.allProminentFills()) {
+            assertNotNull(fill)
+            assertTrue(wcagContrastRatio(FrontierAaaTokens.InkWhite, fill) >= 7.0)
+        }
+    }
+}

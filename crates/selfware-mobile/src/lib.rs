@@ -56,6 +56,10 @@
 //!   `S = 0.9165..0.9355`) covering Dark-Pattern Roachtel Shield, `48 kHz` Ultrasonic Beacon &
 //!   `whisper_local` Quarantine, Barometric `dP/dt` + `50/60 Hz` Mains Outage Kit, Non-NFC Tablet
 //!   WCAG AAA QR Caregiver Check-In, and Contact IMU + Mag + `16 kHz` Bearing Inspector (`0 B` egress).
+//! - [`endpoint_local_stack_enablement`]: Wave 6 Endpoint Discovery, Hardware-Aware Local-Stack
+//!   Spawner (`127.0.0.1` loopback, RAM/thermal/4-bit KV gates), OpenRouter ZDR Airlock,
+//!   `` `[models.<alias>]` `` Registry (`0 B` plaintext secrets + `swcfg_undo_*`), 7-Slot Workload
+//!   Routing Matrix, and `llm-doctor` Cycle-Free Offline-Loopback Failover Verifier (`EE1`–`EE6`).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -68,6 +72,7 @@ pub mod clarification;
 pub mod default_app_scaffolds;
 pub mod delegate_coder;
 pub mod device_probe;
+pub mod endpoint_local_stack_enablement;
 pub mod engine;
 pub mod experiment_lab;
 pub mod ffi;
@@ -163,6 +168,27 @@ pub use device_probe::{
     Sme2VerificationReport, SubstrateApiEntry, SubstrateApiMatrix, SubstrateApiStatus,
     VerifiedDeviceProbeReport, VulkanVerificationReport, DEVICE_PROBE_V2_SCHEMA,
     KV_BENCHMARK_TOKENS,
+};
+pub use endpoint_local_stack_enablement::{
+    classify_candidate_endpoint_url, evaluate_bind_workload_routing_matrix,
+    evaluate_configure_and_register_endpoint, evaluate_connect_openrouter_catalog,
+    evaluate_discover_and_probe_endpoints, evaluate_spawn_local_inference_stack,
+    evaluate_verify_endpoint_doctor_and_failover, BindWorkloadRoutingMatrixReport,
+    BindWorkloadRoutingMatrixRequest, ClassifiedEndpointOrigin, ConfigureAndRegisterEndpointReport,
+    ConfigureAndRegisterEndpointRequest, ConnectOpenRouterCatalogReport,
+    ConnectOpenRouterCatalogRequest, DetectedEndpointBackend, DiscoverAndProbeEndpointsReport,
+    DiscoverAndProbeEndpointsRequest, EnablementEndpointTier, EndpointDoctorNodeCheck,
+    EndpointEnablementError, EndpointModelFamily, EndpointProbeCandidate, FailoverStageKind,
+    FamilySamplingDefaults, L3PiiRedactionPolicy, LocalInferenceEngineKind,
+    MobileVaultEndpointProfile, OpenRouterCatalogModelEntry, OpenRouterZdrProviderRouting,
+    ProbedEndpointEntry, SpawnLocalInferenceStackReport, SpawnLocalInferenceStackRequest,
+    VerifiedDoctorNodeReport, VerifiedRoutingEndpoint, VerifyEndpointDoctorAndFailoverReport,
+    VerifyEndpointDoctorAndFailoverRequest, WorkloadRoutingSlot, WorkloadSlotBinding,
+    CANONICAL_BUNDLED_270M_LOOPBACK_URL, CANONICAL_HF_ROUTER_API_BASE,
+    CANONICAL_OPENROUTER_API_BASE, CANONICAL_WORKLOAD_SLOT_COUNT,
+    DEFAULT_LOCAL_STACK_SAFETY_MARGIN_MB, KEY_STORAGE_OS_KEYCHAIN_OR_STRONGBOX,
+    LOCAL_STACK_THERMAL_GATE_LEVEL, LOW_RAM_4BIT_KV_THRESHOLD_MB, MAX_ENABLEMENT_CANDIDATES,
+    MAX_ENABLEMENT_URL_BYTES, MAX_OPENROUTER_CATALOG_ENTRIES, SELFWARE_RUST_NATIVE_ENGINE_ID,
 };
 pub use experiment_lab::{
     adsb_mode_s_crc24, canonical_starter_experiments, compute_real_dft_spectrum,

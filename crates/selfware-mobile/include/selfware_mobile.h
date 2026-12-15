@@ -1406,6 +1406,76 @@ char *sw_mobile_imu_mag_bearing_inspector_json(
     const char *request_json_utf8
 );
 
+/**
+ * Classify candidate endpoints (`Ollama :11434`, `LM Studio :1234`, `llama.cpp / MLX :8080`,
+ * `vLLM :8000`, `SGLang :30000`, `Bundled FunctionGemma :8787`, mTLS RFC1918 / Tailscale LAN peers,
+ * `https://openrouter.ai/api/v1`, `https://router.huggingface.co/v1`) into `SovereignLoopback`,
+ * `PrivateLanCompute`, `HuggingFaceProvider`, or `ExternalCloud`, blocking spoofed subdomains
+ * (`localhost.evil.com`), embedded `user:pass@`, and cloud IMDS (`169.254.169.254`), enforcing
+ * `EE1` per-origin API-key isolation, and scoring capability readiness (`0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_discover_and_probe_endpoints_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Hardware-aware local inference stack planner and command/config builder across `in_process_rust`
+ * (`selfware-rust-native`), `llama_server`, `mlx_lm_server`, `ollama_serve`, and `strata_engine`,
+ * enforcing `EE3`: `127.0.0.1:<port>` loopback bind, RAM budget gate (`LocalStackRamExceeded`),
+ * 4-bit KV (`gsq_q4_0` / `rotated_q4_0` / `turboquant_k3v2`) when `total_ram_mb <= 8192`, optional
+ * `--ple` n-gram SSD mmap & `--mmproj`, and thermal downshift/refusal at `thermal_level >= 3`.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_spawn_local_inference_stack_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Connect and filter the OpenRouter Zero-Data-Retention (`data_collection == "deny"`) catalog,
+ * enforcing `EE2`: fails closed with `OpenRouterAirgapBlocked` when `airgap_hard_lock == true` or
+ * `user_airlock_consented == false`, holds key material in `Zeroizing<String>`
+ * (`persisted_plaintext_key_bytes == 0`, `key_storage: "os_keychain_or_strongbox"`), filters for
+ * `tool_calling == true` & budget/context bounds, and attaches mandatory L3 PII redaction policy.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_connect_openrouter_catalog_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Generate a validated `[models.<alias>]` TOML snippet and mobile vault endpoint profile with
+ * family-tuned sampling defaults (`Qwen`, `FunctionGemma`, `Ouro`, `Nanbeige`, `Llama`), enforcing
+ * `EE4`: fails closed if any raw secret/API key appears in TOML (`plaintext_secret_bytes == 0`)
+ * and emits a deterministic `swcfg_undo_<hash>` rollback token plus prior snapshot hash.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_configure_and_register_endpoint_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Bind verified endpoints across the 7 canonical workload slots (`router_270m`, `mechanical`,
+ * `edit`, `planning`, `synthesis`, `private_vault_l3`, and `warden_verify`), enforcing `EE5`:
+ * rejects assigning `ExternalCloud` to `private_vault_l3` or `warden_verify`
+ * (`WorkloadPrivacyViolation`).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_bind_workload_routing_matrix_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Validate `llm-doctor` smoke checks (`health_ok`, `models_ok`, `tool_call_ok`, `sse_stream_ok`,
+ * `measured_tok_per_s`), detect cycle-free ordered failover chains (`Local Stack -> LAN
+ * Workstation -> Consented OpenRouter ZDR -> Bundled 270M Offline`), and guarantee non-empty
+ * offline loopback termination (`EE6`, `0 B` cloud egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_verify_endpoint_doctor_and_failover_json(
+    const char *request_json_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

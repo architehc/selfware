@@ -174,6 +174,19 @@ _LEAN_THEOREM_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z0-9_']+)\b")
 # explicitly tagged `provenance="hermetic_embedded_snapshot"` per AGENTS.md Rule 3).
 EMBEDDED_BROWSERSTACK_LEDGER_SNAPSHOT: Tuple[Dict[str, Any], ...] = (
     {
+        "suite_id": "browserstack_wave13_endpoint_enablement",
+        "title": "Wave 13 Zero-Config Endpoint Enablement, Kaleido Color E-Ink Day/Night & Nano Banana Kinetic Wait-Screens",
+        "trust_state": "live_real_device_verified",
+        "devices_passing": 8,
+        "devices_total": 8,
+        "screenshots_count": 92,
+        "ambient_egress_bytes": 0,
+        "zero_egress_verified": True,
+        "sample_builds": ["1bbe750618", "9138839fa0", "cb87dfc162", "d49f48f0da"],
+        "platforms": ["android", "ios"],
+        "highlights": "Galaxy S21, Pixel 9 Pro, S24 Ultra, Tab A9+ (dg5 4GB), iPhone 16e, iPhone 16, iPhone 15 Pro Max, iPad Air 13 M3 (704pt)",
+    },
+    {
         "suite_id": "browserstack_wave11_frontier_and_pqqr",
         "title": "Wave 11 Top-5 Frontier Micro-Apps, dg5 Low-RAM TurboQuant & SWPQP1 10-QR",
         "trust_state": "live_real_device_verified",
@@ -1028,6 +1041,11 @@ def load_browserstack_and_lora_soup_evidence(brain_dir: Optional[Path]) -> Dict[
 
     known_specs: List[Tuple[str, Path, str]] = [
         (
+            "browserstack_wave13_endpoint_enablement",
+            brain_dir / "browserstack_wave13_endpoint_enablement" / "summary.json",
+            "Wave 13 Zero-Config Endpoint Enablement, Kaleido Color E-Ink Day/Night & Nano Banana Kinetic Wait-Screens",
+        ),
+        (
             "browserstack_wave11_frontier_and_pqqr",
             brain_dir / "browserstack_wave11_frontier_and_pqqr" / "summary.json",
             "Wave 11 Top-5 Frontier Micro-Apps, dg5 Low-RAM TurboQuant & SWPQP1 10-QR",
@@ -1105,6 +1123,13 @@ def load_browserstack_and_lora_soup_evidence(brain_dir: Optional[Path]) -> Dict[
                         }
                     ) or ["android", "ios"]
                     summary_sha, _ = sha256_file_streaming(summary_path)
+                    if "all_devices_zero_egress_verified" in raw:
+                        zero_egress_ok = bool(raw.get("all_devices_zero_egress_verified", False))
+                    else:
+                        zero_egress_ok = (
+                            devs_total > 0
+                            and int(raw.get("devices_zero_egress_verified", -1)) == devs_total
+                        )
                     suites.append(
                         {
                             "suite_id": suite_id,
@@ -1113,12 +1138,8 @@ def load_browserstack_and_lora_soup_evidence(brain_dir: Optional[Path]) -> Dict[
                             "devices_passing": devs_pass,
                             "devices_total": devs_total,
                             "screenshots_count": shots,
-                            "ambient_egress_bytes": 0
-                            if bool(raw.get("all_devices_zero_egress_verified", False))
-                            else -1,
-                            "zero_egress_verified": bool(
-                                raw.get("all_devices_zero_egress_verified", False)
-                            ),
+                            "ambient_egress_bytes": 0 if zero_egress_ok else -1,
+                            "zero_egress_verified": zero_egress_ok,
                             "sample_builds": builds[:4] or [suite_id[:12]],
                             "platforms": platforms,
                             "highlights": ", ".join([n for n in dev_names if n][:5]),

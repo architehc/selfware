@@ -75,6 +75,11 @@ struct SelfwareSubstrateIOSAppEntry: App {
             sheet = .loadingGallery
         } else if env["SELFWARE_SIM_SHEET"] == "invisible_forces_coach" || env["SELFWARE_SIM_SHEET"] == "invisible_forces" {
             sheet = .invisibleForcesCoach
+        } else if env["SELFWARE_SIM_SHEET"] == "nano_banana_wait" || env["SELFWARE_SIM_SHEET"] == "nano_banana" {
+            if let rawScene = env["SELFWARE_SIM_NANO_SCENE"] {
+                coord.previewNanoBananaScene = NanoBananaWaitScene.fromWireId(rawScene)
+            }
+            sheet = .nanoBananaWait
         }
         #endif
 
@@ -91,6 +96,10 @@ struct SelfwareSubstrateIOSAppEntry: App {
             case .loadingGallery:
                 if let rawStyle = launchEnv["SELFWARE_SIM_LOADING_STYLE"] {
                     coord.previewLoadingCanvasStyle = SovereignLoadingCanvasStyle.fromWireId(rawStyle)
+                }
+            case .nanoBananaWait:
+                if let rawScene = launchEnv["SELFWARE_SIM_NANO_SCENE"] {
+                    coord.previewNanoBananaScene = NanoBananaWaitScene.fromWireId(rawScene)
                 }
             default:
                 break

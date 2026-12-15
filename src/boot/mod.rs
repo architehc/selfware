@@ -9,6 +9,7 @@ pub mod bench;
 pub mod cards;
 pub mod chat;
 pub mod check;
+pub mod enablement_orchestrator;
 pub mod endpoint_scout;
 pub mod env_doctor;
 pub mod model;
@@ -35,6 +36,23 @@ pub use chat::{
     InstalledLocalRuntimes,
 };
 pub use check::{check_environment_preflight, checks_from_env_report, BootCheck, BootCheckStatus};
+pub use enablement_orchestrator::{
+    build_enablement_radar_plan, build_workload_routing_matrix, contains_plaintext_secret_token,
+    is_exact_https_hf_router_origin, is_exact_https_openrouter_origin,
+    openrouter_zdr_routing_policy, orchestrate_one_turn_enablement_async,
+    plan_local_inference_stack_spawn, probe_enablement_candidates_async,
+    register_enabled_endpoint_toml, resolve_isolated_api_key_for_origin,
+    rollback_enabled_endpoint_toml, validate_safe_enablement_endpoint, verify_failover_chain,
+    CredentialReference, DiscoveryTier, EnablementCredentials, EnablementError,
+    EnablementRadarCandidate, EnablementRadarInput, EnablementRadarPlan, EndpointTomlRegistration,
+    FailoverHop, FailoverValidationFailureKind, FailoverVerificationReport, IsolatedCredentialSlot,
+    LocalPrivacyRole, LocalRuntimePreference, LocalStackSpawnInput, LocalStackSpawnPlan,
+    MemoryAdmissionCheck, OneTurnEnablementOutcome, ProbedEnablementEndpoint, SkippedRadarTarget,
+    TomlRegistrationReceipt, TomlRollbackReceipt, WorkloadRouteBinding, WorkloadRoutingMatrix,
+    WorkloadRoutingPolicy, DEFAULT_HF_ROUTER_ENABLEMENT_MODEL, DEFAULT_LOCAL_HEADROOM_MB,
+    DEFAULT_OPENROUTER_ENABLEMENT_MODEL, HUGGINGFACE_ROUTER_BASE_URL,
+    LOW_RAM_4BIT_KV_HOST_THRESHOLD_MB, OPENROUTER_API_BASE_URL,
+};
 pub use endpoint_scout::{
     build_functiongemma_scout_prompt, candidate_endpoints_for_config,
     classify_endpoint_privacy_tier, ensure_functiongemma_scout_server,

@@ -1,0 +1,2339 @@
+package design.selfware.substrate.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.net.URI
+import java.util.Locale
+
+// ============================================================================
+// Constants & Security Invariants (EE1..EE6)
+// ============================================================================
+
+/**
+ * Pure deterministic Endpoint & Local-Stack Enablement constants (zero JNI/network runtime
+ * dependency) for hermetic JUnit and Espresso verification with strict `0 B` ambient cloud egress.
+ */
+object EndpointEnablementConstants {
+    const val ACTIVE_DOMAIN_LORA_ID = "lora-domain-endpoint-enablement"
+    const val ACTIVE_DOMAIN_LORA_SIZE_LABEL = "3.82 MB"
+    const val ACTIVE_DOMAIN_LORA_BADGE = "lora-domain-endpoint-enablement · 3.82 MB"
+
+    const val AIRGAP_POSTURE_BADGE = "AIR-GAP 0 B CLOUD"
+    const val HYBRID_ZDR_POSTURE_BADGE = "HYBRID ZDR AIRLOCK"
+
+    const val OPENROUTER_AIRGAP_REFUSAL = "REFUSED[openrouter_airgap_blocked]"
+    const val OPENROUTER_CONSENT_REFUSAL = "REFUSED[openrouter_hybrid_consent_required]"
+    const val OPENROUTER_ZDR_REFUSAL = "REFUSED[openrouter_zdr_data_collection_must_deny]"
+    const val OPENROUTER_STRONGBOX_REFUSAL = "REFUSED[openrouter_strongbox_keystore_required]"
+    const val OPENROUTER_L3_REDACTION_REFUSAL = "REFUSED[openrouter_l3_pii_redaction_required]"
+    const val SPAWNER_NON_LOOPBACK_REFUSAL = "REFUSED[ee3_non_loopback_bind_blocked]"
+    const val VAULT_L3_CLOUD_ROUTE_REFUSAL = "REFUSED[ee5_vault_l3_cloud_forbidden]"
+
+    const val STRONGBOX_KEY_REF = "keystore://strongbox/selfware_openrouter_zdr_v1"
+    const val ZDR_DATA_COLLECTION_POLICY = "deny"
+    const val KV_CACHE_QUANT_LOCK_LABEL = "4-bit TurboQuant/GSQ KV"
+    const val STRICT_LOOPBACK_HOST = "127.0.0.1"
+
+    const val BENTO_TABLET_MIN_WIDTH_DP = 600f
+    const val DEFAULT_DEVICE_RAM_BUDGET_MIB = 4096
+    const val MAX_CONFIG_UNDO_DEPTH = 32
+}
+
+/**
+ * Privacy posture & transport isolation tier for discovered inference endpoints.
+ */
+enum class EndpointPrivacyTier(
+    val wireId: String,
+    val badgeLabel: String,
+    val allowsZeroCloudAirGap: Boolean
+) {
+    LOCAL_LOOPBACK(
+        wireId = "local_loopback",
+        badgeLabel = "LOCAL 0 B CLOUD",
+        allowsZeroCloudAirGap = true
+    ),
+    LAN_RFC1918_MTLS(
+        wireId = "lan_rfc1918_mtls",
+        badgeLabel = "RFC1918 mTLS · 0 B WAN",
+        allowsZeroCloudAirGap = true
+    ),
+    CLOUD_ZDR_AIRLOCK(
+        wireId = "cloud_zdr_airlock",
+        badgeLabel = "CLOUD ZDR AIRLOCK",
+        allowsZeroCloudAirGap = false
+    );
+
+    fun honestLevel(airGapHardLock: Boolean, zdrUnlocked: Boolean): HonestStatusLevel = when (this) {
+        LOCAL_LOOPBACK -> HonestStatusLevel.VERIFIED
+        LAN_RFC1918_MTLS -> HonestStatusLevel.INFO
+        CLOUD_ZDR_AIRLOCK -> when {
+            airGapHardLock -> HonestStatusLevel.BLOCKED
+            zdrUnlocked -> HonestStatusLevel.PARTIAL
+            else -> HonestStatusLevel.BLOCKED
+        }
+    }
+}
+
+// ============================================================================
+// Card 1 Domain: Multi-Tier Endpoint Radar & EE1 Per-Origin Key Isolation
+// ============================================================================
+
+@Immutable
+data class DiscoveredEndpointEntry(
+    val wireId: String,
+    val displayName: String,
+    val endpointUrl: String,
+    val privacyTier: EndpointPrivacyTier,
+    val contextLength: Int,
+    val supportsFunctionCalling: Boolean,
+    val latencyMs: Int,
+    val keyOriginScope: String,
+    val reachableInCurrentMode: Boolean,
+    val statusNote: String
+) {
+    val contextBadgeLabel: String
+        get() = "${contextLength / 1024}K ctx"
+
+    val functionCallingLabel: String
+        get() = if (supportsFunctionCalling) "fn_call=true" else "fn_call=false"
+
+    val latencyLabel: String
+        get() = if (reachableInCurrentMode) "${latencyMs} ms" else "BLOCKED (0 B)"
+}
+
+// ============================================================================
+// Card 2 Domain: 1-Tap Local Inference Stack Spawner (EE3 Loopback + 4-Bit KV)
+// ============================================================================
+
+enum class LocalStackRuntime(
+    val wireId: String,
+    val displayName: String,
+    val defaultPort: Int,
+    val engineSummary: String
+) {
+    IN_PROCESS_RUST(
+        wireId = "in_process_rust",
+        displayName = "In-Process Rust",
+        defaultPort = 8787,
+        engineSummary = "Zero-IPC embedded Rust Candle/GGUF runner"
+    ),
+    LLAMA_SERVER(
+        wireId = "llama_server",
+        displayName = "llama-server",
+        defaultPort = 8080,
+        engineSummary = "Local C++/SIMD llama.cpp HTTP loopback server"
+    ),
+    MLX_SERVER(
+        wireId = "mlx_server",
+        displayName = "MLX Server",
+        defaultPort = 8080,
+        engineSummary = "Unified-memory MLX tensor server bridge"
+    ),
+    OLLAMA(
+        wireId = "ollama",
+        displayName = "Ollama",
+        defaultPort = 11434,
+        engineSummary = "Local daemon model runner (:11434)"
+    ),
+    STRATA(
+        wireId = "strata",
+        displayName = "Strata",
+        defaultPort = 8790,
+        engineSummary = "Tiered MoE PLE streaming local runtime"
+    );
+}
+
+enum class QuantizedCheckpointProfile(
+    val wireId: String,
+    val displayName: String,
+    val modelSlug: String,
+    val residentRamMiB: Int,
+    val contextTokens: Int,
+    val quantTag: String,
+    val usesPleStreaming: Boolean = false
+) {
+    FUNCTION_GEMMA_270M(
+        wireId = "functiongemma_270m_v5_1",
+        displayName = "FunctionGemma-270M v5.1",
+        modelSlug = "functiongemma-270m-v5.1-gsq4",
+        residentRamMiB = 290,
+        contextTokens = 32_768,
+        quantTag = "4-bit GSQ · Tier-0 Router"
+    ),
+    NANBEIGE_3B_QAT_HAWQ(
+        wireId = "nanbeige_3b_qat_hawq",
+        displayName = "Nanbeige-3B QAT-HAWQ 800MB",
+        modelSlug = "nanbeige-3b-qat-hawq",
+        residentRamMiB = 800,
+        contextTokens = 65_536,
+        quantTag = "QAT-HAWQ 2/4-bit · 800 MB"
+    ),
+    OURO_1_4B_LOOPED(
+        wireId = "ouro_1_4b_looped",
+        displayName = "Ouro-1.4B Looped",
+        modelSlug = "ouro-1.4b-looped-l4",
+        residentRamMiB = 760,
+        contextTokens = 65_536,
+        quantTag = "Looped L=1..4 · DH2 4-bit KV"
+    ),
+    QWEN4_35B_A3B_GSQ_RCO_PLE(
+        wireId = "qwen4_35b_a3b_gsq_rco_ple",
+        displayName = "Qwen4-35B-A3B GSQ-RCO --ple",
+        modelSlug = "qwen4-35b-a3b-gsq-rco-ple",
+        residentRamMiB = 2_150,
+        contextTokens = 131_072,
+        quantTag = "GSQ-RCO --ple MoE Stream",
+        usesPleStreaming = true
+    );
+}
+
+enum class LocalStackHealthStatus(val wireId: String, val badgeLabel: String) {
+    STOPPED("stopped", "STOPPED · IDLE"),
+    HEALTH_READY("ready", "/health READY"),
+    REFUSED_GUARD("refused_guard", "REFUSED · GUARD");
+}
+
+// ============================================================================
+// Card 3 Domain: OpenRouter Smart Broker & ZDR Airlock (EE2 Fail-Closed)
+// ============================================================================
+
+@Immutable
+data class OpenRouterCatalogModel(
+    val modelId: String,
+    val displayName: String,
+    val contextLength: Int,
+    val supportsFunctionCalling: Boolean,
+    val zdrVerified: Boolean
+)
+
+// ============================================================================
+// Card 4 Domain: Auto-Profile, selfware.toml & Workload Routing Matrix (EE4..EE6)
+// ============================================================================
+
+enum class WorkloadRoutingRole(
+    val wireId: String,
+    val displayName: String,
+    val locksStrictlyLocalEe5: Boolean
+) {
+    ROUTER_270M("router_270m", "270M Router", locksStrictlyLocalEe5 = true),
+    EDIT_MECHANICAL("edit_mechanical", "Edit / Mechanical", locksStrictlyLocalEe5 = false),
+    VAULT_L3_WARDEN("vault_l3_warden", "Vault L3 / Warden", locksStrictlyLocalEe5 = true),
+    PLANNING_SYNTHESIS("planning_synthesis", "Planning / Synthesis", locksStrictlyLocalEe5 = false);
+}
+
+@Immutable
+data class WorkloadRoleBinding(
+    val role: WorkloadRoutingRole,
+    val targetAlias: String,
+    val endpointSummary: String,
+    val privacyTier: EndpointPrivacyTier,
+    val invariantTag: String
+)
+
+@Immutable
+data class TomlConfigSnapshot(
+    val undoReceiptId: String,
+    val tomlPreview: String,
+    val roleBindings: List<WorkloadRoleBinding>,
+    val statusBadgeLabel: String
+)
+
+// ============================================================================
+// Immutable Studio State & Pure Deterministic Evaluator
+// ============================================================================
+
+@Immutable
+data class EndpointEnablementStudioState(
+    val airGapHardLock: Boolean = true,
+    val activeDomainLoraBadge: String = EndpointEnablementConstants.ACTIVE_DOMAIN_LORA_BADGE,
+    val scanCount: Int = 1,
+    val endpoints: List<DiscoveredEndpointEntry> = EndpointEnablementEvaluator.buildEndpointCatalog(
+        airGapHardLock = true,
+        openRouterUnlocked = false,
+        spawnedRuntime = null,
+        spawnedCheckpoint = null
+    ),
+    val selectedRuntime: LocalStackRuntime = LocalStackRuntime.IN_PROCESS_RUST,
+    val selectedCheckpoint: QuantizedCheckpointProfile = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ,
+    val ramBudgetMiB: Int = EndpointEnablementConstants.DEFAULT_DEVICE_RAM_BUDGET_MIB,
+    val stackBindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+    val kvQuantLockLabel: String = EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL,
+    val stackHealthStatus: LocalStackHealthStatus = LocalStackHealthStatus.STOPPED,
+    val stackSummary: String = "Idle · Ready to spawn on 127.0.0.1:8787 with 4-bit TurboQuant/GSQ KV lock (0 B cloud)",
+    val hybridConsentGranted: Boolean = false,
+    val zdrDataCollectionDeny: Boolean = true,
+    val strongBoxKeystoreSealed: Boolean = true,
+    val l3PiiRedactionEnabled: Boolean = true,
+    val openRouterUnlocked: Boolean = false,
+    val openRouterRefusalCode: String? = EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL,
+    val openRouterCatalog: List<OpenRouterCatalogModel> = emptyList(),
+    val openRouterSummary: String = "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock active (0 B cloud egress)",
+    val roleBindings: List<WorkloadRoleBinding> = EndpointEnablementEvaluator.deriveRoleBindings(
+        airGapHardLock = true,
+        openRouterUnlocked = false,
+        selectedRuntime = LocalStackRuntime.IN_PROCESS_RUST,
+        selectedCheckpoint = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ,
+        stackReady = false
+    ),
+    val tomlPreview: String = EndpointEnablementEvaluator.renderZeroSecretToml(
+        selectedRuntime = LocalStackRuntime.IN_PROCESS_RUST,
+        selectedCheckpoint = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ,
+        openRouterUnlocked = false
+    ),
+    val configUndoStack: List<TomlConfigSnapshot> = emptyList(),
+    val lastUndoReceiptId: String? = null,
+    val routingStatusBadgeLabel: String = "AUTO-PROFILED · 0 SECRETS",
+    val routingSummary: String = "Zero-plaintext-secret selfware.toml preview ready · EE5 Vault L3 pinned local",
+    val failoverChain: List<String> = EndpointEnablementEvaluator.deriveFourHopFailoverChain(
+        airGapHardLock = true,
+        openRouterUnlocked = false,
+        selectedRuntime = LocalStackRuntime.IN_PROCESS_RUST,
+        selectedCheckpoint = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ
+    ),
+    val cloudEgressBytes: Long = 0L
+) {
+    val postureBadgeLabel: String
+        get() = if (airGapHardLock) {
+            EndpointEnablementConstants.AIRGAP_POSTURE_BADGE
+        } else {
+            EndpointEnablementConstants.HYBRID_ZDR_POSTURE_BADGE
+        }
+
+    val postureHonestLevel: HonestStatusLevel
+        get() = if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+
+    val ramAdmissionFraction: Float
+        get() = (selectedCheckpoint.residentRamMiB.toFloat() / ramBudgetMiB.coerceAtLeast(512).toFloat())
+            .coerceIn(0f, 1f)
+
+    val isRamAdmitted: Boolean
+        get() = selectedCheckpoint.residentRamMiB <= ramBudgetMiB
+
+    val undoDepth: Int
+        get() = configUndoStack.size
+}
+
+object EndpointEnablementEvaluator {
+
+    private val verifiedZdrCatalog = listOf(
+        OpenRouterCatalogModel(
+            modelId = "qwen/qwen3-coder-next",
+            displayName = "Qwen3-Coder-Next (ZDR Tool-Verified)",
+            contextLength = 200_000,
+            supportsFunctionCalling = true,
+            zdrVerified = true
+        ),
+        OpenRouterCatalogModel(
+            modelId = "deepseek/deepseek-v3.2-speciale",
+            displayName = "DeepSeek-V3.2-Speciale (ZDR Tool-Verified)",
+            contextLength = 163_840,
+            supportsFunctionCalling = true,
+            zdrVerified = true
+        ),
+        OpenRouterCatalogModel(
+            modelId = "anthropic/claude-sonnet-4.6",
+            displayName = "Claude Sonnet 4.6 (ZDR Tool-Verified)",
+            contextLength = 200_000,
+            supportsFunctionCalling = true,
+            zdrVerified = true
+        )
+    )
+
+    private val plaintextSecretPattern = Regex(
+        """(?i)(sk-or-v1-[a-z0-9]+|sk-[a-z0-9]{16,}|api_key\s*=\s*"[^"]+"|bearer\s+[a-z0-9._-]{12,})"""
+    )
+
+    /**
+     * Responsive 2-column Bento layout resolver:
+     * - Phones `< 600dp` (e.g. `360dp`, `412dp`): `1` column
+     * - Tablets / foldables `>= 600dp` (e.g. `600dp`, `720dp`, `1024dp`): `2` columns
+     * - Large accessibility text (`fontScale >= 1.5f` on `< 900dp`): collapses cleanly to `1` column
+     *   via [FullPixelSpatialLayout.shouldUseDualPaneBento].
+     */
+    fun shouldUseDualPaneBento(
+        availableWidthDp: Float,
+        fontScale: Float = 1.0f,
+        isDualPaneOverride: Boolean = false
+    ): Boolean {
+        val safeFontScale = if (fontScale.isFinite() && fontScale > 0f) fontScale else 1.0f
+        val meetsSixHundredTablet = availableWidthDp.isFinite() &&
+            availableWidthDp >= EndpointEnablementConstants.BENTO_TABLET_MIN_WIDTH_DP &&
+            safeFontScale < FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+        return FullPixelSpatialLayout.shouldUseDualPaneBento(
+            availableWidthDp = availableWidthDp,
+            isDualPaneOverride = isDualPaneOverride || meetsSixHundredTablet,
+            fontScale = safeFontScale
+        )
+    }
+
+    /**
+     * `EE1` Per-Origin Key Isolation verifier: a bearer/StrongBox credential minted for
+     * [credentialEndpointUrl] is ONLY authorized when `(scheme, host, effectivePort)` match
+     * [targetEndpointUrl] 1:1. Cloud credentials NEVER leak to local loopback or LAN peers.
+     */
+    fun verifyPerOriginKeyIsolation(
+        credentialEndpointUrl: String,
+        targetEndpointUrl: String
+    ): Boolean {
+        val credOrigin = parseCanonicalOrigin(credentialEndpointUrl) ?: return false
+        val targetOrigin = parseCanonicalOrigin(targetEndpointUrl) ?: return false
+        return credOrigin == targetOrigin
+    }
+
+    private fun parseCanonicalOrigin(rawUrl: String): Triple<String, String, Int>? = runCatching {
+        val uri = URI(rawUrl.trim())
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            scheme == "http" -> 80
+            else -> return null
+        }
+        Triple(scheme, host, port)
+    }.getOrNull()
+
+    /**
+     * `EE3` Strict Loopback Bind Verifier: local stack spawners may ONLY bind `127.0.0.1`
+     * (rejects `0.0.0.0` wildcard exposure and non-loopback interfaces).
+     */
+    fun validateSpawnerLoopbackBind(host: String): Boolean =
+        host.trim() == EndpointEnablementConstants.STRICT_LOOPBACK_HOST
+
+    /**
+     * Verifies generated `selfware.toml` contains ZERO plaintext API keys or bearer tokens.
+     */
+    fun containsPlaintextSecret(toml: String): Boolean =
+        plaintextSecretPattern.containsMatchIn(toml)
+
+    fun buildEndpointCatalog(
+        airGapHardLock: Boolean,
+        openRouterUnlocked: Boolean,
+        spawnedRuntime: LocalStackRuntime?,
+        spawnedCheckpoint: QuantizedCheckpointProfile?
+    ): List<DiscoveredEndpointEntry> {
+        val rustActive = spawnedRuntime == LocalStackRuntime.IN_PROCESS_RUST
+        val ollamaActive = spawnedRuntime == LocalStackRuntime.OLLAMA
+        val llamaOrMlxActive = spawnedRuntime == LocalStackRuntime.LLAMA_SERVER ||
+            spawnedRuntime == LocalStackRuntime.MLX_SERVER
+
+        return listOf(
+            DiscoveredEndpointEntry(
+                wireId = "in_process_rust_8787",
+                displayName = "In-Process Rust (:8787)",
+                endpointUrl = "http://127.0.0.1:8787/v1",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                contextLength = spawnedCheckpoint?.takeIf { rustActive }?.contextTokens ?: 32_768,
+                supportsFunctionCalling = true,
+                latencyMs = 2,
+                keyOriginScope = "EE1 origin=http://127.0.0.1:8787 (loopback-ephemeral)",
+                reachableInCurrentMode = true,
+                statusNote = if (rustActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "Embedded Tier-0 Ready"
+            ),
+            DiscoveredEndpointEntry(
+                wireId = "ollama_11434",
+                displayName = "Ollama (:11434)",
+                endpointUrl = "http://127.0.0.1:11434/v1",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                contextLength = spawnedCheckpoint?.takeIf { ollamaActive }?.contextTokens ?: 65_536,
+                supportsFunctionCalling = true,
+                latencyMs = 6,
+                keyOriginScope = "EE1 origin=http://127.0.0.1:11434 (isolated-local)",
+                reachableInCurrentMode = true,
+                statusNote = if (ollamaActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "Loopback Daemon Probed"
+            ),
+            DiscoveredEndpointEntry(
+                wireId = "lm_studio_1234",
+                displayName = "LM Studio (:1234)",
+                endpointUrl = "http://127.0.0.1:1234/v1",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                contextLength = 32_768,
+                supportsFunctionCalling = true,
+                latencyMs = 8,
+                keyOriginScope = "EE1 origin=http://127.0.0.1:1234 (isolated-local)",
+                reachableInCurrentMode = true,
+                statusNote = "OpenAI-Compat Loopback"
+            ),
+            DiscoveredEndpointEntry(
+                wireId = "llama_mlx_8080",
+                displayName = "llama-server / MLX (:8080)",
+                endpointUrl = "http://127.0.0.1:8080/v1",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                contextLength = spawnedCheckpoint?.takeIf { llamaOrMlxActive }?.contextTokens ?: 131_072,
+                supportsFunctionCalling = true,
+                latencyMs = 4,
+                keyOriginScope = "EE1 origin=http://127.0.0.1:8080 (isolated-local)",
+                reachableInCurrentMode = true,
+                statusNote = if (llamaOrMlxActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "4-bit GSQ Loopback Slot"
+            ),
+            DiscoveredEndpointEntry(
+                wireId = "lan_vllm_sglang_mtls",
+                displayName = "LAN vLLM / SGLang (RFC1918 mTLS)",
+                endpointUrl = "https://192.168.10.42:8443/v1",
+                privacyTier = EndpointPrivacyTier.LAN_RFC1918_MTLS,
+                contextLength = 131_072,
+                supportsFunctionCalling = true,
+                latencyMs = 14,
+                keyOriginScope = "EE1 origin=https://192.168.10.42:8443 (mTLS-spiffe-pinned)",
+                reachableInCurrentMode = true,
+                statusNote = "Paired RFC1918 LAN · 0 B WAN"
+            ),
+            DiscoveredEndpointEntry(
+                wireId = "openrouter_zdr_cloud",
+                displayName = "OpenRouter ZDR (/api/v1)",
+                endpointUrl = "https://openrouter.ai/api/v1",
+                privacyTier = EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK,
+                contextLength = 200_000,
+                supportsFunctionCalling = true,
+                latencyMs = if (!airGapHardLock && openRouterUnlocked) 138 else 0,
+                keyOriginScope = "EE1 origin=https://openrouter.ai:443 (StrongBox-only; never local/LAN)",
+                reachableInCurrentMode = !airGapHardLock && openRouterUnlocked,
+                statusNote = if (airGapHardLock) {
+                    EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
+                } else if (openRouterUnlocked) {
+                    "ZDR Consented · data_collection=\"deny\" · L3 Redacted"
+                } else {
+                    "Awaiting ZDR Airlock Verification"
+                }
+            )
+        )
+    }
+
+    fun scanEndpoints(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+        val activeRuntime = current.selectedRuntime.takeIf {
+            current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        }
+        val activeCheckpoint = current.selectedCheckpoint.takeIf {
+            current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        }
+        val refreshed = buildEndpointCatalog(
+            airGapHardLock = current.airGapHardLock,
+            openRouterUnlocked = current.openRouterUnlocked,
+            spawnedRuntime = activeRuntime,
+            spawnedCheckpoint = activeCheckpoint
+        )
+        return current.copy(
+            scanCount = current.scanCount + 1,
+            endpoints = refreshed,
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun setAirGapHardLock(
+        current: EndpointEnablementStudioState,
+        airGapLocked: Boolean
+    ): EndpointEnablementStudioState {
+        val nextConsent = if (airGapLocked) false else true
+        val nextUnlocked = if (airGapLocked) false else current.openRouterUnlocked
+        val nextRefusal = if (airGapLocked) EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL else null
+        val nextCatalog = if (nextUnlocked) verifiedZdrCatalog else emptyList()
+        val nextOrSummary = if (airGapLocked) {
+            "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock re-sealed (0 B cloud egress)"
+        } else {
+            "Hybrid Airlock armed · Verify data_collection=\"deny\" + StrongBox + L3 Redaction, then tap Connect ZDR Broker"
+        }
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val bindings = deriveRoleBindings(
+            airGapHardLock = airGapLocked,
+            openRouterUnlocked = nextUnlocked,
+            selectedRuntime = current.selectedRuntime,
+            selectedCheckpoint = current.selectedCheckpoint,
+            stackReady = stackReady
+        )
+        val preview = renderZeroSecretToml(
+            selectedRuntime = current.selectedRuntime,
+            selectedCheckpoint = current.selectedCheckpoint,
+            openRouterUnlocked = nextUnlocked
+        )
+        val chain = deriveFourHopFailoverChain(
+            airGapHardLock = airGapLocked,
+            openRouterUnlocked = nextUnlocked,
+            selectedRuntime = current.selectedRuntime,
+            selectedCheckpoint = current.selectedCheckpoint
+        )
+        val catalog = buildEndpointCatalog(
+            airGapHardLock = airGapLocked,
+            openRouterUnlocked = nextUnlocked,
+            spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
+            spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+        )
+        return current.copy(
+            airGapHardLock = airGapLocked,
+            hybridConsentGranted = nextConsent,
+            openRouterUnlocked = nextUnlocked,
+            openRouterRefusalCode = nextRefusal,
+            openRouterCatalog = nextCatalog,
+            openRouterSummary = nextOrSummary,
+            endpoints = catalog,
+            roleBindings = bindings,
+            tomlPreview = preview,
+            failoverChain = chain,
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun selectRuntime(
+        current: EndpointEnablementStudioState,
+        runtime: LocalStackRuntime
+    ): EndpointEnablementStudioState {
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val summary = if (stackReady) {
+            "Runtime staged: ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · Tap Spawn Local Stack to rebind"
+        } else {
+            "Selected ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · ${runtime.engineSummary}"
+        }
+        return current.copy(
+            selectedRuntime = runtime,
+            stackHealthStatus = if (stackReady) LocalStackHealthStatus.STOPPED else current.stackHealthStatus,
+            stackSummary = summary,
+            roleBindings = deriveRoleBindings(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = runtime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                stackReady = false
+            ),
+            tomlPreview = renderZeroSecretToml(
+                selectedRuntime = runtime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                openRouterUnlocked = current.openRouterUnlocked
+            ),
+            failoverChain = deriveFourHopFailoverChain(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = runtime,
+                selectedCheckpoint = current.selectedCheckpoint
+            )
+        )
+    }
+
+    fun selectCheckpoint(
+        current: EndpointEnablementStudioState,
+        checkpoint: QuantizedCheckpointProfile
+    ): EndpointEnablementStudioState {
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        return current.copy(
+            selectedCheckpoint = checkpoint,
+            stackHealthStatus = if (stackReady) LocalStackHealthStatus.STOPPED else current.stackHealthStatus,
+            stackSummary = "Selected ${checkpoint.displayName} (${checkpoint.residentRamMiB} MiB · ${checkpoint.quantTag})",
+            roleBindings = deriveRoleBindings(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = checkpoint,
+                stackReady = false
+            ),
+            tomlPreview = renderZeroSecretToml(
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = checkpoint,
+                openRouterUnlocked = current.openRouterUnlocked
+            ),
+            failoverChain = deriveFourHopFailoverChain(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = checkpoint
+            )
+        )
+    }
+
+    fun spawnLocalStack(
+        current: EndpointEnablementStudioState,
+        requestedBindHost: String = current.stackBindHost
+    ): EndpointEnablementStudioState {
+        if (!validateSpawnerLoopbackBind(requestedBindHost)) {
+            return current.copy(
+                stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
+                stackSummary = "${EndpointEnablementConstants.SPAWNER_NON_LOOPBACK_REFUSAL} · Host '$requestedBindHost' rejected; EE3 requires 127.0.0.1 loopback",
+                cloudEgressBytes = 0L
+            )
+        }
+        if (current.selectedCheckpoint.residentRamMiB > current.ramBudgetMiB) {
+            return current.copy(
+                stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
+                stackSummary = "REFUSED[spawner_ram_admission_exceeded] · Needs ${current.selectedCheckpoint.residentRamMiB} MiB > ${current.ramBudgetMiB} MiB budget",
+                cloudEgressBytes = 0L
+            )
+        }
+        val port = current.selectedRuntime.defaultPort
+        val pleNote = if (current.selectedCheckpoint.usesPleStreaming) " · PLE Expert Stream" else ""
+        val updatedEndpoints = buildEndpointCatalog(
+            airGapHardLock = current.airGapHardLock,
+            openRouterUnlocked = current.openRouterUnlocked,
+            spawnedRuntime = current.selectedRuntime,
+            spawnedCheckpoint = current.selectedCheckpoint
+        )
+        return current.copy(
+            stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+            stackHealthStatus = LocalStackHealthStatus.HEALTH_READY,
+            stackSummary = "/health READY on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · ${current.kvQuantLockLabel} · 0 B cloud)",
+            endpoints = updatedEndpoints,
+            roleBindings = deriveRoleBindings(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                stackReady = true
+            ),
+            tomlPreview = renderZeroSecretToml(
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                openRouterUnlocked = current.openRouterUnlocked
+            ),
+            failoverChain = deriveFourHopFailoverChain(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint
+            ),
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun stopLocalStack(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+        val updatedEndpoints = buildEndpointCatalog(
+            airGapHardLock = current.airGapHardLock,
+            openRouterUnlocked = current.openRouterUnlocked,
+            spawnedRuntime = null,
+            spawnedCheckpoint = null
+        )
+        return current.copy(
+            stackHealthStatus = LocalStackHealthStatus.STOPPED,
+            stackSummary = "Local stack stopped cleanly · 0 MiB resident · 127.0.0.1:${current.selectedRuntime.defaultPort} released (0 B cloud)",
+            endpoints = updatedEndpoints,
+            roleBindings = deriveRoleBindings(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                stackReady = false
+            ),
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun updateOpenRouterGates(
+        current: EndpointEnablementStudioState,
+        hybridConsentGranted: Boolean = current.hybridConsentGranted,
+        zdrDataCollectionDeny: Boolean = current.zdrDataCollectionDeny,
+        strongBoxKeystoreSealed: Boolean = current.strongBoxKeystoreSealed,
+        l3PiiRedactionEnabled: Boolean = current.l3PiiRedactionEnabled
+    ): EndpointEnablementStudioState {
+        val allGatesHold = !current.airGapHardLock &&
+            hybridConsentGranted &&
+            zdrDataCollectionDeny &&
+            strongBoxKeystoreSealed &&
+            l3PiiRedactionEnabled
+        val stillUnlocked = current.openRouterUnlocked && allGatesHold
+        val refusal = when {
+            current.airGapHardLock -> EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
+            !hybridConsentGranted -> EndpointEnablementConstants.OPENROUTER_CONSENT_REFUSAL
+            !zdrDataCollectionDeny -> EndpointEnablementConstants.OPENROUTER_ZDR_REFUSAL
+            !strongBoxKeystoreSealed -> EndpointEnablementConstants.OPENROUTER_STRONGBOX_REFUSAL
+            !l3PiiRedactionEnabled -> EndpointEnablementConstants.OPENROUTER_L3_REDACTION_REFUSAL
+            else -> null
+        }
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        return current.copy(
+            hybridConsentGranted = hybridConsentGranted,
+            zdrDataCollectionDeny = zdrDataCollectionDeny,
+            strongBoxKeystoreSealed = strongBoxKeystoreSealed,
+            l3PiiRedactionEnabled = l3PiiRedactionEnabled,
+            openRouterUnlocked = stillUnlocked,
+            openRouterRefusalCode = refusal,
+            openRouterCatalog = if (stillUnlocked) verifiedZdrCatalog else emptyList(),
+            openRouterSummary = refusal?.let { "$it · OpenRouter ZDR Broker locked fail-closed" }
+                ?: if (stillUnlocked) {
+                    "ZDR Smart Broker UNLOCKED · ${verifiedZdrCatalog.size} tool-capable models · 0 B plaintext key on disk"
+                } else {
+                    "All 4 ZDR Airlock gates verified · Tap Connect ZDR Broker to unlock tool-capable catalog"
+                },
+            endpoints = buildEndpointCatalog(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = stillUnlocked,
+                spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
+                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+            ),
+            roleBindings = deriveRoleBindings(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = stillUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                stackReady = stackReady
+            ),
+            tomlPreview = renderZeroSecretToml(
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                openRouterUnlocked = stillUnlocked
+            ),
+            failoverChain = deriveFourHopFailoverChain(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = stillUnlocked,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint
+            )
+        )
+    }
+
+    fun connectOpenRouterBroker(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+        val refusal = when {
+            current.airGapHardLock -> EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
+            !current.hybridConsentGranted -> EndpointEnablementConstants.OPENROUTER_CONSENT_REFUSAL
+            !current.zdrDataCollectionDeny -> EndpointEnablementConstants.OPENROUTER_ZDR_REFUSAL
+            !current.strongBoxKeystoreSealed -> EndpointEnablementConstants.OPENROUTER_STRONGBOX_REFUSAL
+            !current.l3PiiRedactionEnabled -> EndpointEnablementConstants.OPENROUTER_L3_REDACTION_REFUSAL
+            else -> null
+        }
+        if (refusal != null) {
+            return current.copy(
+                openRouterUnlocked = false,
+                openRouterRefusalCode = refusal,
+                openRouterCatalog = emptyList(),
+                openRouterSummary = "$refusal · Fail-closed ZDR airlock enforcement (0 B plaintext key on disk)",
+                cloudEgressBytes = 0L
+            )
+        }
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        return current.copy(
+            openRouterUnlocked = true,
+            openRouterRefusalCode = null,
+            openRouterCatalog = verifiedZdrCatalog,
+            openRouterSummary = "ZDR Smart Broker UNLOCKED · ${verifiedZdrCatalog.size} verified tool-capable models · data_collection=\"deny\" · StrongBox sealed (0 B plaintext key on disk)",
+            endpoints = buildEndpointCatalog(
+                airGapHardLock = false,
+                openRouterUnlocked = true,
+                spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
+                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+            ),
+            roleBindings = deriveRoleBindings(
+                airGapHardLock = false,
+                openRouterUnlocked = true,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                stackReady = stackReady
+            ),
+            tomlPreview = renderZeroSecretToml(
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint,
+                openRouterUnlocked = true
+            ),
+            failoverChain = deriveFourHopFailoverChain(
+                airGapHardLock = false,
+                openRouterUnlocked = true,
+                selectedRuntime = current.selectedRuntime,
+                selectedCheckpoint = current.selectedCheckpoint
+            ),
+            cloudEgressBytes = 0L
+        )
+    }
+
+    /**
+     * `EE5` Workload Routing Matrix: `270M Router` and `Vault L3 / Warden` are strictly locked to
+     * `127.0.0.1` loopback even when OpenRouter ZDR is consented and unlocked.
+     */
+    fun deriveRoleBindings(
+        airGapHardLock: Boolean,
+        openRouterUnlocked: Boolean,
+        selectedRuntime: LocalStackRuntime,
+        selectedCheckpoint: QuantizedCheckpointProfile,
+        stackReady: Boolean
+    ): List<WorkloadRoleBinding> {
+        val localPort = selectedRuntime.defaultPort
+        val localStateTag = if (stackReady) "READY" else "STAGED"
+        val useZdrForPlanning = !airGapHardLock && openRouterUnlocked
+        return listOf(
+            WorkloadRoleBinding(
+                role = WorkloadRoutingRole.ROUTER_270M,
+                targetAlias = "models.local_router",
+                endpointSummary = "127.0.0.1:8787 · FunctionGemma-270M v5.1 (0 B WAN)",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                invariantTag = "LOOPBACK PINNED"
+            ),
+            WorkloadRoleBinding(
+                role = WorkloadRoutingRole.EDIT_MECHANICAL,
+                targetAlias = "models.local_primary",
+                endpointSummary = "127.0.0.1:$localPort · ${selectedCheckpoint.displayName} ($localStateTag) -> LAN mTLS",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                invariantTag = "LOCAL / LAN mTLS"
+            ),
+            WorkloadRoleBinding(
+                role = WorkloadRoutingRole.VAULT_L3_WARDEN,
+                targetAlias = "models.vault_warden_local",
+                endpointSummary = "127.0.0.1:8787 · LOCKED LOCAL ONLY (Cloud/ZDR Forbidden)",
+                privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
+                invariantTag = "EE5 LOCKED LOCAL"
+            ),
+            WorkloadRoleBinding(
+                role = WorkloadRoutingRole.PLANNING_SYNTHESIS,
+                targetAlias = if (useZdrForPlanning) "models.openrouter_zdr" else "models.local_primary",
+                endpointSummary = if (useZdrForPlanning) {
+                    "OpenRouter ZDR (/api/v1 · data_collection=\"deny\" · L3 Redacted)"
+                } else {
+                    "127.0.0.1:$localPort · ${selectedCheckpoint.displayName} (0 B WAN)"
+                },
+                privacyTier = if (useZdrForPlanning) {
+                    EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK
+                } else {
+                    EndpointPrivacyTier.LOCAL_LOOPBACK
+                },
+                invariantTag = if (useZdrForPlanning) "CONSENTED ZDR" else "0 B AIR-GAP"
+            )
+        )
+    }
+
+    /**
+     * Validates an explicit role route override against `EE5` (`Vault L3 / Warden` and `270M Router`
+     * can never bind to cloud tiers).
+     */
+    fun validateRoleTargetPrivacy(
+        role: WorkloadRoutingRole,
+        targetTier: EndpointPrivacyTier
+    ): String? {
+        if (role.locksStrictlyLocalEe5 && targetTier == EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK) {
+            return EndpointEnablementConstants.VAULT_L3_CLOUD_ROUTE_REFUSAL
+        }
+        return null
+    }
+
+    fun renderZeroSecretToml(
+        selectedRuntime: LocalStackRuntime,
+        selectedCheckpoint: QuantizedCheckpointProfile,
+        openRouterUnlocked: Boolean
+    ): String = buildString {
+        appendLine("# Auto-Profiled by Endpoint Enablement Studio (0 B Plaintext Secrets)")
+        appendLine("[models.local_router]")
+        appendLine("endpoint = \"http://127.0.0.1:8787/v1\"")
+        appendLine("model = \"functiongemma-270m-v5.1-gsq4\"")
+        appendLine("privacy_tier = \"local_loopback\"")
+        appendLine("kv_quant = \"turboquant_gsq_4bit\"")
+        appendLine()
+        appendLine("[models.local_primary]")
+        appendLine("endpoint = \"http://127.0.0.1:${selectedRuntime.defaultPort}/v1\"")
+        appendLine("runtime = \"${selectedRuntime.wireId}\"")
+        appendLine("model = \"${selectedCheckpoint.modelSlug}\"")
+        appendLine("privacy_tier = \"local_loopback\"")
+        appendLine("kv_quant = \"turboquant_gsq_4bit\"")
+        if (openRouterUnlocked) {
+            appendLine()
+            appendLine("[models.openrouter_zdr]")
+            appendLine("endpoint = \"https://openrouter.ai/api/v1\"")
+            appendLine("model = \"qwen/qwen3-coder-next\"")
+            appendLine("api_key_ref = \"${EndpointEnablementConstants.STRONGBOX_KEY_REF}\"")
+            appendLine("data_collection = \"${EndpointEnablementConstants.ZDR_DATA_COLLECTION_POLICY}\"")
+            appendLine("pii_redaction = \"L3_strict\"")
+        }
+    }.trimEnd()
+
+    /**
+     * `EE6` `llm-doctor` 4-hop deterministic failover chain.
+     */
+    fun deriveFourHopFailoverChain(
+        airGapHardLock: Boolean,
+        openRouterUnlocked: Boolean,
+        selectedRuntime: LocalStackRuntime,
+        selectedCheckpoint: QuantizedCheckpointProfile
+    ): List<String> {
+        val hop4 = if (!airGapHardLock && openRouterUnlocked) {
+            "Hop 4: OpenRouter ZDR (/api/v1 · data_collection=\"deny\" · non-L3 only; EE5 Vault L3 stays offline)"
+        } else {
+            "Hop 4: Warden Safe-Draft Offline Fallback (0 B WAN · Cloud Hop Sealed)"
+        }
+        return listOf(
+            "Hop 1: In-Process Rust 127.0.0.1:8787 (FunctionGemma-270M v5.1 · Tier-0)",
+            "Hop 2: ${selectedRuntime.displayName} 127.0.0.1:${selectedRuntime.defaultPort} (${selectedCheckpoint.displayName})",
+            "Hop 3: Paired LAN RFC1918 mTLS 192.168.10.42:8443 (vLLM / SGLang · 0 B WAN)",
+            hop4
+        )
+    }
+
+    /**
+     * `EE4` Atomic `selfware.toml` registration with `swcfg_undo_*` rollback snapshot.
+     */
+    fun registerTomlProfile(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+        check(!containsPlaintextSecret(current.tomlPreview)) {
+            "Invariant violation: plaintext secret detected in selfware.toml preview"
+        }
+        val nextIndex = current.configUndoStack.size + 1
+        val receiptId = String.format(Locale.US, "swcfg_undo_%04d", nextIndex)
+        val snapshot = TomlConfigSnapshot(
+            undoReceiptId = receiptId,
+            tomlPreview = current.tomlPreview,
+            roleBindings = current.roleBindings,
+            statusBadgeLabel = current.routingStatusBadgeLabel
+        )
+        val nextStack = (current.configUndoStack + snapshot)
+            .takeLast(EndpointEnablementConstants.MAX_CONFIG_UNDO_DEPTH)
+        return current.copy(
+            configUndoStack = nextStack,
+            lastUndoReceiptId = receiptId,
+            routingStatusBadgeLabel = "REGISTERED · $receiptId",
+            routingSummary = "Registered [models.*] into selfware.toml (0 plaintext secrets) · Rollback token $receiptId armed",
+            cloudEgressBytes = 0L
+        )
+    }
+
+    /**
+     * `EE4` 1-tap `swcfg_undo_*` atomic rollback.
+     */
+    fun undoLastTomlRegistration(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+        if (current.configUndoStack.isEmpty()) {
+            return current.copy(
+                routingSummary = "Nothing to roll back (swcfg_undo stack=0) · 0 B cloud egress"
+            )
+        }
+        val lastSnapshot = current.configUndoStack.last()
+        val remaining = current.configUndoStack.dropLast(1)
+        return current.copy(
+            tomlPreview = lastSnapshot.tomlPreview,
+            roleBindings = lastSnapshot.roleBindings,
+            configUndoStack = remaining,
+            lastUndoReceiptId = lastSnapshot.undoReceiptId,
+            routingStatusBadgeLabel = "ROLLED BACK · ${lastSnapshot.undoReceiptId}",
+            routingSummary = "Rolled back selfware.toml via ${lastSnapshot.undoReceiptId} (remaining undo=${remaining.size}, 0 B cloud)",
+            cloudEgressBytes = 0L
+        )
+    }
+}
+
+// ============================================================================
+// Jetpack Compose UI: EndpointEnablementStudioScreen & Launcher Card
+// ============================================================================
+
+/**
+ * Optional 1-tap launcher card for Coordinator shell integration (matches sibling Studio cards).
+ */
+@Composable
+fun EndpointEnablementLauncherCard(
+    onClick: () -> Unit,
+    accentColor: Color = SelfwareColors.Accent,
+    modifier: Modifier = Modifier
+) {
+    val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("endpoint_enablement_entry_card")
+            .semantics {
+                role = Role.Button
+                contentDescription = "Endpoint & Local-Stack Enablement Studio. Multi-Tier Radar, 1-Tap Spawner, OpenRouter ZDR Airlock, selfware.toml Auto-Profile"
+            }
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Memory,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Endpoint & Local-Stack Enablement",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = ltrToken("6-Tier Radar · 1-Tap Local Spawner · OpenRouter ZDR Airlock · selfware.toml"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!stackBadges) {
+                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                }
+            }
+            if (stackBadges) {
+                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+            }
+        }
+    }
+}
+
+/**
+ * Responsive (1-column phone / 2-column tablet Bento `>= 600dp`), `0 B` default cloud egress
+ * Endpoint & Local-Stack Enablement Jetpack Compose Studio.
+ *
+ * Enforces `P3` edge-to-edge opaque `Surface(color = SelfwareColors.Canvas, modifier = modifier.fillMaxSize())`
+ * behind Android system/3-button navigation bars with `.safeDrawingPadding().testTag("endpoint_enablement_studio_screen")`
+ * on the immediate inner container.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun EndpointEnablementStudioScreen(
+    initialState: EndpointEnablementStudioState = EndpointEnablementStudioState(),
+    reduceMotion: Boolean = false,
+    isDualPaneOverride: Boolean = false,
+    onStateChanged: ((EndpointEnablementStudioState) -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    var state by remember(initialState) { mutableStateOf(initialState) }
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+
+    fun commit(next: EndpointEnablementStudioState) {
+        state = next
+        onStateChanged?.invoke(next)
+    }
+
+    Surface(
+        color = SelfwareColors.Canvas,
+        contentColor = SelfwareColors.TextPrimary,
+        modifier = modifier.fillMaxSize()
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .testTag("endpoint_enablement_studio_screen")
+        ) {
+            val useDualPaneBento = EndpointEnablementEvaluator.shouldUseDualPaneBento(
+                availableWidthDp = maxWidth.value,
+                fontScale = density.fontScale,
+                isDualPaneOverride = isDualPaneOverride
+            )
+
+            Column(modifier = Modifier.fillMaxSize()) {
+                EndpointEnablementHeaderBanner(
+                    state = state,
+                    onToggleAirGap = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        commit(EndpointEnablementEvaluator.setAirGapHardLock(state, !state.airGapHardLock))
+                    },
+                    onClose = { onClose?.invoke() }
+                )
+
+                HorizontalDivider(color = SelfwareColors.Hairline)
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (useDualPaneBento) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            EndpointRadarCard(
+                                state = state,
+                                onScanEndpoints = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    commit(EndpointEnablementEvaluator.scanEndpoints(state))
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            LocalInferenceSpawnerCard(
+                                state = state,
+                                onSelectRuntime = { commit(EndpointEnablementEvaluator.selectRuntime(state, it)) },
+                                onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
+                                onSpawnStack = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    commit(EndpointEnablementEvaluator.spawnLocalStack(state))
+                                },
+                                onStopStack = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    commit(EndpointEnablementEvaluator.stopLocalStack(state))
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            OpenRouterZdrAirlockCard(
+                                state = state,
+                                onToggleConsent = {
+                                    commit(
+                                        EndpointEnablementEvaluator.updateOpenRouterGates(
+                                            state,
+                                            hybridConsentGranted = !state.hybridConsentGranted
+                                        )
+                                    )
+                                },
+                                onToggleZdr = {
+                                    commit(
+                                        EndpointEnablementEvaluator.updateOpenRouterGates(
+                                            state,
+                                            zdrDataCollectionDeny = !state.zdrDataCollectionDeny
+                                        )
+                                    )
+                                },
+                                onToggleStrongBox = {
+                                    commit(
+                                        EndpointEnablementEvaluator.updateOpenRouterGates(
+                                            state,
+                                            strongBoxKeystoreSealed = !state.strongBoxKeystoreSealed
+                                        )
+                                    )
+                                },
+                                onToggleL3Redaction = {
+                                    commit(
+                                        EndpointEnablementEvaluator.updateOpenRouterGates(
+                                            state,
+                                            l3PiiRedactionEnabled = !state.l3PiiRedactionEnabled
+                                        )
+                                    )
+                                },
+                                onConnectOpenRouter = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    commit(EndpointEnablementEvaluator.connectOpenRouterBroker(state))
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            WorkloadRoutingAndTomlCard(
+                                state = state,
+                                onRegisterToml = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    commit(EndpointEnablementEvaluator.registerTomlProfile(state))
+                                },
+                                onUndoToml = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    commit(EndpointEnablementEvaluator.undoLastTomlRegistration(state))
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
+                        EndpointRadarCard(
+                            state = state,
+                            onScanEndpoints = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                commit(EndpointEnablementEvaluator.scanEndpoints(state))
+                            }
+                        )
+                        LocalInferenceSpawnerCard(
+                            state = state,
+                            onSelectRuntime = { commit(EndpointEnablementEvaluator.selectRuntime(state, it)) },
+                            onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
+                            onSpawnStack = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                commit(EndpointEnablementEvaluator.spawnLocalStack(state))
+                            },
+                            onStopStack = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                commit(EndpointEnablementEvaluator.stopLocalStack(state))
+                            }
+                        )
+                        OpenRouterZdrAirlockCard(
+                            state = state,
+                            onToggleConsent = {
+                                commit(
+                                    EndpointEnablementEvaluator.updateOpenRouterGates(
+                                        state,
+                                        hybridConsentGranted = !state.hybridConsentGranted
+                                    )
+                                )
+                            },
+                            onToggleZdr = {
+                                commit(
+                                    EndpointEnablementEvaluator.updateOpenRouterGates(
+                                        state,
+                                        zdrDataCollectionDeny = !state.zdrDataCollectionDeny
+                                    )
+                                )
+                            },
+                            onToggleStrongBox = {
+                                commit(
+                                    EndpointEnablementEvaluator.updateOpenRouterGates(
+                                        state,
+                                        strongBoxKeystoreSealed = !state.strongBoxKeystoreSealed
+                                    )
+                                )
+                            },
+                            onToggleL3Redaction = {
+                                commit(
+                                    EndpointEnablementEvaluator.updateOpenRouterGates(
+                                        state,
+                                        l3PiiRedactionEnabled = !state.l3PiiRedactionEnabled
+                                    )
+                                )
+                            },
+                            onConnectOpenRouter = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                commit(EndpointEnablementEvaluator.connectOpenRouterBroker(state))
+                            }
+                        )
+                        WorkloadRoutingAndTomlCard(
+                            state = state,
+                            onRegisterToml = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                commit(EndpointEnablementEvaluator.registerTomlProfile(state))
+                            },
+                            onUndoToml = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                commit(EndpointEnablementEvaluator.undoLastTomlRegistration(state))
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointEnablementHeaderBanner(
+    state: EndpointEnablementStudioState,
+    onToggleAirGap: () -> Unit,
+    onClose: () -> Unit
+) {
+    val doneInk = accessibleAccentInk(
+        accent = SelfwareColors.Accent,
+        background = SelfwareColors.Panel,
+        isDark = SelfwareColors.IsDark
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SelfwareColors.Panel)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Endpoint & Local-Stack Enablement",
+                    color = SelfwareColors.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() }
+                )
+                Text(
+                    text = ltrToken("0 B Default Cloud Egress · EE1–EE6 Verified Airlock"),
+                    color = SelfwareColors.TextSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            TextButton(
+                onClick = onClose,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("enablement_close_button")
+            ) {
+                Text(
+                    text = "Done",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = doneInk
+                )
+            }
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            HonestStatusBadge(
+                label = state.postureBadgeLabel,
+                level = state.postureHonestLevel,
+                modifier = Modifier
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .testTag("enablement_privacy_posture_badge")
+            )
+            HonestStatusBadge(
+                label = state.activeDomainLoraBadge,
+                level = HonestStatusLevel.INFO,
+                modifier = Modifier.testTag("enablement_lora_badge")
+            )
+            OutlinedButton(
+                onClick = onToggleAirGap,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(
+                    1.2.dp,
+                    if (state.airGapHardLock) SelfwareColors.StatusVerified else SelfwareColors.StatusPartial
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SelfwareColors.PanelAlt,
+                    contentColor = SelfwareColors.TextPrimary
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .testTag("enablement_airgap_toggle")
+            ) {
+                Icon(
+                    imageVector = if (state.airGapHardLock) Icons.Default.Lock else Icons.Default.Shield,
+                    contentDescription = null,
+                    tint = if (state.airGapHardLock) {
+                        HonestStatusLevel.VERIFIED.textColor()
+                    } else {
+                        HonestStatusLevel.PARTIAL.textColor()
+                    },
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.size(6.dp))
+                Text(
+                    text = if (state.airGapHardLock) {
+                        "Air-Gap Lock: ON (0 B)"
+                    } else {
+                        "Hybrid ZDR Airlock: ON"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointRadarCard(
+    state: EndpointEnablementStudioState,
+    onScanEndpoints: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val localReachableCount = state.endpoints.count { it.reachableInCurrentMode }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("enablement_radar_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Sensors,
+                    contentDescription = null,
+                    tint = SelfwareColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "1. Multi-Tier Endpoint Radar",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = SelfwareColors.TextPrimary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() }
+                )
+                HonestStatusBadge(
+                    label = "$localReachableCount/${state.endpoints.size} ACTIVE",
+                    level = HonestStatusLevel.VERIFIED
+                )
+            }
+
+            HonestStatusBadge(
+                label = "EE1 · Per-Origin Key Isolation Verified (0 Cross-Origin Leaks)",
+                level = HonestStatusLevel.VERIFIED,
+                modifier = Modifier.testTag("enablement_ee1_isolation_badge")
+            )
+
+            Text(
+                text = ltrToken("Radar sweep #${state.scanCount} · Loopback + RFC1918 mTLS + Airlock probe (${ZERO_BYTES_NBSP} ambient WAN)"),
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary,
+                modifier = Modifier.testTag("enablement_radar_summary_text")
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.endpoints.forEach { entry ->
+                    EndpointRadarRow(
+                        entry = entry,
+                        airGapHardLock = state.airGapHardLock,
+                        zdrUnlocked = state.openRouterUnlocked
+                    )
+                }
+            }
+
+            Button(
+                onClick = onScanEndpoints,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = FrontierAaaTokens.CobaltFill,
+                    contentColor = FrontierAaaTokens.InkWhite
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .testTag("enablement_scan_endpoints_btn")
+            ) {
+                Text(
+                    text = "Scan Local / LAN / ZDR Endpoints",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointRadarRow(
+    entry: DiscoveredEndpointEntry,
+    airGapHardLock: Boolean,
+    zdrUnlocked: Boolean
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(SelfwareColors.PanelAlt)
+            .border(1.dp, SelfwareColors.Hairline, shape)
+            .padding(10.dp)
+            .testTag("enablement_endpoint_row_${entry.wireId}"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = entry.displayName,
+                color = SelfwareColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            HonestStatusBadge(
+                label = entry.privacyTier.badgeLabel,
+                level = entry.privacyTier.honestLevel(airGapHardLock, zdrUnlocked),
+                maxLines = 1
+            )
+        }
+        Text(
+            text = ltrToken("${entry.contextBadgeLabel} (${entry.contextLength}) · ${entry.functionCallingLabel} · ${entry.latencyLabel}"),
+            color = SelfwareColors.TextPrimary,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = ltrToken("${entry.keyOriginScope} · ${entry.statusNote}"),
+            color = SelfwareColors.TextSecondary,
+            fontSize = 11.sp,
+            lineHeight = 15.sp
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalInferenceSpawnerCard(
+    state: EndpointEnablementStudioState,
+    onSelectRuntime: (LocalStackRuntime) -> Unit,
+    onSelectCheckpoint: (QuantizedCheckpointProfile) -> Unit,
+    onSpawnStack: () -> Unit,
+    onStopStack: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val healthLevel = when (state.stackHealthStatus) {
+        LocalStackHealthStatus.HEALTH_READY -> HonestStatusLevel.VERIFIED
+        LocalStackHealthStatus.STOPPED -> HonestStatusLevel.INFO
+        LocalStackHealthStatus.REFUSED_GUARD -> HonestStatusLevel.BLOCKED
+    }
+    val stopBorderColor = SelfwareColors.StatusNeutral
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("enablement_spawner_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Bolt,
+                    contentDescription = null,
+                    tint = SelfwareColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "2. 1-Tap Local Inference Stack Spawner",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = SelfwareColors.TextPrimary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() }
+                )
+                HonestStatusBadge(
+                    label = state.stackHealthStatus.badgeLabel,
+                    level = healthLevel,
+                    modifier = Modifier.testTag("enablement_spawner_health_badge")
+                )
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                HonestStatusBadge(
+                    label = "EE3 · Bind ${state.stackBindHost}:${state.selectedRuntime.defaultPort}",
+                    level = HonestStatusLevel.VERIFIED,
+                    modifier = Modifier.testTag("enablement_ee3_loopback_badge")
+                )
+                HonestStatusBadge(
+                    label = "${state.kvQuantLockLabel} LOCKED",
+                    level = HonestStatusLevel.INFO
+                )
+            }
+
+            Text(
+                text = "Runtime Engine",
+                color = SelfwareColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                LocalStackRuntime.entries.forEach { runtime ->
+                    val selected = runtime == state.selectedRuntime
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectRuntime(runtime) },
+                        label = {
+                            Text(
+                                text = runtime.displayName,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = SelfwareColors.PanelAlt,
+                            labelColor = SelfwareColors.TextPrimary,
+                            selectedContainerColor = SelfwareColors.Accent,
+                            selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("enablement_runtime_chip_${runtime.wireId}")
+                    )
+                }
+            }
+
+            Text(
+                text = "Quantized Checkpoint",
+                color = SelfwareColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                QuantizedCheckpointProfile.entries.forEach { ckpt ->
+                    val selected = ckpt == state.selectedCheckpoint
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectCheckpoint(ckpt) },
+                        label = {
+                            Text(
+                                text = ckpt.displayName,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = SelfwareColors.PanelAlt,
+                            labelColor = SelfwareColors.TextPrimary,
+                            selectedContainerColor = SelfwareColors.Accent,
+                            selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("enablement_checkpoint_chip_${ckpt.wireId}")
+                    )
+                }
+            }
+
+            // RAM Admission Meter
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SelfwareColors.PanelAlt)
+                    .border(1.dp, SelfwareColors.Hairline, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val admissionWord = when {
+                    !state.isRamAdmitted -> "REFUSED OOM GUARD"
+                    state.selectedCheckpoint.usesPleStreaming -> "ADMITTED (PLE STREAM)"
+                    else -> "ADMITTED"
+                }
+                Text(
+                    text = ltrToken("RAM Admission: ${state.selectedCheckpoint.residentRamMiB} / ${state.ramBudgetMiB} MiB · $admissionWord"),
+                    color = SelfwareColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.testTag("enablement_spawner_ram_text")
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(SelfwareColors.StatusNeutral.copy(alpha = 0.35f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(state.ramAdmissionFraction)
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                if (state.isRamAdmitted) {
+                                    SelfwareColors.StatusVerified
+                                } else {
+                                    SelfwareColors.StatusBlocked
+                                }
+                            )
+                    )
+                }
+                Text(
+                    text = ltrToken(state.stackSummary),
+                    color = SelfwareColors.TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.testTag("enablement_spawner_summary_text")
+                )
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onSpawnStack,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FrontierAaaTokens.EmeraldFill,
+                        contentColor = FrontierAaaTokens.InkWhite
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .testTag("enablement_spawn_stack_btn")
+                ) {
+                    Text(
+                        text = "Spawn Local Stack",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onStopStack,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.2.dp, stopBorderColor),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SelfwareColors.PanelAlt,
+                        contentColor = SelfwareColors.TextPrimary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .testTag("enablement_stop_stack_btn")
+                ) {
+                    Text(
+                        text = "Stop Stack",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OpenRouterZdrAirlockCard(
+    state: EndpointEnablementStudioState,
+    onToggleConsent: () -> Unit,
+    onToggleZdr: () -> Unit,
+    onToggleStrongBox: () -> Unit,
+    onToggleL3Redaction: () -> Unit,
+    onConnectOpenRouter: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val badgeLevel = when {
+        state.airGapHardLock || state.openRouterRefusalCode != null -> HonestStatusLevel.BLOCKED
+        state.openRouterUnlocked -> HonestStatusLevel.VERIFIED
+        else -> HonestStatusLevel.PARTIAL
+    }
+    val badgeText = when {
+        state.airGapHardLock -> "EE2 AIR-GAP BLOCKED"
+        state.openRouterUnlocked -> "ZDR CATALOG UNLOCKED"
+        state.openRouterRefusalCode != null -> "GATE REFUSED"
+        else -> "READY TO VERIFY ZDR"
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("enablement_openrouter_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Shield,
+                    contentDescription = null,
+                    tint = SelfwareColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "3. OpenRouter Smart Broker & ZDR Airlock",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = SelfwareColors.TextPrimary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() }
+                )
+                HonestStatusBadge(
+                    label = badgeText,
+                    level = badgeLevel,
+                    modifier = Modifier.testTag("enablement_openrouter_status_badge")
+                )
+            }
+
+            if (state.openRouterRefusalCode != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SelfwareColors.StatusBlocked.copy(alpha = if (SelfwareColors.IsDark) 0.16f else 0.08f))
+                        .border(1.2.dp, SelfwareColors.StatusBlocked.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .testTag("enablement_openrouter_refusal_banner")
+                ) {
+                    Text(
+                        text = ltrToken(state.openRouterSummary),
+                        color = HonestStatusLevel.BLOCKED.textColor(),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 15.sp
+                    )
+                }
+            } else {
+                Text(
+                    text = ltrToken(state.openRouterSummary),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextSecondary,
+                    modifier = Modifier.testTag("enablement_openrouter_summary_text")
+                )
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ZdrGateFilterChip(
+                    selected = state.hybridConsentGranted && !state.airGapHardLock,
+                    label = "Hybrid Consent",
+                    onClick = onToggleConsent,
+                    tag = "enablement_or_consent_chip"
+                )
+                ZdrGateFilterChip(
+                    selected = state.zdrDataCollectionDeny,
+                    label = "data_collection=\"deny\"",
+                    onClick = onToggleZdr,
+                    tag = "enablement_or_zdr_chip"
+                )
+                ZdrGateFilterChip(
+                    selected = state.strongBoxKeystoreSealed,
+                    label = "StrongBox Keystore",
+                    onClick = onToggleStrongBox,
+                    tag = "enablement_or_strongbox_chip"
+                )
+                ZdrGateFilterChip(
+                    selected = state.l3PiiRedactionEnabled,
+                    label = "L3 PII Redaction",
+                    onClick = onToggleL3Redaction,
+                    tag = "enablement_or_l3_redaction_chip"
+                )
+            }
+
+            if (state.openRouterUnlocked && state.openRouterCatalog.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SelfwareColors.PanelAlt)
+                        .border(1.dp, SelfwareColors.Hairline, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .testTag("enablement_openrouter_catalog_box"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = ltrToken("Verified ZDR Tool-Capable Models (${EndpointEnablementConstants.STRONGBOX_KEY_REF} · 0 B disk key)"),
+                        color = HonestStatusLevel.VERIFIED.textColor(),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    state.openRouterCatalog.forEach { model ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = SelfwareColors.StatusVerified,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = ltrToken("${model.displayName} · ${model.contextLength / 1000}K · fn_call=true"),
+                                color = SelfwareColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = onConnectOpenRouter,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (state.airGapHardLock) {
+                        FrontierAaaTokens.CrimsonFill
+                    } else {
+                        FrontierAaaTokens.CobaltFill
+                    },
+                    contentColor = FrontierAaaTokens.InkWhite
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .testTag("enablement_connect_openrouter_btn")
+            ) {
+                Text(
+                    text = if (state.airGapHardLock) {
+                        "Verify Air-Gap Block (Fail-Closed)"
+                    } else {
+                        "Connect OpenRouter ZDR Broker"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZdrGateFilterChip(
+    selected: Boolean,
+    label: String,
+    onClick: () -> Unit,
+    tag: String
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = ltrToken(label),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = SelfwareColors.PanelAlt,
+            labelColor = SelfwareColors.TextPrimary,
+            selectedContainerColor = SelfwareColors.StatusVerified,
+            selectedLabelColor = contrastContentColor(SelfwareColors.StatusVerified)
+        ),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .testTag(tag)
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkloadRoutingAndTomlCard(
+    state: EndpointEnablementStudioState,
+    onRegisterToml: () -> Unit,
+    onUndoToml: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val undoBorderColor = if (state.undoDepth > 0) {
+        SelfwareColors.Accent
+    } else {
+        SelfwareColors.StatusNeutral
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("enablement_routing_matrix_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AccountTree,
+                    contentDescription = null,
+                    tint = SelfwareColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "4. Auto-Profile, selfware.toml & Routing Matrix",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = SelfwareColors.TextPrimary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() }
+                )
+                HonestStatusBadge(
+                    label = state.routingStatusBadgeLabel,
+                    level = if (state.lastUndoReceiptId != null) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
+                    modifier = Modifier.testTag("enablement_routing_status_badge")
+                )
+            }
+
+            HonestStatusBadge(
+                label = "EE5 · Vault L3 / Warden Pinned Local Loopback (Cloud Forbidden)",
+                level = HonestStatusLevel.VERIFIED,
+                modifier = Modifier.testTag("enablement_ee5_vault_lock_badge")
+            )
+
+            Text(
+                text = ltrToken(state.routingSummary),
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary,
+                modifier = Modifier.testTag("enablement_routing_summary_text")
+            )
+
+            // 4 Role Bindings
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                state.roleBindings.forEach { binding ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(SelfwareColors.PanelAlt)
+                            .border(1.dp, SelfwareColors.Hairline, RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                            .testTag("enablement_role_row_${binding.role.wireId}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = binding.role.displayName,
+                                color = SelfwareColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = ltrToken(binding.endpointSummary),
+                                color = SelfwareColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        HonestStatusBadge(
+                            label = binding.invariantTag,
+                            level = if (binding.privacyTier == EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK) {
+                                HonestStatusLevel.PARTIAL
+                            } else {
+                                HonestStatusLevel.VERIFIED
+                            },
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // Live Zero-Plaintext-Secret selfware.toml Preview
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SelfwareColors.PanelAlt)
+                    .border(1.dp, SelfwareColors.Hairline, RoundedCornerShape(10.dp))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = ltrToken(state.tomlPreview),
+                    color = SelfwareColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.testTag("enablement_toml_preview")
+                )
+            }
+
+            // EE6 llm-doctor 4-Hop Failover Chain
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SelfwareColors.PanelAlt)
+                    .border(1.dp, SelfwareColors.Hairline, RoundedCornerShape(10.dp))
+                    .padding(10.dp)
+                    .testTag("enablement_failover_chain_box"),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "EE6 · llm-doctor 4-Hop Failover Chain",
+                    color = SelfwareColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+                state.failoverChain.forEach { hop ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(SelfwareColors.Accent)
+                        )
+                        Text(
+                            text = ltrToken(hop),
+                            color = SelfwareColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 14.sp
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onRegisterToml,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FrontierAaaTokens.EmeraldFill,
+                        contentColor = FrontierAaaTokens.InkWhite
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .testTag("enablement_register_toml_btn")
+                ) {
+                    Text(
+                        text = "Register selfware.toml",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onUndoToml,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.2.dp, undoBorderColor),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SelfwareColors.PanelAlt,
+                        contentColor = SelfwareColors.TextPrimary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .testTag("enablement_undo_toml_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Undo,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text(
+                        text = "Undo swcfg (${state.undoDepth})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}

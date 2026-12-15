@@ -233,6 +233,7 @@ check_mobile_formal_model PqPublicProofSoundness.lean "${FORMAL}/pq_public_proof
 check_mobile_formal_model InvisibleForcesSensorSafetyBounds.lean "${FORMAL}/invisible_forces_sensor_safety_table.json" 4
 check_mobile_formal_model FrontierMicroAppAndModelSlotBounds.lean "${FORMAL}/frontier_micro_app_model_slot_table.json" 4
 check_mobile_formal_model FrontierWave5ShieldAndOutageBounds.lean "${FORMAL}/frontier_wave5_shield_outage_table.json" 4
+check_mobile_formal_model EndpointAndLocalStackEnablementBounds.lean "${FORMAL}/endpoint_local_stack_enablement_table.json" 4
 
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."
