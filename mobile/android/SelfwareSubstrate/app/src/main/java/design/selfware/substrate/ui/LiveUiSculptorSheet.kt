@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -695,27 +696,100 @@ data class AndroidDeviceHardwareProfile(
             isEmulator = true
         )
 
-        fun runtimeDefault(): AndroidDeviceHardwareProfile {
-            val sdk = try {
-                Build.VERSION.SDK_INT
-            } catch (_: Throwable) {
-                35
-            }
-            val fingerprint = try {
-                Build.FINGERPRINT ?: ""
-            } catch (_: Throwable) {
-                ""
-            }
-            val emu = fingerprint.contains("generic", ignoreCase = true) ||
-                fingerprint.contains("emulator", ignoreCase = true) ||
-                fingerprint.contains("sdk_gphone", ignoreCase = true)
-            return if (emu) {
-                AVD_EMULATOR.copy(sdkInt = sdk.coerceAtLeast(29))
-            } else if (sdk < 31) {
-                BUDGET_4GB_API29.copy(sdkInt = sdk.coerceAtLeast(29))
+        fun fromBuildProperties(
+            model: String?,
+            manufacturer: String?,
+            fingerprint: String?,
+            sdkInt: Int,
+            socModel: String? = null
+        ): AndroidDeviceHardwareProfile {
+            val effectiveSdk = if (sdkInt > 0) sdkInt.coerceAtLeast(29) else 35
+            val cleanModel = model?.trim().orEmpty()
+            val cleanManufacturer = manufacturer?.trim().orEmpty()
+            val cleanFingerprint = fingerprint?.trim().orEmpty()
+            val cleanSoc = socModel?.trim().orEmpty()
+
+            val emu = cleanFingerprint.contains("generic", ignoreCase = true) ||
+                cleanFingerprint.contains("emulator", ignoreCase = true) ||
+                cleanFingerprint.contains("sdk_gphone", ignoreCase = true) ||
+                cleanModel.contains("sdk_gphone", ignoreCase = true) ||
+                cleanModel.contains("emulator", ignoreCase = true)
+
+            val formattedManufacturer = if (cleanManufacturer.isNotEmpty() &&
+                cleanManufacturer == cleanManufacturer.lowercase(Locale.US)
+            ) {
+                cleanManufacturer.replaceFirstChar { it.titlecase(Locale.US) }
             } else {
-                FLAGSHIP_PHONE.copy(sdkInt = sdk)
+                cleanManufacturer
             }
+
+            val baseDeviceName = when {
+                cleanModel.isEmpty() -> ""
+                formattedManufacturer.isEmpty() -> cleanModel
+                cleanModel.startsWith(formattedManufacturer, ignoreCase = true) -> cleanModel
+                else -> "$formattedManufacturer $cleanModel"
+            }
+
+            val deviceName = if (
+                cleanSoc.contains("tensor", ignoreCase = true) &&
+                baseDeviceName.isNotEmpty() &&
+                !baseDeviceName.contains("pixel", ignoreCase = true) &&
+                !baseDeviceName.contains("tensor", ignoreCase = true)
+            ) {
+                "$baseDeviceName · $cleanSoc"
+            } else {
+                baseDeviceName
+            }
+
+            if (emu) {
+                val emuLabel = if (deviceName.isNotEmpty()) {
+                    "$deviceName (API $effectiveSdk · AVD)"
+                } else {
+                    AVD_EMULATOR.label
+                }
+                return AVD_EMULATOR.copy(label = emuLabel, sdkInt = effectiveSdk)
+            }
+
+            val isFoldable = cleanModel.contains("fold", ignoreCase = true)
+            return if (effectiveSdk < 31) {
+                val label = if (deviceName.isNotEmpty()) {
+                    "$deviceName (API $effectiveSdk)"
+                } else {
+                    BUDGET_4GB_API29.label
+                }
+                BUDGET_4GB_API29.copy(label = label, sdkInt = effectiveSdk)
+            } else if (isFoldable) {
+                val label = if (deviceName.isNotEmpty()) {
+                    "$deviceName (API $effectiveSdk)"
+                } else {
+                    FLAGSHIP_FOLDABLE.label
+                }
+                FLAGSHIP_FOLDABLE.copy(label = label, sdkInt = effectiveSdk)
+            } else {
+                val label = if (deviceName.isNotEmpty()) {
+                    "$deviceName (API $effectiveSdk)"
+                } else {
+                    "Flagship Phone (API $effectiveSdk · 8 GB)"
+                }
+                FLAGSHIP_PHONE.copy(label = label, sdkInt = effectiveSdk)
+            }
+        }
+
+        fun runtimeDefault(): AndroidDeviceHardwareProfile {
+            val sdk = runCatching { Build.VERSION.SDK_INT }.getOrDefault(0)
+            val model = runCatching { Build.MODEL }.getOrNull()
+            val manufacturer = runCatching { Build.MANUFACTURER }.getOrNull()
+            val fingerprint = runCatching { Build.FINGERPRINT }.getOrNull()
+            val socModel = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
+            }.getOrNull()
+            return fromBuildProperties(
+                model = model,
+                manufacturer = manufacturer,
+                fingerprint = fingerprint,
+                sdkInt = sdk,
+                socModel = socModel
+            )
         }
     }
 }
@@ -1406,10 +1480,20 @@ fun LiveUiSculptorSheet(
     initialChromeCollapsed: Boolean = false
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var studioState by remember(initialState.current.archetypeId, initialState.hardwareProfile) {
+        mutableStateOf(initialState)
+    }
+    val liveTokens = studioState.resolvedTokens
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = initialState.resolvedTokens.canvas,
+        containerColor = liveTokens.canvas,
+        contentColor = liveTokens.textPrimary,
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(
+                color = liveTokens.textSecondary.copy(alpha = 0.45f)
+            )
+        },
         modifier = modifier
     ) {
         LiveUiSculptorStudioScreen(
@@ -1418,7 +1502,9 @@ fun LiveUiSculptorSheet(
             onWireContextChanged = onWireContextChanged,
             onJepaChipTriggered = onJepaChipTriggered,
             initialChromeCollapsed = initialChromeCollapsed,
-            onClose = onDismiss
+            onClose = onDismiss,
+            stateOverride = studioState,
+            onStateChange = { studioState = it }
         )
     }
 }
@@ -1444,10 +1530,17 @@ fun LiveUiSculptorStudioScreen(
     onJepaChipTriggered: (JepaNextStepChip) -> Unit = {},
     modifier: Modifier = Modifier,
     initialChromeCollapsed: Boolean = false,
-    onClose: (() -> Unit)? = null
+    onClose: (() -> Unit)? = null,
+    stateOverride: LiveUiSculptorState? = null,
+    onStateChange: ((LiveUiSculptorState) -> Unit)? = null
 ) {
-    var studioState by remember(initialState.current.archetypeId, initialState.hardwareProfile) {
+    var internalState by remember(initialState.current.archetypeId, initialState.hardwareProfile) {
         mutableStateOf(initialState)
+    }
+    val studioState = stateOverride ?: internalState
+    val updateStudioState: (LiveUiSculptorState) -> Unit = { next ->
+        internalState = next
+        onStateChange?.invoke(next)
     }
     var isChromeCollapsed by remember(initialChromeCollapsed) {
         mutableStateOf(initialChromeCollapsed)
@@ -1505,7 +1598,7 @@ fun LiveUiSculptorStudioScreen(
                                 studioState = studioState,
                                 tokens = tokens,
                                 bentoColumns = collapsedCanvasBentoCols,
-                                onSelectSlot = { studioState = studioState.selectSlot(it) }
+                                onSelectSlot = { updateStudioState(studioState.selectSlot(it)) }
                             )
                         }
                     } else if (effectiveDualPane) {
@@ -1531,13 +1624,13 @@ fun LiveUiSculptorStudioScreen(
                                 ArchetypeSwitcherSection(
                                     studioState = studioState,
                                     tokens = tokens,
-                                    onSelectArchetype = { studioState = studioState.selectArchetype(it) }
+                                    onSelectArchetype = { updateStudioState(studioState.selectArchetype(it)) }
                                 )
                                 SemanticCanvasSection(
                                     studioState = studioState,
                                     tokens = tokens,
                                     bentoColumns = 1,
-                                    onSelectSlot = { studioState = studioState.selectSlot(it) }
+                                    onSelectSlot = { updateStudioState(studioState.selectSlot(it)) }
                                 )
                             }
 
@@ -1563,7 +1656,7 @@ fun LiveUiSculptorStudioScreen(
                                     tokens = tokens,
                                     onTriggerChip = { num ->
                                         val (nextState, chip) = studioState.applyJepaChip(num)
-                                        studioState = nextState
+                                        updateStudioState(nextState)
                                         if (chip != null) onJepaChipTriggered(chip)
                                     }
                                 )
@@ -1571,14 +1664,14 @@ fun LiveUiSculptorStudioScreen(
                                 LiveTunerStripSection(
                                     studioState = studioState,
                                     tokens = tokens,
-                                    onWarmer = { studioState = studioState.applyWarmer() },
-                                    onCooler = { studioState = studioState.applyCooler() },
-                                    onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
-                                    onSelectPalette = { studioState = studioState.setPalette(it) },
-                                    onSelectSurfaceMaterial = { studioState = studioState.setSurfaceMaterial(it) },
-                                    onSelectFont = { studioState = studioState.setFontPair(it) },
-                                    onSelectDensity = { studioState = studioState.setDensity(it) },
-                                    onUndo = { studioState = studioState.undo() }
+                                    onWarmer = { updateStudioState(studioState.applyWarmer()) },
+                                    onCooler = { updateStudioState(studioState.applyCooler()) },
+                                    onToggleAaa = { updateStudioState(studioState.toggleHighContrastAaa()) },
+                                    onSelectPalette = { updateStudioState(studioState.setPalette(it)) },
+                                    onSelectSurfaceMaterial = { updateStudioState(studioState.setSurfaceMaterial(it)) },
+                                    onSelectFont = { updateStudioState(studioState.setFontPair(it)) },
+                                    onSelectDensity = { updateStudioState(studioState.setDensity(it)) },
+                                    onUndo = { updateStudioState(studioState.undo()) }
                                 )
                             }
                         }
@@ -1601,33 +1694,33 @@ fun LiveUiSculptorStudioScreen(
                                 tokens = tokens,
                                 onTriggerChip = { num ->
                                     val (nextState, chip) = studioState.applyJepaChip(num)
-                                    studioState = nextState
+                                    updateStudioState(nextState)
                                     if (chip != null) onJepaChipTriggered(chip)
                                 }
                             )
                             ArchetypeSwitcherSection(
                                 studioState = studioState,
                                 tokens = tokens,
-                                onSelectArchetype = { studioState = studioState.selectArchetype(it) }
+                                onSelectArchetype = { updateStudioState(studioState.selectArchetype(it)) }
                             )
                             SemanticCanvasSection(
                                 studioState = studioState,
                                 tokens = tokens,
                                 bentoColumns = 1,
-                                onSelectSlot = { studioState = studioState.selectSlot(it) }
+                                onSelectSlot = { updateStudioState(studioState.selectSlot(it)) }
                             )
                             AndroidCapabilityStripSection(studioState = studioState, tokens = tokens)
                             LiveTunerStripSection(
                                 studioState = studioState,
                                 tokens = tokens,
-                                onWarmer = { studioState = studioState.applyWarmer() },
-                                onCooler = { studioState = studioState.applyCooler() },
-                                onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
-                                onSelectPalette = { studioState = studioState.setPalette(it) },
-                                onSelectSurfaceMaterial = { studioState = studioState.setSurfaceMaterial(it) },
-                                onSelectFont = { studioState = studioState.setFontPair(it) },
-                                onSelectDensity = { studioState = studioState.setDensity(it) },
-                                onUndo = { studioState = studioState.undo() }
+                                onWarmer = { updateStudioState(studioState.applyWarmer()) },
+                                onCooler = { updateStudioState(studioState.applyCooler()) },
+                                onToggleAaa = { updateStudioState(studioState.toggleHighContrastAaa()) },
+                                onSelectPalette = { updateStudioState(studioState.setPalette(it)) },
+                                onSelectSurfaceMaterial = { updateStudioState(studioState.setSurfaceMaterial(it)) },
+                                onSelectFont = { updateStudioState(studioState.setFontPair(it)) },
+                                onSelectDensity = { updateStudioState(studioState.setDensity(it)) },
+                                onUndo = { updateStudioState(studioState.undo()) }
                             )
                         }
                     }
@@ -2308,14 +2401,15 @@ private fun SemanticObjectCard(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = slot.displayName.uppercase(Locale.US),
                         color = tokens.textSecondary,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
                     )
                     if (isFocused) {
                         SlotFocusBadge(slot = slot, tokens = tokens)
@@ -2431,7 +2525,7 @@ private fun JepaNextStepRailSection(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2458,6 +2552,8 @@ private fun JepaNextStepRailSection(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     fontSize = 11.sp,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.testTag("sculptor_rail_version_tag")
                 )
             }

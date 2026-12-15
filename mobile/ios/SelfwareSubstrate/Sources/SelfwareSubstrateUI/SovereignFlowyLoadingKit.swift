@@ -16,6 +16,34 @@ public enum SovereignLoadingCanvasStyle: String, CaseIterable, Codable, Identifi
     public var id: String { rawValue }
     public var wireId: String { rawValue }
 
+    /// Case-insensitive resolver accepting canonical wire IDs or enum display aliases.
+    public static func fromWireId(_ raw: String?) -> SovereignLoadingCanvasStyle? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        if let direct = Self(rawValue: trimmed) {
+            return direct
+        }
+        switch trimmed {
+        case "aurora_silk_ribbon", "aurorasilkribbon", "aurora":
+            return .auroraSilkRibbon
+        case "ink_sumi_bloom", "inksumibloom", "sumi":
+            return .inkSumiBloom
+        case "molten_wax_pour", "moltenwaxpour", "wax":
+            return .moltenWaxPour
+        case "celestial_orrery", "celestialorrery", "orrery":
+            return .celestialOrrery
+        case "prism_caustic_wave", "prismcausticwave", "prism":
+            return .prismCausticWave
+        case "kinetic_paper_fold", "kineticpaperfold", "origami":
+            return .kineticPaperFold
+        default:
+            return nil
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .auroraSilkRibbon: return "Aurora Silk Ribbon"
@@ -213,6 +241,253 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
     /// Honest egress badge text (never claims green/0 B when `zeroEgressVerified == false`).
     public var egressBadgeText: String {
         zeroEgressVerified ? "0 B Cloud Egress · Local" : "Egress Status Unverified"
+    }
+}
+
+// MARK: - 1b. Pure Runtime Router (`SovereignRuntimeWaitingPhase` & `SovereignLoadingRouter`)
+
+/// Canonical live waiting/processing phases across Selfware mobile runtimes.
+public enum SovereignRuntimeWaitingPhase: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case modelColdLoadHawq = "model_cold_load_hawq"
+    case voiceThinkingMorph = "voice_thinking_morph"
+    case pqSigningAttestation = "pq_signing_attestation"
+    case lean4PrivacyAirlock = "lean4_privacy_airlock"
+    case visionOcrSensorCapture = "vision_ocr_sensor_capture"
+    case appBuilderMigration = "app_builder_migration"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+}
+
+/// Pure deterministic router mapping live runtime waiting states & intents to exact
+/// `SovereignLoadingCanvasStyle` + honest `SovereignWaitingContext` payloads.
+public enum SovereignLoadingRouter {
+    /// Deterministic 1-to-1 mapping from runtime waiting phase to artistic canvas style.
+    public static func style(for phase: SovereignRuntimeWaitingPhase) -> SovereignLoadingCanvasStyle {
+        switch phase {
+        case .modelColdLoadHawq: return .auroraSilkRibbon
+        case .voiceThinkingMorph: return .inkSumiBloom
+        case .pqSigningAttestation: return .moltenWaxPour
+        case .lean4PrivacyAirlock: return .celestialOrrery
+        case .visionOcrSensorCapture: return .prismCausticWave
+        case .appBuilderMigration: return .kineticPaperFold
+        }
+    }
+
+    /// Inverse mapping from canvas style back to its canonical runtime waiting phase.
+    public static func phase(for style: SovereignLoadingCanvasStyle) -> SovereignRuntimeWaitingPhase {
+        switch style {
+        case .auroraSilkRibbon: return .modelColdLoadHawq
+        case .inkSumiBloom: return .voiceThinkingMorph
+        case .moltenWaxPour: return .pqSigningAttestation
+        case .celestialOrrery: return .lean4PrivacyAirlock
+        case .prismCausticWave: return .visionOcrSensorCapture
+        case .kineticPaperFold: return .appBuilderMigration
+        }
+    }
+
+    /// Builds an honest `SovereignWaitingContext` for a runtime phase.
+    /// Byte progress (`loadedMiB`/`totalMiB`) is forwarded ONLY when both values are finite and valid;
+    /// otherwise both are normalized to `nil` so the view honestly renders indeterminate progress.
+    public static func context(
+        for phase: SovereignRuntimeWaitingPhase,
+        phaseTitle: String? = nil,
+        subtitle: String? = nil,
+        loadedMiB: Double? = nil,
+        totalMiB: Double? = nil,
+        elapsedSeconds: Double? = nil,
+        zeroEgressVerified: Bool = true,
+        isCancellable: Bool = false
+    ) -> SovereignWaitingContext {
+        let resolvedStyle = style(for: phase)
+        let cleanTitle = phaseTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let honestLoaded: Double?
+        let honestTotal: Double?
+        if let loaded = loadedMiB, let total = totalMiB,
+           loaded.isFinite, total.isFinite, loaded >= 0.0, total > 0.0
+        {
+            honestLoaded = loaded
+            honestTotal = total
+        } else {
+            honestLoaded = nil
+            honestTotal = nil
+        }
+
+        let honestElapsed: Double?
+        if let elapsed = elapsedSeconds, elapsed.isFinite, elapsed >= 0.0 {
+            honestElapsed = elapsed
+        } else {
+            honestElapsed = nil
+        }
+
+        return SovereignWaitingContext(
+            style: resolvedStyle,
+            phaseTitle: (cleanTitle?.isEmpty == false) ? cleanTitle : resolvedStyle.defaultPhaseTitle,
+            subtitle: (cleanSubtitle?.isEmpty == false) ? cleanSubtitle : resolvedStyle.defaultSubtitle,
+            loadedMiB: honestLoaded,
+            totalMiB: honestTotal,
+            elapsedSeconds: honestElapsed,
+            zeroEgressVerified: zeroEgressVerified,
+            isCancellable: isCancellable
+        )
+    }
+
+    /// Pure intent/action classifier mapping voice instructions, tool names, or workflow labels
+    /// onto the canonical runtime waiting phase.
+    public static func classifyPhase(forIntent intent: String) -> SovereignRuntimeWaitingPhase {
+        let lower = intent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return .voiceThinkingMorph }
+
+        let pqMarkers = [
+            "ml-dsa", "mldsa", "pq_", "pq ", "post-quantum", "wax seal", "shamir",
+            "recovery key", "export vault", "vault export", "sign", "seal", "enclave",
+            "attestation", "shred", "biometric", "swbio_",
+        ]
+        if pqMarkers.contains(where: { lower.contains($0) }) {
+            return .pqSigningAttestation
+        }
+
+        let formalAirlockMarkers = [
+            "lean4", "lean 4", "formal", "oracle", "airlock", "air-gap", "airgap",
+            "privacy ledger", "peripheral audit", "kill-switch", "kill switch",
+            "firewall", "verify proof", "privacy_mode", "privacy mode",
+        ]
+        if formalAirlockMarkers.contains(where: { lower.contains($0) }) {
+            return .lean4PrivacyAirlock
+        }
+
+        let visionSensorMarkers = [
+            "vision", "ocr", "camera", "scan", "sensor", "rtl-sdr", "rtlsdr",
+            "imu", "dsp", "spectrum", "capture", "receipt", "fast_ocr",
+        ]
+        if visionSensorMarkers.contains(where: { lower.contains($0) }) {
+            return .visionOcrSensorCapture
+        }
+
+        let modelHydrationMarkers = [
+            "hawq", "qat", "gguf", "hydrate", "hydration", "cold-load", "cold load",
+            "load model", "load_models", "weights", "tensor", "onnx", "quantiz",
+        ]
+        if modelHydrationMarkers.contains(where: { lower.contains($0) }) {
+            return .modelColdLoadHawq
+        }
+
+        let migrationBuilderMarkers = [
+            "migrat", "rollback", "snapshot", "workspace", "unfold", "scaffold",
+            "customize", "app builder", "import vault", "switch app", "clarification",
+        ]
+        if migrationBuilderMarkers.contains(where: { lower.contains($0) }) {
+            return .appBuilderMigration
+        }
+
+        return .voiceThinkingMorph
+    }
+
+    /// Maps live runtime waiting booleans + optional measured telemetry to the active
+    /// `SovereignWaitingContext`, or `nil` when the substrate is idle.
+    public static func resolveActiveContext(
+        isHydratingModels: Bool = false,
+        isVoiceCommandRunning: Bool = false,
+        isPqSigningOrExporting: Bool = false,
+        isVerifyingFormalAirlock: Bool = false,
+        isVisionOrSensorCapturing: Bool = false,
+        isAppBuildingOrMigrating: Bool = false,
+        activePrompt: String? = nil,
+        detailSubtitle: String? = nil,
+        loadedMiB: Double? = nil,
+        totalMiB: Double? = nil,
+        elapsedSeconds: Double? = nil,
+        zeroEgressVerified: Bool = true,
+        isCancellable: Bool = false
+    ) -> SovereignWaitingContext? {
+        let trimmedDetail = detailSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
+
+        if isPqSigningOrExporting {
+            return context(
+                for: .pqSigningAttestation,
+                subtitle: explicitDetail,
+                elapsedSeconds: elapsedSeconds,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: isCancellable
+            )
+        }
+        if isVerifyingFormalAirlock {
+            return context(
+                for: .lean4PrivacyAirlock,
+                subtitle: explicitDetail,
+                elapsedSeconds: elapsedSeconds,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: isCancellable
+            )
+        }
+        if isVisionOrSensorCapturing {
+            return context(
+                for: .visionOcrSensorCapture,
+                subtitle: explicitDetail,
+                elapsedSeconds: elapsedSeconds,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: isCancellable
+            )
+        }
+        if isAppBuildingOrMigrating {
+            return context(
+                for: .appBuilderMigration,
+                subtitle: explicitDetail,
+                elapsedSeconds: elapsedSeconds,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: isCancellable
+            )
+        }
+        if isVoiceCommandRunning {
+            let trimmedPrompt = activePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let voiceSubtitle: String?
+            if let explicitDetail {
+                voiceSubtitle = explicitDetail
+            } else if let trimmedPrompt, !trimmedPrompt.isEmpty {
+                voiceSubtitle = "Morphing \"\(trimmedPrompt)\" strictly on-device (FunctionGemma + LFM3)."
+            } else {
+                voiceSubtitle = nil
+            }
+            return context(
+                for: .voiceThinkingMorph,
+                subtitle: voiceSubtitle,
+                elapsedSeconds: elapsedSeconds,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: isCancellable
+            )
+        }
+        if isHydratingModels {
+            return context(
+                for: .modelColdLoadHawq,
+                subtitle: explicitDetail,
+                loadedMiB: loadedMiB,
+                totalMiB: totalMiB,
+                elapsedSeconds: elapsedSeconds,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: isCancellable
+            )
+        }
+        return nil
+    }
+
+    /// Produces all 6 honest gallery preview contexts (measured MiB forwarded only when actually provided).
+    public static func galleryContexts(
+        measuredLoadedMiB: Double? = nil,
+        measuredTotalMiB: Double? = nil,
+        zeroEgressVerified: Bool = true
+    ) -> [SovereignWaitingContext] {
+        SovereignRuntimeWaitingPhase.allCases.map { phase in
+            context(
+                for: phase,
+                loadedMiB: phase == .modelColdLoadHawq ? measuredLoadedMiB : nil,
+                totalMiB: phase == .modelColdLoadHawq ? measuredTotalMiB : nil,
+                zeroEgressVerified: zeroEgressVerified,
+                isCancellable: false
+            )
+        }
     }
 }
 
@@ -469,6 +744,7 @@ public enum SovereignFlowyMath {
 public struct SovereignFlowyLoadingView: View {
     public let context: SovereignWaitingContext
     public let compact: Bool
+    public let scrollable: Bool
     public let onCancel: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -477,10 +753,12 @@ public struct SovereignFlowyLoadingView: View {
     public init(
         context: SovereignWaitingContext,
         compact: Bool = false,
+        scrollable: Bool? = nil,
         onCancel: (() -> Void)? = nil
     ) {
         self.context = context
         self.compact = compact
+        self.scrollable = scrollable ?? !compact
         self.onCancel = onCancel
     }
 
@@ -510,55 +788,64 @@ public struct SovereignFlowyLoadingView: View {
 
     public var body: some View {
         let isAccessibilityText = dynamicTypeSize.isAccessibilitySize
-        let canvasHeight: CGFloat = compact ? 156 : (isAccessibilityText ? 184 : 232)
+        let canvasHeight: CGFloat = compact ? 136 : (isAccessibilityText ? 184 : 232)
 
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: compact ? 12 : 18) {
-                generativeCanvasCard(height: canvasHeight)
+        let cardBody = VStack(spacing: compact ? 10 : 18) {
+            generativeCanvasCard(height: canvasHeight)
 
-                VStack(spacing: 8) {
-                    Text(context.phaseTitle)
-                        .font(compact ? .headline.weight(.semibold) : .title3.weight(.semibold))
-                        .foregroundStyle(inkColor)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
+            VStack(spacing: compact ? 4 : 8) {
+                Text(context.phaseTitle)
+                    .font(compact ? .headline.weight(.semibold) : .title3.weight(.semibold))
+                    .foregroundStyle(inkColor)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
 
-                    Text(context.subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(mutedColor)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 8)
-
-                honestProgressBlock
-
-                telemetryBadgesRow(isAccessibilityText: isAccessibilityText)
-
-                if context.isCancellable || onCancel != nil {
-                    Button(role: .cancel) {
-                        onCancel?()
-                    } label: {
-                        Text("Cancel")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(inkColor)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .background(inkColor.opacity(0.12))
-                            .overlay(
-                                Capsule().stroke(inkColor.opacity(0.32), lineWidth: 1.2)
-                            )
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sovereign_flowy_loading_cancel_\(context.style.wireId)")
-                }
+                Text(context.subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(mutedColor)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(compact ? 14 : 22)
-            .frame(maxWidth: 560)
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
+
+            honestProgressBlock
+
+            telemetryBadgesRow(isAccessibilityText: isAccessibilityText)
+
+            if context.isCancellable || onCancel != nil {
+                Button(role: .cancel) {
+                    onCancel?()
+                } label: {
+                    Text("Cancel")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(inkColor)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(inkColor.opacity(0.12))
+                        .overlay(
+                            Capsule().stroke(inkColor.opacity(0.32), lineWidth: 1.2)
+                        )
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sovereign_flowy_loading_cancel_\(context.style.wireId)")
+            }
+        }
+        .padding(.horizontal, compact ? 14 : 16)
+        .padding(.vertical, compact ? 14 : 22)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+
+        Group {
+            if scrollable {
+                ScrollView(.vertical, showsIndicators: false) {
+                    cardBody
+                }
+            } else {
+                cardBody
+            }
         }
         .background(surfaceColor)
         .clipShape(RoundedRectangle(cornerRadius: compact ? 18 : 24, style: .continuous))
@@ -619,33 +906,58 @@ public struct SovereignFlowyLoadingView: View {
 
     @ViewBuilder
     private func telemetryBadgesRow(isAccessibilityText: Bool) -> some View {
+        let singleLine = !isAccessibilityText
         let pills = Group {
-            telemetryPill(text: context.style.telemetryTag, accent: primaryAccent)
+            telemetryPill(
+                text: context.style.telemetryTag,
+                accent: primaryAccent,
+                singleLine: singleLine
+            )
             telemetryPill(
                 text: context.egressBadgeText,
-                accent: context.zeroEgressVerified ? secondaryAccent : tertiaryAccent
+                accent: context.zeroEgressVerified ? secondaryAccent : tertiaryAccent,
+                singleLine: singleLine
             )
             if reduceMotion {
-                telemetryPill(text: "Reduce Motion · Static Calm", accent: tertiaryAccent)
+                telemetryPill(
+                    text: "Reduce Motion · Static Calm",
+                    accent: tertiaryAccent,
+                    singleLine: singleLine
+                )
             }
         }
-        if isAccessibilityText || compact {
+        if isAccessibilityText || compact || reduceMotion {
             VStack(spacing: 6) { pills }
         } else {
-            HStack(spacing: 8) { pills }
+            HStack(spacing: 6) { pills }
         }
     }
 
-    private func telemetryPill(text: String, accent: Color) -> some View {
-        Text(text)
-            .font(.caption2.monospaced().weight(.semibold))
-            .foregroundStyle(inkColor)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(accent.opacity(0.18))
-            .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1.0))
-            .clipShape(Capsule())
-            .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder
+    private func telemetryPill(text: String, accent: Color, singleLine: Bool = true) -> some View {
+        let displayText = DeviceHardwareIdentity.withNonBreakingZeroBytes(text)
+        if singleLine {
+            Text(displayText)
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(inkColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.80)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(accent.opacity(0.18))
+                .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1.0))
+                .clipShape(Capsule())
+        } else {
+            Text(displayText)
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(inkColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(accent.opacity(0.18))
+                .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1.0))
+                .clipShape(Capsule())
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func cgPoint(_ pt: SovereignFlowyPoint, in size: CGSize) -> CGPoint {
@@ -854,5 +1166,156 @@ public struct SovereignFlowyLoadingView: View {
             crease.addLine(to: cgPoint(q.p2, in: size))
             ctx.stroke(crease, with: .color(tint.opacity(0.55)), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
         }
+    }
+}
+
+// MARK: - 4. All-6 Live Native Canvas Preview Gallery (`SELFWARE_SIM_SHEET=loading_gallery`)
+
+/// Interactive live preview gallery rendering all 6 native `SovereignFlowyLoadingView` canvases
+/// for real-device QA & BrowserStack screenshot capture (0 B cloud egress, HIG >= 44pt, Reduce Motion safe).
+public struct SovereignFlowyLoadingGalleryView: View {
+    public let zeroEgressVerified: Bool
+    public let measuredLoadedMiB: Double?
+    public let measuredTotalMiB: Double?
+    public let onClose: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedStyle: SovereignLoadingCanvasStyle?
+
+    public init(
+        initialSelectedStyle: SovereignLoadingCanvasStyle? = nil,
+        zeroEgressVerified: Bool = true,
+        measuredLoadedMiB: Double? = nil,
+        measuredTotalMiB: Double? = nil,
+        onClose: (() -> Void)? = nil
+    ) {
+        self._selectedStyle = State(initialValue: initialSelectedStyle)
+        self.zeroEgressVerified = zeroEgressVerified
+        self.measuredLoadedMiB = measuredLoadedMiB
+        self.measuredTotalMiB = measuredTotalMiB
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sovereign Flowy Canvases")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("6 Live Native Waiting States · 0\u{00A0}B Cloud")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+                Spacer(minLength: 8)
+                if let onClose {
+                    Button {
+                        onClose()
+                    } label: {
+                        Text("Done")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("loading_gallery_close_button")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(SelfwarePalette.panel)
+
+            Divider().background(SelfwarePalette.hairline)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    gallerySelectorChip(
+                        title: "All 6",
+                        isSelected: selectedStyle == nil,
+                        identifier: "loading_gallery_tab_all"
+                    ) {
+                        selectedStyle = nil
+                    }
+                    ForEach(SovereignLoadingCanvasStyle.allCases) { style in
+                        gallerySelectorChip(
+                            title: style.displayName,
+                            isSelected: selectedStyle == style,
+                            identifier: "loading_gallery_tab_\(style.wireId)"
+                        ) {
+                            selectedStyle = style
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .background(SelfwarePalette.panelAlt)
+
+            Divider().background(SelfwarePalette.hairline)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 16) {
+                    if let focused = selectedStyle {
+                        let phase = SovereignLoadingRouter.phase(for: focused)
+                        let ctx = SovereignLoadingRouter.context(
+                            for: phase,
+                            loadedMiB: phase == .modelColdLoadHawq ? measuredLoadedMiB : nil,
+                            totalMiB: phase == .modelColdLoadHawq ? measuredTotalMiB : nil,
+                            zeroEgressVerified: zeroEgressVerified,
+                            isCancellable: false
+                        )
+                        SovereignFlowyLoadingView(context: ctx, compact: false, scrollable: false)
+                    } else {
+                        ForEach(
+                            SovereignLoadingRouter.galleryContexts(
+                                measuredLoadedMiB: measuredLoadedMiB,
+                                measuredTotalMiB: measuredTotalMiB,
+                                zeroEgressVerified: zeroEgressVerified
+                            ),
+                            id: \.style.wireId
+                        ) { ctx in
+                            SovereignFlowyLoadingView(context: ctx, compact: false, scrollable: false)
+                        }
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sovereign_flowy_loading_gallery")
+    }
+
+    private func gallerySelectorChip(
+        title: String,
+        isSelected: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let selectedFg = SubstrateAppCoordinator.accessibleProminentForeground(
+            forAccentHex: nil,
+            colorScheme: colorScheme
+        )
+        return Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? selectedFg : SelfwarePalette.textPrimary)
+                .padding(.horizontal, 14)
+                .frame(minWidth: 44, minHeight: 44)
+                .background(isSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panel)
+                .overlay(
+                    Capsule().strokeBorder(
+                        isSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline,
+                        lineWidth: 1.0
+                    )
+                )
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 }

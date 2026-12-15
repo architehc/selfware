@@ -566,6 +566,27 @@ object SelfwareCoreJni {
         patchJsonUtf8: String
     ): String?
 
+    /** Maps to `sw_mobile_invisible_forces_scan_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeInvisibleForcesScanJson(
+        handle: Long,
+        requestJsonUtf8: String
+    ): String?
+
+    /** Maps to `sw_mobile_smart_coach_turn_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeSmartCoachTurnJson(
+        handle: Long,
+        requestJsonUtf8: String
+    ): String?
+
+    /** Maps to `sw_mobile_smart_coach_undo_json(handle, action_id_utf8)`. */
+    @JvmStatic
+    external fun nativeSmartCoachUndoJson(
+        handle: Long,
+        actionIdUtf8: String?
+    ): String?
+
     /** Maps to `sw_mobile_destroy(SwMobileHandle* handle)`. */
     @JvmStatic
     external fun nativeDestroy(handle: Long)
@@ -1704,6 +1725,27 @@ class SelfwareSubstrateClient(
     fun rollbackChainSnapshotJson(snapshotId: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeRollbackChainSnapshotJson(h, snapshotId)
             ?: error("sw_mobile_rollback_chain_snapshot_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Execute a bounded, zero-egress Invisible Forces sensor scan via Rust core (`0 B` egress). */
+    fun invisibleForcesScanJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeInvisibleForcesScanJson(h, requestJson)
+            ?: error("sw_mobile_invisible_forces_scan_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Execute a forgiving, context-aware Smart Coach turn via Rust core (`0 B` egress). */
+    fun smartCoachTurnJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeSmartCoachTurnJson(h, requestJson)
+            ?: error("sw_mobile_smart_coach_turn_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Revert the most recent Smart Coach mutation (or target `actionId`) via Rust core (`0 B` egress). */
+    fun smartCoachUndoJson(actionId: String? = null): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeSmartCoachUndoJson(h, actionId?.takeIf { it.isNotBlank() })
+            ?: error("sw_mobile_smart_coach_undo_json returned null")
         JSONObject(raw)
     }
 

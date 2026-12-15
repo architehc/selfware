@@ -10,14 +10,19 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -25,11 +30,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -173,6 +186,23 @@ enum class SovereignLoadingCanvasStyle(
     val primaryAccentColor: Color get() = Color(HexColor.parseArgb(primaryAccentHex, HexColor.COBALT_ARGB))
     val secondaryAccentColor: Color get() = Color(HexColor.parseArgb(secondaryAccentHex, HexColor.COBALT_ARGB))
     val tertiaryAccentColor: Color get() = Color(HexColor.parseArgb(tertiaryAccentHex, HexColor.COBALT_ARGB))
+
+    companion object {
+        /** Case-insensitive resolver accepting canonical wire IDs or enum display aliases. */
+        fun fromWireId(raw: String?): SovereignLoadingCanvasStyle? {
+            val trimmed = raw?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+            entries.firstOrNull { it.wireId == trimmed }?.let { return it }
+            return when (trimmed) {
+                "aurora_silk_ribbon", "aurorasilkribbon", "aurora" -> AURORA_SILK_RIBBON
+                "ink_sumi_bloom", "inksumibloom", "sumi" -> INK_SUMI_BLOOM
+                "molten_wax_pour", "moltenwaxpour", "wax" -> MOLTEN_WAX_POUR
+                "celestial_orrery", "celestialorrery", "orrery" -> CELESTIAL_ORRERY
+                "prism_caustic_wave", "prismcausticwave", "prism" -> PRISM_CAUSTIC_WAVE
+                "kinetic_paper_fold", "kineticpaperfold", "origami" -> KINETIC_PAPER_FOLD
+                else -> null
+            }
+        }
+    }
 }
 
 /** Honest waiting state contract: real measured bytes or explicit indeterminate status (zero fake timers). */
@@ -229,6 +259,211 @@ data class SovereignWaitingContext(
             elapsedSeconds = elapsedSeconds,
             zeroEgressVerified = true,
             isCancellable = isCancellable
+        )
+    }
+}
+
+// MARK: - 1b. Pure Runtime Router (`SovereignRuntimeWaitingPhase` & `SovereignLoadingRouter`)
+
+/** Canonical live waiting/processing phases across Selfware mobile runtimes (parity with iOS). */
+enum class SovereignRuntimeWaitingPhase(val wireId: String) {
+    MODEL_COLD_LOAD_HAWQ("model_cold_load_hawq"),
+    VOICE_THINKING_MORPH("voice_thinking_morph"),
+    PQ_SIGNING_ATTESTATION("pq_signing_attestation"),
+    LEAN4_PRIVACY_AIRLOCK("lean4_privacy_airlock"),
+    VISION_OCR_SENSOR_CAPTURE("vision_ocr_sensor_capture"),
+    APP_BUILDER_MIGRATION("app_builder_migration");
+}
+
+/**
+ * Pure deterministic router mapping live runtime waiting states & intents to exact
+ * [SovereignLoadingCanvasStyle] + honest [SovereignWaitingContext] payloads.
+ */
+object SovereignLoadingRouter {
+    fun styleFor(phase: SovereignRuntimeWaitingPhase): SovereignLoadingCanvasStyle = when (phase) {
+        SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ -> SovereignLoadingCanvasStyle.AURORA_SILK_RIBBON
+        SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH -> SovereignLoadingCanvasStyle.INK_SUMI_BLOOM
+        SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION -> SovereignLoadingCanvasStyle.MOLTEN_WAX_POUR
+        SovereignRuntimeWaitingPhase.LEAN4_PRIVACY_AIRLOCK -> SovereignLoadingCanvasStyle.CELESTIAL_ORRERY
+        SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE -> SovereignLoadingCanvasStyle.PRISM_CAUSTIC_WAVE
+        SovereignRuntimeWaitingPhase.APP_BUILDER_MIGRATION -> SovereignLoadingCanvasStyle.KINETIC_PAPER_FOLD
+    }
+
+    fun phaseFor(style: SovereignLoadingCanvasStyle): SovereignRuntimeWaitingPhase = when (style) {
+        SovereignLoadingCanvasStyle.AURORA_SILK_RIBBON -> SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ
+        SovereignLoadingCanvasStyle.INK_SUMI_BLOOM -> SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH
+        SovereignLoadingCanvasStyle.MOLTEN_WAX_POUR -> SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION
+        SovereignLoadingCanvasStyle.CELESTIAL_ORRERY -> SovereignRuntimeWaitingPhase.LEAN4_PRIVACY_AIRLOCK
+        SovereignLoadingCanvasStyle.PRISM_CAUSTIC_WAVE -> SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE
+        SovereignLoadingCanvasStyle.KINETIC_PAPER_FOLD -> SovereignRuntimeWaitingPhase.APP_BUILDER_MIGRATION
+    }
+
+    /**
+     * Builds an honest [SovereignWaitingContext] for [phase].
+     * Forwards `loadedMiB`/`totalMiB` strictly when both are finite and valid; otherwise normalizes both to `null`.
+     */
+    fun contextFor(
+        phase: SovereignRuntimeWaitingPhase,
+        phaseTitle: String? = null,
+        subtitle: String? = null,
+        loadedMiB: Double? = null,
+        totalMiB: Double? = null,
+        elapsedSeconds: Double? = null,
+        zeroEgressVerified: Boolean = true,
+        isCancellable: Boolean = false
+    ): SovereignWaitingContext {
+        val style = styleFor(phase)
+        val cleanTitle = phaseTitle?.trim()?.takeIf { it.isNotEmpty() } ?: style.defaultPhaseTitle
+        val cleanSubtitle = subtitle?.trim()?.takeIf { it.isNotEmpty() } ?: style.defaultSubtitle
+        val validBytes = loadedMiB != null && totalMiB != null &&
+            loadedMiB.isFinite() && totalMiB.isFinite() &&
+            loadedMiB >= 0.0 && totalMiB > 0.0
+        val cleanElapsed = elapsedSeconds?.takeIf { it.isFinite() && it >= 0.0 }
+        return SovereignWaitingContext(
+            style = style,
+            phaseTitle = cleanTitle,
+            subtitle = cleanSubtitle,
+            loadedMiB = if (validBytes) loadedMiB else null,
+            totalMiB = if (validBytes) totalMiB else null,
+            elapsedSeconds = cleanElapsed,
+            zeroEgressVerified = zeroEgressVerified,
+            isCancellable = isCancellable
+        )
+    }
+
+    /** Pure intent/action classifier mapping voice prompts or tool names onto one of the 6 phases. */
+    fun classifyPhase(intent: String): SovereignRuntimeWaitingPhase {
+        val lower = intent.trim().lowercase(Locale.US)
+        if (lower.isEmpty()) return SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH
+
+        val pqMarkers = listOf(
+            "ml-dsa", "mldsa", "pq_", "pq ", "post-quantum", "wax seal", "shamir",
+            "recovery key", "export vault", "vault export", "sign", "seal", "enclave",
+            "attestation", "shred", "biometric", "swbio_"
+        )
+        if (pqMarkers.any { lower.contains(it) }) {
+            return SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION
+        }
+
+        val formalAirlockMarkers = listOf(
+            "lean4", "lean 4", "formal", "oracle", "airlock", "air-gap", "airgap",
+            "privacy ledger", "peripheral audit", "kill-switch", "kill switch",
+            "firewall", "verify proof", "privacy_mode", "privacy mode"
+        )
+        if (formalAirlockMarkers.any { lower.contains(it) }) {
+            return SovereignRuntimeWaitingPhase.LEAN4_PRIVACY_AIRLOCK
+        }
+
+        val visionSensorMarkers = listOf(
+            "vision", "ocr", "camera", "scan", "sensor", "rtl-sdr", "rtlsdr",
+            "imu", "dsp", "spectrum", "capture", "receipt", "fast_ocr"
+        )
+        if (visionSensorMarkers.any { lower.contains(it) }) {
+            return SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE
+        }
+
+        val modelHydrationMarkers = listOf(
+            "hawq", "qat", "gguf", "hydrate", "hydration", "cold-load", "cold load",
+            "load model", "load_models", "weights", "tensor", "onnx", "quantiz"
+        )
+        if (modelHydrationMarkers.any { lower.contains(it) }) {
+            return SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ
+        }
+
+        val migrationBuilderMarkers = listOf(
+            "migrat", "rollback", "snapshot", "workspace", "unfold", "scaffold",
+            "customize", "app builder", "import vault", "switch app", "clarification"
+        )
+        if (migrationBuilderMarkers.any { lower.contains(it) }) {
+            return SovereignRuntimeWaitingPhase.APP_BUILDER_MIGRATION
+        }
+
+        return SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH
+    }
+
+    /** Maps live runtime waiting booleans + optional measured telemetry to active context, or `null` when idle. */
+    fun resolveActiveContext(
+        isHydratingModels: Boolean = false,
+        isVoiceCommandRunning: Boolean = false,
+        isPqSigningOrExporting: Boolean = false,
+        isVerifyingFormalAirlock: Boolean = false,
+        isVisionOrSensorCapturing: Boolean = false,
+        isAppBuildingOrMigrating: Boolean = false,
+        activePrompt: String? = null,
+        detailSubtitle: String? = null,
+        loadedMiB: Double? = null,
+        totalMiB: Double? = null,
+        elapsedSeconds: Double? = null,
+        zeroEgressVerified: Boolean = true,
+        isCancellable: Boolean = false
+    ): SovereignWaitingContext? {
+        val explicitDetail = detailSubtitle?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            isPqSigningOrExporting -> contextFor(
+                phase = SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION,
+                subtitle = explicitDetail,
+                elapsedSeconds = elapsedSeconds,
+                zeroEgressVerified = zeroEgressVerified,
+                isCancellable = isCancellable
+            )
+            isVerifyingFormalAirlock -> contextFor(
+                phase = SovereignRuntimeWaitingPhase.LEAN4_PRIVACY_AIRLOCK,
+                subtitle = explicitDetail,
+                elapsedSeconds = elapsedSeconds,
+                zeroEgressVerified = zeroEgressVerified,
+                isCancellable = isCancellable
+            )
+            isVisionOrSensorCapturing -> contextFor(
+                phase = SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE,
+                subtitle = explicitDetail,
+                elapsedSeconds = elapsedSeconds,
+                zeroEgressVerified = zeroEgressVerified,
+                isCancellable = isCancellable
+            )
+            isAppBuildingOrMigrating -> contextFor(
+                phase = SovereignRuntimeWaitingPhase.APP_BUILDER_MIGRATION,
+                subtitle = explicitDetail,
+                elapsedSeconds = elapsedSeconds,
+                zeroEgressVerified = zeroEgressVerified,
+                isCancellable = isCancellable
+            )
+            isVoiceCommandRunning -> {
+                val trimmedPrompt = activePrompt?.trim()?.takeIf { it.isNotEmpty() }
+                val voiceSubtitle = explicitDetail
+                    ?: trimmedPrompt?.let { "Morphing \"$it\" strictly on-device (FunctionGemma + LFM3)." }
+                contextFor(
+                    phase = SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH,
+                    subtitle = voiceSubtitle,
+                    elapsedSeconds = elapsedSeconds,
+                    zeroEgressVerified = zeroEgressVerified,
+                    isCancellable = isCancellable
+                )
+            }
+            isHydratingModels -> contextFor(
+                phase = SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ,
+                subtitle = explicitDetail,
+                loadedMiB = loadedMiB,
+                totalMiB = totalMiB,
+                elapsedSeconds = elapsedSeconds,
+                zeroEgressVerified = zeroEgressVerified,
+                isCancellable = isCancellable
+            )
+            else -> null
+        }
+    }
+
+    /** Produces all 6 honest gallery preview contexts (measured MiB forwarded only when actually provided). */
+    fun galleryContexts(
+        measuredLoadedMiB: Double? = null,
+        measuredTotalMiB: Double? = null,
+        zeroEgressVerified: Boolean = true
+    ): List<SovereignWaitingContext> = SovereignRuntimeWaitingPhase.entries.map { phase ->
+        contextFor(
+            phase = phase,
+            loadedMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredLoadedMiB else null,
+            totalMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredTotalMiB else null,
+            zeroEgressVerified = zeroEgressVerified,
+            isCancellable = false
         )
     }
 }
@@ -464,6 +699,7 @@ fun SovereignFlowyLoadingScreen(
     context: SovereignWaitingContext,
     reduceMotion: Boolean = false,
     compact: Boolean = false,
+    scrollable: Boolean = !compact,
     onCancel: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -501,14 +737,15 @@ fun SovereignFlowyLoadingScreen(
             .testTag("sovereign_flowy_loading_${style.wireId}"),
         contentAlignment = Alignment.Center
     ) {
+        val contentModifier = Modifier
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .let { if (scrollable) it.verticalScroll(rememberScrollState()) else it }
+            .padding(if (compact) 14.dp else 22.dp)
         Column(
-            modifier = Modifier
-                .widthIn(max = 560.dp)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(if (compact) 14.dp else 22.dp),
+            modifier = contentModifier,
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 16.dp)
+            verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 16.dp)
         ) {
             val canvasDesc = buildString {
                 append("${style.displayName} waiting artwork. ")
@@ -517,7 +754,7 @@ fun SovereignFlowyLoadingScreen(
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (compact) 156.dp else 228.dp)
+                    .height(if (compact) 136.dp else 228.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(surface)
                     .border(1.dp, ink.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
@@ -950,5 +1187,184 @@ private fun DrawScope.drawKineticPaperFold(
             strokeWidth = 1.dp.toPx(),
             pathEffect = dash
         )
+    }
+}
+
+// MARK: - 4. All-6 Live Native Canvas Preview Gallery (`EXTRA_OPEN_LOADING_GALLERY`)
+
+/**
+ * Interactive preview gallery rendering all 6 native [SovereignFlowyLoadingScreen] canvases
+ * for physical-device BrowserStack QA capture (0 B cloud egress, M3 >= 48dp targets, Reduce Motion safe).
+ */
+@Composable
+fun SovereignFlowyLoadingGalleryScreen(
+    initialSelectedStyle: SovereignLoadingCanvasStyle? = null,
+    reduceMotion: Boolean = false,
+    zeroEgressVerified: Boolean = true,
+    measuredLoadedMiB: Double? = null,
+    measuredTotalMiB: Double? = null,
+    onClose: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    var selectedStyle by remember(initialSelectedStyle) { mutableStateOf(initialSelectedStyle) }
+
+    Surface(
+        color = SelfwareColors.Canvas,
+        contentColor = SelfwareColors.TextPrimary,
+        modifier = modifier
+            .fillMaxSize()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .testTag("sovereign_flowy_loading_gallery")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.Panel)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Sovereign Flowy Canvases",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SelfwareColors.TextPrimary,
+                        modifier = Modifier.semantics { heading() }
+                    )
+                    Text(
+                        text = "6 Live Native Waiting States · 0\u00A0B Cloud",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = SelfwareColors.TextSecondary
+                    )
+                }
+                if (onClose != null) {
+                    val doneInk = accessibleAccentInk(
+                        accent = SelfwareColors.Accent,
+                        background = SelfwareColors.Panel,
+                        isDark = SelfwareColors.IsDark
+                    )
+                    TextButton(
+                        onClick = onClose,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("loading_gallery_close_button")
+                    ) {
+                        Text(
+                            text = "Done",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = doneInk
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = SelfwareColors.Hairline)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.PanelAlt)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = selectedStyle == null,
+                    onClick = { selectedStyle = null },
+                    label = {
+                        Text(
+                            text = "All 6",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = SelfwareColors.Panel,
+                        labelColor = SelfwareColors.TextPrimary,
+                        selectedContainerColor = SelfwareColors.Accent,
+                        selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("loading_gallery_tab_all")
+                )
+                SovereignLoadingCanvasStyle.entries.forEach { style ->
+                    FilterChip(
+                        selected = selectedStyle == style,
+                        onClick = { selectedStyle = style },
+                        label = {
+                            Text(
+                                text = style.displayName,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = SelfwareColors.Panel,
+                            labelColor = SelfwareColors.TextPrimary,
+                            selectedContainerColor = SelfwareColors.Accent,
+                            selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("loading_gallery_tab_${style.wireId}")
+                    )
+                }
+            }
+
+            HorizontalDivider(color = SelfwareColors.Hairline)
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                val focused = selectedStyle
+                if (focused != null) {
+                    val phase = SovereignLoadingRouter.phaseFor(focused)
+                    val ctx = SovereignLoadingRouter.contextFor(
+                        phase = phase,
+                        loadedMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredLoadedMiB else null,
+                        totalMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredTotalMiB else null,
+                        zeroEgressVerified = zeroEgressVerified,
+                        isCancellable = false
+                    )
+                    SovereignFlowyLoadingScreen(
+                        context = ctx,
+                        reduceMotion = reduceMotion,
+                        compact = false,
+                        scrollable = false
+                    )
+                } else {
+                    SovereignLoadingRouter.galleryContexts(
+                        measuredLoadedMiB = measuredLoadedMiB,
+                        measuredTotalMiB = measuredTotalMiB,
+                        zeroEgressVerified = zeroEgressVerified
+                    ).forEach { ctx ->
+                        SovereignFlowyLoadingScreen(
+                            context = ctx,
+                            reduceMotion = reduceMotion,
+                            compact = false,
+                            scrollable = false
+                        )
+                    }
+                }
+            }
+        }
     }
 }

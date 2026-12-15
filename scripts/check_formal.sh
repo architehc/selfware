@@ -26,6 +26,8 @@
 #        ComponentCompositionLatticeBounds.lean -> component_composition_lattice_table.json
 #        AutomationDataflowGraphBounds.lean -> automation_dataflow_graph_table.json
 #        HardwareExperimentSandboxBounds.lean -> hardware_experiment_sandbox_table.json
+#        QatHawqMoEResidencyBounds.lean -> qat_hawq_moe_residency_table.json
+#        LoopedTransformerBounds.lean -> looped_transformer_bounds_table.json
 #
 # Usage: scripts/check_formal.sh [--write]
 #   --write   regenerate the committed tables instead of comparing.
@@ -221,6 +223,14 @@ check_mobile_formal_model HeartbeatAndPipelineSoundnessBounds.lean "${FORMAL}/he
 check_mobile_formal_model ComponentCompositionLatticeBounds.lean "${FORMAL}/component_composition_lattice_table.json" 4
 check_mobile_formal_model AutomationDataflowGraphBounds.lean "${FORMAL}/automation_dataflow_graph_table.json" 4
 check_mobile_formal_model HardwareExperimentSandboxBounds.lean "${FORMAL}/hardware_experiment_sandbox_table.json" 4
+check_mobile_formal_model QatHawqMoEResidencyBounds.lean "${FORMAL}/qat_hawq_moe_residency_table.json" 4
+check_mobile_formal_model LoopedTransformerBounds.lean "${FORMAL}/looped_transformer_bounds_table.json" 4
+check_mobile_formal_model FaultyModelContainment.lean "${FORMAL}/faulty_model_containment_table.json" 4
+check_mobile_formal_model DeviceGymRewardSoundness.lean "${FORMAL}/device_gym_reward_soundness_table.json" 4
+check_mobile_formal_model DatasetEnrichmentSoundness.lean "${FORMAL}/dataset_enrichment_soundness_table.json" 4
+check_mobile_formal_model SingularityProgressionBounds.lean "${FORMAL}/singularity_progression_bounds_table.json" 4
+check_mobile_formal_model PqPublicProofSoundness.lean "${FORMAL}/pq_public_proof_soundness_table.json" 4
+check_mobile_formal_model InvisibleForcesSensorSafetyBounds.lean "${FORMAL}/invisible_forces_sensor_safety_table.json" 4
 
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."

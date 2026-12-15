@@ -11,6 +11,7 @@ pub mod confirm_view;
 pub mod functiongemma_guardrail;
 pub mod git_exec;
 pub mod killswitch;
+pub mod model_fault_guard;
 pub mod path_validator;
 pub mod permissions;
 pub mod process_env;
@@ -45,6 +46,11 @@ pub use functiongemma_guardrail::{
 };
 pub use git_exec::{git_command, git_command_async, GitScope, HardenedGitEnv, SanitizedGitExt};
 pub use killswitch::{check_killswitch, is_killswitch_active, KillswitchError, KillswitchStatus};
+pub use model_fault_guard::{
+    authorize_capability, authorize_capability_with_loops, downgrade_tier, enforce_loop_limit,
+    CapabilityClass, CapabilityPermit, FaultCode, FaultGuardError, ModelTrustTier,
+    StreamingFaultWatchdog, WatchdogConfig, WatchdogDecision, MOBILE_HARD_MAX_LOOPS,
+};
 pub use path_validator::{lexical_normalize_path, PathValidator, ValidatedFile};
 pub use permissions::{PermissionGrant, PermissionStore, ShellAllowRule};
 pub use process_env::{

@@ -394,7 +394,10 @@ async fn test_auto_calibrate_skips_when_only_endpoint_custom_and_model_custom() 
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_auto_calibrate_does_not_skip_when_default_endpoint_only() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     // Endpoint is the built-in default (no provenance) but the model was
     // set to a custom value → the model looks user-configured while the
     // endpoint does not, so calibration should still proceed.
@@ -784,7 +787,10 @@ fn test_save_unpack_config_content_has_header_comment() {
 // =========================================================================
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_unpack_returns_ok() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     // unpack() creates a default config and auto-calibrates.
     // In a test environment with no local servers, it should still
     // return Ok (either Some or None config).
@@ -793,7 +799,10 @@ async fn test_unpack_returns_ok() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_unpack_with_explicit_config_returns_none() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     // We can't easily make unpack() return None since it always starts
     // with a default config and auto_calibrate returns true in most cases.
     // But we can verify it returns Ok.
@@ -888,7 +897,10 @@ fn test_config_default_uses_defaults() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_auto_calibrate_with_known_default_endpoints() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     // The code treats several endpoints as "default":
     // - default_endpoint() (llm.selfware.design)
     // - http://localhost:8000/v1
@@ -909,7 +921,10 @@ async fn test_auto_calibrate_with_known_default_endpoints() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_auto_calibrate_with_lm_studio_default_endpoint() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     let mut config = Config::default();
     config.endpoint = "http://127.0.0.1:1234/v1".to_string();
     config.model = "custom-model".to_string();
@@ -920,7 +935,10 @@ async fn test_auto_calibrate_with_lm_studio_default_endpoint() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_auto_calibrate_default_model_custom_endpoint_skips() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     // If model is default but endpoint is fully custom (not one of the
     // known defaults), then is_default_endpoint = false and is_default_model = true,
     // so the skip condition `!is_default_endpoint && !is_default_model` is false
@@ -1005,7 +1023,10 @@ fn test_unpack_preserves_profile_pinned_context_length_over_advertised() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_unpack_with_options_scan_only_returns_ok() {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let _guard = crate::test_support::CwdGuard::enter(tmp.path());
     let result = unpack_with_options(true).await;
     assert!(
         result.is_ok(),

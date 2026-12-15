@@ -2326,6 +2326,57 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRollbackChainSnapsho
     return take_rust_json_to_jstring(env, raw);
 }
 
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInvisibleForcesScanJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    char *req_c = request_json_utf8 != NULL ? jstring_dup_utf8(env, request_json_utf8) : NULL;
+    if (request_json_utf8 != NULL && req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_invisible_forces_scan_json(handle_from_jlong(handle), req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSmartCoachTurnJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    char *req_c = request_json_utf8 != NULL ? jstring_dup_utf8(env, request_json_utf8) : NULL;
+    if (request_json_utf8 != NULL && req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_smart_coach_turn_json(handle_from_jlong(handle), req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSmartCoachUndoJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring action_id_utf8
+) {
+    (void)clazz;
+    char *action_c = action_id_utf8 != NULL ? jstring_dup_utf8(env, action_id_utf8) : NULL;
+    if (action_id_utf8 != NULL && action_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_smart_coach_undo_json(handle_from_jlong(handle), action_c);
+    zeroize_and_free_cstr(action_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
 /* Live OpenCL 1024f vector-add GPU compute smoke via dlopen (zero compile-time OpenCL SDK dep). */
 JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmokeJson(

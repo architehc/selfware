@@ -456,3 +456,77 @@ fun UnifiedStudioSwitcherCard(
         }
     }
 }
+
+/**
+ * 1-Tap Launcher Card for the Multi-Sensor Invisible Forces & Smart/Forgiving Coach screen
+ * (additive entry point preserving `UnifiedStudioRoute.STUDIO_COUNT == 10`).
+ */
+@Composable
+fun InvisibleForcesAndCoachLauncherCard(
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("invisible_forces_coach_entry_card")
+            .semantics {
+                role = Role.Button
+                contentDescription = "Invisible Forces & Smart Coach. RX-Only RF, Acoustic Nyquist, BLE/OCR Quarantine, Forgiving Coach"
+            }
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Sensors,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Invisible Forces & Smart Coach",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = ltrToken("RX-Only RF (24–1766 MHz) · Nyquist Audio · BLE/OCR Quarantine · Forgiving Coach"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        maxLines = if (stackBadges) 3 else 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!stackBadges) {
+                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                }
+            }
+            if (stackBadges) {
+                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+            }
+        }
+    }
+}

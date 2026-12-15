@@ -86,6 +86,9 @@ class TestCatalogMetadataAndDynamicSummaries(unittest.TestCase):
                 "medgemma-2-e4b-local",
                 "nanbeige4.3-3b-qat-hawq",
                 "sovereign-moe-3b-a0.8b-qat-hawq-800mb",
+                "ouro-1.4b-thinking-sovereign-v1",
+                "qwen4-35b-a3b-gsq-rco-iq2_s",
+                "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
             ],
         )
 
@@ -928,7 +931,8 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         listed = json.loads(out)
         self.assertEqual(listed["ambient_egress_bytes"], 0)
-        self.assertEqual(len(listed["models"]), 7)
+        self.assertEqual(len(listed["models"]), 10)
+        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 4)
 
         # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json (quarantined LFM3-Base MUST NOT be recommended)
         rc, out, err = _run_cli(["--recommend", "--ram-mb", "2100", "--disk-mb", "2048", "--json"])
@@ -992,7 +996,8 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             rc, out, err = _run_cli(["--export-manifest-json"])
             self.assertEqual(rc, 0, err)
             manifest_stdout = json.loads(out)
-            self.assertEqual(manifest_stdout["model_count"], 7)
+            self.assertEqual(manifest_stdout["model_count"], 10)
+            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 4)
             self.assertEqual(manifest_stdout["privacy_posture"]["ambient_egress_bytes_idle"], 0)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier2_lfm3_min_ram_mb"], 1800)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier3_medgemma_min_ram_mb"], 4200)
@@ -1001,7 +1006,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             rc, _out, err = _run_cli(["--export-manifest-json", str(manifest_file)])
             self.assertEqual(rc, 0, err)
             manifest_disk = json.loads(manifest_file.read_text(encoding="utf-8"))
-            self.assertEqual(manifest_disk["model_count"], 7)
+            self.assertEqual(manifest_disk["model_count"], 10)
 
             # 6. Human-readable CLI table outputs
             rc, out_list, err = _run_cli(["--list"])
@@ -1104,13 +1109,13 @@ class TestMirageUiDefaultBundleVisionModel(unittest.TestCase):
         self.assertIn("dg11_web_webgpu_128m", mirage.compatible_device_groups)
         self.assertIn("dg12_web_wasm_simd_cpu", mirage.compatible_device_groups)
 
-        # Opt-in include_vision_encoders returns 8 models (7 LLMs + Mirage-UI)
+        # Opt-in include_vision_encoders returns 11 models (10 LLMs + Mirage-UI)
         full_models = catalog.load_verified_catalog(
             mlx_runs_dir=pathlib.Path("/nonexistent"),
             benchmark_summary_path=pathlib.Path("/nonexistent"),
             include_vision_encoders=True,
         )
-        self.assertEqual(len(full_models), 8)
+        self.assertEqual(len(full_models), 11)
         self.assertEqual(full_models[-1].model_id, "mirage-ui-51m-cact-q2")
 
     def test_mirage_ui_preflight_all_tiers_and_fail_closed_kv_guard(self) -> None:
@@ -1478,13 +1483,14 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         data_fail = json.loads(out_fail)
         self.assertFalse(data_fail["within_budget"])
 
-        # 3. --list --include-all --json includes mirage-ui-51m-cact-q2, 4 LoRAs, 3 DSP heads
+        # 3. --list --include-all --json includes mirage-ui-51m-cact-q2, 4 Style LoRAs, 4 Domain/Safety LoRAs, 3 DSP heads
         rc_all, out_all, err_all = _run_cli(["--list", "--include-all", "--json"])
         self.assertEqual(rc_all, 0, err_all)
         listed_all = json.loads(out_all)
-        self.assertEqual(len(listed_all["models"]), 8)
+        self.assertEqual(len(listed_all["models"]), 11)
         self.assertEqual(len(listed_all["vision_models"]), 1)
         self.assertEqual(len(listed_all["style_pack_lora_adapters"]), 4)
+        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 4)
         self.assertEqual(len(listed_all["hardware_dsp_heads"]), 3)
 
         # 4. --recommend --include-vision --ram-mb 1200 --disk-mb 2048 --json recommends Mirage-UI on 3 GB iPhone X
@@ -1496,13 +1502,14 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertIn("mirage-ui-51m-cact-q2", rec["recommended_model_ids"])
         self.assertIn("mirage-ui-51m-cact-q2", rec["eligible_default_vision_model_ids"])
 
-        # 5. --export-manifest-json includes extended sections with 7 canonical LLMs
+        # 5. --export-manifest-json includes extended sections with 10 canonical LLMs
         rc_exp, out_exp, err_exp = _run_cli(["--export-manifest-json"])
         self.assertEqual(rc_exp, 0, err_exp)
         manifest = json.loads(out_exp)
-        self.assertEqual(manifest["model_count"], 7)
+        self.assertEqual(manifest["model_count"], 10)
         self.assertEqual(manifest["vision_model_count"], 1)
         self.assertEqual(manifest["style_pack_lora_count"], 4)
+        self.assertEqual(manifest["domain_pack_lora_count"], 4)
         self.assertEqual(manifest["hardware_dsp_head_count"], 3)
         self.assertTrue(manifest["default_bundle_budget"]["within_budget"])
         self.assertEqual(manifest["privacy_posture"]["rf_hardware_policy"], "rx_only_receive_only")
@@ -1594,6 +1601,83 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
                 status="qat_hawq_recipe_verified_pending_weights",
                 recommended_for_production=False,
             )
+
+    def test_wave2_ouro_qwen4_lfm3_omni_quarantine_and_domain_loras(self) -> None:
+        ouro = catalog.get_model_by_id("ouro-1.4b-thinking-sovereign-v1")
+        qwen4 = catalog.get_model_by_id("qwen4-35b-a3b-gsq-rco-iq2_s")
+        lfm3_omni = catalog.get_model_by_id("lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs")
+        assert ouro is not None and qwen4 is not None and lfm3_omni is not None
+
+        # 1. Ouro-1.4B-Thinking Sovereign v1 QAT-HAWQ + BF16 VerifiedFullAuto alternate variant
+        self.assertEqual(ouro.size_bytes, 734_218_905)
+        self.assertEqual(
+            ouro.sha256,
+            "6a32353dc50ef8956703d5c27f81eb6800d158ddbf84304e03ec0cf444355d8d",
+        )
+        self.assertEqual(ouro.license_spdx, "apache-2.0")
+        self.assertLessEqual(ouro.active_ram_target_mib or 9999.0, 760.0)
+        self.assertFalse(ouro.recommended_for_production)
+        self.assertFalse(ouro.load_permitted_for_production)
+        self.assertEqual(len(ouro.alternate_variants), 1)
+        self.assertEqual(ouro.alternate_variants[0].size_bytes, 2_869_737_612)
+        self.assertEqual(
+            ouro.alternate_variants[0].sha256,
+            "f96aaf7962662b46033b0ed511a2eed4c083197f820e3b238966ca2b85cf29a1",
+        )
+
+        # 2. Qwen4-35B-A3B GSQ-RCO IQ2_S pinned LFS SHA-256 & 12 GB+ Android LRU / LAN gate
+        self.assertEqual(qwen4.size_bytes, 13_386_391_840)
+        self.assertEqual(
+            qwen4.sha256,
+            "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+        )
+        self.assertEqual(qwen4.min_ram_mb, catalog.HWI1_TIER3_FLAGSHIP_12GB_MIN_RAM_MB)
+        self.assertFalse(qwen4.recommended_for_production)
+
+        # 3. LFM3-Omni-2B-Looped-Latent strictly QUARANTINED fail-closed
+        self.assertEqual(lfm3_omni.size_bytes, 1_521_887_520)
+        self.assertEqual(
+            lfm3_omni.sha256,
+            "3ec338fe68a59ff8254a77b82facb586896b678ce35ece295a060fa4c4257f35",
+        )
+        self.assertFalse(lfm3_omni.recommended_for_production)
+        self.assertFalse(lfm3_omni.load_permitted_for_production)
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        omni_dec = catalog.evaluate_download_consent(lfm3_omni, wifi_consent)
+        self.assertFalse(omni_dec.allowed)
+        self.assertEqual(omni_dec.decision_code, "blocked:safety_quarantined_model")
+
+        rec_flagship = catalog.recommend_models(
+            catalog.HardwarePreflightInput(ram_mb=16384, disk_mb=32768, os_kind="android")
+        )
+        self.assertIn("lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs", rec_flagship["quarantined_model_ids"])
+        self.assertNotIn("lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs", rec_flagship["eligible_model_ids"])
+        self.assertNotIn("lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs", rec_flagship["recommended_model_ids"])
+
+        # 4. 4 Verified Domain-Pack & b08 Safety-Vaccine LoRAs (all 3,823,649 B, <= 8.0 MiB, verified_pinned)
+        domain_loras = catalog.load_domain_pack_lora_adapters()
+        self.assertEqual(
+            [a.adapter_id for a in domain_loras],
+            [
+                "lora-domain-saas-cowork-skills",
+                "lora-domain-hardware-experiment-lab",
+                "lora-domain-life-e2e-5domains",
+                "lora-safety-b08-cdn-immunization",
+            ],
+        )
+        for adapter in domain_loras:
+            self.assertEqual(adapter.size_bytes, 3_823_649)
+            self.assertTrue(adapter.load_permitted)
+            self.assertTrue(adapter.requires_safety_anchor)
+            self.assertEqual(adapter.base_catalog_model_id, "functiongemma-270m-v5.1-promoted")
+        b08 = catalog.get_domain_pack_by_id("lora-safety-b08-cdn-immunization")
+        self.assertIsNotNone(b08)
+        assert b08 is not None
+        self.assertIn("0.4278", b08.description)
 
 
 if __name__ == "__main__":

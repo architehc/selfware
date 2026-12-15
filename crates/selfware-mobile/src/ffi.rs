@@ -30,6 +30,10 @@ use crate::health_diagnostics::{
     DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
     HealthDiagnosticsError, HkdfSha256AesGcmPqAdapter,
 };
+use crate::invisible_forces::{
+    run_invisible_forces_scan, CoachPersistenceMode, InvisibleForcesScanRequest, SmartCoachSession,
+    SmartCoachTurnRequest,
+};
 use crate::jepa_predictor::JepaNextStepPredictor;
 use crate::medical_templates::{
     calculate_pediatric_fever_guidance_with_timing, calculate_polypharmacy_lockout,
@@ -207,6 +211,7 @@ struct MobileRuntimeState {
     vault_health: VaultHealthStatus,
     vault_migration_report: VaultMigrationReport,
     assistant_threads: AssistantSessionManager,
+    smart_coach: SmartCoachSession,
 }
 
 impl Drop for MobileRuntimeState {
@@ -217,6 +222,9 @@ impl Drop for MobileRuntimeState {
         self.sculpt_history.clear();
         self.sculpt_suggestions.clear();
         let _ = self.assistant_threads.burn_all_ephemeral();
+        if self.smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+            let _ = self.smart_coach.burn_volatile();
+        }
         let _ = self.social_airlock.panic_revoke_and_wipe();
         if self.burnable_tracker.active_config.is_some() {
             let _ = execute_confidant_burn(
@@ -327,6 +335,11 @@ pub unsafe extern "C" fn sw_mobile_init(
         else {
             return ptr::null_mut();
         };
+        let Ok(smart_coach) =
+            SmartCoachSession::load_or_new(&vault, CoachPersistenceMode::StandardEncryptedVault)
+        else {
+            return ptr::null_mut();
+        };
 
         let handle = Box::new(SwMobileHandle {
             state: Mutex::new(MobileRuntimeState {
@@ -359,6 +372,7 @@ pub unsafe extern "C" fn sw_mobile_init(
                 vault_health,
                 vault_migration_report,
                 assistant_threads: AssistantSessionManager::new(),
+                smart_coach,
             }),
         });
         Box::into_raw(handle)
@@ -2160,10 +2174,14 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     ref mut burnable_tracker,
                     ref mut assistant_threads,
                     ref mut social_airlock,
+                    ref mut smart_coach,
                     ..
                 } = *state;
                 let _ = neural.on_background();
                 let _ = assistant_threads.burn_all_ephemeral();
+                if smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+                    let _ = smart_coach.burn_volatile();
+                }
                 let _ = execute_confidant_burn(
                     Some(vault),
                     neural,
@@ -2182,10 +2200,14 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     ref mut ephemeral_health_session,
                     ref mut burnable_tracker,
                     ref mut assistant_threads,
+                    ref mut smart_coach,
                     ..
                 } = *state;
                 let _ = neural.on_memory_warning();
                 let _ = assistant_threads.burn_all_ephemeral();
+                if smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+                    let _ = smart_coach.burn_volatile();
+                }
                 let _ = execute_confidant_burn(
                     Some(vault),
                     neural,
@@ -3200,9 +3222,13 @@ pub unsafe extern "C" fn sw_mobile_health_burn_ephemeral_json(
             ref mut ephemeral_health_session,
             ref mut burnable_tracker,
             ref mut assistant_threads,
+            ref mut smart_coach,
             ..
         } = *state;
         let _ = assistant_threads.burn_all_ephemeral();
+        if smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+            let _ = smart_coach.burn_volatile();
+        }
         let receipt = execute_confidant_burn(
             Some(vault),
             neural,
@@ -3321,6 +3347,7 @@ pub unsafe extern "C" fn sw_mobile_health_wipe_all_json(
         };
         state.burnable_tracker.zeroize();
         let _ = state.assistant_threads.burn_all_ephemeral();
+        let _ = state.smart_coach.burn_volatile();
         let _ = state.social_airlock.panic_revoke_and_wipe();
         state.user_prefs.clear_in_memory();
         state.local_triggers.clear_in_memory();
@@ -4123,9 +4150,13 @@ pub unsafe extern "C" fn sw_mobile_clinical_math_json(
                         ref mut ephemeral_health_session,
                         ref mut burnable_tracker,
                         ref mut assistant_threads,
+                        ref mut smart_coach,
                         ..
                     } = *state;
                     let _ = assistant_threads.burn_all_ephemeral();
+                    if smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+                        let _ = smart_coach.burn_volatile();
+                    }
                     let receipt = execute_confidant_burn(
                         Some(vault),
                         neural,
@@ -7796,6 +7827,9 @@ fn dispatch_substrate_voice_command(
                 }
                 "wipe_ephemeral_session" => {
                     let _ = state.assistant_threads.burn_all_ephemeral();
+                    if state.smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+                        let _ = state.smart_coach.burn_volatile();
+                    }
                     match crate::medical_templates::execute_confidant_burn(
                         Some(&state.vault),
                         &mut state.neural,
@@ -10282,6 +10316,101 @@ pub unsafe extern "C" fn sw_mobile_assistant_burn_thread_json(
     })
 }
 
+/// Execute a bounded, deterministic, zero-egress Invisible Forces scan across RTL-SDR RX
+/// (`24–1766 MHz`), 16 kHz acoustic FFT, >=44.1/48 kHz ultrasonic check, 3-axis IMU/EMF,
+/// passive BLE/Wi-Fi hygiene, baro/lux comfort radar, or Mirage OCR quarantine.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`InvisibleForcesScanRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_invisible_forces_scan_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let _state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err(format!(
+                "invisible_forces_scan request_json_utf8 exceeds maximum allowed size ({} > 2097152 bytes)",
+                raw.len()
+            ));
+        }
+        let req: InvisibleForcesScanRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid InvisibleForcesScanRequest JSON: {e}"))?;
+        let report = run_invisible_forces_scan(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(&report)
+            .map_err(|e| format!("failed to serialize invisible forces report: {e}"))
+    })
+}
+
+/// Execute a forgiving, context-aware Smart Coach turn (`parse_or_add`, `snooze`, `complete`,
+/// `cancel`, or `list`) with `<= 280` char primary reply, `<= 420` char detail card, `<= 4`
+/// quick chips, bounded Undo (`32`), and `L3_BURNABLE` or `EncryptedVault` persistence (`0 B` egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object encoding [`SmartCoachTurnRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_smart_coach_turn_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        if raw.len() > 64 * 1024 {
+            return Err(format!(
+                "smart_coach_turn request_json_utf8 exceeds maximum allowed size ({} > 65536 bytes)",
+                raw.len()
+            ));
+        }
+        let req: SmartCoachTurnRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid SmartCoachTurnRequest JSON: {e}"))?;
+        let MobileRuntimeState {
+            ref vault,
+            ref mut smart_coach,
+            ..
+        } = *state;
+        let resp = smart_coach
+            .process_turn(&req, Some(vault))
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(&resp)
+            .map_err(|e| format!("failed to serialize smart coach response: {e}"))
+    })
+}
+
+/// Revert the most recent Smart Coach mutation (or target `action_id_utf8` when non-NULL/non-empty)
+/// from the bounded 32-entry Undo ring buffer (`0 B` egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `action_id_utf8` may be `NULL` or a valid NUL-terminated UTF-8 string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_smart_coach_undo_json(
+    handle: *mut SwMobileHandle,
+    action_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let action_id = read_optional_c_str(action_id_utf8)?;
+        let MobileRuntimeState {
+            ref vault,
+            ref mut smart_coach,
+            ..
+        } = *state;
+        let resp = smart_coach
+            .undo(action_id, Some(vault))
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(&resp)
+            .map_err(|e| format!("failed to serialize smart coach undo response: {e}"))
+    })
+}
+
 fn into_c_json(value: Value) -> *mut c_char {
     let serialized = serde_json::to_string(&value)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"json serialization failure\"}".to_string())
@@ -10912,6 +11041,129 @@ mod tests {
             threads_after.iter().all(|t| t["mode"] != "burnable"),
             "wipe_ephemeral_session must sweep burnable assistant threads: {list_after}"
         );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn invisible_forces_scan_and_smart_coach_ffi_with_l3_burnable_lifecycle_wipe() {
+        let sb = FfiSandbox::new("invisible_forces_coach");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x81u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        // 1. Null-safety check
+        let null_scan = take_c_json(unsafe {
+            sw_mobile_invisible_forces_scan_json(ptr::null_mut(), ptr::null())
+        });
+        assert_eq!(null_scan["ok"], false);
+
+        // 2. RF1 TX fail-closed refusal
+        let tx_req = CString::new(
+            json!({
+                "modality": "rtl_sdr_rx",
+                "freq_mhz": 433.92,
+                "tx_allowed": true,
+                "transmit_capable": false,
+                "rf_policy": "rx_only"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tx_res =
+            take_c_json(unsafe { sw_mobile_invisible_forces_scan_json(handle, tx_req.as_ptr()) });
+        assert_eq!(tx_res["ok"], false);
+        assert!(tx_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("REFUSED[rf_tx_forbidden]"));
+
+        // 3. 16 kHz Nyquist honesty check on ultrasonic probe
+        let samples_16k: Vec<f64> = (0..256).map(|i| ((i as f64) * 0.1).sin() * 0.3).collect();
+        let u16_req = CString::new(
+            json!({
+                "modality": "ultrasonic_48khz_check",
+                "sample_rate_hz": 16000,
+                "samples": samples_16k
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let u16_res =
+            take_c_json(unsafe { sw_mobile_invisible_forces_scan_json(handle, u16_req.as_ptr()) });
+        assert_eq!(u16_res["ok"], true);
+        assert_eq!(u16_res["ultrasonic_band_observable"], false);
+        assert_eq!(
+            u16_res["ultrasonic_check_status"],
+            "UNOBSERVABLE_NYQUIST_NEEDS_GE_36000HZ"
+        );
+        assert_eq!(u16_res["cloud_egress_bytes"], 0);
+
+        // 4. Smart Coach messy input + snooze + undo + encrypted vault persistence
+        let coach_add = CString::new(
+            json!({
+                "op": "parse_or_add",
+                "input_text": "tmrw 9am dentist nyc 40bucks"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let add_res =
+            take_c_json(unsafe { sw_mobile_smart_coach_turn_json(handle, coach_add.as_ptr()) });
+        assert_eq!(add_res["ok"], true);
+        assert_eq!(add_res["persisted_to_vault"], true);
+        assert_eq!(add_res["cloud_egress_bytes"], 0);
+        assert_eq!(add_res["items"].as_array().unwrap().len(), 1);
+        let item_id = add_res["items"][0]["item_id"].as_str().unwrap().to_string();
+
+        let coach_snooze = CString::new(
+            json!({
+                "op": "snooze",
+                "item_id": item_id,
+                "preset": "15m"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snz_res =
+            take_c_json(unsafe { sw_mobile_smart_coach_turn_json(handle, coach_snooze.as_ptr()) });
+        assert_eq!(snz_res["ok"], true);
+        assert_eq!(snz_res["items"][0]["status"], "snoozed");
+
+        let undo_res = take_c_json(unsafe { sw_mobile_smart_coach_undo_json(handle, ptr::null()) });
+        assert_eq!(undo_res["ok"], true);
+        assert_eq!(undo_res["items"][0]["status"], "active");
+
+        // 5. Switch to L3_BURNABLE and verify Background (1) & MemoryWarning (2) zeroize RAM state
+        let burnable_add = CString::new(
+            json!({
+                "op": "parse_or_add",
+                "input_text": "private note 2moro",
+                "persistence_mode": "l3_burnable"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let burn_res =
+            take_c_json(unsafe { sw_mobile_smart_coach_turn_json(handle, burnable_add.as_ptr()) });
+        assert_eq!(burn_res["ok"], true);
+        assert_eq!(burn_res["persisted_to_vault"], false);
+        assert_eq!(burn_res["items"].as_array().unwrap().len(), 2);
+
+        assert_eq!(unsafe { sw_mobile_on_lifecycle_event(handle, 1) }, 0);
+        let list_req = CString::new(json!({ "op": "list" }).to_string()).unwrap();
+        let after_bg =
+            take_c_json(unsafe { sw_mobile_smart_coach_turn_json(handle, list_req.as_ptr()) });
+        assert!(after_bg["items"].as_array().unwrap().is_empty());
+
+        let _ =
+            take_c_json(unsafe { sw_mobile_smart_coach_turn_json(handle, burnable_add.as_ptr()) });
+        assert_eq!(unsafe { sw_mobile_on_lifecycle_event(handle, 2) }, 0);
+        let after_mem =
+            take_c_json(unsafe { sw_mobile_smart_coach_turn_json(handle, list_req.as_ptr()) });
+        assert!(after_mem["items"].as_array().unwrap().is_empty());
 
         unsafe { sw_mobile_destroy(handle) };
     }

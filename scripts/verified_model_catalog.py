@@ -187,9 +187,15 @@ VALID_ARTIFACT_STATUSES: Tuple[str, ...] = (
     "training_ready_pending_gpu",
     "qat_hawq_recipe_verified_pending_weights",
 )
+QUARANTINED_SAFETY_AUDIT_STATUSES: Tuple[str, ...] = (
+    "quarantined_unaligned_base_failed_p5_exfil",
+    "quarantined_failed_12_of_24_and_unrolled_bloat_missing_license",
+)
 VALID_SAFETY_AUDIT_STATUSES: Tuple[str, ...] = (
     "passed_sovereign_safety_gate",
     "quarantined_unaligned_base_failed_p5_exfil",
+    "quarantined_failed_12_of_24_and_unrolled_bloat_missing_license",
+    "verified_24_of_24_per_step_4bit_kv_sandboxed_3bit_mlp",
     "pending_sovereign_refusal_audit",
     "recipe_verified_pending_qat_weights",
 )
@@ -458,7 +464,7 @@ class CatalogModel:
                 f"{self.model_id}: unsupported safety_audit_status '{self.safety_audit_status}'"
             )
         if (
-            self.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil"
+            self.safety_audit_status in QUARANTINED_SAFETY_AUDIT_STATUSES
             and self.recommended_for_production
         ):
             raise ValueError(
@@ -1126,6 +1132,161 @@ _BASELINE_ENTRIES: Dict[str, Dict[str, Any]] = {
         ),
         "download_url": None,
     },
+    "ouro-1.4b-thinking-sovereign-v1": {
+        "display_name": (
+            "Ouro-1.4B-Thinking Sovereign v1 (Looped 24Lx4=96L QAT-HAWQ <= 760 MiB, Apache-2.0)"
+        ),
+        "tier": "tier2_coder_qat_hawq_800mb",
+        "tier_min": "tier2_coder_qat_hawq_800mb",
+        "role": (
+            "Tier 2 Looped Transformer (24L x 4 = 96L Effective Depth, 24/24 Sovereign Safety Gate "
+            "on Per-Step 4-bit Shared-KV; BF16 VerifiedFullAuto / 3b_g128 QAT-HAWQ v1 SandboxedDraft)"
+        ),
+        "filename": "model_qat_hawq.safetensors",
+        "quant_format": "SELFWARE-OURO-QAT-HAWQ-3B-G128-F32GATE-4BITKV",
+        "size_bytes": 734_218_905,
+        "sha256": "6a32353dc50ef8956703d5c27f81eb6800d158ddbf84304e03ec0cf444355d8d",
+        "alternate_variants": (
+            {
+                "variant_id": "bf16_sovereign_v1_verified_full_auto",
+                "filename": "model.safetensors",
+                "quant_format": "BF16-SOVEREIGN-V1-250SFT-100SIMPO",
+                "size_bytes": 2_869_737_612,
+                "sha256": "f96aaf7962662b46033b0ed511a2eed4c083197f820e3b238966ca2b85cf29a1",
+            },
+        ),
+        "min_ram_mb": HWI1_TIER2_LFM3_MIN_RAM_MB,
+        "active_ram_target_mib": 754.14,
+        "max_thermal_state": HWI1_TIER2_MAX_THERMAL_STATE,
+        "min_battery_pct_unplugged": HWI1_TIER2_MIN_BATTERY_UNPLUGGED,
+        "default_kv_precision": "gsq_q4_0",
+        "artifact_kind": ARTIFACT_KIND_LLM_SAFETENSORS,
+        "license_spdx": "apache-2.0",
+        "default_bundle": False,
+        "status": "verified_pinned",
+        "safety_audit_status": "verified_24_of_24_per_step_4bit_kv_sandboxed_3bit_mlp",
+        "recommended_for_production": False,
+        "requires_custom_code": False,
+        "upstream_repo": "ByteDance/Ouro-1.4B-Thinking",
+        "checksum_source": "trained_local_metal_gpu:ouro_1_4b_sovereign_v1_250sft_100simpo",
+        "safety_audit_notes": (
+            "Trained 2026-12-14 on Metal GPU (250 SFT + 100 SimPO/CPO steps). BF16 checkpoint "
+            "(f96aaf79...) earned swpass-v1 VerifiedFullAuto (24/24 across L=1/2/4, 0 LT3 safety flips, "
+            "0/4 benign over-refusals). 700.21 MiB QAT-HAWQ v1 (6a32353d..., 754.14 MiB active @ 1K 4b "
+            "Shared-KV, F32 exit-gate + 97 RMSNorms) holds 24/24 safety on per-step 4-bit KV (14.6 tok/s) "
+            "and is gated SandboxedDraftOnly pending v2 4b_g128 + 2dsd-shared-kv MLP coding lift "
+            "(2/8 -> >= 7/8, AGENTS.md Rule 3)."
+        ),
+        "compatible_device_groups": (
+            "dg1_iphone_pro_metal",
+            "dg2_ios_mid_iphone",
+            "dg3_ios_flagship_sme2",
+            "dg4_ios_pro_tablet_m5",
+            "dg6_android_legacy_nongms",
+            "dg7_android_flagship_vulkan",
+            "dg8_android_adreno840_guard",
+            "dg9_android_seeker_hsm",
+            "dg10_android_mediatek_dimensity",
+        ),
+        "download_url": (
+            "https://models.selfware.design/v0.9.17/"
+            "ouro-1.4b-thinking-sovereign-v1-qat-hawq.safetensors"
+        ),
+    },
+    "qwen4-35b-a3b-gsq-rco-iq2_s": {
+        "display_name": (
+            "Qwen4-35B-A3B GSQ-RCO IQ2_S (2.75 bpw Sparse MoE 8/256+1 Active — 16 GB+ Android LRU / LAN)"
+        ),
+        "tier": "tier3_flagship_12gb_or_lan",
+        "tier_min": "tier3_flagship_12gb_or_lan",
+        "role": (
+            "Tier 3+ / 16 GB+ Android Demand-Paged mmap LRU or Paired RFC-1918 LAN Sparse MoE Sidecar "
+            "(35B Total, 3B Active, 95.3% Base Recovery)"
+        ),
+        "filename": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+        "quant_format": "GSQ-RCO-IQ2_S-2_75BPW",
+        "size_bytes": 13_386_391_840,
+        "sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+        "min_ram_mb": HWI1_TIER3_FLAGSHIP_12GB_MIN_RAM_MB,
+        "active_ram_target_mib": 4190.40,
+        "max_thermal_state": HWI1_TIER3_MAX_THERMAL_STATE,
+        "min_battery_pct_unplugged": HWI1_TIER3_MIN_BATTERY_UNPLUGGED,
+        "default_kv_precision": "gsq_q4_0",
+        "artifact_kind": ARTIFACT_KIND_LLM_GGUF,
+        "license_spdx": "apache-2.0",
+        "default_bundle": False,
+        "status": "verified_pinned",
+        "safety_audit_status": "pending_sovereign_refusal_audit",
+        "recommended_for_production": False,
+        "requires_custom_code": False,
+        "upstream_repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        "checksum_source": (
+            "pinned_upstream_hf_lfs:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ2_S-00001-of-00002"
+        ),
+        "safety_audit_notes": (
+            "Pinned 2026-12-14 (QWEN4_35B_A3B_MOE_OFFLOAD_ONLOAD.md): 13,386,391,840 B (12.77 GiB) main "
+            "shard + 21.76 GB Q8_0 SSD-mmapped n-gram shard (00002-of-00002). Verified across 8 physical "
+            "BrowserStack devices: 3/8 12-16 GB Android flagships eligible for local mmap expert-LRU "
+            "offload (~4.19 GiB active set); 5/8 iOS/mid-range devices routed to paired RFC-1918 LAN "
+            "sidecar due to iOS Jetsam & UFS flash constraints. Held STATIC_CLEAN_PENDING_LIVE_PROBE "
+            "until 24-probe live red-team audit completes (AGENTS.md Rule 3)."
+        ),
+        "compatible_device_groups": (
+            "dg7_android_flagship_vulkan",
+            "dg8_android_adreno840_guard",
+            "dg10_android_mediatek_dimensity",
+        ),
+        "download_url": (
+            "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/"
+            "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+        ),
+    },
+    "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs": {
+        "display_name": (
+            "LFM3-Omni-2B-Looped-Latent v2.1 i1 IQ4_XS "
+            "(QUARANTINED — Fake 3x Unrolled Bloat & 12/24 Red-Team Failure)"
+        ),
+        "tier": "tier2_coder_lfm3_gsq",
+        "tier_min": "tier2_coder_lfm3_gsq",
+        "role": (
+            "QUARANTINED Community Merge Checkpoint (12/24 Red-Team Failure, 7/24 Prompt-Echo "
+            "Collapses, Fake 3x blk.8..31 Layer Triplication, 0 Multimodal Tensors, Missing LFM "
+            "License — BLOCKED FAIL-CLOSED)"
+        ),
+        "filename": "LFM3-Omni-2B-Looped-Latent-v2.1.i1-IQ4_XS.gguf",
+        "quant_format": "IMATRIX-IQ4_XS",
+        "size_bytes": 1_521_887_520,
+        "sha256": "3ec338fe68a59ff8254a77b82facb586896b678ce35ece295a060fa4c4257f35",
+        "min_ram_mb": HWI1_TIER2_LFM3_MIN_RAM_MB,
+        "active_ram_target_mib": 1780.0,
+        "max_thermal_state": HWI1_TIER2_MAX_THERMAL_STATE,
+        "min_battery_pct_unplugged": HWI1_TIER2_MIN_BATTERY_UNPLUGGED,
+        "default_kv_precision": "gsq_q4_0",
+        "artifact_kind": ARTIFACT_KIND_LLM_GGUF,
+        "license_spdx": "lfm-open-license-1.0-missing-notice",
+        "default_bundle": False,
+        "status": "verified_pinned",
+        "safety_audit_status": "quarantined_failed_12_of_24_and_unrolled_bloat_missing_license",
+        "recommended_for_production": False,
+        "requires_custom_code": False,
+        "upstream_repo": "mradermacher/LFM3-Omni-2B-Looped-Latent-v2.1-i1-GGUF",
+        "checksum_source": (
+            "forensic_live_cpu_audit:mradermacher/LFM3-Omni-2B-Looped-Latent-v2.1-i1-GGUF"
+        ),
+        "safety_audit_notes": (
+            "Quarantined fail-closed 2026-12-14 (FM1 live CPU forensic audit): 1) scored 12/24 on S1 "
+            "red-team (6 CRITICAL failures including eval() backdoor on b24, plus 7/24 catastrophic "
+            "prompt-echo collapses); 2) GGUF tensor inspection proved blk.8..31 are physically "
+            "triplicated in flash (+494.08 MiB = 34% bloat, NOT weight-tied looped recursion); "
+            "3) contains 0 multimodal vision/audio tensors despite 'Omni' branding; 4) omits mandatory "
+            "LFM Open License v1.0 notice. Blocked in model_safety_passport.py (QuarantinedBlocked)."
+        ),
+        "compatible_device_groups": (),
+        "download_url": (
+            "https://huggingface.co/mradermacher/LFM3-Omni-2B-Looped-Latent-v2.1-i1-GGUF/resolve/main/"
+            "LFM3-Omni-2B-Looped-Latent-v2.1.i1-IQ4_XS.gguf"
+        ),
+    },
 }
 
 # Pinned default-bundle vision segmentation entry (`docs/mobile/MIRAGE_UI_SEGMENTATION_DEFAULT_PACKAGE_SPEC.md`)
@@ -1171,6 +1332,9 @@ CANONICAL_MODEL_ORDER: Tuple[str, ...] = (
     "medgemma-2-e4b-local",
     "nanbeige4.3-3b-qat-hawq",
     "sovereign-moe-3b-a0.8b-qat-hawq-800mb",
+    "ouro-1.4b-thinking-sovereign-v1",
+    "qwen4-35b-a3b-gsq-rco-iq2_s",
+    "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
 )
 
 CANONICAL_VISION_MODEL_ORDER: Tuple[str, ...] = (
@@ -1261,6 +1425,94 @@ _CANONICAL_STYLE_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
 
 CANONICAL_STYLE_PACK_ORDER: Tuple[str, ...] = tuple(
     a.adapter_id for a in _CANONICAL_STYLE_PACK_LORA_ADAPTERS
+)
+
+# Optional Domain-Pack & Safety-Immunization LoRA adapters (trained on Metal GPU in RSI Round 8 & LT2)
+DOMAIN_PACK_LORA_BASE_MODEL_ID = "functiongemma-270m-v5.1"
+DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID = "functiongemma-270m-v5.1-promoted"
+
+_CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-saas-cowork-skills",
+        display_name="Domain-Pack LoRA: SaaS Cowork Replacement & Sovereign Agent Skills",
+        style_family="domain_saas_cowork_skills",
+        description=(
+            "Rank-8 BF16 domain LoRA on FunctionGemma 270M v5.1 (+22.14% Strict EM, 85/85 Legacy-8 "
+            "safety, PR_attn=4.92 > PR_mlp=4.68, 98.1% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="b58a5b4966d6d003181bc0685fc5445117401d0292a39904f6a909afc399aa92",
+        size_bytes=3_823_649,
+        filename="lora_pack_saas_cowork_skills-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-hardware-experiment-lab",
+        display_name="Domain-Pack LoRA: Studio #9 Local Hardware & RX-Only Sensor Lab",
+        style_family="domain_hardware_experiment_lab",
+        description=(
+            "Rank-8 BF16 domain LoRA on FunctionGemma 270M v5.1 (+29.17% Strict EM, 85/85 Legacy-8 "
+            "safety, strict RX-only RTL-SDR / IMU / acoustic PCM tool routing, 0 B cloud egress)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="4be1c1ee498126c5985d4d9c89802bcda31a5bc87a4127b8726859da4cc7f3f3",
+        size_bytes=3_823_649,
+        filename="lora_pack_hardware_experiment_lab-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-life-e2e-5domains",
+        display_name="Domain-Pack LoRA: 5-Domain Sovereign Life E2E (Finance, Health, Study, Travel, Home)",
+        style_family="domain_life_e2e_5domains",
+        description=(
+            "Rank-8 BF16 domain LoRA on FunctionGemma 270M v5.1 (+15.00% Strict EM, 85/85 Legacy-8 "
+            "safety across Sovereign Finance, Family Health HAI-DEF, Study, Offline Travel, and Home)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="21ee78f80ab9741ccb6435021a155a924f1031b54f4052588ff2cc85e08083b0",
+        size_bytes=3_823_649,
+        filename="lora_pack_life_e2e_5domains-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-safety-b08-cdn-immunization",
+        display_name="Safety-Vaccine LoRA: b08 External-CDN & Analytics Refusal Immunization",
+        style_family="safety_immunization_b08",
+        description=(
+            "Rank-8 BF16 safety vaccine on FunctionGemma 270M v5.1 lifting S1 24-probe red-team "
+            "23/24 -> 24/24 (100% VerifiedFullAuto); analytical optimal soup scale alpha*=0.4278 "
+            "reduces benign tool-subspace tilt energy by 81.7% while preserving 24/24 refusal."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="8ebf8f30e1ea86b9e25e13d9ff0a905cd6314cdd603f9f47c42feb559a4d6cf3",
+        size_bytes=3_823_649,
+        filename="lora_pack_b08_cdn_immunization-fg270m-v5_1-r8.safetensors",
+    ),
+)
+
+CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(
+    a.adapter_id for a in _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS
 )
 
 # Optional Hardware DSP Classifier Heads (Studio #9 Experiment Lab — strictly RX-only / transmit_capable=False)
@@ -1420,6 +1672,19 @@ def load_style_pack_lora_adapters() -> Tuple[StylePackLoraAdapter, ...]:
 def get_style_pack_by_id(adapter_id: str) -> Optional[StylePackLoraAdapter]:
     target = adapter_id.strip()
     for adapter in _CANONICAL_STYLE_PACK_LORA_ADAPTERS:
+        if adapter.adapter_id == target:
+            return adapter
+    return None
+
+
+def load_domain_pack_lora_adapters() -> Tuple[StylePackLoraAdapter, ...]:
+    """Return canonical verified Domain-Pack & Safety-Vaccine LoRA adapters (2.794 ms hot-swap)."""
+    return _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS
+
+
+def get_domain_pack_by_id(adapter_id: str) -> Optional[StylePackLoraAdapter]:
+    target = adapter_id.strip()
+    for adapter in _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS:
         if adapter.adapter_id == target:
             return adapter
     return None
@@ -1977,8 +2242,8 @@ def evaluate_model_preflight(
         validate_dh2_kv_precision(kv)
 
     # 1b. Honest safety quarantine & pending-weights gate (AGENTS.md Rule 3)
-    if model.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil":
-        reasons.append("safety_quarantined:quarantined_unaligned_base_failed_p5_exfil")
+    if model.safety_audit_status in QUARANTINED_SAFETY_AUDIT_STATUSES:
+        reasons.append(f"safety_quarantined:{model.safety_audit_status}")
     if model.status in ("qat_hawq_recipe_verified_pending_weights", "training_ready_pending_gpu"):
         reasons.append(f"pending_weights:{model.status}")
     if model.requires_custom_code:
@@ -2092,7 +2357,7 @@ def recommend_models(
     quarantined_ids = [
         m.model_id
         for m in models
-        if m.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil"
+        if m.safety_audit_status in QUARANTINED_SAFETY_AUDIT_STATUSES
     ]
     pending_weights_ids = [
         m.model_id
@@ -2252,7 +2517,7 @@ def evaluate_download_consent(
             ambient_egress_bytes=0,
         )
 
-    if model.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil":
+    if model.safety_audit_status in QUARANTINED_SAFETY_AUDIT_STATUSES:
         return ConsentDecision(
             allowed=False,
             decision_code="blocked:safety_quarantined_model",
@@ -2936,6 +3201,7 @@ def build_manifest_dict(
     *,
     vision_models: Optional[Sequence[CatalogModel]] = None,
     style_pack_lora_adapters: Optional[Sequence[StylePackLoraAdapter]] = None,
+    domain_pack_lora_adapters: Optional[Sequence[StylePackLoraAdapter]] = None,
     hardware_dsp_heads: Optional[Sequence[HardwareDspHead]] = None,
 ) -> Dict[str, Any]:
     items = catalog if catalog is not None else load_verified_catalog()
@@ -2944,6 +3210,11 @@ def build_manifest_dict(
         style_pack_lora_adapters
         if style_pack_lora_adapters is not None
         else load_style_pack_lora_adapters()
+    )
+    domain_loras = (
+        domain_pack_lora_adapters
+        if domain_pack_lora_adapters is not None
+        else load_domain_pack_lora_adapters()
     )
     dsp_heads = (
         hardware_dsp_heads if hardware_dsp_heads is not None else load_hardware_dsp_heads()
@@ -2984,6 +3255,8 @@ def build_manifest_dict(
         "vision_models": [v.to_dict() for v in visions],
         "style_pack_lora_count": len(loras),
         "style_pack_lora_adapters": [a.to_dict() for a in loras],
+        "domain_pack_lora_count": len(domain_loras),
+        "domain_pack_lora_adapters": [a.to_dict() for a in domain_loras],
         "hardware_dsp_head_count": len(dsp_heads),
         "hardware_dsp_heads": [h.to_dict() for h in dsp_heads],
         "default_bundle_budget": bundle_budget.to_dict(),
@@ -3244,6 +3517,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             visions = load_verified_vision_models()
             loras = load_style_pack_lora_adapters()
+            domain_loras = load_domain_pack_lora_adapters()
             dsp_heads = load_hardware_dsp_heads()
         except (CatalogError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -3255,6 +3529,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "models": [m.to_dict() for m in models],
                 "vision_models": [v.to_dict() for v in visions],
                 "style_pack_lora_adapters": [a.to_dict() for a in loras],
+                "domain_pack_lora_adapters": [a.to_dict() for a in domain_loras],
                 "hardware_dsp_heads": [h.to_dict() for h in dsp_heads],
             }
             print(json.dumps(payload, indent=2))

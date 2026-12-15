@@ -78,4 +78,113 @@ class FoxWaxSealAndDeviceMotionUnitTest {
         assertEquals(30, AndroidDeviceMotionSignature.AIRGAP_RADAR_PING.frameRateCapHz)
         assertEquals(4, FoxWaxSealState.entries.size)
     }
+
+    @Test
+    fun runtimeDefaultAndFromBuildPropertiesReportHonestDeviceLabelsAndPixelTensorSignature() {
+        // Real Google Pixel 10 Pro (Android 16 / API 36, Tensor G5)
+        val pixel10Pro = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = "Pixel 10 Pro",
+            manufacturer = "Google",
+            fingerprint = "google/mustang/mustang:16/BP2A.250605.031/123456:user/release-keys",
+            sdkInt = 36,
+            socModel = "Tensor G5"
+        )
+        assertEquals("Google Pixel 10 Pro (API 36)", pixel10Pro.label)
+        assertEquals(36, pixel10Pro.sdkInt)
+        assertTrue(!pixel10Pro.isEmulator)
+        assertEquals(
+            AndroidDeviceMotionSignature.TENSOR_TPU_WAVE,
+            AndroidDeviceMotionSignature.forHardwareProfile(pixel10Pro)
+        )
+
+        // Real Samsung Galaxy S25 Ultra (Android 15 / API 35)
+        val s25Ultra = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = "SM-S938B",
+            manufacturer = "samsung",
+            fingerprint = "samsung/pa3qxxx/pa3q:15/AP3A.240905.015.A2/S938BXXU1:user/release-keys",
+            sdkInt = 35,
+            socModel = "SM8750"
+        )
+        assertEquals("Samsung SM-S938B (API 35)", s25Ultra.label)
+        assertEquals(35, s25Ultra.sdkInt)
+        assertEquals(
+            AndroidDeviceMotionSignature.VULKAN_16KB_LATTICE,
+            AndroidDeviceMotionSignature.forHardwareProfile(s25Ultra)
+        )
+
+        // Codename-only Tensor device still carries honest Tensor hint -> TENSOR_TPU_WAVE
+        val tensorCodename = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = "Mustang",
+            manufacturer = "Google",
+            fingerprint = "google/mustang/mustang:16/BP2A/1:user/release-keys",
+            sdkInt = 36,
+            socModel = "Tensor G5"
+        )
+        assertTrue(tensorCodename.label.contains("Tensor G5"))
+        assertEquals(
+            AndroidDeviceMotionSignature.TENSOR_TPU_WAVE,
+            AndroidDeviceMotionSignature.forHardwareProfile(tensorCodename)
+        )
+
+        // Foldable Pixel still prioritizes DUAL_PANE_HINGE_UNFOLD
+        val pixelFold = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = "Pixel 9 Pro Fold",
+            manufacturer = "Google",
+            fingerprint = "google/comet/comet:15/AP3A/1:user/release-keys",
+            sdkInt = 35,
+            socModel = "Tensor G4"
+        )
+        assertTrue(pixelFold.isFoldableDualPaneCapable)
+        assertEquals(
+            AndroidDeviceMotionSignature.DUAL_PANE_HINGE_UNFOLD,
+            AndroidDeviceMotionSignature.forHardwareProfile(pixelFold)
+        )
+
+        // Budget API 29 device keeps honest minSdk 29 fallback and AIRGAP_RADAR_PING
+        val budgetApi29 = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = "Moto G Power",
+            manufacturer = "motorola",
+            fingerprint = "motorola/sofia/sofia:10/QPM30/1:user/release-keys",
+            sdkInt = 29
+        )
+        assertEquals("Motorola Moto G Power (API 29)", budgetApi29.label)
+        assertEquals(29, budgetApi29.sdkInt)
+        assertTrue(!budgetApi29.hasStrongBoxKeystore)
+        assertEquals(
+            AndroidDeviceMotionSignature.AIRGAP_RADAR_PING,
+            AndroidDeviceMotionSignature.forHardwareProfile(budgetApi29)
+        )
+
+        // Emulator with Pixel in AVD model name must NEVER fake hardware Tensor silicon
+        val pixelEmulator = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = "Pixel 8 API 35",
+            manufacturer = "Google",
+            fingerprint = "google/sdk_gphone64_arm64/emu64a:15/AE3A/1:userdebug/dev-keys",
+            sdkInt = 35
+        )
+        assertTrue(pixelEmulator.isEmulator)
+        assertEquals(
+            AndroidDeviceMotionSignature.AIRGAP_RADAR_PING,
+            AndroidDeviceMotionSignature.forHardwareProfile(pixelEmulator)
+        )
+
+        // Null / empty JVM unit-test Build fields degrade cleanly without throwing
+        val jvmFallback = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = null,
+            manufacturer = null,
+            fingerprint = null,
+            sdkInt = 0,
+            socModel = null
+        )
+        assertTrue(jvmFallback.label.isNotBlank())
+        assertEquals(35, jvmFallback.sdkInt)
+        assertEquals(
+            AndroidDeviceMotionSignature.VULKAN_16KB_LATTICE,
+            AndroidDeviceMotionSignature.forHardwareProfile(jvmFallback)
+        )
+
+        val liveJvmDefault = AndroidDeviceHardwareProfile.runtimeDefault()
+        assertTrue(liveJvmDefault.label.isNotBlank())
+        assertTrue(liveJvmDefault.sdkInt >= 29)
+    }
 }

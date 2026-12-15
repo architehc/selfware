@@ -1821,6 +1821,7 @@ public struct LiveUiSculptorCanvasView: View {
             if scrollable {
                 ScrollView {
                     studioStack
+                        .padding(.bottom, 72)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     sculptorThumbCapsule

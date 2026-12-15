@@ -1316,8 +1316,10 @@ async fn test_tools_call_destructive_refused_without_opt_in() {
 /// (2026-09-21 review finding). It must be refused without the opt-in, and
 /// actually write nothing.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_file_write_refused_without_opt_in() {
     let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
+    let _cwd = crate::test_support::CwdGuard::hold();
     set_destructive_opt_in(None);
     // Hermetic safety config so the local developer's denied_paths cannot
     // interfere; a target/tmp path (relative, allowed by the default config)
@@ -1660,12 +1662,14 @@ async fn serve_one_html_page() -> (String, tokio::task::JoinHandle<()>) {
 /// `browser_screenshot` directly (no Playwright needed), so this runs for
 /// real when Chrome exists and skips honestly otherwise (the e2e pattern).
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_browser_screenshot_with_opt_in_writes_file() {
     if !chrome_executable_available() {
         eprintln!("skipping browser_screenshot opt-in test: no Chrome/Chromium");
         return;
     }
     let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
+    let _cwd = crate::test_support::CwdGuard::hold();
     set_destructive_opt_in(Some("1"));
     let prev_no_sandbox = std::env::var("SELFWARE_BROWSER_NO_SANDBOX").ok();
     std::env::set_var("SELFWARE_BROWSER_NO_SANDBOX", "1");
@@ -1715,8 +1719,10 @@ async fn test_tools_call_browser_screenshot_with_opt_in_writes_file() {
 
 /// With the operator opt-in, a write-capable tool executes.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_file_write_allowed_with_opt_in() {
     let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
+    let _cwd = crate::test_support::CwdGuard::hold();
     set_destructive_opt_in(Some("1"));
     let dir =
         std::path::Path::new("target/tmp").join(format!("mcp-write-opt-{}", std::process::id()));
@@ -1753,8 +1759,10 @@ async fn test_tools_call_file_write_allowed_with_opt_in() {
 
 /// With the operator opt-in set, a destructive-classified tool executes.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_destructive_allowed_with_opt_in() {
     let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
+    let _cwd = crate::test_support::CwdGuard::hold();
     set_destructive_opt_in(Some("1"));
     let server = McpServer::new();
     initialize_server(&server).await;
@@ -1779,8 +1787,10 @@ async fn test_tools_call_destructive_allowed_with_opt_in() {
 
 /// Read-only tools are not affected by the destructive gate.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_readonly_tool_not_gated() {
     let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
+    let _cwd = crate::test_support::CwdGuard::hold();
     set_destructive_opt_in(None);
     let server = McpServer::new();
     initialize_server(&server).await;
@@ -1822,7 +1832,9 @@ async fn test_mcp_destructive_tools_allowed_parsing() {
 /// content-serving tools return raw file text, so `file_read selfware.toml`
 /// used to hand any MCP client the raw api_key.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_file_read_redacts_secrets() {
+    let _cwd = crate::test_support::CwdGuard::hold();
     // Hermetic: code-default safety config (relative paths under cwd allowed).
     let server = McpServer::with_explicit_safety_config(crate::config::SafetyConfig::default());
     initialize_server(&server).await;
@@ -1870,7 +1882,9 @@ async fn test_tools_call_file_read_redacts_secrets() {
 /// grep_search returns matching lines WITH context — raw file content — so
 /// it goes through the same redaction.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_grep_search_redacts_secrets() {
+    let _cwd = crate::test_support::CwdGuard::hold();
     let server = McpServer::with_explicit_safety_config(crate::config::SafetyConfig::default());
     initialize_server(&server).await;
 
@@ -1913,7 +1927,9 @@ async fn test_tools_call_grep_search_redacts_secrets() {
 /// raw while file_read of the same line was redacted. Every tools/call
 /// result goes through the redactor now, whatever the tool.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_symbol_search_redacts_secrets() {
+    let _cwd = crate::test_support::CwdGuard::hold();
     let server = McpServer::with_explicit_safety_config(crate::config::SafetyConfig::default());
     initialize_server(&server).await;
 
@@ -2209,7 +2225,9 @@ async fn test_resources_read_file_redacts_values_and_keeps_code() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_tools_call_accepts_null_arguments_as_empty_object() {
+    let _guard = crate::test_support::CwdGuard::hold();
     let server = McpServer::new();
     initialize_server(&server).await;
 

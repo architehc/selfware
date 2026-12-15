@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import SelfwareSubstrateUI
 
@@ -128,6 +129,220 @@ final class SovereignFlowyLoadingTests: XCTestCase {
                 3.0,
                 "Primary accent contrast for '\(style.wireId)' must meet WCAG 1.4.11 >= 3:1 (got \(accentRatio):1)"
             )
+        }
+    }
+
+    func testSovereignLoadingRouterMapsAllSixRuntimePhasesBijectivelyWithHonestTelemetry() {
+        XCTAssertEqual(SovereignRuntimeWaitingPhase.allCases.count, 6)
+        XCTAssertEqual(SovereignLoadingRouter.style(for: .modelColdLoadHawq), .auroraSilkRibbon)
+        XCTAssertEqual(SovereignLoadingRouter.style(for: .voiceThinkingMorph), .inkSumiBloom)
+        XCTAssertEqual(SovereignLoadingRouter.style(for: .pqSigningAttestation), .moltenWaxPour)
+        XCTAssertEqual(SovereignLoadingRouter.style(for: .lean4PrivacyAirlock), .celestialOrrery)
+        XCTAssertEqual(SovereignLoadingRouter.style(for: .visionOcrSensorCapture), .prismCausticWave)
+        XCTAssertEqual(SovereignLoadingRouter.style(for: .appBuilderMigration), .kineticPaperFold)
+
+        var seenStyles: Set<SovereignLoadingCanvasStyle> = []
+        for phase in SovereignRuntimeWaitingPhase.allCases {
+            let style = SovereignLoadingRouter.style(for: phase)
+            seenStyles.insert(style)
+            XCTAssertEqual(SovereignLoadingRouter.phase(for: style), phase)
+            XCTAssertEqual(SovereignLoadingCanvasStyle.fromWireId(style.wireId), style)
+            XCTAssertEqual(SovereignLoadingCanvasStyle.fromWireId("  \(style.wireId.uppercased())  "), style)
+        }
+        XCTAssertEqual(seenStyles.count, 6)
+        XCTAssertNil(SovereignLoadingCanvasStyle.fromWireId(nil))
+        XCTAssertNil(SovereignLoadingCanvasStyle.fromWireId("   "))
+        XCTAssertNil(SovereignLoadingCanvasStyle.fromWireId("unknown_style"))
+
+        // Idle resolves cleanly to nil
+        XCTAssertNil(SovereignLoadingRouter.resolveActiveContext())
+
+        // 1. Model cold-load / QAT-HAWQ hydration -> .auroraSilkRibbon (measured vs indeterminate)
+        let coldIndeterminate = SovereignLoadingRouter.resolveActiveContext(isHydratingModels: true)
+        XCTAssertEqual(coldIndeterminate?.style, .auroraSilkRibbon)
+        XCTAssertFalse(coldIndeterminate?.hasMeasuredByteProgress ?? true)
+        XCTAssertNil(coldIndeterminate?.clampedProgressFraction)
+
+        let coldMeasured = SovereignLoadingRouter.resolveActiveContext(
+            isHydratingModels: true,
+            loadedMiB: 260,
+            totalMiB: 780
+        )
+        XCTAssertEqual(coldMeasured?.style, .auroraSilkRibbon)
+        XCTAssertTrue(coldMeasured?.hasMeasuredByteProgress ?? false)
+        XCTAssertEqual(coldMeasured?.clampedProgressFraction ?? -1, 260.0 / 780.0, accuracy: 1e-6)
+
+        // Invalid byte metrics must degrade honestly to indeterminate (nil)
+        let coldNan = SovereignLoadingRouter.resolveActiveContext(
+            isHydratingModels: true,
+            loadedMiB: .nan,
+            totalMiB: 780
+        )
+        XCTAssertEqual(coldNan?.style, .auroraSilkRibbon)
+        XCTAssertFalse(coldNan?.hasMeasuredByteProgress ?? true)
+
+        // 2. Voice command thinking / micro-app morphing -> .inkSumiBloom
+        let voiceCtx = SovereignLoadingRouter.resolveActiveContext(
+            isVoiceCommandRunning: true,
+            activePrompt: "Become a Pomodoro focus timer",
+            isCancellable: true
+        )
+        XCTAssertEqual(voiceCtx?.style, .inkSumiBloom)
+        XCTAssertTrue(voiceCtx?.subtitle.contains("Pomodoro") ?? false)
+        XCTAssertFalse(voiceCtx?.hasMeasuredByteProgress ?? true)
+        XCTAssertTrue(voiceCtx?.isCancellable ?? false)
+
+        // 3. PQ ML-DSA-65 signing / vault export sealing -> .moltenWaxPour
+        let pqCtx = SovereignLoadingRouter.resolveActiveContext(isPqSigningOrExporting: true)
+        XCTAssertEqual(pqCtx?.style, .moltenWaxPour)
+        XCTAssertTrue(pqCtx?.zeroEgressVerified ?? false)
+
+        // 4. Lean 4 formal / privacy airlock check -> .celestialOrrery
+        let airlockCtx = SovereignLoadingRouter.resolveActiveContext(
+            isVerifyingFormalAirlock: true,
+            zeroEgressVerified: false
+        )
+        XCTAssertEqual(airlockCtx?.style, .celestialOrrery)
+        XCTAssertFalse(airlockCtx?.zeroEgressVerified ?? true)
+        XCTAssertTrue(airlockCtx?.egressBadgeText.contains("Unverified") ?? false)
+
+        // 5. Vision OCR / hardware sensor capture -> .prismCausticWave
+        let visionCtx = SovereignLoadingRouter.resolveActiveContext(isVisionOrSensorCapturing: true)
+        XCTAssertEqual(visionCtx?.style, .prismCausticWave)
+
+        // 6. App builder / migration transition -> .kineticPaperFold
+        let migrationCtx = SovereignLoadingRouter.resolveActiveContext(isAppBuildingOrMigrating: true)
+        XCTAssertEqual(migrationCtx?.style, .kineticPaperFold)
+    }
+
+    func testSovereignLoadingRouterIntentClassifierCoversAllSixPhases() {
+        XCTAssertEqual(SovereignLoadingRouter.classifyPhase(forIntent: "Hydrate QAT-HAWQ GGUF weights"), .modelColdLoadHawq)
+        XCTAssertEqual(SovereignLoadingRouter.classifyPhase(forIntent: "Become a private migraine tracker"), .voiceThinkingMorph)
+        XCTAssertEqual(SovereignLoadingRouter.classifyPhase(forIntent: "Sign ML-DSA-65 vault export"), .pqSigningAttestation)
+        XCTAssertEqual(SovereignLoadingRouter.classifyPhase(forIntent: "Verify Lean 4 privacy airlock"), .lean4PrivacyAirlock)
+        XCTAssertEqual(SovereignLoadingRouter.classifyPhase(forIntent: "Run Vision OCR receipt scan"), .visionOcrSensorCapture)
+        XCTAssertEqual(SovereignLoadingRouter.classifyPhase(forIntent: "Rollback workspace migration snapshot"), .appBuilderMigration)
+
+        let gallery = SovereignLoadingRouter.galleryContexts()
+        XCTAssertEqual(gallery.count, 6)
+        XCTAssertEqual(Set(gallery.map(\.style)), Set(SovereignLoadingCanvasStyle.allCases))
+        for item in gallery {
+            XCTAssertFalse(item.hasMeasuredByteProgress, "Gallery defaults must remain honestly indeterminate")
+            XCTAssertTrue(item.zeroEgressVerified)
+        }
+    }
+
+    @MainActor
+    func testCoordinatorLiveWaitingStatesAndLoadingGalleryPreviewRoute() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selfware-flowy-router-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+        let modelsDir = tempBase.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tempBase.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+
+        XCTAssertFalse(SubstrateAppCoordinator.hasHydratableModelPayloads(in: modelsDir))
+
+        let coordinator = SubstrateAppCoordinator(modelsDirectory: modelsDir, vaultDirectory: vaultDir)
+        XCTAssertFalse(coordinator.isProcessing)
+        XCTAssertFalse(coordinator.isVoiceCommandRunning)
+        XCTAssertNil(coordinator.activeWaitingContext)
+
+        // 1. Model hydration -> .auroraSilkRibbon (indeterminate then measured)
+        coordinator.isHydratingModels = true
+        XCTAssertTrue(coordinator.isProcessing)
+        XCTAssertEqual(coordinator.activeWaitingContext?.style, .auroraSilkRibbon)
+        XCTAssertFalse(coordinator.activeWaitingContext?.hasMeasuredByteProgress ?? true)
+        coordinator.updateModelHydrationProgress(loadedMiB: 320, totalMiB: 640)
+        XCTAssertEqual(coordinator.activeWaitingContext?.clampedProgressFraction ?? -1, 0.5, accuracy: 1e-9)
+        coordinator.isHydratingModels = false
+
+        // 2. Voice command morphing -> .inkSumiBloom
+        coordinator.isMorphing = true
+        coordinator.morphPrompt = "Become an encrypted expense log"
+        XCTAssertTrue(coordinator.isVoiceCommandRunning)
+        XCTAssertTrue(coordinator.isProcessing)
+        XCTAssertEqual(coordinator.activeWaitingContext?.style, .inkSumiBloom)
+        coordinator.isMorphing = false
+
+        // 3. PQ signing / export -> .moltenWaxPour
+        coordinator.isPqSigningOrExporting = true
+        XCTAssertEqual(coordinator.activeWaitingContext?.style, .moltenWaxPour)
+        coordinator.isPqSigningOrExporting = false
+
+        // 4. Lean 4 / privacy airlock -> .celestialOrrery
+        coordinator.isVerifyingFormalAirlock = true
+        XCTAssertEqual(coordinator.activeWaitingContext?.style, .celestialOrrery)
+        coordinator.isVerifyingFormalAirlock = false
+
+        // 5. Vision OCR / sensor capture -> .prismCausticWave
+        coordinator.isVisionOrSensorCapturing = true
+        XCTAssertEqual(coordinator.activeWaitingContext?.style, .prismCausticWave)
+        coordinator.isVisionOrSensorCapturing = false
+
+        // 6. App builder / migration -> .kineticPaperFold
+        coordinator.isAppBuildingOrMigrating = true
+        XCTAssertEqual(coordinator.activeWaitingContext?.style, .kineticPaperFold)
+        coordinator.isAppBuildingOrMigrating = false
+
+        XCTAssertFalse(coordinator.isProcessing)
+        XCTAssertNil(coordinator.activeWaitingContext)
+
+        // Preview route resolution (`SELFWARE_SIM_SHEET=loading_gallery`) without disturbing studio counts
+        XCTAssertEqual(SubstrateModalSheet.flagshipStudios.count, 4)
+        XCTAssertEqual(SubstrateModalSheet.allSovereignStudios.count, 10)
+        XCTAssertEqual(
+            SubstrateModalSheet.fromLaunchEnvironment(["SELFWARE_SIM_SHEET": "loading_gallery"]),
+            .loadingGallery
+        )
+
+        // Verify AppEntry wires `SELFWARE_SIM_SHEET=loading_gallery` and `--selfware-loading-gallery`
+        let appEntryURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("SelfwareSubstrateApp/Sources/AppEntry.swift")
+        let appEntrySource = try String(contentsOf: appEntryURL, encoding: .utf8)
+        XCTAssertTrue(appEntrySource.contains("loading_gallery"))
+        XCTAssertTrue(appEntrySource.contains("--selfware-loading-gallery"))
+
+        // Render gallery view at 2x to verify clean layout across all 6 canvases
+        let rootView = SubstrateRootView(coordinator: coordinator)
+        let galleryRenderer = ImageRenderer(
+            content: rootView.modalSheetView(for: .loadingGallery)
+                .frame(width: 390, height: 844)
+        )
+        galleryRenderer.scale = 2.0
+        XCTAssertNotNil(galleryRenderer.cgImage, "Expected SovereignFlowyLoadingGalleryView to render cleanly")
+    }
+
+    @MainActor
+    func testCompactIphoneFlowyCanvasFooterRendersWithoutHorizontalOverflowAcrossAllSixStyles() throws {
+        // Verify all 6 canvases at iPhone 16e (390pt -> 358pt card) and iPhone 16 Pro Max (440pt -> 408pt card)
+        for viewportWidth in [CGFloat(390), CGFloat(440)] {
+            let cardWidth = viewportWidth - 32
+            for style in SovereignLoadingCanvasStyle.allCases {
+                let ctx = SovereignWaitingContext.preset(for: style)
+                let view = SovereignFlowyLoadingView(context: ctx, compact: false, scrollable: false)
+                    .frame(width: cardWidth)
+                    .environment(\.dynamicTypeSize, .large)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2.0
+                let img = try XCTUnwrap(
+                    renderer.cgImage,
+                    "Expected CGImage for \(style.wireId) at width \(viewportWidth)"
+                )
+                let renderedWidthPt = CGFloat(img.width) / 2.0
+                let renderedHeightPt = CGFloat(img.height) / 2.0
+                XCTAssertLessThanOrEqual(
+                    renderedWidthPt,
+                    cardWidth + 1.0,
+                    "Flowy canvas '\(style.wireId)' overflowed \(cardWidth)pt card width (got \(renderedWidthPt)pt)"
+                )
+                XCTAssertGreaterThan(renderedHeightPt, 300.0)
+            }
         }
     }
 }

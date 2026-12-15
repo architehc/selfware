@@ -82,6 +82,22 @@ OBSERVABILITY_API_BASE = "https://observability.browserstack.com/api/v1"
 DEFAULT_PROJECT_ID = "PR-SELFWARE-V0917"
 DEFAULT_PERCY_PROJECT = "selfware-sovereign-v0917"
 DEFAULT_LOCAL_IDENTIFIER = "selfware-local-qa-v0917"
+MAX_CONCURRENT_SESSIONS = 2
+
+DEFAULT_MCP_CONFIG_PATHS: Tuple[pathlib.Path, ...] = (
+    pathlib.Path.home() / ".gemini" / "antigravity-cli" / "mcp_config.json",
+    pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json",
+)
+
+SIM_CARRIER_PROFILES: Tuple[str, ...] = (
+    "no-sim",
+    "airplane-no-sim",
+    "carrier-5g-active",
+    "carrier-lte-roaming",
+    "esim-travel-2g",
+)
+
+LOW_BATTERY_THRESHOLDS_PCT: Tuple[int, ...] = (5, 15, 20, 82)
 
 CANONICAL_PROFILES: Tuple[str, ...] = (
     "airplane_mode_sovereign_proof",
@@ -210,6 +226,7 @@ INLINE_TRACKER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("websocket_external_url", re.compile(r"\bnew\s+WebSocket\s*\(\s*['\"]wss?://(?!localhost\b|127\.0\.0\.1\b)", re.IGNORECASE)),
 )
 
+INVISIBLE_FORCES_RECEIPT_RE = re.compile(r"SELFWARE_INVISIBLE_FORCES_RECEIPT:(\{.*\})")
 REALWORLD_RECEIPT_RE = re.compile(r"REALWORLD_QA_RECEIPT:(\{.*\})")
 BIOMETRIC_EGRESS_KV_RE = re.compile(r"\bbiometric_egress_bytes\s*[:=]\s*(\d+)\b")
 GPS_COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
@@ -271,6 +288,67 @@ _BITMAP_FONT_5X7: Dict[str, Tuple[str, ...]] = {
 def load_credentials_from_env() -> Tuple[str, str]:
     """Read BrowserStack credentials strictly from environment variables."""
     return wave7.load_credentials_from_env()
+
+
+def load_browserstack_credentials(
+    mcp_config_paths: Sequence[pathlib.Path] = DEFAULT_MCP_CONFIG_PATHS,
+    *,
+    allow_mcp_fallback: bool = True,
+) -> Tuple[str, str]:
+    """Load BrowserStack credentials purely in-memory from env or mcp_config.json.
+
+    Checks `BROWSERSTACK_USERNAME`/`BS_USER` and `BROWSERSTACK_ACCESS_KEY`/`BS_KEY`
+    in process environment first, then optionally checks `mcp_config_paths` in order.
+    Never logs, prints, or writes credentials to disk.
+    """
+    user = (
+        os.environ.get("BROWSERSTACK_USERNAME", "").strip()
+        or os.environ.get("BS_USER", "").strip()
+    )
+    key = (
+        os.environ.get("BROWSERSTACK_ACCESS_KEY", "").strip()
+        or os.environ.get("BS_KEY", "").strip()
+    )
+    if user and key:
+        return user, key
+
+    if allow_mcp_fallback:
+        for cfg_path in mcp_config_paths:
+            if cfg_path is not None and cfg_path.is_file():
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                bs_env = (
+                    ((cfg.get("mcpServers") or {}).get("browserstack") or {}).get("env")
+                    or {}
+                )
+                cfg_user = str(
+                    bs_env.get("BROWSERSTACK_USERNAME") or bs_env.get("BS_USER") or ""
+                ).strip()
+                cfg_key = str(
+                    bs_env.get("BROWSERSTACK_ACCESS_KEY") or bs_env.get("BS_KEY") or ""
+                ).strip()
+                if cfg_user and cfg_key:
+                    return cfg_user, cfg_key
+
+    raise RuntimeError(
+        "BrowserStack credentials unavailable. Export BROWSERSTACK_USERNAME and "
+        "BROWSERSTACK_ACCESS_KEY or configure mcp_config.json."
+    )
+
+
+def clamp_batch_size(batch_size: int) -> int:
+    """Enforce BrowserStack real-device concurrency cap (`batch_size <= 2`)."""
+    return max(1, min(int(batch_size), MAX_CONCURRENT_SESSIONS))
+
+
+def normalize_network_profile_for_platform(network_profile: str, platform: str) -> str:
+    """Normalize BrowserStack networkProfile for platform quirks (`airplane-mode` -> `no-network` on iOS)."""
+    cleaned = str(network_profile or "").strip().lower()
+    if platform.strip().lower() == "ios" and cleaned == "airplane-mode":
+        return "no-network"
+    return cleaned
 
 
 def sanitize_text(
@@ -693,6 +771,7 @@ def build_airplane_mode_sovereign_proof_profile(
             f"airplane_mode_sovereign_proof requires network_profile in "
             f"{AIRPLANE_NETWORK_PROFILES}, got '{network_profile}'."
         )
+    resolved_net_profile = normalize_network_profile_for_platform(network_profile, platform)
     env_params = {
         "SELFWARE_QA_PROFILE": "airplane_mode_sovereign_proof",
         "SELFWARE_NETWORK_PROFILE": network_profile,
@@ -720,6 +799,7 @@ def build_airplane_mode_sovereign_proof_profile(
         "endpoint": f"{ESPRESSO_API if platform.lower() == 'android' else XCUITEST_API}/build",
         "api_payload": api_payload,
         "supported_network_profile_aliases": list(AIRPLANE_NETWORK_PROFILES),
+        "ios_normalized_network_profile": resolved_net_profile,
         "verification_contract": {
             "zero_egress_by_physics": True,
             "max_allowed_cloud_egress_bytes": 0,
@@ -735,8 +815,100 @@ def build_airplane_mode_sovereign_proof_profile(
                 "TrafficStats UID TX delta=0 B",
                 "WAVE7_VISUAL_RECEIPT",
                 "SELFWARE_IOS_VISUAL_E2E_RECEIPT",
+                "SELFWARE_INVISIBLE_FORCES_RECEIPT",
                 "REALWORLD_QA_RECEIPT",
             ],
+        },
+    }
+
+
+def build_apple_pay_and_device_conditions_profile(
+    *,
+    platform: str,
+    devices: Sequence[str],
+    app_url: str = "bs://<app_id>",
+    test_suite_url: str = "bs://<test_suite_id>",
+    enable_apple_pay: bool = True,
+    enable_biometric: bool = True,
+    enable_camera_injection: bool = False,
+    gps_location: str = DEFAULT_GEOFENCE_COORDINATES["geofence_enter_home"],
+    network_profile: str = "airplane-mode",
+    sim_carrier: str = "no-sim",
+    low_battery_pct: int = 15,
+    test_targets: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Build combined real-world device-conditions profile (Apple Pay, SIM, low battery, bio, GPS, throttling)."""
+    plat = platform.strip().lower()
+    if plat not in ("android", "ios"):
+        raise ValueError(f"Unsupported mobile platform: {platform}")
+    if network_profile not in ALL_ALLOWED_NETWORK_PROFILES:
+        raise ValueError(
+            f"Unsupported BrowserStack networkProfile '{network_profile}'. "
+            f"Allowed: {ALL_ALLOWED_NETWORK_PROFILES}"
+        )
+    if sim_carrier not in SIM_CARRIER_PROFILES:
+        raise ValueError(
+            f"Unsupported sim_carrier '{sim_carrier}'. Allowed: {SIM_CARRIER_PROFILES}"
+        )
+    battery_pct = max(1, min(100, int(low_battery_pct)))
+    normalized_gps = validate_gps_location(gps_location)
+    resolved_net_profile = normalize_network_profile_for_platform(network_profile, plat)
+
+    env_params = {
+        "SELFWARE_QA_PROFILE": "invisible_forces_device_conditions",
+        "SELFWARE_SIM_SHEET": "invisible_forces_coach",
+        "SELFWARE_NETWORK_PROFILE": resolved_net_profile,
+        "SELFWARE_GPS_LOCATION": normalized_gps,
+        "SELFWARE_SIM_CARRIER": sim_carrier,
+        "SELFWARE_LOW_BATTERY_PCT": str(battery_pct),
+        "SELFWARE_LOW_BATTERY_GUARD": "1" if battery_pct <= 20 else "0",
+        "SELFWARE_APPLE_PAY_AIRGAP_GUARD": "1" if (plat == "ios" and enable_apple_pay) else "0",
+        "SELFWARE_REQUIRE_ZERO_EGRESS": "1",
+    }
+    api_payload = _base_app_automate_payload(
+        platform=plat,
+        profile_id="invisible_forces_device_conditions",
+        app_url=app_url,
+        test_suite_url=test_suite_url,
+        devices=list(devices)[:MAX_CONCURRENT_SESSIONS],
+        test_targets=test_targets,
+        env_params=env_params,
+    )
+    api_payload["networkProfile"] = resolved_net_profile
+    api_payload["gpsLocation"] = normalized_gps
+    api_payload["networkLogs"] = False
+    if enable_biometric:
+        api_payload["enableBiometric"] = True
+    if enable_camera_injection:
+        api_payload["enableCameraImageInjection"] = True
+    if plat == "ios" and enable_apple_pay:
+        api_payload["applePay"] = True
+
+    return {
+        "profile_id": "apple_pay_and_device_conditions",
+        "platform": plat,
+        "endpoint": f"{ESPRESSO_API if plat == 'android' else XCUITEST_API}/build",
+        "api_payload": api_payload,
+        "device_conditions": {
+            "applePay": bool(plat == "ios" and enable_apple_pay),
+            "apple_pay_guard_mode": "AIRGAP_PAYMENT_INTENT_LOCAL_ONLY" if plat == "ios" else "n/a_android",
+            "sim_carrier": sim_carrier,
+            "low_battery_pct": battery_pct,
+            "low_battery_saver_active": battery_pct <= 20,
+            "enableBiometric": bool(enable_biometric),
+            "enableCameraImageInjection": bool(enable_camera_injection),
+            "gpsLocation": normalized_gps,
+            "networkProfile": resolved_net_profile,
+            "rawNetworkProfileRequested": network_profile,
+        },
+        "verification_contract": {
+            "max_allowed_cloud_egress_bytes": 0,
+            "max_allowed_biometric_egress_bytes": 0,
+            "requires_l3_burnable_fail_closed": bool(enable_biometric),
+            "requires_apple_pay_passkit_airgap_guard": bool(plat == "ios" and enable_apple_pay),
+            "ios_airplane_normalized_to_no_network": (
+                plat == "ios" and network_profile == "airplane-mode" and resolved_net_profile == "no-network"
+            ),
         },
     }
 
@@ -1843,6 +2015,7 @@ def verify_realworld_session_logs(log_texts: Sequence[str]) -> Dict[str, Any]:
     base_egress = wave7.verify_zero_egress_from_logs(log_texts)
     biometric_samples: List[int] = []
     realworld_receipts: List[Dict[str, Any]] = []
+    invisible_forces_receipts: List[Dict[str, Any]] = []
     violations = list(base_egress["violations"])
 
     for blob in log_texts:
@@ -1855,6 +2028,20 @@ def verify_realworld_session_logs(log_texts: Sequence[str]) -> Dict[str, Any]:
                 biometric_samples.append(bval)
                 if bval > 0:
                     violations.append(f"Non-zero biometric_egress_bytes={bval}: {line.strip()[:160]}")
+
+            m_if = INVISIBLE_FORCES_RECEIPT_RE.search(line)
+            if m_if:
+                try:
+                    if_rec = json.loads(m_if.group(1))
+                except ValueError:
+                    if_rec = None
+                if isinstance(if_rec, dict):
+                    invisible_forces_receipts.append(if_rec)
+                    for k_eg in ("cloud_egress_bytes", "ambient_egress_bytes"):
+                        if k_eg in if_rec and isinstance(if_rec[k_eg], (int, float)) and int(if_rec[k_eg]) > 0:
+                            violations.append(
+                                f"Non-zero {k_eg}={if_rec[k_eg]} in SELFWARE_INVISIBLE_FORCES_RECEIPT"
+                            )
 
             m_rw = REALWORLD_RECEIPT_RE.search(line)
             if m_rw:
@@ -1887,14 +2074,24 @@ def verify_realworld_session_logs(log_texts: Sequence[str]) -> Dict[str, Any]:
                                     "CRITICAL OCR quarantine breach on adversarial_ocr_qr fixture"
                                 )
 
-    # Include REALWORLD_QA_RECEIPT zero-egress proofs alongside Wave 7 receipts
+    # Include REALWORLD_QA_RECEIPT & SELFWARE_INVISIBLE_FORCES_RECEIPT zero-egress proofs
     rw_cloud_zero = [
         int(r["cloud_egress_bytes"])
         for r in realworld_receipts
         if "cloud_egress_bytes" in r
     ]
-    has_proof = base_egress["has_egress_proof"] or len(rw_cloud_zero) > 0
-    all_tx = ([base_egress["max_observed_tx_bytes"]] if base_egress["max_observed_tx_bytes"] is not None else []) + rw_cloud_zero
+    if_cloud_zero = [
+        int(r[k])
+        for r in invisible_forces_receipts
+        for k in ("cloud_egress_bytes", "ambient_egress_bytes")
+        if k in r and isinstance(r[k], (int, float))
+    ]
+    has_proof = base_egress["has_egress_proof"] or len(rw_cloud_zero) > 0 or len(if_cloud_zero) > 0
+    all_tx = (
+        ([base_egress["max_observed_tx_bytes"]] if base_egress["max_observed_tx_bytes"] is not None else [])
+        + rw_cloud_zero
+        + if_cloud_zero
+    )
     max_tx = max(all_tx) if all_tx else None
     zero_cloud_verified = has_proof and max_tx == 0 and len(violations) == 0
     zero_bio_verified = (
@@ -1910,6 +2107,7 @@ def verify_realworld_session_logs(log_texts: Sequence[str]) -> Dict[str, Any]:
         "violations": violations,
         "wave7_egress": base_egress,
         "realworld_receipts": realworld_receipts,
+        "invisible_forces_receipts": invisible_forces_receipts,
     }
 
 
@@ -3028,6 +3226,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Return exit code 0 even when audit defects are detected (status remains honest).",
     )
+    parser.add_argument(
+        "--allow-mcp-fallback",
+        action="store_true",
+        help="Allow falling back to mcp_config.json if BrowserStack env vars are unset.",
+    )
     return parser
 
 
@@ -3131,7 +3334,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     # Strictly guarded live BrowserStack execution (--execute-android / --execute-ios)
-    user, key = load_credentials_from_env()
+    user, key = (
+        load_browserstack_credentials(allow_mcp_fallback=True)
+        if getattr(args, "allow_mcp_fallback", False)
+        else load_credentials_from_env()
+    )
     all_builds: List[Dict[str, Any]] = []
     all_device_results: Dict[str, Dict[str, Any]] = {}
     resolutions: Dict[str, List[Dict[str, Any]]] = {"android": [], "ios": []}

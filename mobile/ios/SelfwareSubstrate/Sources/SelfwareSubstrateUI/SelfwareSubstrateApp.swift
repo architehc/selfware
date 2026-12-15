@@ -109,6 +109,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public private(set) var lastVisionDigestJson: String? = nil
     /// Live partial/final transcript emitted by fail-closed offline `AppleOfflineSpeechService`.
     @Published public private(set) var liveOfflineTranscript: String = ""
+    /// Live runtime waiting state flags routed through `SovereignLoadingRouter` to all 6 artistic canvases.
+    @Published public var isHydratingModels: Bool = false
+    @Published public var modelHydrationLoadedMiB: Double? = nil
+    @Published public var modelHydrationTotalMiB: Double? = nil
+    @Published public var isPqSigningOrExporting: Bool = false
+    @Published public var isVerifyingFormalAirlock: Bool = false
+    @Published public var isVisionOrSensorCapturing: Bool = false
+    @Published public var isAppBuildingOrMigrating: Bool = false
+    @Published public var activeWaitingDetail: String? = nil
+    /// Optional focused style pre-selected when opening `.loadingGallery` via `SELFWARE_SIM_LOADING_STYLE`.
+    @Published public var previewLoadingCanvasStyle: SovereignLoadingCanvasStyle? = nil
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -538,6 +549,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public func triggerGlobalRevokeAllKillSwitch() {
         guard let coreClient = client as? SelfwareCoreClient else { return }
+        isVerifyingFormalAirlock = true
+        activeWaitingDetail = "Revoking all hardware peripheral grants & auditing air-gap posture..."
+        defer {
+            isVerifyingFormalAirlock = false
+            activeWaitingDetail = nil
+        }
         do {
             let receipt = try coreClient.revokePeripheralsTyped(appId: nil)
             _ = try coreClient.setInterfaceEnabled(appId: nil, interfaceId: "*", enabled: false)
@@ -548,6 +565,21 @@ public final class SubstrateAppCoordinator: ObservableObject {
         } catch {
             lastOperationError = error.localizedDescription
             statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Runs an explicit local privacy airlock & peripheral formal audit while surfacing `.celestialOrrery`.
+    public func runPrivacyAirlockVerification() {
+        isVerifyingFormalAirlock = true
+        activeWaitingDetail = "Verifying 0 B cloud egress ledger & peripheral zero-trust airlock..."
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isVerifyingFormalAirlock = false
+                self.activeWaitingDetail = nil
+            }
+            self.refreshFromCore()
+            self.refreshPeripheralAudit()
         }
     }
 
@@ -612,6 +644,72 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public var isThermalThrottled: Bool {
         LiquidSubstrateMotion.isThermalThrottled(thermalLevel)
+    }
+
+    /// True while a voice command is actively thinking, routing, or morphing a micro-app locally.
+    public var isVoiceCommandRunning: Bool {
+        if isMorphing { return true }
+        switch voiceEngine.state {
+        case .routingIntent, .buildingMicroApp:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True while any of the 6 sovereign local runtime waiting/processing phases is active.
+    public var isProcessing: Bool {
+        isVoiceCommandRunning
+            || isHydratingModels
+            || isPqSigningOrExporting
+            || isVerifyingFormalAirlock
+            || isVisionOrSensorCapturing
+            || isAppBuildingOrMigrating
+    }
+
+    /// Active artistic flowy waiting context routed via `SovereignLoadingRouter`, or `nil` when idle.
+    public var activeWaitingContext: SovereignWaitingContext? {
+        SovereignLoadingRouter.resolveActiveContext(
+            isHydratingModels: isHydratingModels,
+            isVoiceCommandRunning: isVoiceCommandRunning,
+            isPqSigningOrExporting: isPqSigningOrExporting,
+            isVerifyingFormalAirlock: isVerifyingFormalAirlock,
+            isVisionOrSensorCapturing: isVisionOrSensorCapturing,
+            isAppBuildingOrMigrating: isAppBuildingOrMigrating,
+            activePrompt: morphPrompt.isEmpty ? nil : morphPrompt,
+            detailSubtitle: activeWaitingDetail,
+            loadedMiB: modelHydrationLoadedMiB,
+            totalMiB: modelHydrationTotalMiB,
+            zeroEgressVerified: airGapHardLock && ledger.cloudBytesSent == 0,
+            isCancellable: isVoiceCommandRunning
+        )
+    }
+
+    /// Updates measured model hydration bytes honestly; passes `nil` when indeterminate.
+    public func updateModelHydrationProgress(loadedMiB: Double?, totalMiB: Double?) {
+        if let loaded = loadedMiB, let total = totalMiB,
+           loaded.isFinite, total.isFinite, loaded >= 0.0, total > 0.0
+        {
+            modelHydrationLoadedMiB = loaded
+            modelHydrationTotalMiB = total
+        } else {
+            modelHydrationLoadedMiB = nil
+            modelHydrationTotalMiB = nil
+        }
+    }
+
+    /// Returns true strictly when at least one local model payload file exists on disk to hydrate.
+    public static func hasHydratableModelPayloads(in directory: URL) -> Bool {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        ) else {
+            return false
+        }
+        let modelExts: Set<String> = ["gguf", "onnx", "onnx_data", "safetensors", "bin"]
+        return entries.contains { url in
+            modelExts.contains(url.pathExtension.lowercased())
+        }
     }
 
     /// Pulses the emerald `KV REUSE ⚡` indicator after a warm KV prefix hit, then settles gracefully.
@@ -830,9 +928,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     /// Calls `sw_mobile_load_models(handle, models_dir_utf8)` off the main thread to verify & load
     /// FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights if present on disk.
-    public func loadLocalModels() {
+    public func loadLocalModels(explicitReload: Bool = false) {
         guard let client else { return }
         let dir = modelsDirectory
+        let shouldSurfaceCanvas = explicitReload || Self.hasHydratableModelPayloads(in: dir)
+        if shouldSurfaceCanvas {
+            isHydratingModels = true
+            modelHydrationLoadedMiB = nil
+            modelHydrationTotalMiB = nil
+        }
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -840,6 +944,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 let updatedLedger = try? client.privacyLedger()
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.isHydratingModels = false
+                    self.modelHydrationLoadedMiB = nil
+                    self.modelHydrationTotalMiB = nil
                     self.modelsReport = report
                     self.inferenceMode = report.isNeuralLiveReady ? .neuralLive : .offlineDeterministic
                     if let updatedLedger {
@@ -849,6 +956,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.isHydratingModels = false
+                    self.modelHydrationLoadedMiB = nil
+                    self.modelHydrationTotalMiB = nil
                     self.inferenceMode = .offlineDeterministic
                     self.statusMessage = error.localizedDescription
                 }
@@ -959,6 +1069,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     public func reinitializePrivacyMode(_ mode: PrivacyMode) {
+        isVerifyingFormalAirlock = true
+        activeWaitingDetail = "Verifying local privacy airlock & reinitializing sovereign vault..."
+        defer {
+            isVerifyingFormalAirlock = false
+            activeWaitingDetail = nil
+        }
         let airGap = (mode == .sovereignDeviceOnly)
         airGapHardLock = airGap
         sovereignLanPairingEnabled = !airGap
@@ -1037,6 +1153,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         accuracy: LocalVisionRecognitionAccuracy? = nil,
         autoDispatch: Bool = true
     ) throws -> VisionContextDigest {
+        isVisionOrSensorCapturing = true
+        activeWaitingDetail = "Running strictly local Apple Vision OCR (\(captureKind), 0 B cloud)..."
+        defer {
+            isVisionOrSensorCapturing = false
+            activeWaitingDetail = nil
+        }
         let outcome = try localVisionEngine.recognizeFastOcrLayout(
             cgImage: image,
             captureKind: captureKind,
@@ -1059,6 +1181,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         accuracy: LocalVisionRecognitionAccuracy? = nil,
         autoDispatch: Bool = true
     ) throws -> VisionContextDigest {
+        isVisionOrSensorCapturing = true
+        activeWaitingDetail = "Running strictly local Apple Vision OCR (\(captureKind), 0 B cloud)..."
+        defer {
+            isVisionOrSensorCapturing = false
+            activeWaitingDetail = nil
+        }
         let outcome = try localVisionEngine.recognizeFastOcrLayout(
             imageData: imageData,
             captureKind: captureKind,
@@ -1318,6 +1446,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
             }
 
             if payload.confirmationNonce.hasPrefix("swbio_"), let coreClient = healthCoreClient {
+                isPqSigningOrExporting = true
+                activeWaitingDetail = "Sealing hardware biometric PQ proof for '\(selectedOption)'..."
                 Task.detached(priority: .userInitiated) { [weak self] in
                     do {
                         let receipt = try coreClient.confirmBiometricIntent(
@@ -1327,6 +1457,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         )
                         await MainActor.run { [weak self] in
                             guard let self else { return }
+                            self.isPqSigningOrExporting = false
+                            self.activeWaitingDetail = nil
                             guard receipt.approved else {
                                 self.lastOperationError = "Hardware biometric intent was not approved."
                                 self.statusMessage = self.lastOperationError
@@ -1340,6 +1472,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     } catch {
                         await MainActor.run { [weak self] in
                             guard let self else { return }
+                            self.isPqSigningOrExporting = false
+                            self.activeWaitingDetail = nil
                             self.lastOperationError = error.localizedDescription
                             self.statusMessage = error.localizedDescription
                         }
@@ -1375,6 +1509,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         chain.rollbackState = .rollingBack
         activeChainExecution = chain
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Restoring pre-chain sovereign workspace & micro-app snapshot..."
         let coreClient = healthCoreClient
         let snapshotId = chain.rollbackSnapshotId
         let targets = chain.rollbackTargets
@@ -1410,6 +1546,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.isAppBuildingOrMigrating = false
+                    self.activeWaitingDetail = nil
                     self.apps = updatedList
                     if let currentId = self.activeAppId,
                        let updatedApp = updatedList.first(where: { $0.appId == currentId })
@@ -1433,6 +1571,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.isAppBuildingOrMigrating = false
+                    self.activeWaitingDetail = nil
                     if var currentChain = self.activeChainExecution {
                         currentChain.rollbackState = .failed(error.localizedDescription)
                         self.activeChainExecution = currentChain
@@ -1447,6 +1587,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Constructs real Rust FFI callbacks for `PqSovereignWalletView`.
     public func makePqWalletActions() -> PqSovereignWalletActions {
         let coreClient = healthCoreClient
+        let setPqBusy: @Sendable (Bool, String?) -> Void = { [weak self] busy, detail in
+            Task { @MainActor [weak self] in
+                self?.isPqSigningOrExporting = busy
+                self?.activeWaitingDetail = busy ? detail : nil
+            }
+        }
         return PqSovereignWalletActions(
             onLoadIdentity: {
                 guard let coreClient else {
@@ -1458,12 +1604,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
+                setPqBusy(true, "Sealing ML-DSA-65 recovery kit export inside local enclave...")
+                defer { setPqBusy(false, nil) }
                 return try coreClient.exportPqRecoveryKey()
             },
             onSplitShamirShares: { m, n, _ in
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
+                setPqBusy(true, "Sealing \(m)-of-\(n) Shamir PQ recovery shares locally...")
+                defer { setPqBusy(false, nil) }
                 return try coreClient.splitPqShamirShares(thresholdM: m, totalN: n)
             },
             onDecodeShamirShare: { share in
@@ -1473,12 +1623,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
+                setPqBusy(true, "Reconstructing & verifying ML-DSA-65 identity from Shamir shares...")
+                defer { setPqBusy(false, nil) }
                 return try coreClient.reconstructPqFromShamirShares(shares, persistToVault: true)
             },
             onApprovePreparedIntent: { intent, proof in
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
+                setPqBusy(true, "Attesting prepared PQ intent '\(intent.op)' via hardware enclave...")
+                defer { setPqBusy(false, nil) }
                 if let nonce = intent.confirmationNonce, nonce.hasPrefix("swbio_") {
                     let res = try coreClient.confirmBiometricIntent(
                         nonce: nonce,
@@ -1531,6 +1685,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
+                setPqBusy(true, "Cryptographically shredding PQ identity & enclave keys...")
+                defer { setPqBusy(false, nil) }
                 return try coreClient.shredPqIdentity(alsoDeletePlatformKeys: true)
             }
         )
@@ -1543,6 +1699,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
             return
         }
         activeClarification = nil
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Unfolding micro-app adjustment: \(option.label)..."
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let updated = try coreClient.applyClarification(
@@ -1552,12 +1710,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 )
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.isAppBuildingOrMigrating = false
+                    self.activeWaitingDetail = nil
                     self.apps = self.apps.map { $0.appId == updated.appId ? updated : $0 }
                     self.statusMessage = "Updated to \(option.label) · 0 B cloud."
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.statusMessage = error.localizedDescription
+                    guard let self else { return }
+                    self.isAppBuildingOrMigrating = false
+                    self.activeWaitingDetail = nil
+                    self.statusMessage = error.localizedDescription
                 }
             }
         }
@@ -1577,6 +1740,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
             return
         }
 
+        let classifiedPhase = SovereignLoadingRouter.classifyPhase(forIntent: actionId)
+        if classifiedPhase == .pqSigningAttestation {
+            isPqSigningOrExporting = true
+            activeWaitingDetail = "Sealing encrypted vault action '\(actionId)' locally..."
+        } else if classifiedPhase == .visionOcrSensorCapture {
+            isVisionOrSensorCapturing = true
+            activeWaitingDetail = "Capturing local vision/sensor action '\(actionId)'..."
+        }
+
         // Convert `[String: Any]` to strictly `Sendable` `[String: JsonValue]` before crossing task boundary.
         let sendableInputs = inputs.mapValues { JsonValue.fromAny($0) }
 
@@ -1592,6 +1764,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 )
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    if classifiedPhase == .pqSigningAttestation {
+                        self.isPqSigningOrExporting = false
+                        self.activeWaitingDetail = nil
+                    } else if classifiedPhase == .visionOcrSensorCapture {
+                        self.isVisionOrSensorCapturing = false
+                        self.activeWaitingDetail = nil
+                    }
                     withAnimation(.easeInOut(duration: 0.18)) {
                         self.activeRenderedState = result.renderedState
                         self.activeAppState = self.activeAppState.merging(result.renderedState.stringStateValues) { _, live in live }
@@ -1606,8 +1785,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.lastOperationError = error.localizedDescription
-                    self?.statusMessage = error.localizedDescription
+                    guard let self else { return }
+                    if classifiedPhase == .pqSigningAttestation {
+                        self.isPqSigningOrExporting = false
+                        self.activeWaitingDetail = nil
+                    } else if classifiedPhase == .visionOcrSensorCapture {
+                        self.isVisionOrSensorCapturing = false
+                        self.activeWaitingDetail = nil
+                    }
+                    self.lastOperationError = error.localizedDescription
+                    self.statusMessage = error.localizedDescription
                 }
             }
         }
@@ -1618,6 +1805,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public func applyDirectCustomization(appId: String, patchJson: String) -> String? {
         guard let coreClient = client as? SelfwareCoreClient else {
             return "Native Selfware core handle unavailable."
+        }
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Applying direct micro-app patch locally..."
+        defer {
+            isAppBuildingOrMigrating = false
+            activeWaitingDetail = nil
         }
         do {
             _ = try coreClient.editMicroAppDirectJson(appId: appId, patchJson: patchJson)
@@ -1636,6 +1829,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public func rollbackApp(appId: String) {
         guard let client else { return }
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Unfolding previous verified micro-app snapshot..."
+        defer {
+            isAppBuildingOrMigrating = false
+            activeWaitingDetail = nil
+        }
         do {
             let reverted = try client.rollbackMicroApp(appId: appId)
             apps = try client.listMicroApps()
@@ -1816,8 +2015,33 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case visionSelfMaintenance = "vision_self_maintenance"
     case hardwareExperimentLab = "hardware_experiment_lab"
     case sovereignSaasCowork = "sovereign_saas_cowork"
+    case loadingGallery = "loading_gallery"
+    case invisibleForcesCoach = "invisible_forces_coach"
 
     public var id: String { rawValue }
+
+    /// Resolves a launch environment dictionary (`SELFWARE_SIM_SHEET`) to a modal sheet route.
+    public static func fromLaunchEnvironment(_ env: [String: String]) -> SubstrateModalSheet? {
+        guard let raw = env["SELFWARE_SIM_SHEET"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        switch raw {
+        case "privacy": return .privacyPeripherals
+        case "models": return .models
+        case "workspace": return .workspaceScm
+        case "pq_wallet": return .pqWallet
+        case "live_sculptor": return .liveSculptor
+        case "pq_percolator_publish": return .pqPercolatorPublish
+        case "hardware_setup_poh": return .hardwareSetupPoh
+        case "markdown_context": return .markdownContext
+        case "switch": return .switchApp
+        case "loading_gallery": return .loadingGallery
+        case "invisible_forces_coach", "invisible_forces": return .invisibleForcesCoach
+        default: return Self(rawValue: raw)
+        }
+    }
 
     /// The 4 canonical sovereign flagship studios reachable in 1 tap from the compact Thumb Capsule.
     public static let flagshipStudios: [SubstrateModalSheet] = [
@@ -1859,6 +2083,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .models: return "On-Device Models"
         case .workspaceScm: return "Encrypted Workspace SCM"
         case .pqWallet: return "PQ Sovereign Wallet"
+        case .loadingGallery: return "Sovereign Flowy Canvases"
+        case .invisibleForcesCoach: return "Invisible Forces & Smart Coach"
         }
     }
 
@@ -1880,6 +2106,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .models: return "Models"
         case .workspaceScm: return "Vault"
         case .pqWallet: return "Wallet"
+        case .loadingGallery: return "Canvases"
+        case .invisibleForcesCoach: return "Forces"
         }
     }
 
@@ -1895,6 +2123,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .visionSelfMaintenance: return "Mirage-UI 22 MB · 3-Tier VLM · 16 Camera & Sensor Tools"
         case .hardwareExperimentLab: return "RTL-SDR RX · IMU · Audio DSP · Video ROI · Replay AI Sandbox"
         case .sovereignSaasCowork: return "16 Zero-Subscription SaaS Apps · Offline STT · $1,371/mo Saved"
+        case .loadingGallery: return "6 Live Native Generative Waiting Canvases · 0 B Cloud"
+        case .invisibleForcesCoach: return "RX-Only RF · Nyquist FFT · Quarantine · Forgiving Coach · Apple Pay"
         default: return studioTitle
         }
     }
@@ -1917,6 +2147,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .models: return "square.stack.3d.up"
         case .workspaceScm: return "externaldrive.badge.checkmark"
         case .pqWallet: return "key.fill"
+        case .loadingGallery: return "sparkles"
+        case .invisibleForcesCoach: return "waveform.badge.magnifyingglass"
         }
     }
 
@@ -1932,6 +2164,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .visionSelfMaintenance: return "0\u{00A0}B VISION"
         case .hardwareExperimentLab: return "0\u{00A0}B LAB"
         case .sovereignSaasCowork: return "0\u{00A0}B SAAS"
+        case .loadingGallery: return "6 CANVASES"
+        case .invisibleForcesCoach: return "0\u{00A0}B SENSORS"
         default: return "LOCAL"
         }
     }
@@ -2332,6 +2566,18 @@ public struct SubstrateRootView: View {
             VStack(spacing: 0) {
                 if coordinator.isMorphing {
                     streamingMorphBanner
+                } else if let waitingContext = coordinator.activeWaitingContext {
+                    SovereignFlowyLoadingView(
+                        context: waitingContext,
+                        compact: true,
+                        scrollable: false,
+                        onCancel: waitingContext.isCancellable ? {
+                            coordinator.voiceEngine.cancel()
+                        } : nil
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 } else if voiceEngine.state != .idle {
                     transientVoiceStatusRibbon
                 }
@@ -2693,8 +2939,7 @@ public struct SubstrateRootView: View {
                 devicePromptResult: coordinator.devicePromptResult,
                 lastKillSwitchReceipt: coordinator.lastKillSwitchReceipt,
                 onRefresh: {
-                    coordinator.refreshFromCore()
-                    coordinator.refreshPeripheralAudit()
+                    coordinator.runPrivacyAirlockVerification()
                 },
                 onPrivacyModeChanged: { coordinator.reinitializePrivacyMode($0) },
                 onSelectScopeApp: { coordinator.selectPeripheralScope(appId: $0) },
@@ -2721,7 +2966,7 @@ public struct SubstrateRootView: View {
                 airGapHardLock: coordinator.airGapHardLock,
                 compatibilityReport: coordinator.modelCompatibilityReport,
                 onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: true) },
-                onReloadModels: { coordinator.loadLocalModels() },
+                onReloadModels: { coordinator.loadLocalModels(explicitReload: true) },
                 onClose: { activeSheet = nil }
             )
         case .workspaceScm:
@@ -2801,6 +3046,23 @@ public struct SubstrateRootView: View {
         case .sovereignSaasCowork:
             SovereignSaasCoworkStudioView(
                 scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .loadingGallery:
+            SovereignFlowyLoadingGalleryView(
+                initialSelectedStyle: coordinator.previewLoadingCanvasStyle,
+                zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
+                measuredLoadedMiB: coordinator.modelHydrationLoadedMiB,
+                measuredTotalMiB: coordinator.modelHydrationTotalMiB,
+                onClose: {
+                    coordinator.previewLoadingCanvasStyle = nil
+                    activeSheet = nil
+                }
+            )
+        case .invisibleForcesCoach:
+            InvisibleForcesAndCoachView(
+                client: coordinator.healthCoreClient,
+                airGapHardLock: coordinator.airGapHardLock,
                 onClose: { activeSheet = nil }
             )
         }
@@ -3051,6 +3313,40 @@ public struct SubstrateRootView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("app_switcher_flagship_studios")
+
+            Button {
+                activeSheet = .invisibleForcesCoach
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SubstrateModalSheet.invisibleForcesCoach.studioSfSymbol)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .frame(width: 24)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(SubstrateModalSheet.invisibleForcesCoach.studioTitle)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                        Text(SubstrateModalSheet.invisibleForcesCoach.studioSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    HonestStatusBadge(SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel, level: .verified)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .background(SelfwarePalette.panel)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .reportHigTouchTarget(id: "switcher_invisible_forces_coach")
+            .accessibilityIdentifier("switcher_invisible_forces_coach")
+            .accessibilityLabel("Launch Invisible Forces and Smart Coach")
 
             let isCanvasSelected = coordinator.activeAppId == nil
             let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
@@ -3336,6 +3632,19 @@ public struct SubstrateRootView: View {
                 }
             }
             LivingTelemetryShimmerRibbon(accentColor: coordinator.dynamicAccentColor, calmMode: calmMode)
+            SovereignFlowyLoadingView(
+                context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
+                    for: .voiceThinkingMorph,
+                    subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
+                    zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
+                    isCancellable: true
+                ),
+                compact: true,
+                scrollable: false,
+                onCancel: {
+                    coordinator.voiceEngine.cancel()
+                }
+            )
             Text("\"\(coordinator.morphPrompt)\"")
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textPrimary)

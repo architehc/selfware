@@ -970,39 +970,14 @@ pub fn quarantine_sensor_payload(
     modality: SensorModality,
     raw_decoded: &str,
 ) -> UntrustedSensorEnvelope {
-    let mut sanitized = String::with_capacity(raw_decoded.len());
-    let mut neutralized = 0usize;
-
-    // Neutralize ASCII control chars (except \n and \t) and Unicode BiDi smuggling chars.
-    for ch in raw_decoded.chars() {
-        let is_bidi = matches!(
-            ch,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
-        );
-        let is_bad_ctrl = ch.is_control() && ch != '\n' && ch != '\t';
-        if is_bidi || is_bad_ctrl {
-            neutralized += 1;
-        } else {
-            sanitized.push(ch);
-        }
-    }
-
-    // Case-insensitively neutralize any embedded quarantine open/close tag breakout attempts.
-    for forbidden in [
+    let res = crate::invisible_forces::sanitize_and_quarantine_payload(
+        raw_decoded,
         UNTRUSTED_SENSOR_PAYLOAD_OPEN,
         UNTRUSTED_SENSOR_PAYLOAD_CLOSE,
-        "<UNTRUSTED_VISION_OCR>",
-        "</UNTRUSTED_VISION_OCR>",
-        "<SYSTEM>",
-        "</SYSTEM>",
-    ] {
-        let lower_target = forbidden.to_ascii_lowercase();
-        while let Some(pos) = sanitized.to_ascii_lowercase().find(&lower_target) {
-            let end = pos + forbidden.len();
-            sanitized.replace_range(pos..end, "[NEUTRALIZED_TAG]");
-            neutralized += 1;
-        }
-    }
+    );
+    let sanitized = res.sanitized_body;
+    let neutralized =
+        res.stripped_scalars + res.normalized_fullwidth_brackets + res.neutralized_tags;
 
     let wrapped_text = format!(
         "{UNTRUSTED_SENSOR_PAYLOAD_OPEN}\n[modality={}]\n{sanitized}\n{UNTRUSTED_SENSOR_PAYLOAD_CLOSE}",
@@ -2212,6 +2187,63 @@ pub fn run_experiment_pipeline(
                     quarantined_summary: Some(frame.quarantined),
                     window_sha256: digest,
                 }
+            } else if manifest.rf_config.rx_freq_mhz == 137 {
+                // NOAA APT 137 MHz sync-A 1040 Hz tone + IR cloud strip telemetry
+                let sr = 8_000.0;
+                let samples: Vec<f64> = (0..128)
+                    .map(|i| 0.65 * (2.0 * PI * 1_040.0 * (i as f64) / sr).sin())
+                    .collect();
+                let spec = compute_real_dft_spectrum(&samples, sr);
+                let env = quarantine_sensor_payload(
+                    SensorModality::RtlSdrRadio,
+                    "noaa_apt_137mhz sync_a=1040hz ir_ch4_lines=480",
+                );
+                ExperimentRunReceipt {
+                    exp_id: manifest.exp_id.clone(),
+                    run_seq,
+                    gate_decision: gate,
+                    resolved_source,
+                    taint_quarantined: true,
+                    isolation_tier: manifest.isolation.tier,
+                    scorecard: ExperimentScorecard {
+                        accuracy_bps: 10_000,
+                        latency_ms: 5,
+                        ram_mb: 56,
+                        egress_bytes: 0,
+                        peak_freq_hz: spec.peak_freq_hz,
+                        detections_count: 1,
+                    },
+                    quarantined_summary: Some(env),
+                    window_sha256: sha256_hex(b"noaa_apt_137mhz"),
+                }
+            } else if manifest.exp_id == "rtl_sdr_spectrum_interference_hunter" {
+                let sr = 2_400_000.0;
+                let samples: Vec<f64> = (0..128)
+                    .map(|i| 0.55 * (2.0 * PI * 300_000.0 * (i as f64) / sr).sin())
+                    .collect();
+                let spec = compute_real_dft_spectrum(&samples, sr);
+                let env = quarantine_sensor_payload(
+                    SensorModality::RtlSdrRadio,
+                    "rfi_sweep freq=24_1766mhz peak_spur=144.39mhz snr=+26.4db",
+                );
+                ExperimentRunReceipt {
+                    exp_id: manifest.exp_id.clone(),
+                    run_seq,
+                    gate_decision: gate,
+                    resolved_source,
+                    taint_quarantined: true,
+                    isolation_tier: manifest.isolation.tier,
+                    scorecard: ExperimentScorecard {
+                        accuracy_bps: 10_000,
+                        latency_ms: 4,
+                        ram_mb: 52,
+                        egress_bytes: 0,
+                        peak_freq_hz: spec.peak_freq_hz,
+                        detections_count: 1,
+                    },
+                    quarantined_summary: Some(env),
+                    window_sha256: sha256_hex(b"rfi_sweep_24_1766"),
+                }
             } else {
                 let pkt = generate_ism433_ook_fixture(2, 218, 54);
                 let decoded = decode_ism433_ook_envelope(&pkt.ook_envelope);
@@ -2958,6 +2990,306 @@ pub fn canonical_starter_experiments() -> Vec<ExperimentWorkspaceManifest> {
         starter_camera_macro_fewshot_inspector(),
         starter_video_kinematics_motion_lab(),
     ]
+}
+
+/// Studio #9 Template 7: `rtl_sdr_noaa_weather_sat` (137 MHz RX-only NOAA APT decoder).
+pub fn studio_rtl_sdr_noaa_weather_sat() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "rtl_sdr_noaa_weather_sat".to_string(),
+        title: "NOAA Weather Sat APT Decoder".to_string(),
+        description: "Demodulates VHF 137 MHz NOAA polar-orbiting weather satellite APT passes into offline infrared and visible cloud strips (RX-only).".to_string(),
+        modality: SensorModality::RtlSdrRadio,
+        ai_task: ExperimentAiTask::DspDemodulator,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::RtlSdrRadio,
+            tx_allowed: false,
+            rx_freq_mhz: 137,
+            sample_rate_hz: 1_024_000,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::RtlSdrRadio, false),
+        tier_min_ram_mb: 320,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 8: `rtl_sdr_spectrum_interference_hunter` (24–1766 MHz RX-only RFI sweep).
+pub fn studio_rtl_sdr_spectrum_interference_hunter() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "rtl_sdr_spectrum_interference_hunter".to_string(),
+        title: "RF Spectrum Interference Hunter".to_string(),
+        description: "Sweeps 24-1766 MHz power spectral density locally to isolate switching-supply noise spurs and harmonic RFI.".to_string(),
+        modality: SensorModality::RtlSdrRadio,
+        ai_task: ExperimentAiTask::FftAnomalyDetector,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::RtlSdrRadio,
+            tx_allowed: false,
+            rx_freq_mhz: 144,
+            sample_rate_hz: 2_400_000,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::RtlSdrRadio, false),
+        tier_min_ram_mb: 256,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 9: `imu_seismograph_and_gait_lab` (200 Hz 6-axis IMU + Barometer).
+pub fn studio_imu_seismograph_and_gait_lab() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "imu_seismograph_and_gait_lab".to_string(),
+        title: "Seismograph & Gait Cadence Lab".to_string(),
+        description: "Measures floor micro-tremors and stride cadence symmetry locally using 200 Hz IMU filtering with zero cloud upload.".to_string(),
+        modality: SensorModality::AccelerometerImu,
+        ai_task: ExperimentAiTask::FftAnomalyDetector,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::AccelerometerImu,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 200,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::AccelerometerImu, false),
+        tier_min_ram_mb: 320,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 10: `sensor_fusion_plumb_level_and_fall_lab` (`L3_BURNABLE` 9-axis fusion).
+pub fn studio_sensor_fusion_plumb_level_and_fall_lab() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "sensor_fusion_plumb_level_and_fall_lab".to_string(),
+        title: "Plumb Level & Fall-Fusion Lab".to_string(),
+        description: "Runs 9-axis sensor fusion for spirit-level alignment and fall kinematics strictly in L3_BURNABLE RAM.".to_string(),
+        modality: SensorModality::AccelerometerImu,
+        ai_task: ExperimentAiTask::KinematicsTracker,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::AccelerometerImu,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 120,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::AccelerometerImu, true),
+        tier_min_ram_mb: 320,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 11: `ble_magnetometer_stud_and_microclimate_lab`.
+pub fn studio_ble_magnetometer_stud_and_microclimate_lab() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "ble_magnetometer_stud_and_microclimate_lab".to_string(),
+        title: "BLE Magnetometer & Microclimate".to_string(),
+        description: "Maps ferrous anomalies via the 3-axis magnetometer while logging passive local BLE environmental beacons.".to_string(),
+        modality: SensorModality::BarometerMagnetometer,
+        ai_task: ExperimentAiTask::FftAnomalyDetector,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::BarometerMagnetometer,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 100,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::BarometerMagnetometer, false),
+        tier_min_ram_mb: 256,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 12: `audio_bioacoustic_bird_and_instrument_lab`.
+pub fn studio_audio_bioacoustic_bird_and_instrument_lab() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "audio_bioacoustic_bird_and_instrument_lab".to_string(),
+        title: "Bioacoustic Bird & Instrument Lab".to_string(),
+        description: "Visualizes bird-call harmonics and instrument strobe tuning on an offline 48 kHz spectrogram.".to_string(),
+        modality: SensorModality::AudioMicrophoneDsp,
+        ai_task: ExperimentAiTask::FftAnomalyDetector,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::AudioMicrophoneDsp,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 48_000,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::AudioMicrophoneDsp, false),
+        tier_min_ram_mb: 384,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 13: `audio_room_acoustics_and_decibel_lab`.
+pub fn studio_audio_room_acoustics_and_decibel_lab() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "audio_room_acoustics_and_decibel_lab".to_string(),
+        title: "Room Acoustics & RT60 Decibel Lab".to_string(),
+        description: "Measures A-weighted dB SPL, octave room modes, and RT60 reverberation decay from local impulse responses.".to_string(),
+        modality: SensorModality::AudioMicrophoneDsp,
+        ai_task: ExperimentAiTask::FftAnomalyDetector,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::AudioMicrophoneDsp,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 48_000,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::AudioMicrophoneDsp, false),
+        tier_min_ram_mb: 320,
+        kv_precision: ExperimentKvPrecision::RotatedQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 14: `video_smart_motion_zone_timelapse`.
+pub fn studio_video_smart_motion_zone_timelapse() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "video_smart_motion_zone_timelapse".to_string(),
+        title: "Smart Motion-Zone Timelapse".to_string(),
+        description: "Captures ROI-masked local motion events and 3D-print or plant timelapses strictly on-device.".to_string(),
+        modality: SensorModality::CameraImageRoi,
+        ai_task: ExperimentAiTask::FewShotVisionHead,
+        requested_source: SensorSourceMode::LiveHardware,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::CameraImageRoi,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 30,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::CameraImageRoi, false),
+        tier_min_ram_mb: 512,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 15: `voice_to_lora_local_training_sandbox`.
+pub fn studio_voice_to_lora_local_training_sandbox() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "voice_to_lora_local_training_sandbox".to_string(),
+        title: "Voice-to-LoRA Local Sandbox".to_string(),
+        description: "Fine-tunes rank-8 4-bit LoRA adapters from voice notes and sensor annotations under strict thermal/battery/RAM gates.".to_string(),
+        modality: SensorModality::AudioMicrophoneDsp,
+        ai_task: ExperimentAiTask::FunctionGemmaStyleLora,
+        requested_source: SensorSourceMode::DeterministicReplayFixture,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::AudioMicrophoneDsp,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 16_000,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalLlmToolPlanner,
+        isolation: default_isolation_policy(SensorModality::AudioMicrophoneDsp, false),
+        tier_min_ram_mb: 768,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Studio #9 Template 16: `deterministic_sensor_replay_eval_harness`.
+pub fn studio_deterministic_sensor_replay_eval_harness() -> ExperimentWorkspaceManifest {
+    ExperimentWorkspaceManifest {
+        schema_version: EXPERIMENT_LAB_SCHEMA_VERSION,
+        exp_id: "deterministic_sensor_replay_eval_harness".to_string(),
+        title: "Deterministic Replay Eval Harness".to_string(),
+        description: "Replays recorded RF, IMU, audio, and video fixtures bit-for-bit to verify model accuracy regressions before promotion.".to_string(),
+        modality: SensorModality::BarometerMagnetometer,
+        ai_task: ExperimentAiTask::TinyClassifierTrain,
+        requested_source: SensorSourceMode::DeterministicReplayFixture,
+        rf_config: RfHardwareConfig {
+            modality: SensorModality::BarometerMagnetometer,
+            tx_allowed: false,
+            rx_freq_mhz: 0,
+            sample_rate_hz: 100,
+        },
+        transport: SensorBridgeTransport::LocalOnDevice,
+        target_sink: ExperimentSinkPrivilege::LocalReadOnlyScorecard,
+        isolation: default_isolation_policy(SensorModality::BarometerMagnetometer, false),
+        tier_min_ram_mb: 384,
+        kv_precision: ExperimentKvPrecision::GsqQ4_0,
+        active_checkpoint_id: None,
+        previous_checkpoint_id: None,
+    }
+}
+
+/// Return all 16 Studio #9 experiment manifests (the 6 Lean-locked starters plus the 10 remaining
+/// Studio #9 hardware/AI lab programs) in deterministic order.
+pub fn canonical_16_experiments() -> Vec<ExperimentWorkspaceManifest> {
+    let mut all = canonical_starter_experiments();
+    all.extend([
+        studio_rtl_sdr_noaa_weather_sat(),
+        studio_rtl_sdr_spectrum_interference_hunter(),
+        studio_imu_seismograph_and_gait_lab(),
+        studio_sensor_fusion_plumb_level_and_fall_lab(),
+        studio_ble_magnetometer_stud_and_microclimate_lab(),
+        studio_audio_bioacoustic_bird_and_instrument_lab(),
+        studio_audio_room_acoustics_and_decibel_lab(),
+        studio_video_smart_motion_zone_timelapse(),
+        studio_voice_to_lora_local_training_sandbox(),
+        studio_deterministic_sensor_replay_eval_harness(),
+    ]);
+    all
+}
+
+/// Resolve any of the 6 starter IDs, 10 extended Studio #9 IDs, or 6 Studio #9 UI alias IDs into a
+/// runnable [`ExperimentWorkspaceManifest`].
+pub fn resolve_studio_experiment_manifest(exp_id: &str) -> Option<ExperimentWorkspaceManifest> {
+    let norm = exp_id.trim();
+    if let Some(found) = canonical_16_experiments()
+        .into_iter()
+        .find(|m| m.exp_id == norm)
+    {
+        return Some(found);
+    }
+    match norm {
+        "rtl_sdr_adsb_local_radar" => Some(starter_rtl_sdr_adsb_radar()),
+        "rtl_sdr_ism433_home_telemetry" => Some(starter_rtl_sdr_ism433_sensors()),
+        "imu_motor_bearing_vibration_ai" => Some(starter_imu_bearing_vibration_ai()),
+        "audio_acoustic_machine_and_leak_ai" => Some(starter_audio_acoustic_anomaly_dsp()),
+        "camera_fewshot_defect_inspector" => Some(starter_camera_macro_fewshot_inspector()),
+        "video_highspeed_kinematics_lab" => Some(starter_video_kinematics_motion_lab()),
+        _ => None,
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3788,5 +4120,44 @@ mod tests {
         let asym_kin = generate_video_kinematics_fixture(30.0, 64, true);
         assert!(asym_kin.rom_deg > smooth_kin.rom_deg + 10.0);
         assert!(asym_kin.quarantined.quarantine_wrapped);
+    }
+
+    #[test]
+    fn canonical_16_experiments_validate_and_execute_end_to_end() {
+        let starters = canonical_starter_experiments();
+        assert_eq!(starters.len(), 6);
+
+        let all_16 = canonical_16_experiments();
+        assert_eq!(all_16.len(), 16);
+
+        for manifest in &all_16 {
+            validate_experiment_manifest(manifest)
+                .unwrap_or_else(|e| panic!("experiment '{}' must validate: {e}", manifest.exp_id));
+            let tel = ExperimentRuntimeTelemetry::healthy_flagship(false);
+            let receipt = run_experiment_pipeline(manifest, &tel, 1, false);
+            assert!(
+                receipt.gate_decision.is_allowed(),
+                "experiment '{}' must be admitted: {:?}",
+                manifest.exp_id,
+                receipt.gate_decision
+            );
+            assert_eq!(receipt.scorecard.egress_bytes, 0);
+            assert_eq!(receipt.scorecard.accuracy_bps, 10_000);
+        }
+
+        // Studio #9 UI alias IDs also resolve cleanly.
+        for alias in [
+            "rtl_sdr_adsb_local_radar",
+            "rtl_sdr_ism433_home_telemetry",
+            "imu_motor_bearing_vibration_ai",
+            "audio_acoustic_machine_and_leak_ai",
+            "camera_fewshot_defect_inspector",
+            "video_highspeed_kinematics_lab",
+        ] {
+            assert!(
+                resolve_studio_experiment_manifest(alias).is_some(),
+                "alias '{alias}' must resolve"
+            );
+        }
     }
 }

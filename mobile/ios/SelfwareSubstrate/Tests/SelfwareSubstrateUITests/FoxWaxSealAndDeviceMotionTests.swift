@@ -70,4 +70,48 @@ final class FoxWaxSealAndDeviceMotionTests: XCTestCase {
         )
         XCTAssertEqual(FoxWaxSealState.allCases.count, 4)
     }
+
+    func testIpadAirM3IdentifiersResolveToMarketingNameAndBentoPencilGlide() {
+        for machine in ["iPad15,3", "iPad15,4"] {
+            let identity = DeviceHardwareIdentity.resolve(hwMachine: machine)
+            XCTAssertEqual(identity.marketingName, "iPad Air 11 (M3)")
+            XCTAssertEqual(identity.hardwareTier, .ipadProPencil)
+            XCTAssertTrue(identity.supportsApplePencil)
+            XCTAssertTrue(identity.supportsBarometer)
+            XCTAssertFalse(identity.supportsCoreHaptics)
+            XCTAssertEqual(
+                IosDeviceMotionSignature.forHardwareTier(identity.hardwareTier),
+                .bentoPencilGlide
+            )
+        }
+
+        for machine in ["iPad15,5", "iPad15,6"] {
+            let identity = DeviceHardwareIdentity.resolve(hwMachine: machine)
+            XCTAssertEqual(identity.marketingName, "iPad Air 13 (M3)")
+            XCTAssertNotEqual(identity.marketingName, machine)
+            XCTAssertEqual(identity.hardwareTier, .ipadProPencil)
+            XCTAssertTrue(identity.supportsApplePencil)
+            XCTAssertTrue(identity.supportsBarometer)
+            XCTAssertFalse(identity.supportsCoreHaptics)
+            XCTAssertEqual(
+                IosDeviceMotionSignature.forHardwareTier(identity.hardwareTier),
+                .bentoPencilGlide
+            )
+
+            let studio = LiveUiSculptorState(hardwareIdentity: identity)
+            XCTAssertEqual(studio.deviceDisplayName, "iPad Air 13 (M3)")
+            XCTAssertEqual(studio.deviceTier, .ipadProPencil)
+        }
+
+        // iPad (11th gen, A16) remains honestly mapped on iPad15,7 / iPad15,8
+        for machine in ["iPad15,7", "iPad15,8"] {
+            let identity = DeviceHardwareIdentity.resolve(hwMachine: machine)
+            XCTAssertEqual(identity.marketingName, "iPad (11th gen)")
+            XCTAssertEqual(identity.hardwareTier, .ipad9thGen)
+            XCTAssertEqual(
+                IosDeviceMotionSignature.forHardwareTier(identity.hardwareTier),
+                .balancedSlatePulse
+            )
+        }
+    }
 }

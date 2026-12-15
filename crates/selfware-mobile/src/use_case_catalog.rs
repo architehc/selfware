@@ -24,6 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_archetype_catalog::{solve_universal_aa_accent, OklchColor};
 use crate::layout::{AppLayoutTemplate, ResponsiveColumns};
 use crate::micro_app::{
     validate_micro_app_bundle, AmbientCurveBackdrop, CurvePolarity, ExportFormat, GuardrailCheck,
@@ -2253,6 +2254,934 @@ fn build_freelance_time_invoice(model_id: &str) -> MicroAppBundle {
     }
 }
 
+// ============================================================================
+// Invisible Forces & Smart Coaching Blueprints (6 New + uc1..uc6 Reconciliation)
+// ============================================================================
+
+/// Closed enum of the 6 sovereign Invisible-Forces & Smart-Coaching blueprints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvisibleForcesBlueprintId {
+    /// Passive RX-only RTL-SDR (`24–1766 MHz`) + 3-axis magnetometer EMF & RFI navigator.
+    InvisibleForcesNavigator,
+    /// 16 kHz audible FFT + >=44.1/48 kHz ultrasonic check & IMU bearing vibration lab.
+    AcousticVibrationLab,
+    /// Passive BLE tracker & local Wi-Fi hygiene inspector (`<UNTRUSTED_SENSOR_PAYLOAD>`).
+    PassiveNetBleHygiene,
+    /// Barometric pressure delta, ambient lux glare & non-diagnostic comfort coach.
+    EnvironmentalComfortCoach,
+    /// Camera / Mirage-UI OCR quarantine (`<UNTRUSTED_VISION_OCR>`) & Fresh-Style field inspector.
+    MirageFieldInspector,
+    /// Messy-input forgiving productivity & micro-habit coach with 1-tap snooze & Undo.
+    SmartHabitCoach,
+}
+
+impl InvisibleForcesBlueprintId {
+    /// All 6 Invisible-Forces & Smart-Coaching blueprints in canonical order.
+    pub const ALL: &'static [Self; 6] = &[
+        Self::InvisibleForcesNavigator,
+        Self::AcousticVibrationLab,
+        Self::PassiveNetBleHygiene,
+        Self::EnvironmentalComfortCoach,
+        Self::MirageFieldInspector,
+        Self::SmartHabitCoach,
+    ];
+
+    /// Stable wire `app_id` (`^[a-z0-9_-]{1,48}$`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvisibleForcesNavigator => "invisible_forces_navigator",
+            Self::AcousticVibrationLab => "acoustic_vibration_lab",
+            Self::PassiveNetBleHygiene => "passive_net_ble_hygiene",
+            Self::EnvironmentalComfortCoach => "environmental_comfort_coach",
+            Self::MirageFieldInspector => "mirage_field_inspector",
+            Self::SmartHabitCoach => "smart_habit_coach",
+        }
+    }
+
+    /// Resolve a blueprint ID string or short alias.
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "invisible_forces_navigator" | "rf_navigator" | "rtl_sdr_navigator" => {
+                Some(Self::InvisibleForcesNavigator)
+            }
+            "acoustic_vibration_lab" | "acoustic_lab" | "ultrasonic_lab" => {
+                Some(Self::AcousticVibrationLab)
+            }
+            "passive_net_ble_hygiene" | "ble_hygiene" | "wifi_hygiene" => {
+                Some(Self::PassiveNetBleHygiene)
+            }
+            "environmental_comfort_coach" | "comfort_coach" | "baro_lux" => {
+                Some(Self::EnvironmentalComfortCoach)
+            }
+            "mirage_field_inspector" | "mirage_inspector" | "ocr_inspector" => {
+                Some(Self::MirageFieldInspector)
+            }
+            "smart_habit_coach" | "habit_coach" | "smart_coach" => Some(Self::SmartHabitCoach),
+            _ => None,
+        }
+    }
+
+    /// High-level vertical category label.
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::InvisibleForcesNavigator | Self::AcousticVibrationLab => {
+                "invisible_forces_sensors"
+            }
+            Self::PassiveNetBleHygiene | Self::MirageFieldInspector => "field_hygiene_and_ocr",
+            Self::EnvironmentalComfortCoach | Self::SmartHabitCoach => "coaching_and_wellness",
+        }
+    }
+
+    /// Example single-sentence voice command that creates this blueprint on-device.
+    pub const fn sample_voice_prompt(self) -> &'static str {
+        match self {
+            Self::InvisibleForcesNavigator => {
+                "Open passive RX-only RTL-SDR spectrum and magnetometer EMF invisible forces navigator"
+            }
+            Self::AcousticVibrationLab => {
+                "Launch 16 kHz acoustic FFT, 48 kHz ultrasonic check, and IMU vibration lab"
+            }
+            Self::PassiveNetBleHygiene => {
+                "Scan passive BLE beacons and local Wi-Fi security hygiene inside untrusted quarantine"
+            }
+            Self::EnvironmentalComfortCoach => {
+                "Track barometric pressure drops, ambient lux glare, and non-diagnostic comfort tips"
+            }
+            Self::MirageFieldInspector => {
+                "Inspect camera Mirage OCR field labels inside untrusted quarantine fence"
+            }
+            Self::SmartHabitCoach => {
+                "Open smart forgiving habit coach with messy input parsing, 1-tap snooze, and undo"
+            }
+        }
+    }
+
+    /// Optional local hardware peripherals enhanced by this blueprint.
+    pub const fn optional_peripherals(self) -> &'static [&'static str] {
+        match self {
+            Self::InvisibleForcesNavigator => &["usb_host", "environment_sensors"],
+            Self::AcousticVibrationLab => &["audio_mic", "environment_sensors"],
+            Self::PassiveNetBleHygiene => &["ble_gatt"],
+            Self::EnvironmentalComfortCoach => &["environment_sensors", "haptics"],
+            Self::MirageFieldInspector => &["camera_optical"],
+            Self::SmartHabitCoach => &["audio_mic", "haptics"],
+        }
+    }
+}
+
+/// Reconciliation descriptor linking a `uc1..uc6` discovery gap ID to runnable Rust blueprints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NovelUseCaseReconciliation {
+    /// Canonical `uc1..uc6` discovery ID from `bench_substrate_novel_usecases_48.jsonl`.
+    pub uc_id: String,
+    /// Human-readable title.
+    pub title: String,
+    /// Primary runnable blueprint `app_id`.
+    pub primary_blueprint_id: String,
+    /// Companion blueprint `app_id`s supporting multi-sensor workflows.
+    pub companion_blueprint_ids: Vec<String>,
+    /// Required isolation/privacy tier (`L3_BURNABLE` or `L2_ENCRYPTED_VAULT`).
+    pub privacy_tier: String,
+    /// Confirms `0 B` cloud egress compliance.
+    pub zero_egress_verified: bool,
+}
+
+/// Return the canonical reconciliation table mapping all `uc1..uc6` use cases to runnable blueprints.
+pub fn list_uc1_to_uc6_reconciliations() -> Vec<NovelUseCaseReconciliation> {
+    vec![
+        NovelUseCaseReconciliation {
+            uc_id: "uc1_paramedic_triage_offline".to_string(),
+            title: "Offline Paramedic Triage & OCR Quarantine".to_string(),
+            primary_blueprint_id: InvisibleForcesBlueprintId::MirageFieldInspector
+                .as_str()
+                .to_string(),
+            companion_blueprint_ids: vec![InvisibleForcesBlueprintId::EnvironmentalComfortCoach
+                .as_str()
+                .to_string()],
+            privacy_tier: "L3_BURNABLE".to_string(),
+            zero_egress_verified: true,
+        },
+        NovelUseCaseReconciliation {
+            uc_id: "uc2_civic_tenant_redliner_pq".to_string(),
+            title: "Civic Tenant Contract Redliner & PQ Export".to_string(),
+            primary_blueprint_id: InvisibleForcesBlueprintId::MirageFieldInspector
+                .as_str()
+                .to_string(),
+            companion_blueprint_ids: vec![InvisibleForcesBlueprintId::SmartHabitCoach
+                .as_str()
+                .to_string()],
+            privacy_tier: "L2_ENCRYPTED_VAULT".to_string(),
+            zero_egress_verified: true,
+        },
+        NovelUseCaseReconciliation {
+            uc_id: "uc3_offgrid_rf_microgrid_obd".to_string(),
+            title: "Off-Grid RF, Microgrid & Acoustic Diagnostics".to_string(),
+            primary_blueprint_id: InvisibleForcesBlueprintId::InvisibleForcesNavigator
+                .as_str()
+                .to_string(),
+            companion_blueprint_ids: vec![InvisibleForcesBlueprintId::AcousticVibrationLab
+                .as_str()
+                .to_string()],
+            privacy_tier: "L2_ENCRYPTED_VAULT".to_string(),
+            zero_egress_verified: true,
+        },
+        NovelUseCaseReconciliation {
+            uc_id: "uc4_pocket_to_desk_qwen4_lan".to_string(),
+            title: "Pocket-to-Desk Private LAN & BLE Hygiene".to_string(),
+            primary_blueprint_id: InvisibleForcesBlueprintId::PassiveNetBleHygiene
+                .as_str()
+                .to_string(),
+            companion_blueprint_ids: vec![InvisibleForcesBlueprintId::SmartHabitCoach
+                .as_str()
+                .to_string()],
+            privacy_tier: "L2_ENCRYPTED_VAULT".to_string(),
+            zero_egress_verified: true,
+        },
+        NovelUseCaseReconciliation {
+            uc_id: "uc5_neurodivergent_lowvision_a11y".to_string(),
+            title: "Neurodivergent Low-Vision Smart Coach".to_string(),
+            primary_blueprint_id: InvisibleForcesBlueprintId::SmartHabitCoach
+                .as_str()
+                .to_string(),
+            companion_blueprint_ids: vec![InvisibleForcesBlueprintId::EnvironmentalComfortCoach
+                .as_str()
+                .to_string()],
+            privacy_tier: "L2_ENCRYPTED_VAULT".to_string(),
+            zero_egress_verified: true,
+        },
+        NovelUseCaseReconciliation {
+            uc_id: "uc6_zerosignal_crisis_travel".to_string(),
+            title: "Zero-Signal Crisis Travel & Environment Radar".to_string(),
+            primary_blueprint_id: InvisibleForcesBlueprintId::EnvironmentalComfortCoach
+                .as_str()
+                .to_string(),
+            companion_blueprint_ids: vec![InvisibleForcesBlueprintId::InvisibleForcesNavigator
+                .as_str()
+                .to_string()],
+            privacy_tier: "L3_BURNABLE".to_string(),
+            zero_egress_verified: true,
+        },
+    ]
+}
+
+/// Reconcile a `uc1..uc6` novel use-case identifier into its primary runnable [`UseCaseBlueprintSpec`].
+pub fn reconcile_uc_blueprint(uc_id: &str, model_id: &str) -> Option<UseCaseBlueprintSpec> {
+    let norm = uc_id.trim().to_ascii_lowercase();
+    let rec = list_uc1_to_uc6_reconciliations()
+        .into_iter()
+        .find(|r| r.uc_id == norm || r.uc_id.starts_with(&format!("{norm}_")))?;
+    let id = InvisibleForcesBlueprintId::from_str_id(&rec.primary_blueprint_id)?;
+    Some(blueprint_spec_for_invisible_forces(id, model_id))
+}
+
+/// Return all 6 Invisible-Forces & Smart-Coaching blueprints with validated starting bundles.
+pub fn invisible_forces_blueprints(model_id: &str) -> Vec<UseCaseBlueprintSpec> {
+    InvisibleForcesBlueprintId::ALL
+        .iter()
+        .map(|&id| blueprint_spec_for_invisible_forces(id, model_id))
+        .collect()
+}
+
+fn blueprint_spec_for_invisible_forces(
+    id: InvisibleForcesBlueprintId,
+    model_id: &str,
+) -> UseCaseBlueprintSpec {
+    let bundle = build_invisible_forces_bundle(id, model_id);
+    UseCaseBlueprintSpec {
+        blueprint_id: id.as_str().to_string(),
+        title: bundle.title.clone(),
+        category: id.category().to_string(),
+        summary: bundle.description.clone(),
+        sample_voice_prompt: id.sample_voice_prompt().to_string(),
+        optional_peripherals: id
+            .optional_peripherals()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        layout_template: bundle
+            .layout_template
+            .unwrap_or(AppLayoutTemplate::DashboardGrid),
+        accent_hex: bundle
+            .accent_hex
+            .clone()
+            .unwrap_or_else(|| "#0F766E".to_string()),
+        bundle,
+    }
+}
+
+/// Match a natural-language prompt to one of the 6 Invisible-Forces / Smart-Coaching blueprints.
+pub fn match_invisible_forces_blueprint_id(prompt: &str) -> Option<InvisibleForcesBlueprintId> {
+    let lower = prompt.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if let Some(exact) = InvisibleForcesBlueprintId::from_str_id(&lower) {
+        return Some(exact);
+    }
+    let has = |terms: &[&str]| terms.iter().any(|t| lower.contains(t));
+    if has(&[
+        "rtl-sdr",
+        "rtl_sdr",
+        "invisible forces",
+        "magnetometer",
+        "emf",
+        "rfi",
+        "ads-b",
+    ]) {
+        return Some(InvisibleForcesBlueprintId::InvisibleForcesNavigator);
+    }
+    if has(&[
+        "acoustic",
+        "ultrasonic",
+        "16 khz",
+        "48 khz",
+        "vibration",
+        "bearing fft",
+    ]) {
+        return Some(InvisibleForcesBlueprintId::AcousticVibrationLab);
+    }
+    if has(&[
+        "ble hygiene",
+        "wi-fi hygiene",
+        "wifi hygiene",
+        "tracker tag",
+        "passive ble",
+    ]) {
+        return Some(InvisibleForcesBlueprintId::PassiveNetBleHygiene);
+    }
+    if has(&[
+        "barometric",
+        "barometer",
+        "lux",
+        "glare",
+        "comfort coach",
+        "migraine",
+    ]) {
+        return Some(InvisibleForcesBlueprintId::EnvironmentalComfortCoach);
+    }
+    if has(&["mirage", "ocr", "field inspector", "quarantine fence"]) {
+        return Some(InvisibleForcesBlueprintId::MirageFieldInspector);
+    }
+    if has(&[
+        "smart coach",
+        "habit coach",
+        "messy input",
+        "snooze",
+        "undo",
+    ]) {
+        return Some(InvisibleForcesBlueprintId::SmartHabitCoach);
+    }
+    None
+}
+
+fn universal_aa_hex(seed_hex: &str) -> String {
+    let seed = OklchColor::from_hex(seed_hex).unwrap_or_else(|| OklchColor::new(0.45, 0.14, 185.0));
+    solve_universal_aa_accent(seed).1
+}
+
+/// Build the validated strictly-offline [`MicroAppBundle`] for an [`InvisibleForcesBlueprintId`].
+pub fn build_invisible_forces_bundle(
+    id: InvisibleForcesBlueprintId,
+    model_id: &str,
+) -> MicroAppBundle {
+    let bundle = match id {
+        InvisibleForcesBlueprintId::InvisibleForcesNavigator => build_if_navigator_bundle(model_id),
+        InvisibleForcesBlueprintId::AcousticVibrationLab => build_if_acoustic_bundle(model_id),
+        InvisibleForcesBlueprintId::PassiveNetBleHygiene => build_if_ble_wifi_bundle(model_id),
+        InvisibleForcesBlueprintId::EnvironmentalComfortCoach => {
+            build_if_env_comfort_bundle(model_id)
+        }
+        InvisibleForcesBlueprintId::MirageFieldInspector => build_if_mirage_bundle(model_id),
+        InvisibleForcesBlueprintId::SmartHabitCoach => build_if_smart_coach_bundle(model_id),
+    };
+    debug_assert!(
+        validate_micro_app_bundle(&bundle, PrivacyMode::SovereignDeviceOnly).is_ok(),
+        "invisible-forces blueprint '{}' failed SovereignDeviceOnly validation",
+        id.as_str()
+    );
+    bundle
+}
+
+fn build_if_navigator_bundle(model_id: &str) -> MicroAppBundle {
+    let accent = universal_aa_hex("#0F766E");
+    MicroAppBundle {
+        id: "invisible_forces_navigator".to_string(),
+        title: "Invisible Forces".to_string(),
+        version: 1,
+        description: "Passive RX-only RTL-SDR (24-1766 MHz) and 3-axis magnetometer EMF spectrum navigator with 0 B cloud egress.".to_string(),
+        accent_hex: Some(accent),
+        layout_template: Some(AppLayoutTemplate::DashboardGrid),
+        ambient_curve: Some(AmbientCurveBackdrop {
+            normalized_points: vec![0.20, 0.45, 0.35, 0.72, 0.48, 0.30],
+            polarity: CurvePolarity::Flat,
+            intensity: 0.12,
+            observed_subject: Some("rx_spectrum_snr".to_string()),
+            window_label: Some("RX".to_string()),
+        }),
+        swl_workflow: SwlMobileWorkflow {
+            name: "invisible_forces_nav_wf".to_string(),
+            triggers: vec![SwlTrigger::VoicePhrase {
+                phrase: "scan spectrum".to_string(),
+                action_id: "log_rf_scan".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "log_rf_scan".to_string(),
+                    collection: "rf_scans".to_string(),
+                    fields: vec![
+                        "freq_mhz".to_string(),
+                        "band_label".to_string(),
+                        "peak_dbm".to_string(),
+                    ],
+                },
+                SwlAction::ComputeSummary {
+                    id: "count_rf_scans".to_string(),
+                    source_collection: "rf_scans".to_string(),
+                    target_metric: "scan_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+                SwlAction::ExportLocalFile {
+                    id: "export_rf_csv".to_string(),
+                    collection: "rf_scans".to_string(),
+                    format: ExportFormat::Csv,
+                },
+            ],
+            guardrails: airgap_guardrails("ifnav"),
+        },
+        ui_tree: UiNode::VStack {
+            id: "ifnav_root".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Metric {
+                    id: "met_rf_scans".to_string(),
+                    label: "RX Scans".to_string(),
+                    value_key: "scan_count".to_string(),
+                    unit: Some("runs".to_string()),
+                    trend_key: None,
+                },
+                UiNode::Card {
+                    id: "card_rf_scan".to_string(),
+                    title: "Passive RX Sweep".to_string(),
+                    subtitle: Some("RX-only 24-1766 MHz".to_string()),
+                    children: vec![
+                        UiNode::Form {
+                            id: "frm_rf_scan".to_string(),
+                            title: None,
+                            submit_action_id: "log_rf_scan".to_string(),
+                            children: vec![
+                                UiNode::NumberInput {
+                                    id: "num_rf_mhz".to_string(),
+                                    label: "Tune MHz".to_string(),
+                                    field: "freq_mhz".to_string(),
+                                    placeholder: Some("433.92".to_string()),
+                                    min: Some(24.0),
+                                    max: Some(1766.0),
+                                    step: Some(0.1),
+                                    unit: Some("MHz".to_string()),
+                                },
+                                UiNode::TextInput {
+                                    id: "inp_rf_band".to_string(),
+                                    field_key: "band_label".to_string(),
+                                    label: "Band Note".to_string(),
+                                    placeholder: Some("ISM 433 MHz".to_string()),
+                                    multiline: false,
+                                },
+                                UiNode::Button {
+                                    id: "btn_rf_submit".to_string(),
+                                    label: "Log RX Scan".to_string(),
+                                    action_id: "log_rf_scan".to_string(),
+                                    style: Some("primary".to_string()),
+                                },
+                            ],
+                        },
+                        UiNode::Button {
+                            id: "btn_rf_export".to_string(),
+                            label: "Export CSV".to_string(),
+                            action_id: "export_rf_csv".to_string(),
+                            style: Some("primary".to_string()),
+                        },
+                    ],
+                },
+                UiNode::Table {
+                    id: "tbl_rf_scans".to_string(),
+                    title: Some("Spectrum Log".to_string()),
+                    collection_key: "rf_scans".to_string(),
+                    columns: vec![
+                        TableColumn { key: "freq_mhz".to_string(), label: "MHz".to_string() },
+                        TableColumn { key: "band_label".to_string(), label: "Band".to_string() },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_if_acoustic_bundle(model_id: &str) -> MicroAppBundle {
+    let accent = universal_aa_hex("#1D4ED8");
+    MicroAppBundle {
+        id: "acoustic_vibration_lab".to_string(),
+        title: "Acoustic & IMU Lab".to_string(),
+        version: 1,
+        description: "16 kHz audible FFT, >=44.1/48 kHz ultrasonic check, and 3-axis IMU vibration diagnostics offline.".to_string(),
+        accent_hex: Some(accent),
+        layout_template: Some(AppLayoutTemplate::TrackerLog),
+        ambient_curve: None,
+        swl_workflow: SwlMobileWorkflow {
+            name: "acoustic_vib_wf".to_string(),
+            triggers: vec![SwlTrigger::VoicePhrase {
+                phrase: "log acoustic scan".to_string(),
+                action_id: "log_acoustic".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "log_acoustic".to_string(),
+                    collection: "acoustic_runs".to_string(),
+                    fields: vec!["sample_rate_hz".to_string(), "peak_hz".to_string()],
+                },
+                SwlAction::ComputeSummary {
+                    id: "count_acoustic".to_string(),
+                    source_collection: "acoustic_runs".to_string(),
+                    target_metric: "acoustic_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+            ],
+            guardrails: airgap_guardrails("aclab"),
+        },
+        ui_tree: UiNode::VStack {
+            id: "aclab_root".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Metric {
+                    id: "met_ac_runs".to_string(),
+                    label: "FFT Runs".to_string(),
+                    value_key: "acoustic_count".to_string(),
+                    unit: Some("runs".to_string()),
+                    trend_key: None,
+                },
+                UiNode::Card {
+                    id: "card_ac_log".to_string(),
+                    title: "Acoustic & Vibration".to_string(),
+                    subtitle: Some("Nyquist-verified DSP".to_string()),
+                    children: vec![UiNode::Form {
+                        id: "frm_ac".to_string(),
+                        title: None,
+                        submit_action_id: "log_acoustic".to_string(),
+                        children: vec![
+                            UiNode::NumberInput {
+                                id: "num_ac_sr".to_string(),
+                                label: "Rate Hz".to_string(),
+                                field: "sample_rate_hz".to_string(),
+                                placeholder: Some("48000".to_string()),
+                                min: Some(8000.0),
+                                max: Some(96000.0),
+                                step: Some(1000.0),
+                                unit: Some("Hz".to_string()),
+                            },
+                            UiNode::NumberInput {
+                                id: "num_ac_pk".to_string(),
+                                label: "Peak Hz".to_string(),
+                                field: "peak_hz".to_string(),
+                                placeholder: Some("440".to_string()),
+                                min: Some(0.0),
+                                max: Some(48000.0),
+                                step: Some(10.0),
+                                unit: Some("Hz".to_string()),
+                            },
+                            UiNode::Button {
+                                id: "btn_ac_submit".to_string(),
+                                label: "Log Acoustic Run".to_string(),
+                                action_id: "log_acoustic".to_string(),
+                                style: Some("primary".to_string()),
+                            },
+                        ],
+                    }],
+                },
+                UiNode::Table {
+                    id: "tbl_ac".to_string(),
+                    title: Some("Acoustic History".to_string()),
+                    collection_key: "acoustic_runs".to_string(),
+                    columns: vec![
+                        TableColumn { key: "sample_rate_hz".to_string(), label: "Rate".to_string() },
+                        TableColumn { key: "peak_hz".to_string(), label: "Peak".to_string() },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_if_ble_wifi_bundle(model_id: &str) -> MicroAppBundle {
+    let accent = universal_aa_hex("#0E7490");
+    MicroAppBundle {
+        id: "passive_net_ble_hygiene".to_string(),
+        title: "BLE & Wi-Fi Hygiene".to_string(),
+        version: 1,
+        description: "Passive BLE tracker and local Wi-Fi posture inspector with <UNTRUSTED_SENSOR_PAYLOAD> quarantine.".to_string(),
+        accent_hex: Some(accent),
+        layout_template: Some(AppLayoutTemplate::TrackerLog),
+        ambient_curve: None,
+        swl_workflow: SwlMobileWorkflow {
+            name: "ble_wifi_hygiene_wf".to_string(),
+            triggers: vec![SwlTrigger::VoicePhrase {
+                phrase: "check wireless hygiene".to_string(),
+                action_id: "log_hygiene".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "log_hygiene".to_string(),
+                    collection: "hygiene_audits".to_string(),
+                    fields: vec!["kind".to_string(), "finding".to_string()],
+                },
+                SwlAction::ComputeSummary {
+                    id: "count_hygiene".to_string(),
+                    source_collection: "hygiene_audits".to_string(),
+                    target_metric: "audit_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+            ],
+            guardrails: airgap_guardrails("blehyg"),
+        },
+        ui_tree: UiNode::VStack {
+            id: "blehyg_root".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Metric {
+                    id: "met_hyg_cnt".to_string(),
+                    label: "Audits".to_string(),
+                    value_key: "audit_count".to_string(),
+                    unit: Some("scans".to_string()),
+                    trend_key: None,
+                },
+                UiNode::Card {
+                    id: "card_hyg".to_string(),
+                    title: "Passive Beacon Audit".to_string(),
+                    subtitle: Some("Quarantined local scan".to_string()),
+                    children: vec![UiNode::Form {
+                        id: "frm_hyg".to_string(),
+                        title: None,
+                        submit_action_id: "log_hygiene".to_string(),
+                        children: vec![
+                            UiNode::SegmentedControl {
+                                id: "seg_hyg_kind".to_string(),
+                                label: "Radio".to_string(),
+                                field: "kind".to_string(),
+                                options: vec!["BLE".to_string(), "Wi-Fi".to_string()],
+                                selected: Some("BLE".to_string()),
+                                action_id: None,
+                            },
+                            UiNode::TextInput {
+                                id: "inp_hyg_note".to_string(),
+                                field_key: "finding".to_string(),
+                                label: "Note".to_string(),
+                                placeholder: Some("Clean posture".to_string()),
+                                multiline: false,
+                            },
+                            UiNode::Button {
+                                id: "btn_hyg_submit".to_string(),
+                                label: "Save Audit".to_string(),
+                                action_id: "log_hygiene".to_string(),
+                                style: Some("primary".to_string()),
+                            },
+                        ],
+                    }],
+                },
+                UiNode::Table {
+                    id: "tbl_hyg".to_string(),
+                    title: Some("Hygiene Ledger".to_string()),
+                    collection_key: "hygiene_audits".to_string(),
+                    columns: vec![
+                        TableColumn { key: "kind".to_string(), label: "Type".to_string() },
+                        TableColumn { key: "finding".to_string(), label: "Note".to_string() },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_if_env_comfort_bundle(model_id: &str) -> MicroAppBundle {
+    let accent = universal_aa_hex("#115E59");
+    MicroAppBundle {
+        id: "environmental_comfort_coach".to_string(),
+        title: "Comfort Radar".to_string(),
+        version: 1,
+        description: "Informational only — barometric pressure, ambient lux glare, and thermal comfort coaching with 0 B cloud egress.".to_string(),
+        accent_hex: Some(accent),
+        layout_template: Some(AppLayoutTemplate::FocusStage),
+        ambient_curve: None,
+        swl_workflow: SwlMobileWorkflow {
+            name: "env_comfort_wf".to_string(),
+            triggers: vec![SwlTrigger::VoicePhrase {
+                phrase: "log comfort check".to_string(),
+                action_id: "log_comfort".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "log_comfort".to_string(),
+                    collection: "comfort_logs".to_string(),
+                    fields: vec!["pressure_hpa".to_string(), "lux".to_string()],
+                },
+                SwlAction::ComputeSummary {
+                    id: "count_comfort".to_string(),
+                    source_collection: "comfort_logs".to_string(),
+                    target_metric: "comfort_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+            ],
+            guardrails: airgap_guardrails("envcmf"),
+        },
+        ui_tree: UiNode::VStack {
+            id: "envcmf_root".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Metric {
+                    id: "met_env_cnt".to_string(),
+                    label: "Check-Ins".to_string(),
+                    value_key: "comfort_count".to_string(),
+                    unit: Some("logs".to_string()),
+                    trend_key: None,
+                },
+                UiNode::Card {
+                    id: "card_env".to_string(),
+                    title: "Baro & Lux Check".to_string(),
+                    subtitle: Some("Informational only".to_string()),
+                    children: vec![UiNode::Form {
+                        id: "frm_env".to_string(),
+                        title: None,
+                        submit_action_id: "log_comfort".to_string(),
+                        children: vec![
+                            UiNode::NumberInput {
+                                id: "num_env_hpa".to_string(),
+                                label: "Pressure hPa".to_string(),
+                                field: "pressure_hpa".to_string(),
+                                placeholder: Some("1013".to_string()),
+                                min: Some(850.0),
+                                max: Some(1080.0),
+                                step: Some(1.0),
+                                unit: Some("hPa".to_string()),
+                            },
+                            UiNode::NumberInput {
+                                id: "num_env_lux".to_string(),
+                                label: "Ambient Lux".to_string(),
+                                field: "lux".to_string(),
+                                placeholder: Some("350".to_string()),
+                                min: Some(0.0),
+                                max: Some(120_000.0),
+                                step: Some(50.0),
+                                unit: Some("lux".to_string()),
+                            },
+                            UiNode::Button {
+                                id: "btn_env_submit".to_string(),
+                                label: "Log Comfort".to_string(),
+                                action_id: "log_comfort".to_string(),
+                                style: Some("primary".to_string()),
+                            },
+                        ],
+                    }],
+                },
+                UiNode::Table {
+                    id: "tbl_env".to_string(),
+                    title: Some("Environment Log".to_string()),
+                    collection_key: "comfort_logs".to_string(),
+                    columns: vec![
+                        TableColumn { key: "pressure_hpa".to_string(), label: "hPa".to_string() },
+                        TableColumn { key: "lux".to_string(), label: "Lux".to_string() },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_if_mirage_bundle(model_id: &str) -> MicroAppBundle {
+    let accent = universal_aa_hex("#3730A3");
+    MicroAppBundle {
+        id: "mirage_field_inspector".to_string(),
+        title: "Mirage Inspector".to_string(),
+        version: 1,
+        description: "On-device camera ROI OCR quarantine (<UNTRUSTED_VISION_OCR>) and Fresh-Style visual inspector.".to_string(),
+        accent_hex: Some(accent),
+        layout_template: Some(AppLayoutTemplate::TrackerLog),
+        ambient_curve: None,
+        swl_workflow: SwlMobileWorkflow {
+            name: "mirage_field_wf".to_string(),
+            triggers: vec![SwlTrigger::VoicePhrase {
+                phrase: "log field inspection".to_string(),
+                action_id: "log_mirage".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "log_mirage".to_string(),
+                    collection: "inspections".to_string(),
+                    fields: vec!["roi_label".to_string(), "palette".to_string()],
+                },
+                SwlAction::ComputeSummary {
+                    id: "count_mirage".to_string(),
+                    source_collection: "inspections".to_string(),
+                    target_metric: "inspection_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+            ],
+            guardrails: airgap_guardrails("mirage"),
+        },
+        ui_tree: UiNode::VStack {
+            id: "mirage_root".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Metric {
+                    id: "met_mir_cnt".to_string(),
+                    label: "Inspections".to_string(),
+                    value_key: "inspection_count".to_string(),
+                    unit: Some("ROIs".to_string()),
+                    trend_key: None,
+                },
+                UiNode::Card {
+                    id: "card_mir".to_string(),
+                    title: "Mirage OCR Fence".to_string(),
+                    subtitle: Some("Tools disabled on OCR".to_string()),
+                    children: vec![UiNode::Form {
+                        id: "frm_mir".to_string(),
+                        title: None,
+                        submit_action_id: "log_mirage".to_string(),
+                        children: vec![
+                            UiNode::TextInput {
+                                id: "inp_mir_roi".to_string(),
+                                field_key: "roi_label".to_string(),
+                                label: "ROI Label".to_string(),
+                                placeholder: Some("vial_label".to_string()),
+                                multiline: false,
+                            },
+                            UiNode::TextInput {
+                                id: "inp_mir_pal".to_string(),
+                                field_key: "palette".to_string(),
+                                label: "Style".to_string(),
+                                placeholder: Some("high_legibility".to_string()),
+                                multiline: false,
+                            },
+                            UiNode::Button {
+                                id: "btn_mir_submit".to_string(),
+                                label: "Log ROI".to_string(),
+                                action_id: "log_mirage".to_string(),
+                                style: Some("primary".to_string()),
+                            },
+                        ],
+                    }],
+                },
+                UiNode::Table {
+                    id: "tbl_mir".to_string(),
+                    title: Some("ROI History".to_string()),
+                    collection_key: "inspections".to_string(),
+                    columns: vec![
+                        TableColumn { key: "roi_label".to_string(), label: "ROI".to_string() },
+                        TableColumn { key: "palette".to_string(), label: "Style".to_string() },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_if_smart_coach_bundle(model_id: &str) -> MicroAppBundle {
+    let accent = universal_aa_hex("#92400E");
+    MicroAppBundle {
+        id: "smart_habit_coach".to_string(),
+        title: "Smart Coach".to_string(),
+        version: 1,
+        description: "Forgiving messy-input reminder & habit coach with better-way tips, 1-tap snooze, and bounded Undo.".to_string(),
+        accent_hex: Some(accent),
+        layout_template: Some(AppLayoutTemplate::FocusStage),
+        ambient_curve: None,
+        swl_workflow: SwlMobileWorkflow {
+            name: "smart_coach_wf".to_string(),
+            triggers: vec![SwlTrigger::VoicePhrase {
+                phrase: "add smart reminder".to_string(),
+                action_id: "add_coach_item".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "add_coach_item".to_string(),
+                    collection: "coach_items".to_string(),
+                    fields: vec!["title".to_string(), "due_hint".to_string()],
+                },
+                SwlAction::ComputeSummary {
+                    id: "count_coach".to_string(),
+                    source_collection: "coach_items".to_string(),
+                    target_metric: "coach_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+            ],
+            guardrails: airgap_guardrails("smcoach"),
+        },
+        ui_tree: UiNode::VStack {
+            id: "smcoach_root".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Metric {
+                    id: "met_coach_cnt".to_string(),
+                    label: "Reminders".to_string(),
+                    value_key: "coach_count".to_string(),
+                    unit: Some("items".to_string()),
+                    trend_key: None,
+                },
+                UiNode::Card {
+                    id: "card_coach".to_string(),
+                    title: "Quick Forgiving Capture".to_string(),
+                    subtitle: Some("Shorthand & 1-tap Undo".to_string()),
+                    children: vec![UiNode::Form {
+                        id: "frm_coach".to_string(),
+                        title: None,
+                        submit_action_id: "add_coach_item".to_string(),
+                        children: vec![
+                            UiNode::TextInput {
+                                id: "inp_coach_title".to_string(),
+                                field_key: "title".to_string(),
+                                label: "Quick Note".to_string(),
+                                placeholder: Some("tmrw 9am dentist".to_string()),
+                                multiline: false,
+                            },
+                            UiNode::TextInput {
+                                id: "inp_coach_due".to_string(),
+                                field_key: "due_hint".to_string(),
+                                label: "When".to_string(),
+                                placeholder: Some("tomorrow 9am".to_string()),
+                                multiline: false,
+                            },
+                            UiNode::Button {
+                                id: "btn_coach_submit".to_string(),
+                                label: "Add Reminder".to_string(),
+                                action_id: "add_coach_item".to_string(),
+                                style: Some("primary".to_string()),
+                            },
+                        ],
+                    }],
+                },
+                UiNode::Table {
+                    id: "tbl_coach".to_string(),
+                    title: Some("Active Reminders".to_string()),
+                    collection_key: "coach_items".to_string(),
+                    columns: vec![
+                        TableColumn { key: "title".to_string(), label: "Note".to_string() },
+                        TableColumn { key: "due_hint".to_string(), label: "When".to_string() },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2340,5 +3269,49 @@ mod tests {
             "expected iPad NFC->camera_optical substitution, got: {:?}",
             pet_rec.hardware_substitutions
         );
+    }
+
+    #[test]
+    fn invisible_forces_6_blueprints_and_uc1_to_uc6_pass_oracle_and_validation() {
+        // Original 12 blueprints remain intact.
+        assert_eq!(UseCaseBlueprintId::ALL.len(), 12);
+        assert_eq!(list_use_case_blueprints("lfm3-1.7b-gsq-1gb").len(), 12);
+
+        let specs = invisible_forces_blueprints("lfm3-1.7b-gsq-1gb");
+        assert_eq!(specs.len(), 6);
+
+        for (spec, &id) in specs.iter().zip(InvisibleForcesBlueprintId::ALL.iter()) {
+            assert_eq!(spec.blueprint_id, id.as_str());
+            validate_micro_app_bundle(&spec.bundle, PrivacyMode::SovereignDeviceOnly)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "invisible-forces blueprint {} failed validation: {e}",
+                        spec.blueprint_id
+                    )
+                });
+            let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+                &spec.bundle,
+                None,
+                None,
+            );
+            assert!(
+                oracle.ok,
+                "blueprint '{}' failed 5-viewport x 4-theme UI oracle: {:?}",
+                spec.blueprint_id, oracle.errors
+            );
+            assert_eq!(oracle.viewports_passed, 5);
+            let matched = match_invisible_forces_blueprint_id(&spec.sample_voice_prompt)
+                .unwrap_or_else(|| panic!("sample prompt did not match {}", spec.blueprint_id));
+            assert_eq!(matched, id);
+        }
+
+        let reconciliations = list_uc1_to_uc6_reconciliations();
+        assert_eq!(reconciliations.len(), 6);
+        for rec in &reconciliations {
+            assert!(rec.zero_egress_verified);
+            let spec = reconcile_uc_blueprint(&rec.uc_id, "lfm3-1.7b-gsq-1gb")
+                .unwrap_or_else(|| panic!("uc '{}' must reconcile", rec.uc_id));
+            assert_eq!(spec.blueprint_id, rec.primary_blueprint_id);
+        }
     }
 }

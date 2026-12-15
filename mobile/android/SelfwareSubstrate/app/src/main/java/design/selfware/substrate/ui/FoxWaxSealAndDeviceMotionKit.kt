@@ -159,8 +159,9 @@ enum class AndroidDeviceMotionSignature(
         fun forHardwareProfile(profile: AndroidDeviceHardwareProfile): AndroidDeviceMotionSignature {
             val lower = profile.label.lowercase()
             return when {
+                profile.isEmulator -> AIRGAP_RADAR_PING
                 profile.isFoldableDualPaneCapable -> DUAL_PANE_HINGE_UNFOLD
-                lower.contains("pixel") || lower.contains("tensor") -> TENSOR_TPU_WAVE
+                (lower.contains("pixel") && profile.sdkInt >= 31) || lower.contains("tensor") -> TENSOR_TPU_WAVE
                 profile.sdkInt >= 35 && profile.ramGb >= 8 && profile.hasStrongBoxKeystore -> VULKAN_16KB_LATTICE
                 else -> AIRGAP_RADAR_PING
             }

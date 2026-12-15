@@ -38,15 +38,19 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
@@ -164,6 +168,8 @@ import design.selfware.substrate.ui.HeroStallGuideLogic
 import design.selfware.substrate.ui.HeroStallGuideStage
 import design.selfware.substrate.ui.HonestStatusBadge
 import design.selfware.substrate.ui.HonestStatusLevel
+import design.selfware.substrate.ui.InvisibleForcesAndCoachLauncherCard
+import design.selfware.substrate.ui.InvisibleForcesAndCoachScreen
 import design.selfware.substrate.ui.LiquidSubstrateMotion
 import design.selfware.substrate.ui.LiveUiSculptorSheet
 import design.selfware.substrate.ui.LocalViewportMetrics
@@ -192,6 +198,11 @@ import design.selfware.substrate.ui.UnifiedStudioRoute
 import design.selfware.substrate.ui.UnifiedStudioSwitcherSection
 import design.selfware.substrate.ui.ViewportMetrics
 import design.selfware.substrate.ui.HardwareExperimentLabStudioScreen
+import design.selfware.substrate.ui.SovereignFlowyLoadingGalleryScreen
+import design.selfware.substrate.ui.SovereignFlowyLoadingScreen
+import design.selfware.substrate.ui.SovereignLoadingCanvasStyle
+import design.selfware.substrate.ui.SovereignLoadingRouter
+import design.selfware.substrate.ui.SovereignRuntimeWaitingPhase
 import design.selfware.substrate.ui.SovereignSaasCoworkStudioScreen
 import design.selfware.substrate.ui.VisionSelfMaintenanceStudioScreen
 import design.selfware.substrate.ui.WorkspaceScmSheet
@@ -280,6 +291,18 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var lastVisionAnalysis by mutableStateOf<LocalVisionFastOcrReport?>(null)
     private var heroHasInteracted by mutableStateOf(false)
     private var heroIdleMillis by mutableStateOf(0L)
+    // Live runtime waiting flags routed via SovereignLoadingRouter across all 6 artistic flowy canvases
+    private var isHydratingModels by mutableStateOf(false)
+    private var modelHydrationLoadedMiB by mutableStateOf<Double?>(null)
+    private var modelHydrationTotalMiB by mutableStateOf<Double?>(null)
+    private var isPqSigningOrExporting by mutableStateOf(false)
+    private var isVerifyingFormalAirlock by mutableStateOf(false)
+    private var isVisionOrSensorCapturing by mutableStateOf(false)
+    private var isAppBuildingOrMigrating by mutableStateOf(false)
+    private var activeWaitingDetail by mutableStateOf<String?>(null)
+    private var showLoadingGallerySheet by mutableStateOf(false)
+    private var previewLoadingCanvasStyle by mutableStateOf<SovereignLoadingCanvasStyle?>(null)
+    private var showInvisibleForcesSheet by mutableStateOf(false)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -394,9 +417,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (intent?.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) == true) {
             showHealthDiagnosticsSheet = true
         }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) == true) {
+            showInvisibleForcesSheet = true
+        }
         UnifiedStudioRoute.fromWireId(intent?.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
             activeStudioRoute = route
         }
+        applyLoadingGalleryIntent(intent)
 
         setContent {
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
@@ -590,6 +617,42 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         null -> Unit
                     }
 
+                    // All-6 Live Artistic Flowy Loading Canvases Preview Gallery (intent-extra / BrowserStack QA)
+                    BackHandler(enabled = showLoadingGallerySheet) {
+                        showLoadingGallerySheet = false
+                        previewLoadingCanvasStyle = null
+                    }
+                    if (showLoadingGallerySheet) {
+                        SovereignFlowyLoadingGalleryScreen(
+                            initialSelectedStyle = previewLoadingCanvasStyle,
+                            reduceMotion = reduceMotionEnabled || isThermalThrottled,
+                            zeroEgressVerified = airGapHardLock && ledger.cloudBytesSent == 0L,
+                            measuredLoadedMiB = modelHydrationLoadedMiB,
+                            measuredTotalMiB = modelHydrationTotalMiB,
+                            onClose = {
+                                showLoadingGallerySheet = false
+                                previewLoadingCanvasStyle = null
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_loading_gallery")
+                        )
+                    }
+
+                    // Multi-Sensor Invisible Forces & Smart/Forgiving Coach Overlay
+                    BackHandler(enabled = showInvisibleForcesSheet) {
+                        showInvisibleForcesSheet = false
+                    }
+                    if (showInvisibleForcesSheet) {
+                        InvisibleForcesAndCoachScreen(
+                            client = client,
+                            onClose = { showInvisibleForcesSheet = false },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_invisible_forces_coach")
+                        )
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -619,8 +682,23 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
             showHealthDiagnosticsSheet = true
         }
+        if (intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false)) {
+            showInvisibleForcesSheet = true
+        }
         UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
             activeStudioRoute = route
+        }
+        applyLoadingGalleryIntent(intent)
+    }
+
+    private fun applyLoadingGalleryIntent(launchIntent: Intent?) {
+        if (launchIntent == null) return
+        val openGallery = launchIntent.getBooleanExtra(EXTRA_OPEN_LOADING_GALLERY, false)
+        val studioRoute = launchIntent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE)
+        val previewStyleRaw = launchIntent.getStringExtra(EXTRA_PREVIEW_LOADING_STYLE)
+        if (shouldOpenLoadingGalleryFromIntentExtras(openGallery, studioRoute, previewStyleRaw)) {
+            previewLoadingCanvasStyle = SovereignLoadingCanvasStyle.fromWireId(previewStyleRaw)
+            showLoadingGallerySheet = true
         }
     }
 
@@ -997,6 +1075,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 heroHasInteracted = true
                                 activeStudioRoute = route
                             },
+                            onOpenInvisibleForces = {
+                                heroHasInteracted = true
+                                showInvisibleForcesSheet = true
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -1021,9 +1103,26 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         )
                     }
 
-                    // 2. Transient Prefill/Decode Telemetry Ribbon + v4.4 Chain Execution Timeline Card
+                    // 2. Transient Prefill/Decode Telemetry Ribbon + All-6 Flowy Waiting Canvases + v4.4 Chain Execution Timeline Card
+                    val isVoiceCommandRunning = isMorphing ||
+                        voiceState is VoiceGuideState.RoutingIntent ||
+                        voiceState is VoiceGuideState.BuildingMicroApp
+                    val activeWaitingContext = SovereignLoadingRouter.resolveActiveContext(
+                        isHydratingModels = isHydratingModels,
+                        isVoiceCommandRunning = isVoiceCommandRunning,
+                        isPqSigningOrExporting = isPqSigningOrExporting,
+                        isVerifyingFormalAirlock = isVerifyingFormalAirlock,
+                        isVisionOrSensorCapturing = isVisionOrSensorCapturing,
+                        isAppBuildingOrMigrating = isAppBuildingOrMigrating,
+                        activePrompt = morphPrompt.takeIf { it.isNotBlank() },
+                        detailSubtitle = activeWaitingDetail,
+                        loadedMiB = modelHydrationLoadedMiB,
+                        totalMiB = modelHydrationTotalMiB,
+                        zeroEgressVerified = airGapHardLock && ledger.cloudBytesSent == 0L,
+                        isCancellable = isVoiceCommandRunning
+                    )
                     val currentChain = activeChainExecution
-                    if (isMorphing || currentChain != null) {
+                    if (isMorphing || activeWaitingContext != null || currentChain != null) {
                         Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
@@ -1098,6 +1197,21 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                             }
                                         }
                                         LivingTelemetryShimmerRibbon(accentColor = accentColor, calmMode = calmMode)
+                                        val morphFlowyContext = activeWaitingContext ?: SovereignLoadingRouter.contextFor(
+                                            phase = SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH,
+                                            subtitle = morphPrompt.takeIf { it.isNotBlank() }?.let {
+                                                "Morphing \"$it\" strictly on-device (FunctionGemma + LFM3)."
+                                            },
+                                            zeroEgressVerified = airGapHardLock && ledger.cloudBytesSent == 0L,
+                                            isCancellable = true
+                                        )
+                                        SovereignFlowyLoadingScreen(
+                                            context = morphFlowyContext,
+                                            reduceMotion = calmMode,
+                                            compact = true,
+                                            scrollable = false,
+                                            onCancel = { voiceGuide.cancel() }
+                                        )
                                         Text(
                                             text = "\"$morphPrompt\"",
                                             style = MaterialTheme.typography.bodySmall,
@@ -1113,6 +1227,18 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                         }
                                     }
                                 }
+                            } else if (activeWaitingContext != null) {
+                                SovereignFlowyLoadingScreen(
+                                    context = activeWaitingContext,
+                                    reduceMotion = calmMode,
+                                    compact = true,
+                                    scrollable = false,
+                                    onCancel = if (activeWaitingContext.isCancellable) {
+                                        { voiceGuide.cancel() }
+                                    } else {
+                                        null
+                                    }
+                                )
                             }
 
                             if (currentChain != null) {
@@ -1288,7 +1414,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 airGapHardLock = airGapHardLock,
                                 sovereignLanPairingEnabled = sovereignLanPairingEnabled,
                                 strongBoxBacked = strongBoxBacked,
-                                onRefresh = { refreshFromCore() },
+                                onRefresh = { verifyPrivacyAirlock() },
                                 onPrivacyModeChanged = { nextMode -> initializeClient(nextMode) },
                                 viseme = currentViseme,
                                 selectedPersona = activePersona,
@@ -1331,7 +1457,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 airGapHardLock = airGapHardLock,
                                 modelsReport = modelsReport,
                                 inferenceMode = inferenceMode,
-                                onModelsChanged = { loadLocalModels() },
+                                onModelsChanged = { loadLocalModels(explicitReload = true) },
                                 compatibilityReport = compatibilityReport,
                                 onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
                                 modifier = Modifier.fillMaxSize()
@@ -1536,6 +1662,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         onUserInteracted: () -> Unit,
         onOpenWorkspaceScm: () -> Unit,
         onOpenStudioRoute: (UnifiedStudioRoute) -> Unit,
+        onOpenInvisibleForces: () -> Unit = {},
         modifier: Modifier = Modifier
     ) {
         val phiWhisperText = when (voiceState) {
@@ -1572,7 +1699,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             modifier = modifier
                 .fillMaxSize()
                 .imePadding()
-                .padding(top = sa.top.dp)
+                .windowInsetsPadding(
+                    WindowInsets.statusBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Top)
+                )
                 .clipToBounds(),
             contentAlignment = Alignment.TopCenter
         ) {
@@ -1591,7 +1722,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             ) {
                 // Single calm top privacy indicator + live Phi status (engine details live in Model Manager)
                 FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1856,6 +1989,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
                 }
+
+                // Multi-Sensor Invisible Forces & Smart/Forgiving Coach entry card
+                InvisibleForcesAndCoachLauncherCard(
+                    accentColor = accentColor,
+                    onClick = {
+                        onUserInteracted()
+                        onOpenInvisibleForces()
+                    }
+                )
 
                 // 1-Tap Unified Studio Navigation Cards (all 4 newest studios wired into main shell)
                 UnifiedStudioSwitcherSection(
@@ -2133,19 +2275,26 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         captureKind: String = "screenshot_ui",
         extractedOcrText: String? = null
     ): LocalVisionFastOcrReport {
-        val report = AndroidLocalVisionFastOcr.analyzeBitmap(
-            bitmap = bitmap,
-            captureKind = captureKind,
-            extractedOcrText = extractedOcrText
-        )
-        lastVisionAnalysis = report
-        pendingVisionDigest = report.digest
-        statusMessage = if (report.injectionDetected) {
-            "Local Vision OCR flagged untrusted injection pattern; quarantined in <UNTRUSTED_VISION_OCR> (0 B cloud)."
-        } else {
-            "Attached local Vision fast_ocr_layout digest (${report.metrics.widthPx}x${report.metrics.heightPx}, contrast=${String.format(Locale.US, "%.1f", report.metrics.contrastRatio)}, overflow=${report.metrics.overflowEdge}, 0 B cloud)."
+        isVisionOrSensorCapturing = true
+        activeWaitingDetail = "Running local Android Vision OCR ($captureKind, 0 B cloud)..."
+        try {
+            val report = AndroidLocalVisionFastOcr.analyzeBitmap(
+                bitmap = bitmap,
+                captureKind = captureKind,
+                extractedOcrText = extractedOcrText
+            )
+            lastVisionAnalysis = report
+            pendingVisionDigest = report.digest
+            statusMessage = if (report.injectionDetected) {
+                "Local Vision OCR flagged untrusted injection pattern; quarantined in <UNTRUSTED_VISION_OCR> (0 B cloud)."
+            } else {
+                "Attached local Vision fast_ocr_layout digest (${report.metrics.widthPx}x${report.metrics.heightPx}, contrast=${String.format(Locale.US, "%.1f", report.metrics.contrastRatio)}, overflow=${report.metrics.overflowEdge}, 0 B cloud)."
+            }
+            return report
+        } finally {
+            isVisionOrSensorCapturing = false
+            activeWaitingDetail = null
         }
-        return report
     }
 
     internal fun attachLocalVisionDigest(digest: VisionContextDigest?) {
@@ -2259,13 +2408,22 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun loadLocalModels() {
+    private fun loadLocalModels(explicitReload: Boolean = false) {
         val activeClient = client ?: return
+        val shouldSurfaceCanvas = explicitReload || hasHydratableModelPayloads(modelsDir)
+        if (shouldSurfaceCanvas) {
+            isHydratingModels = true
+            modelHydrationLoadedMiB = null
+            modelHydrationTotalMiB = null
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val report = activeClient.loadModels(modelsDir)
                 val updatedLedger = runCatching { activeClient.privacyLedger() }.getOrNull()
                 withContext(Dispatchers.Main) {
+                    isHydratingModels = false
+                    modelHydrationLoadedMiB = null
+                    modelHydrationTotalMiB = null
                     modelsReport = report
                     inferenceMode = if (report.isNeuralLiveReady) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC
                     if (updatedLedger != null) {
@@ -2274,8 +2432,44 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    isHydratingModels = false
+                    modelHydrationLoadedMiB = null
+                    modelHydrationTotalMiB = null
                     modelsReport = null
                     inferenceMode = InferenceMode.OFFLINE_DETERMINISTIC
+                    statusMessage = err.message
+                }
+            }
+        }
+    }
+
+    private fun verifyPrivacyAirlock() {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        val scopeAppId = selectedPermissionAppId
+        isVerifyingFormalAirlock = true
+        activeWaitingDetail = "Verifying 0 B cloud egress ledger & peripheral zero-trust airlock..."
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                runCatching { activeClient.syncPeripheralInventory(appContext) }
+                val currentLedger = activeClient.privacyLedger()
+                val toggles = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
+                val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    ledger = currentLedger
+                    if (toggles != null && toggles.ok) {
+                        interfaceToggles = toggles.interfaces
+                    }
+                    if (prompt != null && prompt.ok) {
+                        devicePromptPreview = prompt
+                    }
+                    isVerifyingFormalAirlock = false
+                    activeWaitingDetail = null
+                }
+            } catch (err: Exception) {
+                withContext(Dispatchers.Main) {
+                    isVerifyingFormalAirlock = false
+                    activeWaitingDetail = null
                     statusMessage = err.message
                 }
             }
@@ -2471,12 +2665,16 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val activeClient = client ?: return
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
+        isVerifyingFormalAirlock = true
+        activeWaitingDetail = "Revoking all hardware peripheral grants & auditing air-gap posture..."
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { activeClient.revokePeripherals(null) }
             runCatching { activeClient.setInterfaceEnabled(null, "*", false) }
             val toggles = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
             val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
             withContext(Dispatchers.Main) {
+                isVerifyingFormalAirlock = false
+                activeWaitingDetail = null
                 if (toggles != null && toggles.ok) {
                     interfaceToggles = toggles.interfaces
                 }
@@ -2492,11 +2690,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val activeClient = client ?: return
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
+        isVerifyingFormalAirlock = true
+        activeWaitingDetail = "Auditing peripheral airlock & clearing global kill-switch..."
         lifecycleScope.launch(Dispatchers.IO) {
             val res = runCatching { activeClient.setInterfaceEnabled(null, "*", true) }.getOrNull()
             val toggles = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
             val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
             withContext(Dispatchers.Main) {
+                isVerifyingFormalAirlock = false
+                activeWaitingDetail = null
                 statusMessage = if (res != null && !res.ok && res.error != null) {
                     res.error
                 } else {
@@ -2590,31 +2792,57 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     clientInitError = clientInitError
                 )
             )
+        fun <T> runWithPqSealing(detail: String, block: () -> T): T {
+            runOnUiThread {
+                isPqSigningOrExporting = true
+                activeWaitingDetail = detail
+            }
+            return try {
+                block()
+            } finally {
+                runOnUiThread {
+                    isPqSigningOrExporting = false
+                    activeWaitingDetail = null
+                }
+            }
+        }
         return PqSovereignWalletCallbacks(
             onLoadIdentity = { requireClient().getOrCreatePqIdentityTyped() },
-            onExportRecoveryKey = { _ -> requireClient().exportPqRecoveryKeyTyped() },
-            onSplitShamirShares = { m, n, _ -> requireClient().splitPqShamirShares(m, n) },
+            onExportRecoveryKey = { _ ->
+                runWithPqSealing("Sealing ML-DSA-65 recovery kit export inside local enclave...") {
+                    requireClient().exportPqRecoveryKeyTyped()
+                }
+            },
+            onSplitShamirShares = { m, n, _ ->
+                runWithPqSealing("Sealing $m-of-$n Shamir PQ recovery shares locally...") {
+                    requireClient().splitPqShamirShares(m, n)
+                }
+            },
             onDecodeShamirShare = { share -> requireClient().decodePqShamirShare(share) },
             onReconstructShamirShares = { shares, _ ->
-                requireClient().reconstructPqFromShamirShares(shares, persistToVault = true)
+                runWithPqSealing("Reconstructing & verifying ML-DSA-65 identity from Shamir shares...") {
+                    requireClient().reconstructPqFromShamirShares(shares, persistToVault = true)
+                }
             },
             onApprovePreparedIntent = { intent, proof ->
-                val activeClient = requireClient()
-                val nonce = intent.confirmationNonce
-                if (!nonce.isNullOrBlank()) {
-                    val resp = activeClient.confirmBiometricIntent(
-                        nonce = nonce,
-                        selectedOption = intent.op,
-                        proof = proof
-                    )
-                    if (!resp.optBoolean("ok", false) || !resp.optBoolean("approved", false)) {
-                        throw IllegalStateException(
-                            resp.optString("error", "Biometric confirmation rejected by Rust core.")
+                runWithPqSealing("Attesting prepared PQ intent '${intent.op}' via StrongBox/TEE...") {
+                    val activeClient = requireClient()
+                    val nonce = intent.confirmationNonce
+                    if (!nonce.isNullOrBlank()) {
+                        val resp = activeClient.confirmBiometricIntent(
+                            nonce = nonce,
+                            selectedOption = intent.op,
+                            proof = proof
                         )
+                        if (!resp.optBoolean("ok", false) || !resp.optBoolean("approved", false)) {
+                            throw IllegalStateException(
+                                resp.optString("error", "Biometric confirmation rejected by Rust core.")
+                            )
+                        }
+                        "Approved prepared intent '${intent.op}' with ${proof.hsmPosture} proof (0 B cloud)."
+                    } else {
+                        "Hardware biometric proof signed for prepared intent '${intent.op}' (${proof.hsmPosture}, prepare-only · 0 B cloud)."
                     }
-                    "Approved prepared intent '${intent.op}' with ${proof.hsmPosture} proof (0 B cloud)."
-                } else {
-                    "Hardware biometric proof signed for prepared intent '${intent.op}' (${proof.hsmPosture}, prepare-only · 0 B cloud)."
                 }
             },
             onToggleBurnableSession = { enabled ->
@@ -2660,13 +2888,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 payload
             },
             onShredIdentity = { _ ->
-                val activeClient = requireClient()
-                val receipt = activeClient.shredPqIdentityTyped(alsoDeleteHardwareKeys = true)
-                runOnUiThread {
-                    strongBoxBacked = activeClient.strongBoxBacked
-                    statusMessage = "Cryptographically shredded ${receipt.identityFilesShredded} PQ identity file(s) & hardware keys (0 B cloud)."
+                runWithPqSealing("Cryptographically shredding PQ identity & hardware keys...") {
+                    val activeClient = requireClient()
+                    val receipt = activeClient.shredPqIdentityTyped(alsoDeleteHardwareKeys = true)
+                    runOnUiThread {
+                        strongBoxBacked = activeClient.strongBoxBacked
+                        statusMessage = "Cryptographically shredded ${receipt.identityFilesShredded} PQ identity file(s) & hardware keys (0 B cloud)."
+                    }
+                    receipt
                 }
-                receipt
             }
         )
     }
@@ -2706,6 +2936,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             return
         }
 
+        isPqSigningOrExporting = true
+        activeWaitingDetail = "Sealing hardware biometric PQ proof for '$option'..."
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val resp = activeClient.confirmBiometricIntent(
@@ -2715,6 +2947,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 )
                 val approved = resp.optBoolean("ok", false) && resp.optBoolean("approved", false)
                 withContext(Dispatchers.Main) {
+                    isPqSigningOrExporting = false
+                    activeWaitingDetail = null
                     activeVoiceClarification = null
                     if (approved) {
                         lastOperationSucceeded = true
@@ -2734,6 +2968,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    isPqSigningOrExporting = false
+                    activeWaitingDetail = null
                     activeVoiceClarification = null
                     lastOperationSucceeded = false
                     lastOperationFailed = true
@@ -2754,6 +2990,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
 
         activeChainExecution = chain.copy(rollbackState = ChainRollbackState.RollingBack)
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Restoring pre-chain sovereign workspace & micro-app snapshot..."
         val wasPendingReinit = healthWipePendingReinit
 
         lifecycleScope.launch(Dispatchers.IO) {
@@ -2762,6 +3000,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 if (!resp.optBoolean("ok", false)) {
                     val errMsg = resp.optString("error", "Atomic chain rollback failed.")
                     withContext(Dispatchers.Main) {
+                        isAppBuildingOrMigrating = false
+                        activeWaitingDetail = null
                         activeChainExecution = chain.copy(rollbackState = ChainRollbackState.Failed(errMsg))
                         lastOperationSucceeded = false
                         lastOperationFailed = true
@@ -2776,6 +3016,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 val updatedLedger = runCatching { activeClient.privacyLedger() }.getOrNull()
 
                 withContext(Dispatchers.Main) {
+                    isAppBuildingOrMigrating = false
+                    activeWaitingDetail = null
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     if (wasPendingReinit && !healthWipePendingReinit) {
@@ -2804,6 +3046,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             } catch (err: Exception) {
                 val msg = err.message ?: "Atomic chain rollback failed."
                 withContext(Dispatchers.Main) {
+                    isAppBuildingOrMigrating = false
+                    activeWaitingDetail = null
                     activeChainExecution = chain.copy(rollbackState = ChainRollbackState.Failed(msg))
                     lastOperationSucceeded = false
                     lastOperationFailed = true
@@ -3007,6 +3251,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     ) {
         val activeClient = client ?: return
         activeClarification = null
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Unfolding micro-app adjustment: ${option.label}..."
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 activeClient.applyClarification(
@@ -3016,6 +3262,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 )
             }.onSuccess { updated ->
                 withContext(Dispatchers.Main) {
+                    isAppBuildingOrMigrating = false
+                    activeWaitingDetail = null
                     apps = apps.map { if (it.appId == updated.appId) updated else it }
                     if (activeApp?.appId == updated.appId) {
                         activeApp = updated
@@ -3024,6 +3272,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    isAppBuildingOrMigrating = false
+                    activeWaitingDetail = null
                     statusMessage = err.message
                 }
             }
@@ -3046,6 +3296,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             )
             return
         }
+        val classifiedPhase = SovereignLoadingRouter.classifyPhase(actionId)
+        if (classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION) {
+            isPqSigningOrExporting = true
+            activeWaitingDetail = "Sealing encrypted vault action '$actionId' locally..."
+        } else if (classifiedPhase == SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE) {
+            isVisionOrSensorCapturing = true
+            activeWaitingDetail = "Capturing local vision/sensor action '$actionId'..."
+        }
         val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -3057,6 +3315,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     activeTab = activeTab
                 )
                 withContext(Dispatchers.Main) {
+                    if (classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION) {
+                        isPqSigningOrExporting = false
+                        activeWaitingDetail = null
+                    } else if (classifiedPhase == SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE) {
+                        isVisionOrSensorCapturing = false
+                        activeWaitingDetail = null
+                    }
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     if (wasPendingReinit && !healthWipePendingReinit) {
@@ -3075,6 +3340,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    if (classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION) {
+                        isPqSigningOrExporting = false
+                        activeWaitingDetail = null
+                    } else if (classifiedPhase == SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE) {
+                        isVisionOrSensorCapturing = false
+                        activeWaitingDetail = null
+                    }
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     lastOperationSucceeded = false
@@ -3115,11 +3387,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private fun rollbackApp(appId: String) {
         val activeClient = client ?: return
         val wasPendingReinit = healthWipePendingReinit
+        isAppBuildingOrMigrating = true
+        activeWaitingDetail = "Unfolding previous verified micro-app snapshot..."
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val reverted = activeClient.rollbackMicroApp(appId)
                 val updatedList = activeClient.listMicroApps()
                 withContext(Dispatchers.Main) {
+                    isAppBuildingOrMigrating = false
+                    activeWaitingDetail = null
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     if (wasPendingReinit && !healthWipePendingReinit) {
@@ -3133,6 +3409,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    isAppBuildingOrMigrating = false
+                    activeWaitingDetail = null
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     lastOperationSucceeded = false
@@ -3176,7 +3454,26 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     companion object {
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
+        const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
+        const val EXTRA_OPEN_LOADING_GALLERY = "open_loading_gallery"
+        const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"
+        const val ROUTE_LOADING_GALLERY = "loading_gallery"
+
+        internal fun shouldOpenLoadingGalleryFromIntentExtras(
+            openLoadingGalleryExtra: Boolean,
+            studioRouteExtra: String?,
+            previewStyleExtra: String?
+        ): Boolean = openLoadingGalleryExtra ||
+            studioRouteExtra?.trim()?.equals(ROUTE_LOADING_GALLERY, ignoreCase = true) == true ||
+            SovereignLoadingCanvasStyle.fromWireId(previewStyleExtra) != null
+
+        internal fun hasHydratableModelPayloads(modelsDir: File): Boolean {
+            val files = modelsDir.listFiles() ?: return false
+            val modelExts = setOf("gguf", "onnx", "onnx_data", "safetensors", "bin")
+            return files.any { f -> f.isFile && f.extension.lowercase(Locale.US) in modelExts }
+        }
+
         val VOICE_EXAMPLE_CHIPS = listOf(
             "Become a Pomodoro focus timer",
             "Become a private migraine tracker",

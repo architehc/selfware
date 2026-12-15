@@ -68,8 +68,31 @@ struct SelfwareSubstrateIOSAppEntry: App {
         } else if env["SELFWARE_SIM_SHEET"] == "health" {
             coord.wipeAllHealthEvidence()
             coord.showHealthDiagnosticsSheet = true
+        } else if env["SELFWARE_SIM_SHEET"] == "loading_gallery" {
+            if let rawStyle = env["SELFWARE_SIM_LOADING_STYLE"] {
+                coord.previewLoadingCanvasStyle = SovereignLoadingCanvasStyle.fromWireId(rawStyle)
+            }
+            sheet = .loadingGallery
+        } else if env["SELFWARE_SIM_SHEET"] == "invisible_forces_coach" || env["SELFWARE_SIM_SHEET"] == "invisible_forces" {
+            sheet = .invisibleForcesCoach
         }
         #endif
+
+        // Also support BrowserStack real-device preview routes in Release builds (0 B cloud).
+        let launchEnv = ProcessInfo.processInfo.environment
+        if sheet == nil {
+            switch SubstrateModalSheet.fromLaunchEnvironment(launchEnv) {
+            case .loadingGallery:
+                if let rawStyle = launchEnv["SELFWARE_SIM_LOADING_STYLE"] {
+                    coord.previewLoadingCanvasStyle = SovereignLoadingCanvasStyle.fromWireId(rawStyle)
+                }
+                sheet = .loadingGallery
+            case .invisibleForcesCoach:
+                sheet = .invisibleForcesCoach
+            default:
+                break
+            }
+        }
 
         self._coordinator = StateObject(wrappedValue: coord)
         self._orbController = StateObject(wrappedValue: orb)
@@ -108,6 +131,19 @@ struct SelfwareSubstrateIOSAppEntry: App {
                 PqWalletPercolatorAndPublishView()
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-setup-poh-pq") {
                 HardwareSetupAndHumanPqView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-loading-gallery") {
+                SovereignFlowyLoadingGalleryView(
+                    initialSelectedStyle: SovereignLoadingCanvasStyle.fromWireId(
+                        ProcessInfo.processInfo.environment["SELFWARE_SIM_LOADING_STYLE"]
+                    ),
+                    zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0
+                )
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-invisible-forces") {
+                InvisibleForcesAndCoachView(
+                    client: coordinator.healthCoreClient,
+                    airGapHardLock: coordinator.airGapHardLock,
+                    onClose: nil
+                )
             } else {
                 SelfwareSubstrateRootView(
                     coordinator: coordinator,

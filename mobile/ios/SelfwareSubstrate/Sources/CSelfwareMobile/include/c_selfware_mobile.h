@@ -1254,6 +1254,38 @@ char *sw_mobile_assistant_burn_thread_json(
     const char *thread_id_utf8
 );
 
+/**
+ * Execute a bounded, deterministic, zero-egress Invisible Forces scan across RTL-SDR RX
+ * (`24-1766 MHz`), 16 kHz acoustic FFT, >=44.1/48 kHz ultrasonic check, 3-axis IMU/EMF,
+ * passive BLE/Wi-Fi hygiene, baro/lux comfort radar, or Mirage OCR quarantine (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_invisible_forces_scan_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Execute a forgiving, context-aware Smart Coach turn (`parse_or_add`, `snooze`, `complete`,
+ * `cancel`, or `list`) with `<= 280` char primary reply, `<= 420` char detail card, `<= 4`
+ * quick chips, bounded Undo (`32`), and `L3_BURNABLE` or `EncryptedVault` persistence (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_smart_coach_turn_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Revert the most recent Smart Coach mutation (or target `action_id_utf8` when non-NULL/non-empty)
+ * from the bounded 32-entry Undo ring buffer (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_smart_coach_undo_json(
+    SwMobileHandle *handle,
+    const char *action_id_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

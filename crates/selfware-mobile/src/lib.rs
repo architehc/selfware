@@ -67,6 +67,7 @@ pub mod ffi;
 pub mod formal_conformance;
 pub mod grammar;
 pub mod health_diagnostics;
+pub mod invisible_forces;
 pub mod jepa_predictor;
 pub mod lan_mtls_sync;
 pub mod layout;
@@ -83,6 +84,7 @@ pub mod neural;
 pub mod peripherals;
 pub mod persona;
 pub mod pq_identity;
+pub mod pq_singularity_proof;
 pub mod privacy;
 pub mod runtime;
 pub mod social_airlock;
@@ -342,6 +344,17 @@ pub use pq_identity::{
     ML_DSA_65_VK_BYTES, ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, ML_KEM_768_SEED_BYTES,
     PQ_FIPS_PROVIDER_DESCRIPTOR, SWMV_V2_MAGIC, SWMV_V2_VERSION, SWPQ2_SNAPSHOT_PREFIX,
     SWPQ_BECH32M_HRP,
+};
+pub use pq_singularity_proof::{
+    build_canonical_swpq_proof_statement, compute_merkle_internal_hash, compute_merkle_leaf_hash,
+    derive_difficult_pq_signing_seed, encode_verifying_key_fingerprint_bech32m,
+    issue_public_pq_proof, verify_public_pq_proof, BlindedSingularityMerkleTree,
+    DifficultPqKeypair, DifficultyParams, DisclosedClaimLeaf, MerkleInclusionProof, PqProofError,
+    PublicPqSingularityProof, SingularityClaim, VerifiedDeviceGroundTruth, VerifiedPqProofReport,
+    MAX_CLAIMS_PER_PROOF, MAX_DIFFICULTY_MEMORY_BLOCKS_KIB, MAX_DIFFICULTY_MIXING_ROUNDS,
+    MAX_MERKLE_DEPTH, MAX_PROOF_TTL_SECS, MERKLE_INTERNAL_DOMAIN_TAG, MERKLE_LEAF_DOMAIN_TAG,
+    MERKLE_PADDING_DOMAIN_TAG, MIN_DIFFICULTY_MEMORY_BLOCKS_KIB, MIN_DIFFICULTY_MIXING_ROUNDS,
+    SWPQVK_BECH32M_HRP, SWPQ_PROOF_V1_DOMAIN, SWPQ_PROOF_WIRE_MAGIC,
 };
 pub use privacy::{
     classify_endpoint_privacy_tier, find_pinned_model, find_pinned_model_by_url,

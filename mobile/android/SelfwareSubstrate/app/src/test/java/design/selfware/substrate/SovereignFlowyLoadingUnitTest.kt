@@ -4,13 +4,18 @@ import design.selfware.substrate.ui.FreshStylesMaterialKit
 import design.selfware.substrate.ui.SovereignFlowyMath
 import design.selfware.substrate.ui.SovereignFlowyPoint
 import design.selfware.substrate.ui.SovereignLoadingCanvasStyle
+import design.selfware.substrate.ui.SovereignLoadingRouter
+import design.selfware.substrate.ui.SovereignRuntimeWaitingPhase
 import design.selfware.substrate.ui.SovereignWaitingContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 class SovereignFlowyLoadingUnitTest {
     @Test
@@ -151,6 +156,175 @@ class SovereignFlowyLoadingUnitTest {
                 "Primary accent contrast for '${style.wireId}' must clear >= 3.0:1 (got $accentRatio)",
                 accentRatio >= 3.0
             )
+        }
+    }
+
+    @Test
+    fun sovereignLoadingRouterMapsAllSixRuntimePhasesBijectivelyWithHonestTelemetry() {
+        assertEquals(6, SovereignRuntimeWaitingPhase.entries.size)
+        assertEquals(
+            SovereignLoadingCanvasStyle.AURORA_SILK_RIBBON,
+            SovereignLoadingRouter.styleFor(SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ)
+        )
+        assertEquals(
+            SovereignLoadingCanvasStyle.INK_SUMI_BLOOM,
+            SovereignLoadingRouter.styleFor(SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH)
+        )
+        assertEquals(
+            SovereignLoadingCanvasStyle.MOLTEN_WAX_POUR,
+            SovereignLoadingRouter.styleFor(SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION)
+        )
+        assertEquals(
+            SovereignLoadingCanvasStyle.CELESTIAL_ORRERY,
+            SovereignLoadingRouter.styleFor(SovereignRuntimeWaitingPhase.LEAN4_PRIVACY_AIRLOCK)
+        )
+        assertEquals(
+            SovereignLoadingCanvasStyle.PRISM_CAUSTIC_WAVE,
+            SovereignLoadingRouter.styleFor(SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE)
+        )
+        assertEquals(
+            SovereignLoadingCanvasStyle.KINETIC_PAPER_FOLD,
+            SovereignLoadingRouter.styleFor(SovereignRuntimeWaitingPhase.APP_BUILDER_MIGRATION)
+        )
+
+        val seenStyles = mutableSetOf<SovereignLoadingCanvasStyle>()
+        for (phase in SovereignRuntimeWaitingPhase.entries) {
+            val style = SovereignLoadingRouter.styleFor(phase)
+            seenStyles.add(style)
+            assertEquals(phase, SovereignLoadingRouter.phaseFor(style))
+            assertEquals(style, SovereignLoadingCanvasStyle.fromWireId(style.wireId))
+            assertEquals(style, SovereignLoadingCanvasStyle.fromWireId("  ${style.wireId.uppercase()}  "))
+        }
+        assertEquals(6, seenStyles.size)
+        assertNull(SovereignLoadingCanvasStyle.fromWireId(null))
+        assertNull(SovereignLoadingCanvasStyle.fromWireId("   "))
+        assertNull(SovereignLoadingCanvasStyle.fromWireId("unknown_style"))
+
+        // Idle resolves cleanly to null
+        assertNull(SovereignLoadingRouter.resolveActiveContext())
+
+        // 1. Model cold-load / QAT-HAWQ hydration -> AURORA_SILK_RIBBON (measured vs indeterminate)
+        val coldIndeterminate = SovereignLoadingRouter.resolveActiveContext(isHydratingModels = true)
+        assertNotNull(coldIndeterminate)
+        assertEquals(SovereignLoadingCanvasStyle.AURORA_SILK_RIBBON, coldIndeterminate!!.style)
+        assertFalse(coldIndeterminate.hasMeasuredByteProgress)
+        assertNull(coldIndeterminate.clampedProgressFraction)
+
+        val coldMeasured = SovereignLoadingRouter.resolveActiveContext(
+            isHydratingModels = true,
+            loadedMiB = 260.0,
+            totalMiB = 780.0
+        )
+        assertNotNull(coldMeasured)
+        assertEquals(SovereignLoadingCanvasStyle.AURORA_SILK_RIBBON, coldMeasured!!.style)
+        assertTrue(coldMeasured.hasMeasuredByteProgress)
+        assertEquals(260.0 / 780.0, coldMeasured.clampedProgressFraction ?: -1.0, 1e-6)
+
+        // Invalid byte metrics degrade honestly to indeterminate
+        val coldNan = SovereignLoadingRouter.resolveActiveContext(
+            isHydratingModels = true,
+            loadedMiB = Double.NaN,
+            totalMiB = 780.0
+        )
+        assertNotNull(coldNan)
+        assertEquals(SovereignLoadingCanvasStyle.AURORA_SILK_RIBBON, coldNan!!.style)
+        assertFalse(coldNan.hasMeasuredByteProgress)
+
+        // 2. Voice command thinking / micro-app morphing -> INK_SUMI_BLOOM
+        val voiceCtx = SovereignLoadingRouter.resolveActiveContext(
+            isVoiceCommandRunning = true,
+            activePrompt = "Become a Pomodoro focus timer",
+            isCancellable = true
+        )
+        assertNotNull(voiceCtx)
+        assertEquals(SovereignLoadingCanvasStyle.INK_SUMI_BLOOM, voiceCtx!!.style)
+        assertTrue(voiceCtx.subtitle.contains("Pomodoro"))
+        assertFalse(voiceCtx.hasMeasuredByteProgress)
+        assertTrue(voiceCtx.isCancellable)
+
+        // 3. PQ ML-DSA-65 signing / vault export sealing -> MOLTEN_WAX_POUR
+        val pqCtx = SovereignLoadingRouter.resolveActiveContext(isPqSigningOrExporting = true)
+        assertNotNull(pqCtx)
+        assertEquals(SovereignLoadingCanvasStyle.MOLTEN_WAX_POUR, pqCtx!!.style)
+        assertTrue(pqCtx.zeroEgressVerified)
+
+        // 4. Lean 4 formal / privacy airlock check -> CELESTIAL_ORRERY
+        val airlockCtx = SovereignLoadingRouter.resolveActiveContext(
+            isVerifyingFormalAirlock = true,
+            zeroEgressVerified = false
+        )
+        assertNotNull(airlockCtx)
+        assertEquals(SovereignLoadingCanvasStyle.CELESTIAL_ORRERY, airlockCtx!!.style)
+        assertFalse(airlockCtx.zeroEgressVerified)
+        assertTrue(airlockCtx.egressBadgeText.contains("Unverified"))
+
+        // 5. Vision OCR / hardware sensor capture -> PRISM_CAUSTIC_WAVE
+        val visionCtx = SovereignLoadingRouter.resolveActiveContext(isVisionOrSensorCapturing = true)
+        assertNotNull(visionCtx)
+        assertEquals(SovereignLoadingCanvasStyle.PRISM_CAUSTIC_WAVE, visionCtx!!.style)
+
+        // 6. App builder / migration transition -> KINETIC_PAPER_FOLD
+        val migrationCtx = SovereignLoadingRouter.resolveActiveContext(isAppBuildingOrMigrating = true)
+        assertNotNull(migrationCtx)
+        assertEquals(SovereignLoadingCanvasStyle.KINETIC_PAPER_FOLD, migrationCtx!!.style)
+    }
+
+    @Test
+    fun sovereignLoadingRouterIntentClassifierGalleryAndMainActivityIntentExtras() {
+        assertEquals(
+            SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ,
+            SovereignLoadingRouter.classifyPhase("Hydrate QAT-HAWQ GGUF weights")
+        )
+        assertEquals(
+            SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH,
+            SovereignLoadingRouter.classifyPhase("Become a private migraine tracker")
+        )
+        assertEquals(
+            SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION,
+            SovereignLoadingRouter.classifyPhase("Sign ML-DSA-65 vault export")
+        )
+        assertEquals(
+            SovereignRuntimeWaitingPhase.LEAN4_PRIVACY_AIRLOCK,
+            SovereignLoadingRouter.classifyPhase("Verify Lean 4 privacy airlock")
+        )
+        assertEquals(
+            SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE,
+            SovereignLoadingRouter.classifyPhase("Run Vision OCR receipt scan")
+        )
+        assertEquals(
+            SovereignRuntimeWaitingPhase.APP_BUILDER_MIGRATION,
+            SovereignLoadingRouter.classifyPhase("Rollback workspace migration snapshot")
+        )
+
+        val gallery = SovereignLoadingRouter.galleryContexts()
+        assertEquals(6, gallery.size)
+        assertEquals(SovereignLoadingCanvasStyle.entries.toSet(), gallery.map { it.style }.toSet())
+        for (item in gallery) {
+            assertFalse("Gallery defaults must remain honestly indeterminate", item.hasMeasuredByteProgress)
+            assertTrue(item.zeroEgressVerified)
+        }
+
+        // MainActivity intent-extra preview route verification
+        assertEquals("open_loading_gallery", MainActivity.EXTRA_OPEN_LOADING_GALLERY)
+        assertEquals("preview_loading_style", MainActivity.EXTRA_PREVIEW_LOADING_STYLE)
+        assertEquals("loading_gallery", MainActivity.ROUTE_LOADING_GALLERY)
+        assertTrue(MainActivity.shouldOpenLoadingGalleryFromIntentExtras(true, null, null))
+        assertTrue(MainActivity.shouldOpenLoadingGalleryFromIntentExtras(false, "loading_gallery", null))
+        assertTrue(MainActivity.shouldOpenLoadingGalleryFromIntentExtras(false, "  LOADING_GALLERY ", null))
+        assertTrue(MainActivity.shouldOpenLoadingGalleryFromIntentExtras(false, null, "pq_signing_attestation"))
+        assertFalse(MainActivity.shouldOpenLoadingGalleryFromIntentExtras(false, null, null))
+        assertFalse(MainActivity.shouldOpenLoadingGalleryFromIntentExtras(false, "live_ui_sculptor", "invalid"))
+
+        // Honest payload detection helper
+        val tmpDir = createTempDirectory("selfware-models-check").toFile()
+        try {
+            assertFalse(MainActivity.hasHydratableModelPayloads(tmpDir))
+            File(tmpDir, "notes.txt").writeText("not a model")
+            assertFalse(MainActivity.hasHydratableModelPayloads(tmpDir))
+            File(tmpDir, "functiongemma-270m-it-bundled.gguf").writeBytes(byteArrayOf(1, 2, 3, 4))
+            assertTrue(MainActivity.hasHydratableModelPayloads(tmpDir))
+        } finally {
+            tmpDir.deleteRecursively()
         }
     }
 }
