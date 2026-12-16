@@ -15,9 +15,7 @@
 //! - Existing files are opened with `O_NOFOLLOW` on Unix to block symlink hijacking.
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -61,8 +59,47 @@ pub const BUNDLE_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 /// Schema version of the JSON payload stored inside `data.enc`.
 pub const DATA_STORE_SCHEMA_VERSION: u32 = 1;
 
+/// Advisory lockfile name inside `<vault_root>/` coordinated via `libc::flock`.
+const VAULT_FLOCK_FILENAME: &str = ".vault.lock";
+
 const fn default_schema_v1() -> u32 {
     DATA_STORE_SCHEMA_VERSION
+}
+
+/// Advisory OS file-lock mode acquired on `<vault_root>/.vault.lock` (`P1 #7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultLockMode {
+    /// Shared read lock (`libc::LOCK_SH`) allowing concurrent readers while blocking writers.
+    Shared,
+    /// Exclusive write/migration/rollback lock (`libc::LOCK_EX`).
+    Exclusive,
+}
+
+/// RAII guard holding an OS advisory `flock` on `<vault_root>/.vault.lock` (`P1 #7`).
+///
+/// Automatically releases the lock via `libc::flock(..., libc::LOCK_UN)` on drop.
+#[derive(Debug)]
+pub struct VaultFlockGuard {
+    file: File,
+    mode: VaultLockMode,
+}
+
+impl VaultFlockGuard {
+    /// Return the lock mode held by this guard.
+    pub const fn mode(&self) -> VaultLockMode {
+        self.mode
+    }
+}
+
+impl Drop for VaultFlockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.file` owns a valid open file descriptor until `Drop` completes.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 /// Typed errors returned by [`EncryptedVault`].
@@ -89,6 +126,14 @@ pub enum VaultError {
         current_version: u64,
         /// Rejected incoming version.
         new_version: u64,
+    },
+    /// Optimistic compare-and-swap revision check rejected a stale concurrent writer (`P1 #7`).
+    #[error("vault CAS revision conflict: expected {expected}, actual {actual}")]
+    RevisionConflict {
+        /// Expected monotonic revision supplied by the caller (`0` when expecting initial creation).
+        expected: u64,
+        /// Actual monotonic revision currently persisted in the vault (`0` when absent).
+        actual: u64,
     },
     /// No pre-mutation snapshot was available for rollback.
     #[error("no rollback snapshot available for micro-app '{app_id}'")]
@@ -145,6 +190,9 @@ pub struct StoredBundleEnvelope {
     pub schema_version: u32,
     /// Monotonic version number matching `bundle.version`.
     pub version: u64,
+    /// Monotonic CAS write revision counter (strictly increasing across saves, upgrades, rollbacks, and recoveries).
+    #[serde(default)]
+    pub revision: u64,
     /// Human-readable declarative SWL manifest rendered from `bundle`.
     pub manifest_swl: String,
     /// Declarative UI tree serialized as JSON (`ui.json` equivalent).
@@ -153,6 +201,17 @@ pub struct StoredBundleEnvelope {
     pub bundle: MicroAppBundle,
     /// Lowercase hex SHA-256 digest of canonical bundle JSON for extra integrity audit.
     pub sha256_bundle: String,
+}
+
+impl StoredBundleEnvelope {
+    /// Return the effective monotonic CAS revision (`revision` when `>= 1`, falling back to `version` for legacy v1 envelopes).
+    pub const fn effective_revision(&self) -> u64 {
+        if self.revision == 0 {
+            self.version
+        } else {
+            self.revision
+        }
+    }
 }
 
 /// Decrypted private user data store persisted inside `data.enc`.
@@ -326,7 +385,132 @@ impl EncryptedVault {
         Ok(self.root_dir.join("apps").join(app_id))
     }
 
-    /// Validate and atomically save a [`MicroAppBundle`] to `bundle.enc`.
+    /// Acquire an OS advisory `flock` (`LOCK_SH` or `LOCK_EX`) on `<vault_root>/.vault.lock`
+    /// opened with `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW` and mode `0o600` (`P1 #7`).
+    pub fn acquire_flock(&self, mode: VaultLockMode) -> Result<VaultFlockGuard, VaultError> {
+        if mode == VaultLockMode::Exclusive {
+            ensure_private_dir_confined(&self.root_dir, &self.root_dir)?;
+        }
+        self.acquire_flock_if_root_exists(mode)?
+            .ok_or_else(|| VaultError::Io {
+                path: self.root_dir.display().to_string(),
+                reason: "vault root directory does not exist".to_string(),
+            })
+    }
+
+    fn acquire_flock_if_root_exists(
+        &self,
+        mode: VaultLockMode,
+    ) -> Result<Option<VaultFlockGuard>, VaultError> {
+        match fs::symlink_metadata(&self.root_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(VaultError::Io {
+                        path: self.root_dir.display().to_string(),
+                        reason: "refusing to lock symlinked or non-directory vault root"
+                            .to_string(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(VaultError::Io {
+                    path: self.root_dir.display().to_string(),
+                    reason: e.to_string(),
+                });
+            }
+        }
+
+        let lock_path = self.root_dir.join(VAULT_FLOCK_FILENAME);
+        if let Ok(lock_meta) = fs::symlink_metadata(&lock_path) {
+            if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                return Err(VaultError::Io {
+                    path: lock_path.display().to_string(),
+                    reason: "refusing symlinked or non-regular .vault.lock".to_string(),
+                });
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&lock_path).map_err(|e| VaultError::Io {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let file_meta = file.metadata().map_err(|e| VaultError::Io {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if !file_meta.file_type().is_file() {
+            return Err(VaultError::Io {
+                path: lock_path.display().to_string(),
+                reason: "opened .vault.lock is not a regular file".to_string(),
+            });
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let op = match mode {
+                VaultLockMode::Shared => libc::LOCK_SH,
+                VaultLockMode::Exclusive => libc::LOCK_EX,
+            };
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(VaultError::Io {
+                    path: lock_path.display().to_string(),
+                    reason: format!("flock({mode:?}) failed: {err}"),
+                });
+            }
+        }
+
+        Ok(Some(VaultFlockGuard { file, mode }))
+    }
+
+    /// Read the current persisted monotonic CAS revision for `app_id` (`Ok(None)` when absent).
+    pub fn current_bundle_revision(&self, app_id: &str) -> Result<Option<u64>, VaultError> {
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        match self.load_bundle_envelope_unlocked(app_id) {
+            Ok(env) => Ok(Some(env.effective_revision())),
+            Err(VaultError::AppNotFound { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn compute_next_monotonic_revision_unlocked(&self, app_id: &str, floor: Option<u64>) -> u64 {
+        let mut max_seen = floor.unwrap_or(0);
+        if let Ok(curr) = self.load_bundle_envelope_unlocked(app_id) {
+            max_seen = max_seen.max(curr.effective_revision()).max(curr.version);
+        }
+        if let Ok(snap_versions) = self.list_snapshot_versions_unlocked(app_id) {
+            for v in snap_versions {
+                max_seen = max_seen.max(v);
+                if let Ok((snap_env, _)) = self.load_verified_snapshot_pair_unlocked(app_id, v) {
+                    max_seen = max_seen
+                        .max(snap_env.effective_revision())
+                        .max(snap_env.version);
+                }
+            }
+        }
+        max_seen.saturating_add(1)
+    }
+
+    /// Validate and atomically save a [`MicroAppBundle`] to `bundle.enc` under an exclusive OS `flock`.
     ///
     /// If an existing bundle is already persisted, it is first verified and saved as an
     /// immutable pre-mutation snapshot under `snapshots/v<prev>.enc`, and `bundle.version`
@@ -340,6 +524,91 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         validate_micro_app_bundle(bundle, privacy_mode)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let (version, _new_rev) = self.save_bundle_unlocked(bundle, privacy_mode)?;
+        Ok(version)
+    }
+
+    /// Optimistic compare-and-swap bundle save under [`PrivacyMode::SovereignDeviceOnly`] and
+    /// an exclusive OS `flock` (`P1 #7`).
+    ///
+    /// - Pass `expected_revision: None` (or `Some(0)`) when creating a brand-new Micro-App.
+    /// - Pass `expected_revision: Some(rev)` matching the latest revision returned by
+    ///   [`Self::save_bundle_cas`] / [`Self::current_bundle_revision`] when updating.
+    /// - Rejects stale concurrent writers fail-closed with [`VaultError::RevisionConflict`]
+    ///   and returns the newly committed monotonic revision (`>= 1`) on success.
+    pub fn save_bundle_cas(
+        &self,
+        bundle: &MicroAppBundle,
+        expected_revision: Option<u64>,
+    ) -> Result<u64, VaultError> {
+        self.save_bundle_cas_with_mode(bundle, PrivacyMode::SovereignDeviceOnly, expected_revision)
+    }
+
+    /// Variant of [`Self::save_bundle_cas`] accepting an explicit [`PrivacyMode`].
+    pub fn save_bundle_cas_with_mode(
+        &self,
+        bundle: &MicroAppBundle,
+        privacy_mode: PrivacyMode,
+        expected_revision: Option<u64>,
+    ) -> Result<u64, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_micro_app_bundle(bundle, privacy_mode)?;
+
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let app_dir = self.app_dir(&bundle.id)?;
+        let bundle_path = app_dir.join("bundle.enc");
+
+        if confined_path_exists(&self.root_dir, &bundle_path)? {
+            let prev_env = self.load_bundle_envelope_unlocked(&bundle.id)?;
+            let actual = prev_env.effective_revision();
+            match expected_revision {
+                Some(exp) if exp == actual => {}
+                other => {
+                    return Err(VaultError::RevisionConflict {
+                        expected: other.unwrap_or(0),
+                        actual,
+                    });
+                }
+            }
+            if bundle.version < prev_env.version {
+                return Err(VaultError::VersionRegression {
+                    app_id: bundle.id.clone(),
+                    current_version: prev_env.version,
+                    new_version: bundle.version,
+                });
+            }
+            let mut effective_bundle = bundle.clone();
+            if effective_bundle.version == prev_env.version {
+                effective_bundle.version = prev_env.version.saturating_add(1);
+                validate_micro_app_bundle(&effective_bundle, privacy_mode)?;
+            }
+            self.write_immutable_data_snapshot_unlocked(&bundle.id, prev_env.version)?;
+            let (_ver, new_rev) = self.save_bundle_unlocked(&effective_bundle, privacy_mode)?;
+            Ok(new_rev)
+        } else {
+            if let Some(exp) = expected_revision.filter(|&r| r != 0) {
+                return Err(VaultError::RevisionConflict {
+                    expected: exp,
+                    actual: 0,
+                });
+            }
+            let (_ver, new_rev) = self.save_bundle_unlocked(bundle, privacy_mode)?;
+            Ok(new_rev)
+        }
+    }
+
+    fn save_bundle_unlocked(
+        &self,
+        bundle: &MicroAppBundle,
+        privacy_mode: PrivacyMode,
+    ) -> Result<(u64, u64), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_micro_app_bundle(bundle, privacy_mode)?;
 
         let app_dir = self.app_dir(&bundle.id)?;
         let snapshots_dir = app_dir.join("snapshots");
@@ -347,8 +616,8 @@ impl EncryptedVault {
         ensure_private_dir_confined(&self.root_dir, &snapshots_dir)?;
 
         let bundle_path = app_dir.join("bundle.enc");
-        if confined_path_exists(&self.root_dir, &bundle_path)? {
-            let prev_env = self.load_bundle_envelope(&bundle.id)?;
+        let prev_rev = if confined_path_exists(&self.root_dir, &bundle_path)? {
+            let prev_env = self.load_bundle_envelope_unlocked(&bundle.id)?;
             if bundle.version <= prev_env.version {
                 return Err(VaultError::VersionRegression {
                     app_id: bundle.id.clone(),
@@ -356,10 +625,16 @@ impl EncryptedVault {
                     new_version: bundle.version,
                 });
             }
-            self.write_immutable_snapshot(&bundle.id, &prev_env)?;
-        }
+            self.write_immutable_snapshot_unlocked(&bundle.id, &prev_env)?;
+            Some(prev_env.effective_revision())
+        } else {
+            None
+        };
 
-        let envelope = build_envelope(bundle)?;
+        let new_revision = self
+            .compute_next_monotonic_revision_unlocked(&bundle.id, prev_rev)
+            .max(bundle.version);
+        let envelope = build_envelope_with_revision(bundle, new_revision)?;
         let plaintext = Zeroizing::new(serde_json::to_vec(&envelope)?);
         let ciphertext = self.encrypt_bytes(&bundle.id, "bundle", &plaintext)?;
         atomic_write_file_confined(&self.root_dir, &bundle_path, &ciphertext)?;
@@ -372,7 +647,7 @@ impl EncryptedVault {
             atomic_write_file_confined(&self.root_dir, &data_path, &data_cipher)?;
         }
 
-        Ok(bundle.version)
+        Ok((bundle.version, new_revision))
     }
 
     /// Save a new Micro-App (version 1) or automatically bump `version = current + 1`
@@ -387,9 +662,10 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         validate_app_id(&bundle.id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
         let bundle_path = self.app_dir(&bundle.id)?.join("bundle.enc");
         let prev_version = if confined_path_exists(&self.root_dir, &bundle_path)? {
-            let prev = self.load_bundle_envelope(&bundle.id)?;
+            let prev = self.load_bundle_envelope_unlocked(&bundle.id)?;
             bundle.version = prev.version.saturating_add(1);
             Some(prev.version)
         } else {
@@ -400,14 +676,23 @@ impl EncryptedVault {
         };
         validate_micro_app_bundle(&bundle, privacy_mode)?;
         if let Some(prev_ver) = prev_version {
-            self.write_immutable_data_snapshot(&bundle.id, prev_ver)?;
+            self.write_immutable_data_snapshot_unlocked(&bundle.id, prev_ver)?;
         }
-        self.save_bundle(&bundle, privacy_mode)?;
+        self.save_bundle_unlocked(&bundle, privacy_mode)?;
         Ok(bundle)
     }
 
     /// Decrypt and verify `bundle.enc` for `app_id`, returning the full [`StoredBundleEnvelope`].
     pub fn load_bundle_envelope(&self, app_id: &str) -> Result<StoredBundleEnvelope, VaultError> {
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        self.load_bundle_envelope_unlocked(app_id)
+    }
+
+    fn load_bundle_envelope_unlocked(
+        &self,
+        app_id: &str,
+    ) -> Result<StoredBundleEnvelope, VaultError> {
         validate_app_id(app_id)?;
         let bundle_path = self.app_dir(app_id)?.join("bundle.enc");
         if !confined_path_exists(&self.root_dir, &bundle_path)? {
@@ -436,6 +721,12 @@ impl EncryptedVault {
     /// Decrypt and return `data.enc` for `app_id`.
     pub fn load_data(&self, app_id: &str) -> Result<MicroAppDataStore, VaultError> {
         validate_app_id(app_id)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        self.load_data_unlocked(app_id)
+    }
+
+    fn load_data_unlocked(&self, app_id: &str) -> Result<MicroAppDataStore, VaultError> {
+        validate_app_id(app_id)?;
         let app_dir = self.app_dir(app_id)?;
         let data_path = app_dir.join("data.enc");
         if !confined_path_exists(&self.root_dir, &data_path)? {
@@ -461,6 +752,15 @@ impl EncryptedVault {
 
     /// Atomically encrypt and persist `data.enc` for `app_id`.
     pub fn save_data(&self, app_id: &str, data: &MicroAppDataStore) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        self.save_data_unlocked(app_id, data)
+    }
+
+    fn save_data_unlocked(&self, app_id: &str, data: &MicroAppDataStore) -> Result<(), VaultError> {
         if self.is_key_zeroized() {
             return Err(VaultError::WeakKey);
         }
@@ -493,10 +793,14 @@ impl EncryptedVault {
     ///
     /// Returns `Ok(true)` if a matching record was found and removed, `Ok(false)` if absent.
     pub fn delete_record_by_id(&self, app_id: &str, record_id: &str) -> Result<bool, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
         validate_app_id(app_id)?;
         validate_record_id(record_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
 
-        let mut store = self.load_data(app_id)?;
+        let mut store = self.load_data_unlocked(app_id)?;
         let mut removed = false;
         for records in store.records.values_mut() {
             let before = records.len();
@@ -561,24 +865,33 @@ impl EncryptedVault {
         verify_envelope_integrity(app_id, envelope, "checkpoint/bundle")?;
         validate_data_store_integrity(app_id, data, "checkpoint/data")?;
 
-        let bundle_plain = Zeroizing::new(serde_json::to_vec(envelope)?);
-        let bundle_cipher = self.encrypt_bytes(app_id, "bundle", &bundle_plain)?;
-        let data_plain = Zeroizing::new(serde_json::to_vec(data)?);
-        let data_cipher = self.encrypt_bytes(app_id, "data", &data_plain)?;
-
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
         let app_dir = self.app_dir(app_id)?;
         let snapshots_dir = app_dir.join("snapshots");
         ensure_private_dir_confined(&self.root_dir, &app_dir)?;
         ensure_private_dir_confined(&self.root_dir, &snapshots_dir)?;
 
         let bundle_path = app_dir.join("bundle.enc");
+        let mut active_rev = Some(envelope.effective_revision());
         if confined_path_exists(&self.root_dir, &bundle_path)? {
-            if let Ok(current) = self.load_bundle_envelope(app_id) {
+            if let Ok(current) = self.load_bundle_envelope_unlocked(app_id) {
+                active_rev = Some(
+                    current
+                        .effective_revision()
+                        .max(envelope.effective_revision()),
+                );
                 if current.version != envelope.version {
-                    self.write_immutable_snapshot(app_id, &current)?;
+                    self.write_immutable_snapshot_unlocked(app_id, &current)?;
                 }
             }
         }
+
+        let mut restored_env = envelope.clone();
+        restored_env.revision = self.compute_next_monotonic_revision_unlocked(app_id, active_rev);
+        let bundle_plain = Zeroizing::new(serde_json::to_vec(&restored_env)?);
+        let bundle_cipher = self.encrypt_bytes(app_id, "bundle", &bundle_plain)?;
+        let data_plain = Zeroizing::new(serde_json::to_vec(data)?);
+        let data_cipher = self.encrypt_bytes(app_id, "data", &data_plain)?;
 
         atomic_write_file_confined(&self.root_dir, &bundle_path, &bundle_cipher)?;
         atomic_write_file_confined(&self.root_dir, &app_dir.join("data.enc"), &data_cipher)?;
@@ -593,6 +906,7 @@ impl EncryptedVault {
     /// Idempotent on empty or already-wiped vaults. Does not touch unrelated non-vault
     /// files directly in `root_dir` (e.g., platform simulator key markers).
     pub fn cryptographic_wipe_all(&mut self) -> Result<WipeReceipt, VaultError> {
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
         let mut files_wiped = 0usize;
         let mut dirs_removed = 0usize;
 
@@ -701,15 +1015,20 @@ impl EncryptedVault {
     }
 
     /// Validate a record against the Micro-App's SWL guardrails and append it atomically
-    /// to `data.enc`.
+    /// to `data.enc` under an exclusive OS `flock`.
     pub fn append_record(
         &self,
         app_id: &str,
         collection: &str,
         record: serde_json::Value,
     ) -> Result<MicroAppDataStore, VaultError> {
-        let bundle = self.load_bundle(app_id)?;
-        let mut store = self.load_data(app_id)?;
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let bundle = self.load_bundle_envelope_unlocked(app_id)?.bundle;
+        let mut store = self.load_data_unlocked(app_id)?;
         let existing_len = store.records.get(collection).map_or(0, Vec::len);
         let obj = record.as_object().ok_or_else(|| {
             VaultError::InvalidAppId(MicroAppError::InvalidField {
@@ -724,12 +1043,17 @@ impl EncryptedVault {
             .or_default()
             .push(record);
         store.revision = store.revision.saturating_add(1);
-        self.save_data(app_id, &store)?;
+        self.save_data_unlocked(app_id, &store)?;
         Ok(store)
     }
 
     /// List sorted valid Micro-App identifiers persisted in the vault.
     pub fn list_app_ids(&self) -> Result<Vec<String>, VaultError> {
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        self.list_app_ids_unlocked()
+    }
+
+    fn list_app_ids_unlocked(&self) -> Result<Vec<String>, VaultError> {
         let apps_dir = self.root_dir.join("apps");
         if !confined_path_exists(&self.root_dir, &apps_dir)? {
             return Ok(Vec::new());
@@ -756,10 +1080,11 @@ impl EncryptedVault {
 
     /// List summaries for all installed Micro-Apps in the vault.
     pub fn list_summaries(&self) -> Result<Vec<MicroAppSummary>, VaultError> {
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
         let mut out = Vec::new();
-        for app_id in self.list_app_ids()? {
-            let bundle = self.load_bundle(&app_id)?;
-            let snapshot_versions = self.list_snapshot_versions(&app_id)?;
+        for app_id in self.list_app_ids_unlocked()? {
+            let bundle = self.load_bundle_envelope_unlocked(&app_id)?.bundle;
+            let snapshot_versions = self.list_snapshot_versions_unlocked(&app_id)?;
             let (nodes, depth) = measure_ui_tree(&bundle.ui_tree);
             let mut ui_stats = BTreeMap::new();
             ui_stats.insert("nodes".to_string(), nodes);
@@ -781,6 +1106,12 @@ impl EncryptedVault {
 
     /// List available immutable rollback snapshot versions (ascending) for `app_id`.
     pub fn list_snapshot_versions(&self, app_id: &str) -> Result<Vec<u64>, VaultError> {
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        self.list_snapshot_versions_unlocked(app_id)
+    }
+
+    fn list_snapshot_versions_unlocked(&self, app_id: &str) -> Result<Vec<u64>, VaultError> {
         validate_app_id(app_id)?;
         let snap_dir = self.app_dir(app_id)?.join("snapshots");
         if !confined_path_exists(&self.root_dir, &snap_dir)? {
@@ -810,54 +1141,143 @@ impl EncryptedVault {
     ///
     /// If the current `bundle.enc` is intact, chooses the highest snapshot version strictly
     /// less than the active version (and archives the active version first if not already
-    /// snapshotted). If `bundle.enc` was corrupted or missing, recovers from the highest
-    /// intact snapshot version.
+    /// snapshotted). If `bundle.enc` is corrupted (even when the newest snapshot `vN.enc` is
+    /// ALSO corrupted), scans snapshots in strictly descending order via
+    /// [`Self::recover_newest_intact_bundle`].
     pub fn rollback_latest(&self, app_id: &str) -> Result<MicroAppBundle, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
         validate_app_id(app_id)?;
-        let versions = self.list_snapshot_versions(app_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let versions = self.list_snapshot_versions_unlocked(app_id)?;
         if versions.is_empty() {
             return Err(VaultError::NoSnapshotAvailable {
                 app_id: app_id.to_string(),
             });
         }
 
-        let target_version = match self.load_bundle_envelope(app_id) {
-            Ok(current) => versions
-                .iter()
-                .copied()
-                .rev()
-                .find(|&v| v < current.version)
-                .ok_or_else(|| VaultError::NoSnapshotAvailable {
-                    app_id: app_id.to_string(),
-                })?,
-            Err(VaultError::AppNotFound { .. }) => {
-                return Err(VaultError::AppNotFound {
-                    app_id: app_id.to_string(),
-                });
-            }
-            Err(_) => {
-                // Active bundle is corrupted; attempt recovery from latest intact snapshot.
-                *versions
-                    .last()
+        match self.load_bundle_envelope_unlocked(app_id) {
+            Ok(current) => {
+                let target_version = versions
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&v| v < current.version)
                     .ok_or_else(|| VaultError::NoSnapshotAvailable {
                         app_id: app_id.to_string(),
-                    })?
+                    })?;
+                self.rollback_to_version_unlocked(app_id, target_version)
             }
-        };
-
-        self.rollback_to_version(app_id, target_version)
+            Err(VaultError::AppNotFound { .. }) => Err(VaultError::AppNotFound {
+                app_id: app_id.to_string(),
+            }),
+            Err(err @ VaultError::Io { .. }) => Err(err),
+            Err(_) => self
+                .recover_newest_intact_bundle_unlocked(app_id)
+                .map(|(bundle, _ver)| bundle),
+        }
     }
 
-    /// Atomically roll back `app_id` to a specific immutable snapshot `version`.
+    /// Recover `app_id` from corruption by verifying primary `bundle.enc` and, if corrupt or
+    /// missing, scanning all `snapshots/v<k>.enc` in strictly **descending** version order
+    /// (`vN, v(N-1), ..., v1`) under an exclusive OS `flock` (`P1 #7`).
     ///
-    /// Decrypts and verifies the target snapshot BEFORE touching `bundle.enc`. If the
-    /// snapshot is missing or tampered, `bundle.enc` remains untouched.
-    pub fn rollback_to_version(
+    /// Skips any corrupted snapshot (including a corrupted latest `vN.enc` or corrupted paired
+    /// `v<k>.data.enc`) and atomically restores the newest cryptographically valid snapshot
+    /// along with its paired `v<k>.data.enc` (if present), returning `(recovered_bundle, version)`.
+    pub fn recover_newest_intact_bundle(
+        &self,
+        app_id: &str,
+    ) -> Result<(MicroAppBundle, u64), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        self.recover_newest_intact_bundle_unlocked(app_id)
+    }
+
+    fn recover_newest_intact_bundle_unlocked(
+        &self,
+        app_id: &str,
+    ) -> Result<(MicroAppBundle, u64), VaultError> {
+        let app_dir = self.app_dir(app_id)?;
+        if !confined_path_exists(&self.root_dir, &app_dir)? {
+            return Err(VaultError::AppNotFound {
+                app_id: app_id.to_string(),
+            });
+        }
+
+        let bundle_path = app_dir.join("bundle.enc");
+        let data_path = app_dir.join("data.enc");
+        if confined_path_exists(&self.root_dir, &bundle_path)? {
+            match self.load_bundle_envelope_unlocked(app_id) {
+                Ok(env) => {
+                    let data_ok = if confined_path_exists(&self.root_dir, &data_path)? {
+                        match self.load_data_unlocked(app_id) {
+                            Ok(_) => true,
+                            Err(err @ VaultError::Io { .. })
+                            | Err(err @ VaultError::DowngradeUnsupported { .. }) => {
+                                return Err(err);
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if data_ok {
+                        return Ok((env.bundle, env.version));
+                    }
+                }
+                Err(err @ VaultError::Io { .. })
+                | Err(err @ VaultError::DowngradeUnsupported { .. }) => return Err(err),
+                Err(_) => {}
+            }
+        }
+
+        let mut versions = self.list_snapshot_versions_unlocked(app_id)?;
+        if versions.is_empty() {
+            return Err(VaultError::NoSnapshotAvailable {
+                app_id: app_id.to_string(),
+            });
+        }
+        // Strictly descending version scan: vN, v(N-1), ..., v1.
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut last_err: Option<VaultError> = None;
+        let mut max_seen_rev = 0u64;
+        for candidate_ver in versions {
+            max_seen_rev = max_seen_rev.max(candidate_ver);
+            match self.load_verified_snapshot_pair_unlocked(app_id, candidate_ver) {
+                Ok((mut env, restored_data_cipher)) => {
+                    let next_rev = max_seen_rev.max(env.effective_revision()).saturating_add(1);
+                    env.revision = next_rev;
+                    let restored_plain = Zeroizing::new(serde_json::to_vec(&env)?);
+                    let restored_cipher = self.encrypt_bytes(app_id, "bundle", &restored_plain)?;
+                    atomic_write_file_confined(&self.root_dir, &bundle_path, &restored_cipher)?;
+                    if let Some(data_cipher) = restored_data_cipher {
+                        atomic_write_file_confined(&self.root_dir, &data_path, &data_cipher)?;
+                    }
+                    return Ok((env.bundle, candidate_ver));
+                }
+                Err(err @ VaultError::Io { .. }) => return Err(err),
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| VaultError::NoSnapshotAvailable {
+            app_id: app_id.to_string(),
+        }))
+    }
+
+    fn load_verified_snapshot_pair_unlocked(
         &self,
         app_id: &str,
         version: u64,
-    ) -> Result<MicroAppBundle, VaultError> {
-        validate_app_id(app_id)?;
+    ) -> Result<(StoredBundleEnvelope, Option<Vec<u8>>), VaultError> {
         let app_dir = self.app_dir(app_id)?;
         let snap_path = app_dir.join("snapshots").join(format!("v{version}.enc"));
         if !confined_path_exists(&self.root_dir, &snap_path)? {
@@ -888,8 +1308,6 @@ impl EncryptedVault {
             });
         }
 
-        // If a paired data snapshot exists (`snapshots/v<version>.data.enc`), decrypt and verify it
-        // BEFORE mutating live `bundle.enc` or `data.enc`.
         let data_snap_path = app_dir
             .join("snapshots")
             .join(format!("v{version}.data.enc"));
@@ -915,18 +1333,52 @@ impl EncryptedVault {
             None
         };
 
+        Ok((env, restored_data_cipher))
+    }
+
+    /// Atomically roll back `app_id` to a specific immutable snapshot `version`.
+    ///
+    /// Decrypts and verifies the target snapshot BEFORE touching `bundle.enc`. If the
+    /// snapshot is missing or tampered, `bundle.enc` remains untouched.
+    pub fn rollback_to_version(
+        &self,
+        app_id: &str,
+        version: u64,
+    ) -> Result<MicroAppBundle, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        self.rollback_to_version_unlocked(app_id, version)
+    }
+
+    fn rollback_to_version_unlocked(
+        &self,
+        app_id: &str,
+        version: u64,
+    ) -> Result<MicroAppBundle, VaultError> {
+        let app_dir = self.app_dir(app_id)?;
+        let (mut env, restored_data_cipher) =
+            self.load_verified_snapshot_pair_unlocked(app_id, version)?;
+
         // Preserve current intact bundle (and data if paired rollback) as immutable snapshots
         // before rolling back, enabling non-destructive forward/backward navigation.
-        if let Ok(current) = self.load_bundle_envelope(app_id) {
+        let mut active_rev = Some(env.effective_revision());
+        if let Ok(current) = self.load_bundle_envelope_unlocked(app_id) {
+            active_rev = Some(current.effective_revision().max(env.effective_revision()));
             if current.version != version {
-                self.write_immutable_snapshot(app_id, &current)?;
+                self.write_immutable_snapshot_unlocked(app_id, &current)?;
                 if restored_data_cipher.is_some()
                     && confined_path_exists(&self.root_dir, &app_dir.join("data.enc"))?
                 {
-                    let _ = self.write_immutable_data_snapshot(app_id, current.version);
+                    let _ = self.write_immutable_data_snapshot_unlocked(app_id, current.version);
                 }
             }
         }
+
+        // Advance monotonic CAS revision across rollbacks to prevent ABA conflicts.
+        env.revision = self.compute_next_monotonic_revision_unlocked(app_id, active_rev);
 
         // Re-encrypt with a fresh 96-bit nonce bound to the "bundle" AAD and swap atomically.
         let restored_plain = Zeroizing::new(serde_json::to_vec(&env)?);
@@ -946,6 +1398,7 @@ impl EncryptedVault {
     /// Delete an installed Micro-App and its snapshots from the encrypted vault.
     pub fn delete_app(&self, app_id: &str) -> Result<(), VaultError> {
         validate_app_id(app_id)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
         let app_dir = self.app_dir(app_id)?;
         if !confined_path_exists(&self.root_dir, &app_dir)? {
             return Err(VaultError::AppNotFound {
@@ -959,7 +1412,7 @@ impl EncryptedVault {
         })
     }
 
-    fn write_immutable_snapshot(
+    fn write_immutable_snapshot_unlocked(
         &self,
         app_id: &str,
         envelope: &StoredBundleEnvelope,
@@ -980,7 +1433,11 @@ impl EncryptedVault {
         Ok(())
     }
 
-    fn write_immutable_data_snapshot(&self, app_id: &str, version: u64) -> Result<(), VaultError> {
+    fn write_immutable_data_snapshot_unlocked(
+        &self,
+        app_id: &str,
+        version: u64,
+    ) -> Result<(), VaultError> {
         if self.is_key_zeroized() {
             return Err(VaultError::WeakKey);
         }
@@ -996,7 +1453,7 @@ impl EncryptedVault {
             // Immutable: never overwrite an existing versioned data snapshot.
             return Ok(());
         }
-        let store = self.load_data(app_id)?;
+        let store = self.load_data_unlocked(app_id)?;
         let plaintext = Zeroizing::new(serde_json::to_vec(&store)?);
         let ciphertext = self.encrypt_bytes(app_id, "data_snapshot", &plaintext)?;
         atomic_write_file_confined(&self.root_dir, &data_snap_path, &ciphertext)?;
@@ -1004,7 +1461,7 @@ impl EncryptedVault {
     }
 
     /// Encrypt and atomically write plaintext bytes at a relative vault path with `O_NOFOLLOW`
-    /// symlink confinement and domain-separated `aad`.
+    /// symlink confinement and domain-separated `aad` under an exclusive OS `flock`.
     pub fn write_scoped_encrypted_bytes(
         &self,
         rel_path: &Path,
@@ -1015,6 +1472,7 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         validate_relative_vault_path(rel_path)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
         let target = self.root_dir.join(rel_path);
         let parent = target.parent().ok_or_else(|| VaultError::Io {
             path: target.display().to_string(),
@@ -1026,8 +1484,8 @@ impl EncryptedVault {
         Ok(())
     }
 
-    /// Read, `O_NOFOLLOW`-verify, and decrypt a scoped encrypted vault file, returning
-    /// `Ok(None)` when the file does not exist.
+    /// Read, `O_NOFOLLOW`-verify, and decrypt a scoped encrypted vault file under a shared OS `flock`,
+    /// returning `Ok(None)` when the file does not exist.
     pub fn read_scoped_encrypted_bytes(
         &self,
         rel_path: &Path,
@@ -1037,6 +1495,7 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         validate_relative_vault_path(rel_path)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
         let target = self.root_dir.join(rel_path);
         if !confined_path_exists(&self.root_dir, &target)? {
             return Ok(None);
@@ -1050,6 +1509,7 @@ impl EncryptedVault {
     /// Cryptographically overwrite and unlink a confined scoped file if it exists.
     pub fn delete_scoped_encrypted_file(&self, rel_path: &Path) -> Result<bool, VaultError> {
         validate_relative_vault_path(rel_path)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
         let target = self.root_dir.join(rel_path);
         if !confined_path_exists(&self.root_dir, &target)? {
             return Ok(false);
@@ -1109,6 +1569,7 @@ impl EncryptedVault {
 
     /// List sorted validated `thread_id`s persisted under `assistant/threads/`.
     pub fn list_assistant_thread_ids(&self) -> Result<Vec<String>, VaultError> {
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
         let threads_dir = self.root_dir.join("assistant").join("threads");
         if !confined_path_exists(&self.root_dir, &threads_dir)? {
             return Ok(Vec::new());
@@ -1364,7 +1825,10 @@ fn build_aad(app_id: &str, artifact_kind: &str) -> String {
     format!("selfware-mobile:v1:{app_id}:{artifact_kind}")
 }
 
-fn build_envelope(bundle: &MicroAppBundle) -> Result<StoredBundleEnvelope, VaultError> {
+fn build_envelope_with_revision(
+    bundle: &MicroAppBundle,
+    revision: u64,
+) -> Result<StoredBundleEnvelope, VaultError> {
     let manifest_swl = serialize_swl_manifest(bundle);
     let ui_json = serde_json::to_value(&bundle.ui_tree)?;
     let bundle_bytes = serde_json::to_vec(bundle)?;
@@ -1372,6 +1836,7 @@ fn build_envelope(bundle: &MicroAppBundle) -> Result<StoredBundleEnvelope, Vault
     Ok(StoredBundleEnvelope {
         schema_version: BUNDLE_ENVELOPE_SCHEMA_VERSION,
         version: bundle.version,
+        revision,
         manifest_swl,
         ui_json,
         bundle: bundle.clone(),
@@ -2423,5 +2888,241 @@ mod tests {
         assert!(!tmp.0.join("migration_staging").exists());
         assert!(!tmp.0.join("quarantine").exists());
         assert!(!tmp.0.join(".migration.lock").exists());
+    }
+
+    #[test]
+    fn p1_multi_handle_os_flock_and_save_bundle_cas_reject_stale_writers() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let tmp = VaultTempDir::new("flock_and_cas");
+        let raw_key = [0x42u8; 32];
+        let vault_a = EncryptedVault::open(&tmp.0, raw_key).expect("open vault_a");
+        let vault_b = EncryptedVault::open(&tmp.0, raw_key).expect("open vault_b");
+
+        let mut b1 = synthesize_micro_app("Build a symptom tracker", None, TIER2_BUILDER_MODEL_ID);
+        b1.id = "cas_app".to_string();
+        b1.version = 1;
+
+        // 1. Initial creation with stale non-zero expected_revision fails closed.
+        assert!(matches!(
+            vault_a.save_bundle_cas(&b1, Some(3)),
+            Err(VaultError::RevisionConflict {
+                expected: 3,
+                actual: 0
+            })
+        ));
+
+        // 2. Initial creation with `None` succeeds and establishes monotonic revision 1.
+        let rev1 = vault_a
+            .save_bundle_cas(&b1, None)
+            .expect("initial CAS create");
+        assert_eq!(rev1, 1);
+        assert_eq!(vault_b.current_bundle_revision("cas_app").unwrap(), Some(1));
+
+        // 3. Re-creating an existing app with `expected_revision: None` fails closed (`actual = 1`).
+        let mut b_dup = b1.clone();
+        b_dup.version = 2;
+        assert!(matches!(
+            vault_b.save_bundle_cas(&b_dup, None),
+            Err(VaultError::RevisionConflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
+
+        // 4. Two concurrent threads contending on OS `flock` with the same base revision `Some(1)`:
+        //    exactly ONE thread wins (`Ok(2)`), and the stale writer is rejected (`RevisionConflict { expected: 1, actual: 2 }`).
+        let root_path = tmp.0.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2usize {
+            let root_clone = root_path.clone();
+            let bar = Arc::clone(&barrier);
+            let mut candidate = b1.clone();
+            candidate.version = 2;
+            candidate.title = format!("Concurrent Writer {idx}");
+            handles.push(std::thread::spawn(move || {
+                let handle_vault = EncryptedVault::open(&root_clone, raw_key).expect("open worker");
+                bar.wait();
+                handle_vault.save_bundle_cas(&candidate, Some(rev1))
+            }));
+        }
+
+        let mut ok_revs = Vec::new();
+        let mut conflicts = Vec::new();
+        for h in handles {
+            match h.join().expect("join cas thread") {
+                Ok(new_rev) => ok_revs.push(new_rev),
+                Err(VaultError::RevisionConflict { expected, actual }) => {
+                    conflicts.push((expected, actual));
+                }
+                Err(other) => panic!("unexpected CAS error: {other:?}"),
+            }
+        }
+        assert_eq!(
+            ok_revs,
+            vec![2],
+            "exactly one concurrent CAS writer must win"
+        );
+        assert_eq!(
+            conflicts,
+            vec![(1, 2)],
+            "losing concurrent CAS writer must receive RevisionConflict(1, 2)"
+        );
+
+        // 5. Verify OS advisory `LOCK_EX` blocks a second handle's `LOCK_SH` read until dropped.
+        let ex_guard = vault_a
+            .acquire_flock(VaultLockMode::Exclusive)
+            .expect("acquire exclusive flock");
+        assert_eq!(ex_guard.mode(), VaultLockMode::Exclusive);
+
+        let root_reader = tmp.0.clone();
+        let reader_ready = Arc::new(Barrier::new(2));
+        let reader_ready_bg = Arc::clone(&reader_ready);
+        let reader_thread = std::thread::spawn(move || {
+            let v_reader = EncryptedVault::open(&root_reader, raw_key).expect("open reader");
+            reader_ready_bg.wait();
+            let t0 = Instant::now();
+            let loaded = v_reader.load_bundle("cas_app").expect("load after unlock");
+            (t0.elapsed(), loaded.version)
+        });
+        reader_ready.wait();
+        std::thread::sleep(Duration::from_millis(60));
+        drop(ex_guard);
+
+        let (waited, loaded_ver) = reader_thread.join().expect("join reader");
+        assert_eq!(loaded_ver, 2);
+        assert!(
+            waited >= Duration::from_millis(40),
+            "OS flock LOCK_EX must block sibling handle LOCK_SH until released (waited {waited:?})"
+        );
+
+        // 6. Rollback advances monotonic CAS revision so pre-rollback revision 2 cannot cause an ABA overwrite!
+        let rolled = vault_a
+            .rollback_to_version("cas_app", 1)
+            .expect("rollback to v1");
+        assert_eq!(rolled.version, 1);
+        let post_rollback_rev = vault_a
+            .current_bundle_revision("cas_app")
+            .expect("read rev")
+            .expect("present");
+        assert!(
+            post_rollback_rev >= 3,
+            "rollback must advance monotonic CAS revision past 2 (got {post_rollback_rev})"
+        );
+        let mut stale_aba = rolled.clone();
+        stale_aba.version = 3;
+        assert!(matches!(
+            vault_b.save_bundle_cas(&stale_aba, Some(2)),
+            Err(VaultError::RevisionConflict {
+                expected: 2,
+                actual
+            }) if actual == post_rollback_rev
+        ));
+    }
+
+    #[test]
+    fn p1_recover_newest_intact_bundle_skips_corrupted_v3_and_restores_v2_pair() {
+        let tmp = VaultTempDir::new("multi_snap_recover");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("open vault");
+
+        // Build versions v1 -> v2 -> v3 -> v4 (active = v4, snapshots = v1, v2, v3 + paired data snapshots).
+        let mut b1 = synthesize_micro_app("Build a symptom tracker", None, TIER2_BUILDER_MODEL_ID);
+        b1.id = "recover_app".to_string();
+        b1.title = "Recover v1".to_string();
+        let v1 = vault
+            .put_or_upgrade_bundle(b1, PrivacyMode::SovereignDeviceOnly)
+            .expect("save v1");
+        assert_eq!(v1.version, 1);
+        vault
+            .append_record(
+                "recover_app",
+                "daily_logs",
+                json!({ "record_id": "r1", "medication": "Water", "severity": 2, "note": "v1" }),
+            )
+            .expect("append r1");
+
+        let mut b2 = v1.clone();
+        b2.title = "Recover v2 Intact".to_string();
+        let v2 = vault
+            .put_or_upgrade_bundle(b2, PrivacyMode::SovereignDeviceOnly)
+            .expect("upgrade to v2");
+        assert_eq!(v2.version, 2);
+        vault
+            .append_record(
+                "recover_app",
+                "daily_logs",
+                json!({ "record_id": "r2", "medication": "Electrolytes", "severity": 3, "note": "v2" }),
+            )
+            .expect("append r2");
+
+        let mut b3 = v2.clone();
+        b3.title = "Recover v3 Corrupt".to_string();
+        let v3 = vault
+            .put_or_upgrade_bundle(b3, PrivacyMode::SovereignDeviceOnly)
+            .expect("upgrade to v3");
+        assert_eq!(v3.version, 3);
+        vault
+            .append_record(
+                "recover_app",
+                "daily_logs",
+                json!({ "record_id": "r3", "medication": "Magnesium", "severity": 4, "note": "v3" }),
+            )
+            .expect("append r3");
+
+        let mut b4 = v3.clone();
+        b4.title = "Recover v4 Active Corrupt".to_string();
+        let v4 = vault
+            .put_or_upgrade_bundle(b4, PrivacyMode::SovereignDeviceOnly)
+            .expect("upgrade to v4");
+        assert_eq!(v4.version, 4);
+
+        let app_dir = vault.app_dir("recover_app").unwrap();
+        let snap_dir = app_dir.join("snapshots");
+        assert_eq!(
+            vault.list_snapshot_versions("recover_app").unwrap(),
+            vec![1, 2, 3]
+        );
+
+        // Corrupt BOTH primary `bundle.enc` (v4) AND newest snapshot `snapshots/v3.enc`!
+        let primary_path = app_dir.join("bundle.enc");
+        let mut corrupt_primary = fs::read(&primary_path).unwrap();
+        let last_p = corrupt_primary.len() - 1;
+        corrupt_primary[last_p] ^= 0xFF;
+        fs::write(&primary_path, &corrupt_primary).unwrap();
+
+        let v3_snap_path = snap_dir.join("v3.enc");
+        let mut corrupt_v3 = fs::read(&v3_snap_path).unwrap();
+        let last_v3 = corrupt_v3.len() - 1;
+        corrupt_v3[last_v3] ^= 0xAA;
+        fs::write(&v3_snap_path, &corrupt_v3).unwrap();
+
+        assert!(matches!(
+            vault.load_bundle("recover_app"),
+            Err(VaultError::TamperDetected { .. })
+        ));
+
+        // `recover_newest_intact_bundle` scans v3 -> v2 -> v1 in descending order,
+        // skips corrupted v3.enc, and restores v2.enc + paired v2.data.enc (over v1.enc)!
+        let (recovered, recovered_ver) = vault
+            .recover_newest_intact_bundle("recover_app")
+            .expect("must skip corrupt v3.enc and recover intact v2.enc");
+        assert_eq!(recovered_ver, 2);
+        assert_eq!(recovered.version, 2);
+        assert_eq!(recovered.title, "Recover v2 Intact");
+
+        // Primary bundle.enc and data.enc are now healthy at v2!
+        let reloaded = vault
+            .load_bundle("recover_app")
+            .expect("load restored primary");
+        assert_eq!(reloaded.version, 2);
+        assert_eq!(reloaded.title, "Recover v2 Intact");
+        let restored_data = vault
+            .load_data("recover_app")
+            .expect("load restored v2 data");
+        assert_eq!(restored_data.records["daily_logs"].len(), 2);
+        assert_eq!(restored_data.records["daily_logs"][1]["record_id"], "r2");
     }
 }

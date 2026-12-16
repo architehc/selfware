@@ -122,6 +122,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var previewLoadingCanvasStyle: SovereignLoadingCanvasStyle? = nil
     /// Optional focused Nano Banana kinetic waitscreen scene pre-selected via `SELFWARE_SIM_NANO_SCENE`.
     @Published public var previewNanoBananaScene: NanoBananaWaitScene? = nil
+    /// Hardened Pass A–C Control Plane store (`P0 #2`–`#4` hardware-attested gates, PDVR swarm & preview sandbox).
+    @Published public var controlPlaneStore: ControlPlaneStore
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -176,6 +178,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             vaultEncrypted: true,
             activeModels: []
         )
+        let initialControlPlane = ControlPlaneStore()
+        initialControlPlane.livePendingApprovals = [Self.defaultHardenedLiveGateApproval]
+        self.controlPlaneStore = initialControlPlane
 
         if let injected = client {
             self.client = injected
@@ -1008,19 +1013,61 @@ public final class SubstrateAppCoordinator: ObservableObject {
         activeAppState = [:]
     }
 
+    public static let defaultHardenedLiveGateApproval: MobilePendingApproval = {
+        let toolName = "file_edit"
+        let diff = [
+            "--- a/src/evolve/server/device_mesh.rs",
+            "+++ b/src/evolve/server/device_mesh.rs",
+            "@@ -142,4 +142,6 @@",
+            "-    let allow_unpinned_host = true;",
+            "+    let allow_unpinned_host = false;",
+            "+    verify_hardware_approval_signature(&req.assertion, &req.nonce)?;",
+        ].joined(separator: "\n")
+        return MobilePendingApproval(
+            approvalId: "appr_live_gate_01",
+            toolName: toolName,
+            riskLabel: "[remote gate · non-sandbox]",
+            summary: "Enforce resolved-IP LAN pinning & hardware-signed approval receipt",
+            diffOrPreview: diff,
+            payloadSha256: MobilePendingApproval.computeCanonicalPayloadSha256(
+                toolName: toolName,
+                diffOrPreview: diff
+            ),
+            serverNonce: "a9f8e7d6c5b4a3928171615141312110",
+            isLocalPreview: false
+        )
+    }()
+
+    /// Dispatches lock-free urgent OS lifecycle/thermal preemption (`< 1 ms`, `P1 #5`) without waiting on `client.lock`.
+    @discardableResult
+    public func notifyLifecycleUrgent(
+        _ lifecycleCode: UrgentLifecycleCode,
+        thermalLevel overrideThermal: MobileThermalLevel? = nil
+    ) -> Bool {
+        let resolvedThermal = overrideThermal ?? MobileThermalLevel.fromProcessInfo()
+        thermalLevel = resolvedThermal
+        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
+            _ = client?.cancelActiveOperation()
+        }
+        return client?.notifyLifecycleUrgent(lifecycleCode: lifecycleCode, thermalCode: resolvedThermal) ?? false
+    }
+
     public func handleScenePhase(_ phase: ScenePhase) {
         let currentThermal = MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
         switch phase {
         case .active:
+            _ = notifyLifecycleUrgent(.active, thermalLevel: currentThermal)
             client?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
         case .inactive:
-            // Pause Metal GPU command submission while keeping transient sheet state intact.
+            // Preempt native active work lock-free (`P1 #5`) and pause Metal GPU command submission.
+            _ = notifyLifecycleUrgent(.inactive, thermalLevel: currentThermal)
             voiceEngine.cancel()
             offlineSpeechService.cancel()
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         case .background:
-            // Pause Metal GPU command submission and cryptographically burn any active burnable confidant.
+            // Lock-free atomic preemption (`P1 #5`) + cryptographic burn of any active burnable confidant.
+            _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             voiceEngine.cancel()
             offlineSpeechService.cancel()
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
@@ -1028,6 +1075,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             morphPrompt = ""
             typedInstruction = ""
         @unknown default:
+            _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
@@ -1038,6 +1086,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public func handleMemoryWarning() {
         let currentThermal = MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
+        _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
         client?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
@@ -1070,16 +1119,19 @@ public final class SubstrateAppCoordinator: ObservableObject {
         client?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
     }
 
-    public func reinitializePrivacyMode(_ mode: PrivacyMode) {
+    public func reinitializePrivacyMode(
+        _ mode: PrivacyMode,
+        preserveUnlockedAirGap: Bool = false
+    ) {
         isVerifyingFormalAirlock = true
         activeWaitingDetail = "Verifying local privacy airlock & reinitializing sovereign vault..."
         defer {
             isVerifyingFormalAirlock = false
             activeWaitingDetail = nil
         }
-        let airGap = (mode == .sovereignDeviceOnly)
+        let airGap = (mode == .sovereignDeviceOnly) && !preserveUnlockedAirGap
         airGapHardLock = airGap
-        sovereignLanPairingEnabled = !airGap
+        sovereignLanPairingEnabled = (mode == .allowPrivateLanPairing)
         let initResult: Result<any SelfwareSubstrateManaging, Error>
         if let clientFactory {
             initResult = clientFactory(mode)
@@ -2031,6 +2083,11 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case topChartsNight = "top_charts_night"
     case phiMetaAgent = "phi_meta_agent"
     case phiMetaAgentNight = "phi_meta_agent_night"
+    case sovereignLanMesh = "sovereign_lan_mesh"
+    case sovereignLanMeshNight = "sovereign_lan_mesh_night"
+    case composableStudio = "composable_studio"
+    case composableStudioNight = "composable_studio_night"
+    case controlPlane = "control_plane"
 
     public var id: String { rawValue }
 
@@ -2065,6 +2122,16 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case "top_charts_night", "widgy_night": return .topChartsNight
         case "phi_meta_agent", "phi_meta", "simplex": return .phiMetaAgent
         case "phi_meta_agent_night", "phi_meta_night": return .phiMetaAgentNight
+        case "sovereign_lan_mesh", "sovereign_lan_mesh_studio", "open_sovereign_lan_mesh_studio", "lan_mesh", "p2p_mesh":
+            return .sovereignLanMesh
+        case "sovereign_lan_mesh_night", "lan_mesh_night", "p2p_mesh_night":
+            return .sovereignLanMeshNight
+        case "composable_studio", "composable_component_studio", "open_composable_component_studio":
+            return .composableStudio
+        case "composable_studio_night", "composable_component_studio_night":
+            return .composableStudioNight
+        case "control_plane", "hardened_control_plane", "open_hardened_control_plane_btn":
+            return .controlPlane
         default: return Self(rawValue: raw)
         }
     }
@@ -2120,6 +2187,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .swipeArcade, .swipeArcadeNight: return "Swipe-Arcade & 1-Gesture Productivity"
         case .topChartsWidgets, .topChartsNight: return "Top-Charts Widgets & Micro-Productivity"
         case .phiMetaAgent, .phiMetaAgentNight: return "Phi Policy Meta-Agent & Simplex Shield"
+        case .sovereignLanMesh, .sovereignLanMeshNight: return "Sovereign LAN P2P Mesh & Cross-Device Studio"
+        case .composableStudio, .composableStudioNight: return "Composable Component Studio (16 Modules)"
+        case .controlPlane: return "Hardened Control Plane"
         }
     }
 
@@ -2152,6 +2222,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .swipeArcade, .swipeArcadeNight: return "Arcade"
         case .topChartsWidgets, .topChartsNight: return "Widgets"
         case .phiMetaAgent, .phiMetaAgentNight: return "Phi-Meta"
+        case .sovereignLanMesh, .sovereignLanMeshNight: return "LAN Mesh"
+        case .composableStudio, .composableStudioNight: return "Components"
+        case .controlPlane: return "Control"
         }
     }
 
@@ -2177,6 +2250,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .swipeArcade, .swipeArcadeNight: return "Fox Lane Dodge · Vellum 2048 · Inbox Zero 4-Way Triage · FSRS"
         case .topChartsWidgets, .topChartsNight: return "Widgy Bento · Drafts 0ms · Mononote · Things 3 + · One Sec · PQ PDF"
         case .phiMetaAgent, .phiMetaAgentNight: return "0-Token VoC · 18-LoRA Subspace · Portfolio Hibernate · <16KiB Bandit"
+        case .sovereignLanMesh, .sovereignLanMeshNight: return "ML-KEM-768 SAS · Airlock Drop · Duo CRDT · <150ms Silicon Booster"
+        case .composableStudio, .composableStudioNight: return "Workflows · Reminders · Productivity · General Charts · 0 B Cloud"
+        case .controlPlane: return "Execution Modes · PDVR Swarm · HW-Signed Diffs · Pinned LAN"
         default: return studioTitle
         }
     }
@@ -2210,6 +2286,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .swipeArcade, .swipeArcadeNight: return "gamecontroller.fill"
         case .topChartsWidgets, .topChartsNight: return "rectangle.3.group.fill"
         case .phiMetaAgent, .phiMetaAgentNight: return "cpu.fill"
+        case .sovereignLanMesh, .sovereignLanMeshNight: return "point.3.connected.trianglepath.dotted"
+        case .composableStudio, .composableStudioNight: return "square.grid.2x2.fill"
+        case .controlPlane: return "slider.horizontal.3"
         }
     }
 
@@ -2235,6 +2314,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .swipeArcade, .swipeArcadeNight: return "8\u{00A0}APPS"
         case .topChartsWidgets, .topChartsNight: return "16\u{00A0}APPS"
         case .phiMetaAgent, .phiMetaAgentNight: return "LEAN\u{00A0}#35"
+        case .sovereignLanMesh, .sovereignLanMeshNight: return "0\u{00A0}B WAN"
+        case .composableStudio, .composableStudioNight: return "16\u{00A0}COMPS"
+        case .controlPlane: return "HW-SIGNED"
         default: return "LOCAL"
         }
     }
@@ -2535,6 +2617,7 @@ public struct SubstrateRootView: View {
     @ObservedObject private var voiceEngine: VoiceGuideEngine
     @StateObject private var orbController: FloatingPhiOrbController
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.self) private var environment
@@ -2552,7 +2635,14 @@ public struct SubstrateRootView: View {
         self.coordinator = coordinator
         self._voiceEngine = ObservedObject(wrappedValue: coordinator.voiceEngine)
         self._orbController = StateObject(wrappedValue: orbController ?? FloatingPhiOrbController())
-        self._activeSheet = State(initialValue: initialSheet)
+        let launchArgs = ProcessInfo.processInfo.arguments
+        let resolvedInitialSheet: SubstrateModalSheet? = initialSheet ?? (
+            (launchArgs.contains("-SELFWARE_OPEN_CONTROL_PLANE")
+                || launchArgs.contains("--selfware-open-control-plane"))
+                ? .controlPlane
+                : nil
+        )
+        self._activeSheet = State(initialValue: resolvedInitialSheet)
     }
 
     private var heroStallStage: HeroStallGuideStage {
@@ -2869,7 +2959,11 @@ public struct SubstrateRootView: View {
         }
         .tint(coordinator.dynamicAccentColor)
         .sheet(item: $activeSheet) { sheet in
-            if sheet.usesAdaptivePageSheetSizing {
+            if sheet == .controlPlane {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+                    .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
+            } else if sheet.usesAdaptivePageSheetSizing {
                 modalSheetContent(sheet)
                     .tint(coordinator.dynamicAccentColor)
                     .selfwareAdaptivePageSheetSizing()
@@ -2965,6 +3059,9 @@ public struct SubstrateRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             coordinator.handleMemoryWarning()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            _ = coordinator.notifyLifecycleUrgent(.terminating)
+        }
         #endif
     }
 
@@ -3008,44 +3105,73 @@ public struct SubstrateRootView: View {
         case .switchApp:
             appSwitcherSheet
         case .privacyPeripherals:
-            PrivacyLedgerView(
-                ledger: coordinator.ledger,
-                airGapHardLock: $coordinator.airGapHardLock,
-                sovereignLanPairingEnabled: $coordinator.sovereignLanPairingEnabled,
-                peripheralInterfacesCount: coordinator.peripheralInterfacesCount,
-                peripheralAuditSummary: coordinator.peripheralAuditSummary,
-                personaCopy: coordinator.currentPersonaCopy(
-                    screen: .privacy,
-                    state: coordinator.derivedMascotExpressionState(isPrivacyTab: true)
-                ),
-                calmMode: calmMode,
-                selectedScopeAppId: coordinator.selectedPeripheralScopeAppId,
-                availableScopeAppIds: coordinator.apps.map(\.appId),
-                interfaceToggles: coordinator.interfaceToggles,
-                devicePromptResult: coordinator.devicePromptResult,
-                lastKillSwitchReceipt: coordinator.lastKillSwitchReceipt,
-                onRefresh: {
-                    coordinator.runPrivacyAirlockVerification()
-                },
-                onPrivacyModeChanged: { coordinator.reinitializePrivacyMode($0) },
-                onSelectScopeApp: { coordinator.selectPeripheralScope(appId: $0) },
-                onToggleInterface: { appId, ifaceId, enabled in
-                    coordinator.setInterfaceEnabled(appId: appId, interfaceId: ifaceId, enabled: enabled)
-                },
-                onGrantInterface: { appId, ifaceId in
-                    coordinator.grantPeripheralInterface(appId: appId, interfaceId: ifaceId)
-                },
-                onRevokeInterface: { appId, ifaceId in
-                    coordinator.revokePeripheralInterface(appId: appId, interfaceId: ifaceId)
-                },
-                onRevokeAllKillSwitch: {
-                    coordinator.triggerGlobalRevokeAllKillSwitch()
-                },
-                onOpenPqWallet: {
-                    activeSheet = .pqWallet
-                },
-                onClose: { activeSheet = nil }
-            )
+            VStack(spacing: 0) {
+                PrivacyLedgerView(
+                    ledger: coordinator.ledger,
+                    airGapHardLock: $coordinator.airGapHardLock,
+                    sovereignLanPairingEnabled: $coordinator.sovereignLanPairingEnabled,
+                    peripheralInterfacesCount: coordinator.peripheralInterfacesCount,
+                    peripheralAuditSummary: coordinator.peripheralAuditSummary,
+                    personaCopy: coordinator.currentPersonaCopy(
+                        screen: .privacy,
+                        state: coordinator.derivedMascotExpressionState(isPrivacyTab: true)
+                    ),
+                    calmMode: calmMode,
+                    selectedScopeAppId: coordinator.selectedPeripheralScopeAppId,
+                    availableScopeAppIds: coordinator.apps.map(\.appId),
+                    interfaceToggles: coordinator.interfaceToggles,
+                    devicePromptResult: coordinator.devicePromptResult,
+                    lastKillSwitchReceipt: coordinator.lastKillSwitchReceipt,
+                    onRefresh: {
+                        coordinator.runPrivacyAirlockVerification()
+                    },
+                    onPrivacyModeChanged: { nextMode in
+                        coordinator.reinitializePrivacyMode(
+                            nextMode,
+                            preserveUnlockedAirGap: !coordinator.airGapHardLock
+                        )
+                    },
+                    onSelectScopeApp: { coordinator.selectPeripheralScope(appId: $0) },
+                    onToggleInterface: { appId, ifaceId, enabled in
+                        coordinator.setInterfaceEnabled(appId: appId, interfaceId: ifaceId, enabled: enabled)
+                    },
+                    onGrantInterface: { appId, ifaceId in
+                        coordinator.grantPeripheralInterface(appId: appId, interfaceId: ifaceId)
+                    },
+                    onRevokeInterface: { appId, ifaceId in
+                        coordinator.revokePeripheralInterface(appId: appId, interfaceId: ifaceId)
+                    },
+                    onRevokeAllKillSwitch: {
+                        coordinator.triggerGlobalRevokeAllKillSwitch()
+                    },
+                    onOpenPqWallet: {
+                        activeSheet = .pqWallet
+                    },
+                    onClose: { activeSheet = nil }
+                )
+
+                Divider().background(SelfwarePalette.hairline)
+
+                HStack(spacing: 8) {
+                    HonestStatusBadge(
+                        coordinator.airGapHardLock ? "AIR-GAP 0\u{00A0}B OK" : "LAN WINDOW",
+                        level: coordinator.airGapHardLock ? .verified : .info
+                    )
+                    Text(
+                        "CORE \(coordinator.ledger.cloudBytesSent) B · active_transfers=\(AirGapTransferPolicyController.shared.activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+                    )
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(SelfwarePalette.panel)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("sw.privacy.honestUidNotice")
+            }
         case .models:
             ModelManagerView(
                 installer: coordinator.modelInstaller,
@@ -3215,6 +3341,33 @@ public struct SubstrateRootView: View {
                 initialMode: .nocturneNight,
                 onClose: { activeSheet = nil }
             )
+        case .sovereignLanMesh:
+            SovereignLanMeshStudioSheet(
+                initialMode: .archivalDay,
+                onClose: { activeSheet = nil }
+            )
+        case .sovereignLanMeshNight:
+            SovereignLanMeshStudioSheet(
+                initialMode: .nocturneNight,
+                onClose: { activeSheet = nil }
+            )
+        case .composableStudio:
+            ComposableComponentStudioSheet(
+                initialMode: .archivalDay,
+                onClose: { activeSheet = nil }
+            )
+        case .composableStudioNight:
+            ComposableComponentStudioSheet(
+                initialMode: .nocturneNight,
+                onClose: { activeSheet = nil }
+            )
+        case .controlPlane:
+            ControlPlaneModalSheetView(
+                store: coordinator.controlPlaneStore,
+                airGapHardLock: coordinator.airGapHardLock,
+                onClose: { activeSheet = nil }
+            )
+            .accessibilityIdentifier("sheet_control_plane")
         }
     }
 
@@ -3413,6 +3566,7 @@ public struct SubstrateRootView: View {
                     SubstrateModalSheet.swipeArcade,
                     SubstrateModalSheet.topChartsWidgets,
                     SubstrateModalSheet.phiMetaAgent,
+                    SubstrateModalSheet.controlPlane,
                 ]) { extraSheet in
                     Button {
                         activeSheet = extraSheet
@@ -3447,6 +3601,12 @@ public struct SubstrateRootView: View {
                     .reportHigTouchTarget(id: "switcher_\(extraSheet.rawValue)")
                     .accessibilityIdentifier("switcher_\(extraSheet.rawValue)")
                     .accessibilityLabel("Launch \(extraSheet.studioTitle)")
+                }
+
+                SovereignLanMeshLauncherCard(
+                    identifier: SovereignLanMeshConstants.openSovereignLanMeshStudio
+                ) {
+                    activeSheet = .sovereignLanMesh
                 }
             }
 
@@ -3882,11 +4042,13 @@ public struct SubstrateRootView: View {
         }()
 
         return ScrollView {
-            HStack(spacing: 0) {
-                if readableMaxWidth != nil { Spacer(minLength: 0) }
+            VStack(alignment: .center, spacing: 0) {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Single calm top privacy indicator (engine/model details live in Model Manager)
+                    // Single calm top privacy indicator (centered on wide iPad canvas for Finding A symmetry)
                     HStack {
+                        if viewport.viewportClass == .tablet {
+                            Spacer(minLength: 0)
+                        }
                         HonestStatusBadge(
                             coordinator.airGapHardLock ? "AIR-GAP · 0\u{00A0}B CLOUD" : "LOCAL LAN ENABLED",
                             level: coordinator.airGapHardLock ? .verified : .info
@@ -3894,8 +4056,8 @@ public struct SubstrateRootView: View {
                         Spacer(minLength: 0)
                     }
 
-                    // Unboxed, breathing Phi centerpiece floating seamlessly over AmbientCurveBackdropView
-                    VStack(spacing: 10) {
+                    // Real-iPad Fix Finding A: centered Phi centerpiece + headline + subtitle across wide iPad canvases
+                    VStack(alignment: .center, spacing: 10) {
                         PhiMascotView(
                             mood: phiMood,
                             viseme: voiceEngine.currentViseme,
@@ -3917,6 +4079,8 @@ public struct SubstrateRootView: View {
                             .font(.title2.weight(.bold))
                             .foregroundStyle(SelfwarePalette.textPrimary)
                             .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .accessibilityIdentifier("sw.hero.headline")
 
                         Text(heroWhisper)
                             .font(.subheadline)
@@ -3925,13 +4089,18 @@ public struct SubstrateRootView: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .accessibilityIdentifier("sw.hero.subtitle")
 
                         if isListening {
                             quickVoiceMorphChipBar
                         }
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .multilineTextAlignment(.center)
                     .padding(.top, 2)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("sw.hero.centeredBanner")
 
                     // Prominent primary Speak CTA with sweeping specular shine + idle stall-guidance cue
                     ShiningPrimarySpeakButton(
@@ -3954,6 +4123,118 @@ public struct SubstrateRootView: View {
                             coordinator.setPersona($0)
                         }
                     )
+
+                    // Hardened Control Plane >= 44pt HIG launcher card & Models / Air-Gap quick actions (Wave 18)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            markHeroInteracted()
+                            activeSheet = .controlPlane
+                        } label: {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "slider.horizontal.3")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Hardened Control Plane")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                        Text("Execution Modes · PDVR Swarm · HW-Signed Diffs · Pinned LAN")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(SelfwarePalette.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 4)
+                                    HonestStatusBadge("HW-SIGNED", level: .verified)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "slider.horizontal.3")
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        Text("Hardened Control Plane")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Text("Modes · PDVR Swarm · HW-Signed Diffs · Pinned LAN")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HonestStatusBadge("HW-SIGNED", level: .verified)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                            .background(SelfwarePalette.panel.opacity(0.96))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.55), lineWidth: 1.2)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .higTouchTarget()
+                        .accessibilityIdentifier(
+                            activeSheet == nil
+                                ? "open_hardened_control_plane_btn"
+                                : "hero_open_hardened_control_plane_btn"
+                        )
+                        .accessibilityLabel("Open Hardened Control Plane")
+
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                hardenedQuickActionButton(
+                                    title: "Models & Zero-Key",
+                                    systemImage: "square.stack.3d.up.fill",
+                                    identifier: activeSheet == nil
+                                        ? "open_hardened_models_quick_btn"
+                                        : "hero_open_hardened_models_quick_btn"
+                                ) {
+                                    markHeroInteracted()
+                                    coordinator.evaluateModelCompatibility(verifySha256: true)
+                                    activeSheet = .models
+                                }
+
+                                hardenedQuickActionButton(
+                                    title: "Air-Gap & Ledger",
+                                    systemImage: "lock.shield.fill",
+                                    identifier: activeSheet == nil
+                                        ? "open_hardened_privacy_quick_btn"
+                                        : "hero_open_hardened_privacy_quick_btn"
+                                ) {
+                                    markHeroInteracted()
+                                    coordinator.refreshPeripheralAudit()
+                                    activeSheet = .privacyPeripherals
+                                }
+                            }
+                            VStack(spacing: 8) {
+                                hardenedQuickActionButton(
+                                    title: "Models & Zero-Key",
+                                    systemImage: "square.stack.3d.up.fill",
+                                    identifier: activeSheet == nil
+                                        ? "open_hardened_models_quick_btn"
+                                        : "hero_open_hardened_models_quick_btn"
+                                ) {
+                                    markHeroInteracted()
+                                    coordinator.evaluateModelCompatibility(verifySha256: true)
+                                    activeSheet = .models
+                                }
+
+                                hardenedQuickActionButton(
+                                    title: "Air-Gap & Ledger",
+                                    systemImage: "lock.shield.fill",
+                                    identifier: activeSheet == nil
+                                        ? "open_hardened_privacy_quick_btn"
+                                        : "hero_open_hardened_privacy_quick_btn"
+                                ) {
+                                    markHeroInteracted()
+                                    coordinator.refreshPeripheralAudit()
+                                    activeSheet = .privacyPeripherals
+                                }
+                            }
+                        }
+                    }
 
                     // Quick starter morphs
                     VStack(alignment: .leading, spacing: 10) {
@@ -4039,6 +4320,24 @@ public struct SubstrateRootView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("workspace_scm_entry_card")
 
+                    SovereignLanMeshLauncherCard(
+                        identifier: activeSheet == nil
+                            ? SovereignLanMeshConstants.openSovereignLanMeshStudio
+                            : "hero_sovereign_lan_mesh_studio"
+                    ) {
+                        markHeroInteracted()
+                        activeSheet = .sovereignLanMesh
+                    }
+
+                    ComposableComponentLauncherCard(
+                        identifier: activeSheet == nil
+                            ? ComposableStudioConstants.openComposableStudio
+                            : "hero_composable_component_studio"
+                    ) {
+                        markHeroInteracted()
+                        activeSheet = .composableStudio
+                    }
+
                     if let msg = coordinator.statusMessage {
                         Text(msg)
                             .font(.caption.monospaced())
@@ -4058,16 +4357,52 @@ public struct SubstrateRootView: View {
                     }
                 }
                 .frame(maxWidth: readableMaxWidth ?? .infinity, alignment: .leading)
-                if readableMaxWidth != nil { Spacer(minLength: 0) }
             }
             .padding(.horizontal, 20)
             .padding(.top, 18)
             .padding(.bottom, 96)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .overlay(alignment: .top) {
             TopStatusBarScrollScrim(backgroundColor: SelfwarePalette.canvas)
         }
+    }
+
+    private func hardenedQuickActionButton(
+        title: String,
+        systemImage: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .higTouchTarget()
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel(title)
     }
 
     private func exampleChipButton(_ example: String) -> some View {

@@ -7,12 +7,15 @@
 //!   [`sw_mobile_free_string`].
 //! - Matches `crates/selfware-mobile/include/selfware_mobile.h` 1:1.
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -111,19 +114,24 @@ use crate::social_airlock::{
 };
 use crate::vault::EncryptedVault;
 use crate::voice_router::{
-    build_or_edit_with_rollback, build_phone_tooling_prompt_with_policy_and_metadata_at,
-    classify_device_group_id_with_hints, default_mapped_tools_for_interface,
-    functiongemma_tool_request_payload, parse_and_validate_builder_output, plan_mobile_runtime,
-    probe_host_device_profile, resolve_effective_service_map_at, route_voice_intent_deterministic,
-    synthesize_micro_app, DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry,
-    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, RoutedSubstrateCommand,
-    SubstrateToolName, ThermalState, UxContextSnapshot, VisionContextDigest, VoiceRouterError,
-    TIER2_BUILDER_MODEL_ID,
+    build_phone_tooling_prompt_with_policy_and_metadata_at, classify_device_group_id_with_hints,
+    default_mapped_tools_for_interface, functiongemma_tool_request_payload,
+    parse_and_validate_builder_output, plan_mobile_runtime, probe_host_device_profile,
+    resolve_effective_service_map_at, route_voice_intent_deterministic, synthesize_micro_app,
+    DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry, MobileDeviceProfile,
+    MobilePlatform, MobileRuntimePlan, MobileToolName, RoutedSubstrateCommand, SubstrateToolName,
+    ThermalState, UxContextSnapshot, VisionContextDigest, TIER2_BUILDER_MODEL_ID,
 };
 use crate::workspace_scm::WorkspaceScm;
 
 /// C-ABI callback invoked with UTF-8 token chunks during Micro-App synthesis.
 pub type SwMobileTokenCallback = Option<unsafe extern "C" fn(*const c_char, *mut c_void)>;
+
+/// C-ABI streaming token callback v2 supporting synchronous caller-driven cancellation.
+///
+/// Returning `true` continues streaming; returning `false` immediately aborts synthesis
+/// without committing partial state to the encrypted vault.
+pub type SwMobileTokenCallbackV2 = Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> bool>;
 
 /// Mobile OS lifecycle event forwarded from Swift `ScenePhase` / Android `Activity` callbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,9 +271,346 @@ impl Drop for MobileRuntimeState {
     }
 }
 
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_HANDLES: OnceLock<RwLock<HashMap<usize, Arc<SwMobileHandleInner>>>> = OnceLock::new();
+
+fn live_handles_registry() -> &'static RwLock<HashMap<usize, Arc<SwMobileHandleInner>>> {
+    LIVE_HANDLES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+thread_local! {
+    static ACTIVE_CALLBACK_HANDLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static HELD_STATE_LOCKS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn current_thread_held_state_locks() -> usize {
+    HELD_STATE_LOCKS.try_with(Cell::get).unwrap_or(0)
+}
+
+fn is_handle_in_active_callback_on_current_thread(handle_id: u64) -> bool {
+    ACTIVE_CALLBACK_HANDLES
+        .try_with(|stack| stack.borrow().contains(&handle_id))
+        .unwrap_or(false)
+}
+
+struct ActiveCallbackGuard {
+    handle_id: u64,
+}
+
+impl ActiveCallbackGuard {
+    fn enter(handle_id: u64) -> Self {
+        ACTIVE_CALLBACK_HANDLES.with(|stack| {
+            stack.borrow_mut().push(handle_id);
+        });
+        Self { handle_id }
+    }
+}
+
+impl Drop for ActiveCallbackGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_CALLBACK_HANDLES.try_with(|stack| {
+            let mut vec = stack.borrow_mut();
+            if let Some(pos) = vec.iter().rposition(|&id| id == self.handle_id) {
+                vec.remove(pos);
+            }
+        });
+    }
+}
+
+struct SwMobileHandleInner {
+    handle_id: u64,
+    destroying: AtomicBool,
+    active_ops: AtomicUsize,
+    drain_mu: Mutex<()>,
+    drain_cv: Condvar,
+    cancel_epoch: AtomicU64,
+    cancel_flag: Arc<AtomicBool>,
+    urgent_lifecycle_state: AtomicU8,
+    urgent_thermal_code: AtomicU8,
+    pending_urgent_sync: AtomicBool,
+    op_generation: AtomicU64,
+    state: Mutex<MobileRuntimeState>,
+}
+
+impl SwMobileHandleInner {
+    fn new(mut runtime_state: MobileRuntimeState) -> Arc<Self> {
+        let initial_thermal_code = match runtime_state.device_profile.thermal_state {
+            ThermalState::Nominal => 0,
+            ThermalState::Fair => 1,
+            ThermalState::Serious => 2,
+            ThermalState::Critical => 3,
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        runtime_state
+            .neural
+            .set_cancel_token(Arc::clone(&cancel_flag));
+        Arc::new(Self {
+            handle_id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
+            destroying: AtomicBool::new(false),
+            active_ops: AtomicUsize::new(0),
+            drain_mu: Mutex::new(()),
+            drain_cv: Condvar::new(),
+            cancel_epoch: AtomicU64::new(0),
+            cancel_flag,
+            urgent_lifecycle_state: AtomicU8::new(0),
+            urgent_thermal_code: AtomicU8::new(initial_thermal_code),
+            pending_urgent_sync: AtomicBool::new(false),
+            op_generation: AtomicU64::new(1),
+            state: Mutex::new(runtime_state),
+        })
+    }
+}
+
+struct TrackedStateGuard<'a> {
+    guard: Option<std::sync::MutexGuard<'a, MobileRuntimeState>>,
+}
+
+impl<'a> TrackedStateGuard<'a> {
+    fn new(guard: std::sync::MutexGuard<'a, MobileRuntimeState>) -> Self {
+        HELD_STATE_LOCKS.with(|c| c.set(c.get().saturating_add(1)));
+        Self { guard: Some(guard) }
+    }
+}
+
+impl Deref for TrackedStateGuard<'_> {
+    type Target = MobileRuntimeState;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard
+            .as_ref()
+            .expect("TrackedStateGuard invariant: guard present until drop")
+    }
+}
+
+impl DerefMut for TrackedStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard
+            .as_mut()
+            .expect("TrackedStateGuard invariant: guard present until drop")
+    }
+}
+
+impl Drop for TrackedStateGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let _ = HELD_STATE_LOCKS.try_with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+struct ScopedFfiOpGuard {
+    inner: Arc<SwMobileHandleInner>,
+}
+
+impl ScopedFfiOpGuard {
+    fn enter(inner: Arc<SwMobileHandleInner>) -> Result<Self, String> {
+        if inner.destroying.load(Ordering::SeqCst) {
+            return Err("SwMobileHandle is destroying".to_string());
+        }
+        inner.active_ops.fetch_add(1, Ordering::SeqCst);
+        if inner.destroying.load(Ordering::SeqCst) {
+            if inner.active_ops.fetch_sub(1, Ordering::SeqCst) == 1 {
+                let _g = inner.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+                inner.drain_cv.notify_all();
+            }
+            return Err("SwMobileHandle is destroying".to_string());
+        }
+        Ok(Self { inner })
+    }
+
+    fn from_const_handle(handle: *const SwMobileHandle) -> Result<Self, String> {
+        if handle.is_null() {
+            return Err("null SwMobileHandle".to_string());
+        }
+        let inner = {
+            let reg = live_handles_registry()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.get(&(handle as usize)).cloned()
+        }
+        .ok_or_else(|| "invalid or destroyed SwMobileHandle".to_string())?;
+        Self::enter(inner)
+    }
+
+    fn from_mut_handle(handle: *mut SwMobileHandle) -> Result<Self, String> {
+        Self::from_const_handle(handle.cast_const())
+    }
+
+    fn lock_state(&self) -> Result<TrackedStateGuard<'_>, String> {
+        if self.inner.destroying.load(Ordering::Acquire) {
+            return Err("SwMobileHandle is destroying".to_string());
+        }
+        let raw_guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| "mobile runtime state lock poisoned".to_string())?;
+        let mut tracked = TrackedStateGuard::new(raw_guard);
+        if self.inner.pending_urgent_sync.swap(false, Ordering::AcqRel) {
+            apply_urgent_posture_to_state(&self.inner, &mut tracked);
+        }
+        Ok(tracked)
+    }
+}
+
+impl Drop for ScopedFfiOpGuard {
+    fn drop(&mut self) {
+        if self.inner.active_ops.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _g = self
+                .inner
+                .drain_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.inner.drain_cv.notify_all();
+        }
+    }
+}
+
+struct OwnedHandleStateGuard {
+    // Dropped explicitly in `Drop::drop` strictly before `_op_guard` releases `active_ops` and `Arc`.
+    guard: Option<TrackedStateGuard<'static>>,
+    _op_guard: ScopedFfiOpGuard,
+}
+
+impl OwnedHandleStateGuard {
+    fn acquire_const(handle: *const SwMobileHandle) -> Result<Self, String> {
+        let op_guard = ScopedFfiOpGuard::from_const_handle(handle)?;
+        // SAFETY: `Arc::as_ptr(&op_guard.inner)` points to the heap-allocated `SwMobileHandleInner`
+        // kept alive by `op_guard` (`Arc` strong count >= 1). Moving `op_guard` only moves the
+        // `Arc` pointer, never the heap `Mutex<MobileRuntimeState>`, and `Drop` for
+        // `OwnedHandleStateGuard` explicitly drops `self.guard` strictly before `_op_guard`.
+        let inner_static: &'static SwMobileHandleInner = unsafe { &*Arc::as_ptr(&op_guard.inner) };
+        let raw_guard = inner_static
+            .state
+            .lock()
+            .map_err(|_| "mobile runtime state lock poisoned".to_string())?;
+        let mut tracked = TrackedStateGuard::new(raw_guard);
+        if inner_static
+            .pending_urgent_sync
+            .swap(false, Ordering::AcqRel)
+        {
+            apply_urgent_posture_to_state(inner_static, &mut tracked);
+        }
+        Ok(Self {
+            guard: Some(tracked),
+            _op_guard: op_guard,
+        })
+    }
+}
+
+impl Deref for OwnedHandleStateGuard {
+    type Target = MobileRuntimeState;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard
+            .as_ref()
+            .expect("OwnedHandleStateGuard invariant: guard present until drop")
+    }
+}
+
+impl DerefMut for OwnedHandleStateGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard
+            .as_mut()
+            .expect("OwnedHandleStateGuard invariant: guard present until drop")
+    }
+}
+
+impl Drop for OwnedHandleStateGuard {
+    fn drop(&mut self) {
+        // Release `MutexGuard` strictly before `_op_guard` decrements `active_ops` and drops `Arc`.
+        drop(self.guard.take());
+    }
+}
+
+fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut MobileRuntimeState) {
+    let lc = inner.urgent_lifecycle_state.load(Ordering::Acquire);
+    let tc = inner.urgent_thermal_code.load(Ordering::Acquire);
+
+    let new_thermal = match tc {
+        0 => ThermalState::Nominal,
+        1 => ThermalState::Fair,
+        2 => ThermalState::Serious,
+        _ => ThermalState::Critical,
+    };
+    state.device_profile.thermal_state = new_thermal;
+    if new_thermal == ThermalState::Critical {
+        let _ = state.neural.on_memory_warning();
+        state.kv_cache_warm = false;
+        state.active_model_loaded = false;
+    }
+
+    if lc >= 2 {
+        state.last_event = LifecycleEvent::Background;
+        let MobileRuntimeState {
+            ref vault,
+            ref mut neural,
+            ref mut ephemeral_health_session,
+            ref mut burnable_tracker,
+            ref mut assistant_threads,
+            ref mut social_airlock,
+            ref mut smart_coach,
+            ..
+        } = *state;
+        let _ = neural.on_background();
+        if lc >= 3 {
+            let _ = neural.on_memory_warning();
+        }
+        let _ = assistant_threads.burn_all_ephemeral();
+        if smart_coach.persistence_mode() == CoachPersistenceMode::L3Burnable {
+            let _ = smart_coach.burn_volatile();
+        }
+        let _ = execute_confidant_burn(
+            Some(vault),
+            neural,
+            ephemeral_health_session,
+            burnable_tracker,
+        );
+        if social_airlock.should_clear_on_background() {
+            let _ = social_airlock.clear_quarantine_only();
+        }
+        state.kv_cache_warm = false;
+        if lc >= 3 {
+            state.active_model_loaded = false;
+        }
+    } else if lc == 0 && state.last_event == LifecycleEvent::Background {
+        state.last_event = LifecycleEvent::Foreground;
+        let _ = state.neural.on_foreground();
+        if new_thermal != ThermalState::Critical {
+            state.active_model_loaded = true;
+        }
+    }
+
+    let profile_snapshot = state.device_profile.clone();
+    state
+        .neural
+        .sync_default_builder_kv_precision(&profile_snapshot);
+    state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
+    let _ = state
+        .neural
+        .apply_measured_thermal_and_context_settings(tc, state.runtime_plan.max_context_tokens);
+    state.runtime_plan.kv_precision =
+        crate::voice_router::mobile_kv_precision_label(state.neural.active_builder_kv_precision())
+            .to_string();
+}
+
 /// Opaque thread-safe handle owned by Swift / Kotlin and destroyed via [`sw_mobile_destroy`].
 pub struct SwMobileHandle {
-    state: Mutex<MobileRuntimeState>,
+    inner: Option<Arc<SwMobileHandleInner>>,
+}
+
+const MAX_RETIRED_HANDLE_SHELLS: usize = 256;
+static RETIRED_HANDLE_SHELLS: OnceLock<Mutex<VecDeque<Box<SwMobileHandle>>>> = OnceLock::new();
+
+fn retire_empty_handle_shell(mut boxed: Box<SwMobileHandle>) {
+    // Ensure `inner` (`Arc<SwMobileHandleInner>`) is already cleared so zero runtime state
+    // or vault key material is ever retained in the ABA address quarantine ring.
+    boxed.inner = None;
+    let ring = RETIRED_HANDLE_SHELLS.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= MAX_RETIRED_HANDLE_SHELLS {
+        drop(guard.pop_front());
+    }
+    guard.push_back(boxed);
 }
 
 /// Initialize the Selfware Mobile runtime, opening the AES-256-GCM encrypted vault and
@@ -363,41 +708,49 @@ pub unsafe extern "C" fn sw_mobile_init(
             return ptr::null_mut();
         };
 
-        let handle = Box::new(SwMobileHandle {
-            state: Mutex::new(MobileRuntimeState {
-                vault,
-                ledger,
-                device_profile,
-                runtime_plan,
-                neural,
-                peripherals: PeripheralPolicyEngine::new(),
-                peripheral_inventory: None,
-                cached_device_service_map: None,
-                cached_device_metadata: None,
-                active_persona: PersonaId::default(),
-                last_event: LifecycleEvent::Foreground,
-                kv_cache_warm: false,
-                active_model_loaded: true,
-                latest_energy_snapshot: None,
-                last_benchmark_records: Vec::new(),
-                ephemeral_health_session: EphemeralHealthSession::default(),
-                burnable_tracker: BurnableSessionTracker::default(),
-                social_airlock: SocialAirlockEngine::new(),
-                user_prefs,
-                local_triggers,
-                pending_biometric_intents: std::collections::BTreeMap::new(),
-                last_chain_snapshot: None,
-                chain_snapshot_seq: 0,
-                sculpt_styles: std::collections::BTreeMap::new(),
-                sculpt_history: std::collections::BTreeMap::new(),
-                sculpt_suggestions: std::collections::BTreeMap::new(),
-                vault_health,
-                vault_migration_report,
-                assistant_threads: AssistantSessionManager::new(),
-                smart_coach,
-            }),
+        let inner = SwMobileHandleInner::new(MobileRuntimeState {
+            vault,
+            ledger,
+            device_profile,
+            runtime_plan,
+            neural,
+            peripherals: PeripheralPolicyEngine::new(),
+            peripheral_inventory: None,
+            cached_device_service_map: None,
+            cached_device_metadata: None,
+            active_persona: PersonaId::default(),
+            last_event: LifecycleEvent::Foreground,
+            kv_cache_warm: false,
+            active_model_loaded: true,
+            latest_energy_snapshot: None,
+            last_benchmark_records: Vec::new(),
+            ephemeral_health_session: EphemeralHealthSession::default(),
+            burnable_tracker: BurnableSessionTracker::default(),
+            social_airlock: SocialAirlockEngine::new(),
+            user_prefs,
+            local_triggers,
+            pending_biometric_intents: std::collections::BTreeMap::new(),
+            last_chain_snapshot: None,
+            chain_snapshot_seq: 0,
+            sculpt_styles: std::collections::BTreeMap::new(),
+            sculpt_history: std::collections::BTreeMap::new(),
+            sculpt_suggestions: std::collections::BTreeMap::new(),
+            vault_health,
+            vault_migration_report,
+            assistant_threads: AssistantSessionManager::new(),
+            smart_coach,
         });
-        Box::into_raw(handle)
+        let handle = Box::new(SwMobileHandle {
+            inner: Some(Arc::clone(&inner)),
+        });
+        let raw = Box::into_raw(handle);
+        {
+            let mut reg = live_handles_registry()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.insert(raw as usize, inner);
+        }
+        raw
     }));
 
     result.unwrap_or(ptr::null_mut())
@@ -412,7 +765,15 @@ pub unsafe extern "C" fn sw_mobile_init(
 #[no_mangle]
 pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let state = op_guard.lock_state()?;
+        let op_generation = op_guard.inner.op_generation.load(Ordering::Acquire);
+        let cancel_epoch = op_guard.inner.cancel_epoch.load(Ordering::Acquire);
+        let urgent_lifecycle_state = op_guard
+            .inner
+            .urgent_lifecycle_state
+            .load(Ordering::Acquire);
+        let urgent_thermal_code = op_guard.inner.urgent_thermal_code.load(Ordering::Acquire);
         let vulkan_gpu = match VulkanComputeBackend::probe() {
             VulkanProbeStatus::Available(devs) => {
                 let hw_avail = devs.iter().any(|d| d.supports_selfware_compute(false));
@@ -554,6 +915,10 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "model_feasibility": model_feasibility,
             "recommended_use_cases": recommended_use_cases,
             "last_benchmark_records": state.last_benchmark_records,
+            "op_generation": op_generation,
+            "cancel_epoch": cancel_epoch,
+            "urgent_lifecycle_state": urgent_lifecycle_state,
+            "urgent_thermal_code": urgent_thermal_code,
             "lifecycle": LifecycleSnapshot {
                 last_event: state.last_event,
                 kv_cache_warm: state.kv_cache_warm,
@@ -897,15 +1262,47 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
     on_token: SwMobileTokenCallback,
     user_data: *mut c_void,
 ) -> *mut c_char {
-    sw_mobile_voice_command_with_context(
+    execute_voice_command_ffi(
         handle,
         transcript_utf8,
         active_app_id_utf8,
         ptr::null(),
         ptr::null(),
         ptr::null(),
-        on_token,
-        user_data,
+        TokenCallback::from_v1(on_token, user_data),
+    )
+}
+
+/// Execute a complete on-device voice command turn with caller-cancellable streaming callbacks
+/// ([`SwMobileTokenCallbackV2`]) and lock-free atomic cancellation observance.
+///
+/// Returning `false` from `on_token_v2` (or concurrently invoking [`sw_mobile_cancel_active`],
+/// [`sw_mobile_notify_lifecycle_urgent`] with `lifecycle_code >= 2`, or [`sw_mobile_destroy`])
+/// immediately halts streaming without committing partial mutations to the encrypted vault.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+/// - If `on_token_v2` is non-null, it must be safe to invoke synchronously on the calling
+///   thread (without the internal state mutex held) with a temporary NUL-terminated UTF-8
+///   `const char *` and `user_data`.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_voice_command_v2(
+    handle: *mut SwMobileHandle,
+    transcript_utf8: *const c_char,
+    active_app_id_utf8: *const c_char,
+    on_token_v2: SwMobileTokenCallbackV2,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    execute_voice_command_ffi(
+        handle,
+        transcript_utf8,
+        active_app_id_utf8,
+        ptr::null(),
+        ptr::null(),
+        ptr::null(),
+        TokenCallback::from_v2(on_token_v2, user_data),
     )
 }
 
@@ -931,9 +1328,65 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
     on_token: SwMobileTokenCallback,
     user_data: *mut c_void,
 ) -> *mut c_char {
+    execute_voice_command_ffi(
+        handle,
+        transcript_utf8,
+        active_app_id_utf8,
+        active_ws_id_utf8,
+        ux_context_json_utf8,
+        vision_digest_json_utf8,
+        TokenCallback::from_v1(on_token, user_data),
+    )
+}
+
+/// Execute the full context-grounded Voice Morph loop with caller-cancellable streaming
+/// callbacks ([`SwMobileTokenCallbackV2`]) and lock-free atomic cancellation observance.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+/// - If `on_token_v2` is non-null, it must be safe to invoke synchronously on the calling
+///   thread (without the internal state mutex held) with a temporary NUL-terminated UTF-8
+///   `const char *` and `user_data`.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_voice_command_with_context_v2(
+    handle: *mut SwMobileHandle,
+    transcript_utf8: *const c_char,
+    active_app_id_utf8: *const c_char,
+    active_ws_id_utf8: *const c_char,
+    ux_context_json_utf8: *const c_char,
+    vision_digest_json_utf8: *const c_char,
+    on_token_v2: SwMobileTokenCallbackV2,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    execute_voice_command_ffi(
+        handle,
+        transcript_utf8,
+        active_app_id_utf8,
+        active_ws_id_utf8,
+        ux_context_json_utf8,
+        vision_digest_json_utf8,
+        TokenCallback::from_v2(on_token_v2, user_data),
+    )
+}
+
+fn execute_voice_command_ffi(
+    handle: *mut SwMobileHandle,
+    transcript_utf8: *const c_char,
+    active_app_id_utf8: *const c_char,
+    active_ws_id_utf8: *const c_char,
+    ux_context_json_utf8: *const c_char,
+    vision_digest_json_utf8: *const c_char,
+    token_cb: TokenCallback,
+) -> *mut c_char {
     json_ffi_boundary(|| {
-        let mut state = lock_handle(handle)?;
-        enforce_burnable_ttl_if_expired(&mut state);
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let op_cancel = match OpCancelTracker::begin(&op_guard.inner) {
+            Ok(tracker) => tracker,
+            Err(err) => return Ok(err.into_json(None)),
+        };
+
         let transcript = read_c_str(transcript_utf8)?;
         if transcript.len() > crate::assistant::MAX_ASSISTANT_PROMPT_BYTES {
             return Err(format!(
@@ -999,6 +1452,13 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
             ),
             None => None,
         };
+
+        if let Err(err) = op_cancel.check_synthesis() {
+            return err.into_result_json(None);
+        }
+
+        let mut state = op_guard.lock_state()?;
+        enforce_burnable_ttl_if_expired(&mut state);
 
         if let Some(blocked) = policy_gate_rejection_json(&state, transcript, true) {
             return Ok(blocked);
@@ -1078,6 +1538,10 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
             state.kv_cache_warm = true;
         }
 
+        if let Err(err) = op_cancel.check_synthesis() {
+            return err.into_result_json(None);
+        }
+
         let active_persona = state.active_persona;
         let is_airgapped = state.ledger.is_airgapped();
         let router_neural_live =
@@ -1115,19 +1579,26 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
 
         // 2. Bounded v4.4 multi-step tool chain dispatch (2..=3 calls, atomic per-step guards, 0 B egress).
         if route_outcome.chained_calls.len() > 1 {
-            return dispatch_chained_voice_calls(
-                &mut state,
+            drop(state);
+            return match dispatch_chained_voice_calls(
+                &op_guard,
+                &op_cancel,
                 &route_outcome,
                 transcript,
                 active_app_id,
                 active_ws_id,
-                on_token,
-                user_data,
-            );
+                token_cb,
+            ) {
+                Ok(val) => Ok(val),
+                Err(err) => err.into_result_json(None),
+            };
         }
 
         // 3. Promptless v4 substrate / inference / coding / HAL function dispatch (`0 B` egress).
         if let Some(sub_cmd) = route_outcome.substrate_command.clone() {
+            if let Err(err) = op_cancel.check_synthesis() {
+                return err.into_result_json(None);
+            }
             return dispatch_substrate_voice_command(
                 &mut state,
                 &sub_cmd,
@@ -1207,22 +1678,28 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                     }
                 }
 
-                let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
-                    &mut state, prompt, None, on_token, user_data,
-                )?;
-                let envelope = state
-                    .vault
-                    .load_bundle_envelope(&bundle.id)
-                    .map_err(|e| e.to_string())?;
-                let data = state
-                    .vault
-                    .load_data(&bundle.id)
-                    .map_err(|e| e.to_string())?;
-                let snapshot_versions = state
-                    .vault
-                    .list_snapshot_versions(&bundle.id)
-                    .map_err(|e| e.to_string())?;
-                let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
+                // Release `MutexGuard<MobileRuntimeState>` strictly before foreign callbacks run.
+                drop(state);
+                let committed = match synthesize_and_persist_via_handle(
+                    &op_guard,
+                    &op_cancel,
+                    prompt,
+                    None,
+                    None,
+                    PersistStrategy::PutOrUpgrade,
+                    token_cb,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => return err.into_result_json(Some(tool)),
+                };
+                let builder_telemetry = committed.builder_telemetry.unwrap_or_else(|| {
+                    NeuralTelemetry::deterministic_fallback(
+                        "deterministic-local-builder",
+                        "LFM3-1.7B GGUF weights not loaded".to_string(),
+                    )
+                });
+                let rendered_state =
+                    render_app_state(&committed.envelope.bundle, &committed.data, None, None);
 
                 let overall_mode = if builder_telemetry.inference_mode == InferenceMode::NeuralLive
                 {
@@ -1231,15 +1708,15 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                     InferenceMode::DeterministicFallback
                 };
                 let persona_out = render_persona_copy(
-                    active_persona,
+                    committed.active_persona,
                     &PersonaCopyRequest {
-                        persona_id: Some(active_persona),
+                        persona_id: Some(committed.active_persona),
                         screen: MascotScreenContext::MicroApp,
                         state: MascotExpressionState::Success,
-                        active_app_title: Some(envelope.bundle.title.clone()),
+                        active_app_title: Some(committed.envelope.bundle.title.clone()),
                         active_peripheral: None,
                         user_transcript: Some(transcript.to_string()),
-                        is_airgapped,
+                        is_airgapped: committed.is_airgapped,
                         is_neural_live: overall_mode == InferenceMode::NeuralLive,
                     },
                 );
@@ -1251,9 +1728,9 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                     "command": route_outcome.command,
                     "router_telemetry": route_outcome.telemetry,
                     "builder_telemetry": builder_telemetry,
-                    "bundle": envelope.bundle,
-                    "manifest_swl": envelope.manifest_swl,
-                    "snapshot_versions": snapshot_versions,
+                    "bundle": committed.envelope.bundle,
+                    "manifest_swl": committed.envelope.manifest_swl,
+                    "snapshot_versions": committed.snapshot_versions,
                     "rendered_state": rendered_state,
                     "persona_id": persona_out.persona_id,
                     "persona_caption": persona_out.caption,
@@ -1286,26 +1763,28 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                     }));
                 }
 
-                let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
-                    &mut state,
+                // Release `MutexGuard<MobileRuntimeState>` strictly before foreign callbacks run.
+                drop(state);
+                let committed = match synthesize_and_persist_via_handle(
+                    &op_guard,
+                    &op_cancel,
                     instruction,
-                    Some(&existing),
-                    on_token,
-                    user_data,
-                )?;
-                let envelope = state
-                    .vault
-                    .load_bundle_envelope(&bundle.id)
-                    .map_err(|e| e.to_string())?;
-                let data = state
-                    .vault
-                    .load_data(&bundle.id)
-                    .map_err(|e| e.to_string())?;
-                let snapshot_versions = state
-                    .vault
-                    .list_snapshot_versions(&bundle.id)
-                    .map_err(|e| e.to_string())?;
-                let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
+                    Some(&target_id),
+                    None,
+                    PersistStrategy::PutOrUpgrade,
+                    token_cb,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => return err.into_result_json(Some(tool)),
+                };
+                let builder_telemetry = committed.builder_telemetry.unwrap_or_else(|| {
+                    NeuralTelemetry::deterministic_fallback(
+                        "deterministic-local-builder",
+                        "LFM3-1.7B GGUF weights not loaded".to_string(),
+                    )
+                });
+                let rendered_state =
+                    render_app_state(&committed.envelope.bundle, &committed.data, None, None);
 
                 let overall_mode = if builder_telemetry.inference_mode == InferenceMode::NeuralLive
                 {
@@ -1314,15 +1793,15 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                     InferenceMode::DeterministicFallback
                 };
                 let persona_out = render_persona_copy(
-                    active_persona,
+                    committed.active_persona,
                     &PersonaCopyRequest {
-                        persona_id: Some(active_persona),
+                        persona_id: Some(committed.active_persona),
                         screen: MascotScreenContext::MicroApp,
                         state: MascotExpressionState::Success,
-                        active_app_title: Some(envelope.bundle.title.clone()),
+                        active_app_title: Some(committed.envelope.bundle.title.clone()),
                         active_peripheral: None,
                         user_transcript: Some(transcript.to_string()),
-                        is_airgapped,
+                        is_airgapped: committed.is_airgapped,
                         is_neural_live: overall_mode == InferenceMode::NeuralLive,
                     },
                 );
@@ -1334,9 +1813,9 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                     "command": route_outcome.command,
                     "router_telemetry": route_outcome.telemetry,
                     "builder_telemetry": builder_telemetry,
-                    "bundle": envelope.bundle,
-                    "manifest_swl": envelope.manifest_swl,
-                    "snapshot_versions": snapshot_versions,
+                    "bundle": committed.envelope.bundle,
+                    "manifest_swl": committed.envelope.manifest_swl,
+                    "snapshot_versions": committed.snapshot_versions,
                     "rendered_state": rendered_state,
                     "persona_id": persona_out.persona_id,
                     "persona_caption": persona_out.caption,
@@ -1797,9 +2276,56 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
             }
         }
         enforce_burnable_ttl_if_expired(&mut state);
+        let current_op_gen = state._op_guard.inner.op_generation.load(Ordering::Acquire);
         let bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
         let is_foreground = state.last_event != LifecycleEvent::Background;
         let privacy_mode = state.ledger.privacy_mode;
+        if payload_val.get("expected_app_id").is_some()
+            || payload_val.get("expected_version").is_some()
+            || payload_val.get("op_generation").is_some()
+        {
+            let target_app = payload_val
+                .get("expected_app_id")
+                .and_then(Value::as_str)
+                .unwrap_or(app_id);
+            let req_ver = payload_val
+                .get("expected_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(bundle.version);
+            let req_gen = payload_val
+                .get("op_generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(current_op_gen);
+            let env = match crate::micro_app::ValidatedActionEnvelope::new(
+                req_gen,
+                target_app,
+                req_ver,
+                &req.action_id,
+                req.inputs.clone(),
+                privacy_mode,
+            ) {
+                Ok(e) => e,
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": err.to_string(),
+                        "error_code": "action_completion_mismatch",
+                        "op_generation": current_op_gen,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+            };
+            if let Err(err) = env.validate_completion_target(app_id, bundle.version, current_op_gen)
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "error_code": "action_completion_mismatch",
+                    "op_generation": current_op_gen,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+        }
         let outcome = {
             let MobileRuntimeState {
                 ref vault,
@@ -1823,6 +2349,7 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                 "rendered_state": result.rendered_state,
                 "spoken_reply": result.spoken_reply,
                 "export_path": result.export_path,
+                "op_generation": current_op_gen,
                 "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             })),
             Err(RuntimeError::PeripheralPolicy(perr)) => Ok(json!({
@@ -1870,9 +2397,61 @@ pub unsafe extern "C" fn sw_mobile_build_or_edit_micro_app(
     on_token: SwMobileTokenCallback,
     user_data: *mut c_void,
 ) -> *mut c_char {
+    execute_build_or_edit_micro_app_ffi(
+        handle,
+        prompt_utf8,
+        target_app_id_utf8,
+        neural_bundle_json_utf8,
+        TokenCallback::from_v1(on_token, user_data),
+    )
+}
+
+/// Build a new declarative Micro-App or edit an existing one with caller-cancellable
+/// streaming token callbacks ([`SwMobileTokenCallbackV2`]) and lock-free cancellation.
+///
+/// Returning `false` from `on_token_v2` (or concurrently invoking [`sw_mobile_cancel_active`],
+/// [`sw_mobile_notify_lifecycle_urgent`] with `lifecycle_code >= 2`, or [`sw_mobile_destroy`])
+/// immediately aborts synthesis without committing partial mutations to the encrypted vault.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+/// - If `on_token_v2` is non-null, it must be safe to invoke synchronously on the calling
+///   thread (without the internal state mutex held) with a temporary NUL-terminated UTF-8
+///   `const char *` and `user_data`.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_build_or_edit_micro_app_v2(
+    handle: *mut SwMobileHandle,
+    prompt_utf8: *const c_char,
+    target_app_id_utf8: *const c_char,
+    neural_bundle_json_utf8: *const c_char,
+    on_token_v2: SwMobileTokenCallbackV2,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    execute_build_or_edit_micro_app_ffi(
+        handle,
+        prompt_utf8,
+        target_app_id_utf8,
+        neural_bundle_json_utf8,
+        TokenCallback::from_v2(on_token_v2, user_data),
+    )
+}
+
+fn execute_build_or_edit_micro_app_ffi(
+    handle: *mut SwMobileHandle,
+    prompt_utf8: *const c_char,
+    target_app_id_utf8: *const c_char,
+    neural_bundle_json_utf8: *const c_char,
+    token_cb: TokenCallback,
+) -> *mut c_char {
     json_ffi_boundary(|| {
-        let mut state = lock_handle(handle)?;
-        enforce_burnable_ttl_if_expired(&mut state);
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let op_cancel = match OpCancelTracker::begin(&op_guard.inner) {
+            Ok(tracker) => tracker,
+            Err(err) => return Ok(err.into_json(None)),
+        };
+
         let prompt = read_c_str(prompt_utf8)?;
         if prompt.len() > crate::assistant::MAX_ASSISTANT_PROMPT_BYTES {
             return Err(format!(
@@ -1896,139 +2475,102 @@ pub unsafe extern "C" fn sw_mobile_build_or_edit_micro_app(
             return Err("prompt or neural_bundle_json_utf8 must be provided".to_string());
         }
 
-        if !prompt.trim().is_empty() {
-            if let Some(blocked) = policy_gate_rejection_json(&state, prompt, false) {
-                return Ok(blocked);
-            }
-            if text_has_untrusted_or_bidi_taint(prompt, false) {
-                return Ok(taint_gate_rejection_json(
-                    &state,
-                    "untrusted_input_quarantined",
-                    "Untrusted prompt or BiDi/invisible smuggling quarantined fail-closed before building or editing micro-app (0 B cloud egress).",
-                    "I quarantined untrusted or obscured text in your prompt before building or editing any micro-app.",
-                    false,
-                ));
-            }
-        }
-
-        if let Some(raw) = neural_override {
-            let parsed_override_val = serde_json::from_str::<Value>(raw).ok();
-            if text_has_untrusted_or_bidi_taint(raw, false)
-                || parsed_override_val
-                    .as_ref()
-                    .is_some_and(|val| value_contains_untrusted_or_bidi_taint(val, false))
-            {
-                return Ok(taint_gate_rejection_json(
-                    &state,
-                    "untrusted_input_quarantined",
-                    "Untrusted neural bundle JSON or BiDi/invisible smuggling quarantined fail-closed (0 B cloud egress).",
-                    "I quarantined untrusted or obscured text in the micro-app bundle before saving.",
-                    false,
-                ));
-            }
-        }
-
-        if let Some(id) = target_app_id {
-            let trimmed_id = id.trim();
-            validate_app_id(trimmed_id).map_err(|e| e.to_string())?;
-            if is_layout_locked_app_id(trimmed_id) && state.vault.load_bundle(trimmed_id).is_ok() {
-                return Ok(json!({
-                    "ok": false,
-                    "app_id": trimmed_id,
-                    "error": format!("layout_lock enforced: micro-app '{trimmed_id}' layout is frozen and cannot be mutated"),
-                    "error_code": "layout_locked",
-                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-                }));
-            }
-        } else {
-            let candidate_id = if let Some(raw) = neural_override {
-                parse_and_validate_builder_output(raw, state.ledger.privacy_mode)
-                    .ok()
-                    .map(|b| b.id)
-            } else {
-                Some(synthesize_micro_app(prompt, None, TIER2_BUILDER_MODEL_ID).id)
-            };
-            if let Some(cid) = candidate_id {
-                if is_layout_locked_app_id(&cid) && state.vault.load_bundle(&cid).is_ok() {
-                    return Ok(json!({
-                        "ok": false,
-                        "app_id": cid,
-                        "error": format!("layout_lock enforced: micro-app '{cid}' layout is frozen and cannot be mutated"),
-                        "error_code": "layout_locked",
-                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-                    }));
-                }
-            }
-        }
-
-        let (bundle, inference_mode, builder_telemetry) = if neural_override.is_none()
-            && state.neural.has_builder()
         {
-            let existing = match target_app_id {
-                Some(id) => {
-                    validate_app_id(id).map_err(|e| e.to_string())?;
-                    Some(state.vault.load_bundle(id).map_err(|e| e.to_string())?)
+            let mut state = op_guard.lock_state()?;
+            enforce_burnable_ttl_if_expired(&mut state);
+
+            if !prompt.trim().is_empty() {
+                if let Some(blocked) = policy_gate_rejection_json(&state, prompt, false) {
+                    return Ok(blocked);
                 }
-                None => None,
-            };
-            let (b, telemetry) = synthesize_and_persist_via_runtime(
-                &mut state,
-                prompt,
-                existing.as_ref(),
-                on_token,
-                user_data,
-            )?;
-            let mode = telemetry.inference_mode;
-            (b, mode, Some(telemetry))
-        } else {
-            let mut callback_adapter = |chunk: &str| {
-                invoke_token_cb(on_token, user_data, chunk);
-            };
-            let privacy_mode = state.ledger.privacy_mode;
-            match build_or_edit_with_rollback(
-                &state.vault,
-                privacy_mode,
-                prompt,
-                target_app_id,
-                neural_override,
-                on_token.map(|_| &mut callback_adapter as &mut dyn FnMut(&str)),
-            ) {
-                Ok(b) => (b, InferenceMode::DeterministicFallback, None),
-                Err(VoiceRouterError::LayoutLocked { app_id }) => {
+                if text_has_untrusted_or_bidi_taint(prompt, false) {
+                    return Ok(taint_gate_rejection_json(
+                        &state,
+                        "untrusted_input_quarantined",
+                        "Untrusted prompt or BiDi/invisible smuggling quarantined fail-closed before building or editing micro-app (0 B cloud egress).",
+                        "I quarantined untrusted or obscured text in your prompt before building or editing any micro-app.",
+                        false,
+                    ));
+                }
+            }
+
+            if let Some(raw) = neural_override {
+                let parsed_override_val = serde_json::from_str::<Value>(raw).ok();
+                if text_has_untrusted_or_bidi_taint(raw, false)
+                    || parsed_override_val
+                        .as_ref()
+                        .is_some_and(|val| value_contains_untrusted_or_bidi_taint(val, false))
+                {
+                    return Ok(taint_gate_rejection_json(
+                        &state,
+                        "untrusted_input_quarantined",
+                        "Untrusted neural bundle JSON or BiDi/invisible smuggling quarantined fail-closed (0 B cloud egress).",
+                        "I quarantined untrusted or obscured text in the micro-app bundle before saving.",
+                        false,
+                    ));
+                }
+            }
+
+            if let Some(id) = target_app_id {
+                let trimmed_id = id.trim();
+                validate_app_id(trimmed_id).map_err(|e| e.to_string())?;
+                if is_layout_locked_app_id(trimmed_id)
+                    && state.vault.load_bundle(trimmed_id).is_ok()
+                {
                     return Ok(json!({
                         "ok": false,
-                        "app_id": app_id,
-                        "error": format!("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated"),
+                        "app_id": trimmed_id,
+                        "error": format!("layout_lock enforced: micro-app '{trimmed_id}' layout is frozen and cannot be mutated"),
                         "error_code": "layout_locked",
                         "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
                     }));
                 }
-                Err(e) => return Err(e.to_string()),
+            } else {
+                let candidate_id = if let Some(raw) = neural_override {
+                    parse_and_validate_builder_output(raw, state.ledger.privacy_mode)
+                        .ok()
+                        .map(|b| b.id)
+                } else {
+                    Some(synthesize_micro_app(prompt, None, TIER2_BUILDER_MODEL_ID).id)
+                };
+                if let Some(cid) = candidate_id {
+                    if is_layout_locked_app_id(&cid) && state.vault.load_bundle(&cid).is_ok() {
+                        return Ok(json!({
+                            "ok": false,
+                            "app_id": cid,
+                            "error": format!("layout_lock enforced: micro-app '{cid}' layout is frozen and cannot be mutated"),
+                            "error_code": "layout_locked",
+                            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                        }));
+                    }
+                }
             }
+        }
+
+        // `MutexGuard<MobileRuntimeState>` is dropped here before streaming callbacks run!
+        let committed = match synthesize_and_persist_via_handle(
+            &op_guard,
+            &op_cancel,
+            prompt,
+            target_app_id,
+            neural_override,
+            PersistStrategy::SaveWithRollbackUnlessLiveLfm3,
+            token_cb,
+        ) {
+            Ok(c) => c,
+            Err(err) => return err.into_result_json(None),
         };
 
-        state.kv_cache_warm = true;
-        let envelope = state
-            .vault
-            .load_bundle_envelope(&bundle.id)
-            .map_err(|e| e.to_string())?;
-        let data = state
-            .vault
-            .load_data(&bundle.id)
-            .map_err(|e| e.to_string())?;
-        let snapshot_versions = state
-            .vault
-            .list_snapshot_versions(&bundle.id)
-            .map_err(|e| e.to_string())?;
-        let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
+        let rendered_state =
+            render_app_state(&committed.envelope.bundle, &committed.data, None, None);
 
         Ok(json!({
             "ok": true,
-            "inference_mode": inference_mode,
-            "builder_telemetry": builder_telemetry,
-            "bundle": envelope.bundle,
-            "manifest_swl": envelope.manifest_swl,
-            "snapshot_versions": snapshot_versions,
+            "inference_mode": committed.inference_mode,
+            "builder_telemetry": committed.builder_telemetry,
+            "bundle": committed.envelope.bundle,
+            "manifest_swl": committed.envelope.manifest_swl,
+            "snapshot_versions": committed.snapshot_versions,
             "rendered_state": rendered_state
         }))
     })
@@ -2121,6 +2663,12 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
                 .rollback_to_version(app_id, target_version)
                 .map_err(|e| e.to_string())?
         };
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let data = state.vault.load_data(app_id).map_err(|e| e.to_string())?;
         let snapshot_versions = state
             .vault
@@ -2132,7 +2680,8 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
             "restored_version": restored.version,
             "bundle": restored,
             "snapshot_versions": snapshot_versions,
-            "rendered_state": rendered_state
+            "rendered_state": rendered_state,
+            "op_generation": op_generation
         }))
     })
 }
@@ -2268,6 +2817,96 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
     }));
 
     result.unwrap_or(-1)
+}
+
+/// Lock-free atomic cancellation of any active streaming synthesis or voice command on `handle`.
+///
+/// Increments `cancel_epoch` and sets `cancel_flag = true` without acquiring `state: Mutex`,
+/// guaranteeing `< 1 ms` latency even while another worker thread holds the runtime lock.
+/// Returns `true` if `handle` is non-null and live, or `false` otherwise.
+///
+/// # Safety
+/// - `handle` must be `NULL` or a pointer returned by [`sw_mobile_init`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_cancel_active(handle: *mut SwMobileHandle) -> bool {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(op_guard) = ScopedFfiOpGuard::from_mut_handle(handle) else {
+            return false;
+        };
+        op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+        op_guard.inner.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        op_guard.inner.cancel_flag.store(true, Ordering::SeqCst);
+        true
+    }));
+    result.unwrap_or(false)
+}
+
+/// Lock-free urgent OS lifecycle and thermal notification from UI / main threads (`< 1 ms`).
+///
+/// - `lifecycle_code`: `0 = active`, `1 = inactive`, `2 = background`, `3 = terminating`.
+///   When `lifecycle_code >= 2`, also triggers lock-free atomic cancellation of in-flight work.
+/// - `thermal_code`: `0 = nominal`, `1 = fair`, `2 = serious`, `3 = critical`.
+///
+/// Atomically records the urgent posture, updates low-level quantization thermal throttling,
+/// and attempts a non-blocking `try_lock()` to apply thermal clamping to `device_profile`,
+/// `runtime_plan`, and `neural` immediately (or defers application cleanly to the next
+/// `lock_state` acquisition if another thread currently holds `state: Mutex`).
+///
+/// # Safety
+/// - `handle` must be `NULL` or a pointer returned by [`sw_mobile_init`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
+    handle: *mut SwMobileHandle,
+    lifecycle_code: u8,
+    thermal_code: u8,
+) -> bool {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(op_guard) = ScopedFfiOpGuard::from_mut_handle(handle) else {
+            return false;
+        };
+        let clamped_lc = lifecycle_code.min(3);
+        let clamped_tc = thermal_code.min(3);
+
+        op_guard
+            .inner
+            .urgent_lifecycle_state
+            .store(clamped_lc, Ordering::SeqCst);
+        op_guard
+            .inner
+            .urgent_thermal_code
+            .store(clamped_tc, Ordering::SeqCst);
+        op_guard
+            .inner
+            .pending_urgent_sync
+            .store(true, Ordering::SeqCst);
+
+        if clamped_lc >= 2 {
+            op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+            op_guard.inner.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+            op_guard.inner.cancel_flag.store(true, Ordering::SeqCst);
+        }
+
+        let kernel_thermal = match clamped_tc {
+            0 => crate::engine::MobileThermalLevel::Nominal,
+            1 => crate::engine::MobileThermalLevel::Fair,
+            2 => crate::engine::MobileThermalLevel::Serious,
+            _ => crate::engine::MobileThermalLevel::Critical,
+        };
+        crate::engine::quant_kernels::set_mobile_thermal_level(kernel_thermal);
+
+        if let Ok(raw_guard) = op_guard.inner.state.try_lock() {
+            let mut tracked = TrackedStateGuard::new(raw_guard);
+            if op_guard
+                .inner
+                .pending_urgent_sync
+                .swap(false, Ordering::AcqRel)
+            {
+                apply_urgent_posture_to_state(&op_guard.inner, &mut tracked);
+            }
+        }
+        true
+    }));
+    result.unwrap_or(false)
 }
 
 /// Predict ultra-low-latency next-step Micro-App chips and an immediate natural
@@ -3153,12 +3792,47 @@ pub unsafe extern "C" fn sw_mobile_free_string(ptr: *mut c_char) {
 #[no_mangle]
 pub unsafe extern "C" fn sw_mobile_destroy(handle: *mut SwMobileHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !handle.is_null() {
-            // SAFETY: `handle` was created via `Box::into_raw` in `sw_mobile_init`.
-            unsafe {
-                let _ = Box::from_raw(handle);
-            }
+        if handle.is_null() {
+            return;
         }
+        let removed_inner = {
+            let mut reg = live_handles_registry()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.remove(&(handle as usize))
+        };
+        let Some(_reg_inner) = removed_inner else {
+            return;
+        };
+
+        // SAFETY: `handle` was created via `Box::into_raw` in `sw_mobile_init` and removed
+        // atomically once from `LIVE_HANDLES` above; no reader dereferences raw `handle`.
+        let mut boxed = unsafe { Box::from_raw(handle) };
+        let inner = boxed.inner.take().unwrap_or(_reg_inner);
+        inner.destroying.store(true, Ordering::SeqCst);
+        inner.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        inner.cancel_flag.store(true, Ordering::SeqCst);
+        // Retire the empty `None` shell into a bounded 256-slot quarantine (`<= 4 KiB`, zero
+        // retained state/keys) so concurrent `sw_mobile_init` calls on other threads cannot
+        // immediately suffer ABA heap-address recycling on stale caller handles.
+        retire_empty_handle_shell(boxed);
+
+        if is_handle_in_active_callback_on_current_thread(inner.handle_id) {
+            // Callback-triggered self-destruction on this thread: do NOT wait on `drain_cv`
+            // (which would self-deadlock). `destroying` is already `true` so all further
+            // mutations/commits are blocked, and when the outer FFI frame's `ScopedFfiOpGuard`
+            // unwinds, the final `Arc<SwMobileHandleInner>` drops and zeroizes vault keys.
+            return;
+        }
+
+        let mut drain_guard = inner.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.active_ops.load(Ordering::SeqCst) > 0 {
+            drain_guard = inner
+                .drain_cv
+                .wait(drain_guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        drop(drain_guard);
     }));
 }
 
@@ -4911,53 +5585,349 @@ pub unsafe extern "C" fn sw_mobile_pq_shred_identity_json(
     })
 }
 
-fn synthesize_and_persist_via_runtime(
-    state: &mut MobileRuntimeState,
+#[derive(Clone, Copy)]
+enum TokenCallback {
+    None,
+    V1(
+        unsafe extern "C" fn(*const c_char, *mut c_void),
+        *mut c_void,
+    ),
+    V2(
+        unsafe extern "C" fn(*const c_char, *mut c_void) -> bool,
+        *mut c_void,
+    ),
+}
+
+impl TokenCallback {
+    fn from_v1(cb: SwMobileTokenCallback, user_data: *mut c_void) -> Self {
+        match cb {
+            Some(f) => Self::V1(f, user_data),
+            None => Self::None,
+        }
+    }
+
+    fn from_v2(cb: SwMobileTokenCallbackV2, user_data: *mut c_void) -> Self {
+        match cb {
+            Some(f) => Self::V2(f, user_data),
+            None => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersistStrategy {
+    PutOrUpgrade,
+    SaveWithRollbackUnlessLiveLfm3,
+}
+
+#[derive(Debug)]
+enum SynthesisError {
+    CancelledByCallback,
+    CancelledByFlag,
+    HandleDestroying,
+    LayoutLocked(String),
+    VersionConflict {
+        app_id: String,
+        expected: Option<u64>,
+        actual: Option<u64>,
+    },
+    Other(String),
+}
+
+impl SynthesisError {
+    fn into_json(self, tool: Option<MobileToolName>) -> Value {
+        let mut val = match self {
+            Self::CancelledByCallback => json!({
+                "ok": false,
+                "cancelled": true,
+                "cancelled_by": "callback",
+                "error": "operation cancelled by streaming token callback",
+                "error_code": "cancelled",
+                "cloud_egress_bytes": 0,
+            }),
+            Self::CancelledByFlag => json!({
+                "ok": false,
+                "cancelled": true,
+                "cancelled_by": "cancel_active",
+                "error": "operation cancelled via atomic cancel signal",
+                "error_code": "cancelled",
+                "cloud_egress_bytes": 0,
+            }),
+            Self::HandleDestroying => json!({
+                "ok": false,
+                "cancelled": true,
+                "destroying": true,
+                "cancelled_by": "destroy",
+                "error": "operation cancelled because SwMobileHandle is destroying",
+                "error_code": "handle_destroying",
+                "cloud_egress_bytes": 0,
+            }),
+            Self::LayoutLocked(app_id) => json!({
+                "ok": false,
+                "app_id": app_id,
+                "error": format!("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated"),
+                "error_code": "layout_locked",
+                "cloud_egress_bytes": 0,
+            }),
+            Self::VersionConflict {
+                app_id,
+                expected,
+                actual,
+            } => json!({
+                "ok": false,
+                "app_id": app_id,
+                "error": format!(
+                    "concurrent modification conflict on micro-app '{app_id}': expected version {expected:?}, found {actual:?}"
+                ),
+                "error_code": "concurrent_version_conflict",
+                "cloud_egress_bytes": 0,
+            }),
+            Self::Other(msg) => json!({
+                "ok": false,
+                "error": msg,
+                "cloud_egress_bytes": 0,
+            }),
+        };
+        if let (Some(t), Some(obj)) = (tool, val.as_object_mut()) {
+            obj.insert("tool".to_string(), json!(t));
+        }
+        val
+    }
+
+    fn into_result_json(self, tool: Option<MobileToolName>) -> Result<Value, String> {
+        match self {
+            Self::Other(msg) => Err(msg),
+            structured => Ok(structured.into_json(tool)),
+        }
+    }
+}
+
+struct OpCancelTracker<'a> {
+    inner: &'a Arc<SwMobileHandleInner>,
+    start_epoch: u64,
+    op_generation: u64,
+}
+
+impl<'a> OpCancelTracker<'a> {
+    fn begin(inner: &'a Arc<SwMobileHandleInner>) -> Result<Self, SynthesisError> {
+        let start_epoch = inner.cancel_epoch.load(Ordering::SeqCst);
+        if inner.destroying.load(Ordering::SeqCst) {
+            return Err(SynthesisError::HandleDestroying);
+        }
+        inner.cancel_flag.store(false, Ordering::SeqCst);
+        if inner.destroying.load(Ordering::SeqCst) {
+            inner.cancel_flag.store(true, Ordering::SeqCst);
+            return Err(SynthesisError::HandleDestroying);
+        }
+        if inner.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+            inner.cancel_flag.store(true, Ordering::SeqCst);
+            return Err(SynthesisError::CancelledByFlag);
+        }
+        let op_generation = inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        Ok(Self {
+            inner,
+            start_epoch,
+            op_generation,
+        })
+    }
+
+    fn check_synthesis(&self) -> Result<(), SynthesisError> {
+        if self.inner.destroying.load(Ordering::Acquire) {
+            return Err(SynthesisError::HandleDestroying);
+        }
+        if self.inner.cancel_flag.load(Ordering::Acquire)
+            || self.inner.cancel_epoch.load(Ordering::Acquire) != self.start_epoch
+        {
+            return Err(SynthesisError::CancelledByFlag);
+        }
+        Ok(())
+    }
+}
+
+struct CommittedSynthesis {
+    envelope: crate::vault::StoredBundleEnvelope,
+    data: crate::vault::MicroAppDataStore,
+    snapshot_versions: Vec<u64>,
+    inference_mode: InferenceMode,
+    builder_telemetry: Option<NeuralTelemetry>,
+    active_persona: PersonaId,
+    is_airgapped: bool,
+}
+
+fn build_deterministic_streaming_chunks(bundle: &MicroAppBundle) -> Vec<String> {
+    const CHUNK_CHARS: usize = 96;
+    let mut chunks = Vec::new();
+    chunks.push("{\"status\":\"synthesizing\"}\n".to_string());
+    if let Ok(serialized) = serde_json::to_string(bundle) {
+        let mut buf = String::with_capacity(CHUNK_CHARS);
+        for ch in serialized.chars() {
+            buf.push(ch);
+            if buf.len() >= CHUNK_CHARS {
+                chunks.push(std::mem::take(&mut buf));
+                buf.reserve(CHUNK_CHARS);
+            }
+        }
+        if !buf.is_empty() {
+            chunks.push(buf);
+        }
+    }
+    chunks
+}
+
+fn stream_chunks_unlocked(
+    inner: &Arc<SwMobileHandleInner>,
+    op_cancel: &OpCancelTracker<'_>,
+    token_cb: TokenCallback,
+    chunks: &[String],
+) -> Result<(), SynthesisError> {
+    if current_thread_held_state_locks() != 0 {
+        return Err(SynthesisError::Other(
+            "internal invariant violation: state mutex held before foreign callback".to_string(),
+        ));
+    }
+    op_cancel.check_synthesis()?;
+    if matches!(token_cb, TokenCallback::None) {
+        return Ok(());
+    }
+    for chunk in chunks {
+        op_cancel.check_synthesis()?;
+        let sanitized = chunk.replace('\0', "");
+        if let Ok(cstr) = CString::new(sanitized) {
+            let _cb_guard = ActiveCallbackGuard::enter(inner.handle_id);
+            match token_cb {
+                TokenCallback::None => {}
+                TokenCallback::V1(cb, user_data) => {
+                    // SAFETY: `state` mutex is NOT held (`current_thread_held_state_locks() == 0`),
+                    // `cstr` is a valid NUL-terminated UTF-8 buffer alive for this call, and
+                    // `_cb_guard` tracks active callback re-entry/self-destroy on this thread.
+                    unsafe {
+                        cb(cstr.as_ptr(), user_data);
+                    }
+                }
+                TokenCallback::V2(cb, user_data) => {
+                    // SAFETY: Same invariants as V1; boolean return signals caller cancellation.
+                    let keep_going = unsafe { cb(cstr.as_ptr(), user_data) };
+                    if !keep_going {
+                        return Err(SynthesisError::CancelledByCallback);
+                    }
+                }
+            }
+        }
+        op_cancel.check_synthesis()?;
+    }
+    Ok(())
+}
+
+fn synthesize_and_persist_via_handle(
+    op_guard: &ScopedFfiOpGuard,
+    op_cancel: &OpCancelTracker<'_>,
     prompt: &str,
-    existing: Option<&MicroAppBundle>,
-    on_token: SwMobileTokenCallback,
-    user_data: *mut c_void,
-) -> Result<(MicroAppBundle, NeuralTelemetry), String> {
-    let privacy_mode = state.ledger.privacy_mode;
-    if state.neural.has_builder() {
-        match state
-            .neural
-            .synthesize_micro_app_with_lfm3(prompt, existing, |chunk| {
-                invoke_token_cb(on_token, user_data, chunk)
-            }) {
-            Ok(outcome) => {
-                if let Some(prev) = existing {
+    target_app_id: Option<&str>,
+    neural_override: Option<&str>,
+    persist_strategy: PersistStrategy,
+    token_cb: TokenCallback,
+) -> Result<CommittedSynthesis, SynthesisError> {
+    // Phase 1: Short snapshot lock (zero foreign callbacks ever invoked while locked).
+    let (privacy_mode, existing_bundle, existing_revision, pre_installed_versions, lfm3_attempt) = {
+        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+        op_cancel.check_synthesis()?;
+        let privacy_mode = state.ledger.privacy_mode;
+        let mut pre_versions: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for id in state
+            .vault
+            .list_app_ids()
+            .map_err(|e| SynthesisError::Other(e.to_string()))?
+        {
+            if let Ok(env) = state.vault.load_bundle_envelope(&id) {
+                pre_versions.insert(id, (env.version, env.effective_revision()));
+            }
+        }
+
+        let (existing_bundle, existing_revision) =
+            match target_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(tid) => {
+                    validate_app_id(tid).map_err(|e| SynthesisError::Other(e.to_string()))?;
+                    let env = state
+                        .vault
+                        .load_bundle_envelope(tid)
+                        .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                    if is_layout_locked_app_id(&env.bundle.id) {
+                        return Err(SynthesisError::LayoutLocked(env.bundle.id));
+                    }
+                    let rev = env.effective_revision();
+                    (Some(env.bundle), Some(rev))
+                }
+                None => (None, None),
+            };
+
+        let lfm3_attempt = if neural_override.is_none() && state.neural.has_builder() {
+            let mut lfm3_chunks = Vec::new();
+            let res = state.neural.synthesize_micro_app_with_lfm3(
+                prompt,
+                existing_bundle.as_ref(),
+                |chunk| {
+                    lfm3_chunks.push(chunk.to_string());
+                },
+            );
+            Some((res, lfm3_chunks))
+        } else {
+            None
+        };
+
+        (
+            privacy_mode,
+            existing_bundle,
+            existing_revision,
+            pre_versions,
+            lfm3_attempt,
+        )
+    };
+    // `MutexGuard<MobileRuntimeState>` is strictly dropped here!
+
+    // Phase 2: Unlocked candidate resolution, validation, and foreign callback streaming.
+    op_cancel.check_synthesis()?;
+    let (candidate_bundle, inference_mode, builder_telemetry, chunks, use_put_or_upgrade) =
+        match lfm3_attempt {
+            Some((Ok(outcome), lfm3_chunks)) => {
+                if let Some(prev) = &existing_bundle {
                     if is_layout_locked_app_id(&prev.id) {
-                        return Err(VoiceRouterError::LayoutLocked {
-                            app_id: prev.id.clone(),
-                        }
-                        .to_string());
+                        return Err(SynthesisError::LayoutLocked(prev.id.clone()));
                     }
                 } else if is_layout_locked_app_id(&outcome.bundle.id)
-                    && state.vault.load_bundle(&outcome.bundle.id).is_ok()
+                    && pre_installed_versions.contains_key(&outcome.bundle.id)
                 {
-                    return Err(VoiceRouterError::LayoutLocked {
-                        app_id: outcome.bundle.id.clone(),
-                    }
-                    .to_string());
+                    return Err(SynthesisError::LayoutLocked(outcome.bundle.id));
                 }
-                let persisted = state
-                    .vault
-                    .put_or_upgrade_bundle(outcome.bundle, privacy_mode)
-                    .map_err(|e| e.to_string())?;
-                state.kv_cache_warm = true;
-                return Ok((persisted, outcome.telemetry));
+                let mode = outcome.telemetry.inference_mode;
+                (
+                    outcome.bundle,
+                    mode,
+                    Some(outcome.telemetry),
+                    lfm3_chunks,
+                    true,
+                )
             }
-            Err(err) => {
-                let mut cb = |chunk: &str| invoke_token_cb(on_token, user_data, chunk);
-                let target_id = existing.map(|b| b.id.as_str());
-                let bundle = build_or_edit_with_rollback_or_upgrade(
-                    &state.vault,
-                    privacy_mode,
-                    prompt,
-                    target_id,
-                    on_token.map(|_| &mut cb as &mut dyn FnMut(&str)),
-                )?;
+            Some((Err(err), mut lfm3_chunks)) => {
+                let mut bundle =
+                    synthesize_micro_app(prompt, existing_bundle.as_ref(), TIER2_BUILDER_MODEL_ID);
+                if let Some(prev) = &existing_bundle {
+                    bundle.id = prev.id.clone();
+                    bundle.version = prev.version.saturating_add(1);
+                } else if bundle.version == 0 {
+                    bundle.version = 1;
+                }
+                if existing_bundle.is_none()
+                    && is_layout_locked_app_id(&bundle.id)
+                    && pre_installed_versions.contains_key(&bundle.id)
+                {
+                    return Err(SynthesisError::LayoutLocked(bundle.id));
+                }
+                validate_micro_app_bundle(&bundle, privacy_mode)
+                    .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                lfm3_chunks.extend(build_deterministic_streaming_chunks(&bundle));
                 let telemetry = match err {
                     NeuralError::ValidationFailed { telemetry, .. } => *telemetry,
                     other => NeuralTelemetry::deterministic_fallback(
@@ -4965,58 +5935,136 @@ fn synthesize_and_persist_via_runtime(
                         other.to_string(),
                     ),
                 };
-                return Ok((bundle, telemetry));
+                (
+                    bundle,
+                    InferenceMode::DeterministicFallback,
+                    Some(telemetry),
+                    lfm3_chunks,
+                    existing_bundle.is_none(),
+                )
             }
-        }
+            None => {
+                let mut bundle = match neural_override {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        parse_and_validate_builder_output(raw, privacy_mode)
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?
+                    }
+                    _ => synthesize_micro_app(
+                        prompt,
+                        existing_bundle.as_ref(),
+                        TIER2_BUILDER_MODEL_ID,
+                    ),
+                };
+                if let Some(prev) = &existing_bundle {
+                    bundle.id = prev.id.clone();
+                    bundle.version = prev.version.saturating_add(1);
+                } else if bundle.version == 0 {
+                    bundle.version = 1;
+                }
+                if existing_bundle.is_none()
+                    && is_layout_locked_app_id(&bundle.id)
+                    && pre_installed_versions.contains_key(&bundle.id)
+                {
+                    return Err(SynthesisError::LayoutLocked(bundle.id));
+                }
+                validate_micro_app_bundle(&bundle, privacy_mode)
+                    .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                let chunks = build_deterministic_streaming_chunks(&bundle);
+                let telemetry = match persist_strategy {
+                    PersistStrategy::PutOrUpgrade => Some(NeuralTelemetry::deterministic_fallback(
+                        "deterministic-local-builder",
+                        "LFM3-1.7B GGUF weights not loaded".to_string(),
+                    )),
+                    PersistStrategy::SaveWithRollbackUnlessLiveLfm3 => None,
+                };
+                let put_or_upgrade = matches!(persist_strategy, PersistStrategy::PutOrUpgrade);
+                (
+                    bundle,
+                    InferenceMode::DeterministicFallback,
+                    telemetry,
+                    chunks,
+                    put_or_upgrade,
+                )
+            }
+        };
+
+    stream_chunks_unlocked(&op_guard.inner, op_cancel, token_cb, &chunks)?;
+
+    // Phase 3: Re-acquire state mutex at commit time, verify `!destroying`, `!cancelled`,
+    // `layout_lock`, `op_generation`, and CAS `(expected_app_id, expected_version, expected_revision)`!
+    let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+    op_cancel.check_synthesis()?;
+
+    let expected_app_id = candidate_bundle.id.clone();
+    let (expected_version, expected_revision) = match (&existing_bundle, existing_revision) {
+        (Some(prev), rev) => (Some(prev.version), rev),
+        (None, _) => match pre_installed_versions.get(&expected_app_id).copied() {
+            Some((v, r)) => (Some(v), Some(r)),
+            None => (None, None),
+        },
+    };
+    let actual_env_pair = state
+        .vault
+        .load_bundle_envelope(&expected_app_id)
+        .ok()
+        .map(|env| (env.version, env.effective_revision()));
+    let actual_version = actual_env_pair.map(|(v, _)| v);
+    let actual_revision = actual_env_pair.map(|(_, r)| r);
+
+    if actual_version != expected_version
+        || actual_revision != expected_revision
+        || op_guard.inner.op_generation.load(Ordering::Acquire) != op_cancel.op_generation
+    {
+        return Err(SynthesisError::VersionConflict {
+            app_id: expected_app_id,
+            expected: expected_version,
+            actual: actual_version,
+        });
     }
 
-    let mut cb = |chunk: &str| invoke_token_cb(on_token, user_data, chunk);
-    let target_id = existing.map(|b| b.id.as_str());
-    let bundle = build_or_edit_with_rollback_or_upgrade(
-        &state.vault,
-        privacy_mode,
-        prompt,
-        target_id,
-        on_token.map(|_| &mut cb as &mut dyn FnMut(&str)),
-    )?;
-    let telemetry = NeuralTelemetry::deterministic_fallback(
-        "deterministic-local-builder",
-        "LFM3-1.7B GGUF weights not loaded".to_string(),
-    );
-    Ok((bundle, telemetry))
-}
+    if is_layout_locked_app_id(&expected_app_id) && actual_version.is_some() {
+        return Err(SynthesisError::LayoutLocked(expected_app_id));
+    }
 
-fn build_or_edit_with_rollback_or_upgrade(
-    vault: &EncryptedVault,
-    privacy_mode: PrivacyMode,
-    prompt: &str,
-    target_id: Option<&str>,
-    on_token: Option<&mut dyn FnMut(&str)>,
-) -> Result<MicroAppBundle, String> {
-    if target_id.is_some() {
-        return build_or_edit_with_rollback(vault, privacy_mode, prompt, target_id, None, on_token)
-            .map_err(|e| e.to_string());
-    }
-    let synthesized = crate::voice_router::synthesize_micro_app(
-        prompt,
-        None,
-        crate::voice_router::TIER2_BUILDER_MODEL_ID,
-    );
-    if is_layout_locked_app_id(&synthesized.id) && vault.load_bundle(&synthesized.id).is_ok() {
-        return Err(VoiceRouterError::LayoutLocked {
-            app_id: synthesized.id,
-        }
-        .to_string());
-    }
-    if let Some(cb) = on_token {
-        cb("{\"status\":\"synthesizing\"}\n");
-        if let Ok(serialized) = serde_json::to_string(&synthesized) {
-            cb(&serialized);
-        }
-    }
-    vault
-        .put_or_upgrade_bundle(synthesized, privacy_mode)
-        .map_err(|e| e.to_string())
+    let persisted_id = if use_put_or_upgrade {
+        state
+            .vault
+            .put_or_upgrade_bundle(candidate_bundle, privacy_mode)
+            .map_err(|e| SynthesisError::Other(e.to_string()))?
+            .id
+    } else {
+        state
+            .vault
+            .save_bundle(&candidate_bundle, privacy_mode)
+            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+        expected_app_id
+    };
+
+    state.kv_cache_warm = true;
+    let envelope = state
+        .vault
+        .load_bundle_envelope(&persisted_id)
+        .map_err(|e| SynthesisError::Other(e.to_string()))?;
+    let data = state
+        .vault
+        .load_data(&persisted_id)
+        .map_err(|e| SynthesisError::Other(e.to_string()))?;
+    let snapshot_versions = state
+        .vault
+        .list_snapshot_versions(&persisted_id)
+        .map_err(|e| SynthesisError::Other(e.to_string()))?;
+    let active_persona = state.active_persona;
+    let is_airgapped = state.ledger.is_airgapped();
+
+    Ok(CommittedSynthesis {
+        envelope,
+        data,
+        snapshot_versions,
+        inference_mode,
+        builder_telemetry,
+        active_persona,
+        is_airgapped,
+    })
 }
 
 fn resolve_existing_app_id(
@@ -5248,45 +6296,12 @@ fn base_device_service_map_for_state(state: &MobileRuntimeState) -> DeviceServic
     }
 }
 
-fn invoke_token_cb(on_token: SwMobileTokenCallback, user_data: *mut c_void, chunk: &str) {
-    if let Some(cb) = on_token {
-        let sanitized = chunk.replace('\0', "");
-        if let Ok(cstr) = CString::new(sanitized) {
-            // SAFETY: Caller guarantees `cb` is valid for synchronous invocation
-            // with a valid NUL-terminated UTF-8 pointer and `user_data`.
-            unsafe {
-                cb(cstr.as_ptr(), user_data);
-            }
-        }
-    }
+fn lock_handle(handle: *mut SwMobileHandle) -> Result<OwnedHandleStateGuard, String> {
+    OwnedHandleStateGuard::acquire_const(handle.cast_const())
 }
 
-fn lock_handle<'a>(
-    handle: *mut SwMobileHandle,
-) -> Result<std::sync::MutexGuard<'a, MobileRuntimeState>, String> {
-    if handle.is_null() {
-        return Err("null SwMobileHandle".to_string());
-    }
-    // SAFETY: Caller contract ensures non-null handle is valid until `sw_mobile_destroy`.
-    let handle_ref = unsafe { &*handle };
-    handle_ref
-        .state
-        .lock()
-        .map_err(|_| "mobile runtime state lock poisoned".to_string())
-}
-
-fn lock_const_handle<'a>(
-    handle: *const SwMobileHandle,
-) -> Result<std::sync::MutexGuard<'a, MobileRuntimeState>, String> {
-    if handle.is_null() {
-        return Err("null SwMobileHandle".to_string());
-    }
-    // SAFETY: Caller contract ensures non-null handle is valid until `sw_mobile_destroy`.
-    let handle_ref = unsafe { &*handle };
-    handle_ref
-        .state
-        .lock()
-        .map_err(|_| "mobile runtime state lock poisoned".to_string())
+fn lock_const_handle(handle: *const SwMobileHandle) -> Result<OwnedHandleStateGuard, String> {
+    OwnedHandleStateGuard::acquire_const(handle)
 }
 
 fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
@@ -8653,14 +9668,14 @@ fn substitute_chain_placeholders(
 }
 
 fn dispatch_chained_voice_calls(
-    state: &mut MobileRuntimeState,
+    op_guard: &ScopedFfiOpGuard,
+    op_cancel: &OpCancelTracker<'_>,
     route_outcome: &NeuralRouteOutcome,
     transcript: &str,
     active_app_id: Option<&str>,
     active_ws_id: Option<&str>,
-    on_token: SwMobileTokenCallback,
-    user_data: *mut c_void,
-) -> Result<Value, String> {
+    token_cb: TokenCallback,
+) -> Result<Value, SynthesisError> {
     let mut last_app_id: Option<String> = active_app_id.map(str::to_string);
     let mut last_ws_id: Option<String> = active_ws_id.map(str::to_string);
     let mut last_vision_text: Option<String> = None;
@@ -8673,12 +9688,6 @@ fn dispatch_chained_voice_calls(
     let mut paused_for_clarification = false;
     let mut paused_for_biometric_confirmation = false;
 
-    state.chain_snapshot_seq = state.chain_snapshot_seq.saturating_add(1);
-    let snap_id = format!(
-        "chain_snap_{}_{}",
-        current_unix_ms(),
-        state.chain_snapshot_seq
-    );
     let mut created_app_ids: Vec<String> = Vec::new();
     let mut edited_app_prev_versions: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
@@ -8686,23 +9695,37 @@ fn dispatch_chained_voice_calls(
         std::collections::BTreeMap::new();
     let mut rollback_targets: Vec<ChainRollbackTarget> = Vec::new();
 
-    if let Some(aid) = active_app_id {
-        if let Ok(b) = state.vault.load_bundle(aid) {
-            edited_app_prev_versions.insert(aid.to_string(), b.version);
+    let snap_id = {
+        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+        op_cancel.check_synthesis()?;
+        state.chain_snapshot_seq = state.chain_snapshot_seq.saturating_add(1);
+        let snap_id = format!(
+            "chain_snap_{}_{}",
+            current_unix_ms(),
+            state.chain_snapshot_seq
+        );
+        if let Some(aid) = active_app_id {
+            if let Ok(b) = state.vault.load_bundle(aid) {
+                edited_app_prev_versions.insert(aid.to_string(), b.version);
+            }
         }
-    }
-    if let Some(ws) = active_ws_id {
-        let scm = WorkspaceScm::new(&state.vault);
-        let head = scm
-            .log(ws)
-            .ok()
-            .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
-        touched_workspace_pre_heads.insert(ws.to_string(), head);
-    }
+        if let Some(ws) = active_ws_id {
+            let scm = WorkspaceScm::new(&state.vault);
+            let head = scm
+                .log(ws)
+                .ok()
+                .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+            touched_workspace_pre_heads.insert(ws.to_string(), head);
+        }
+        snap_id
+    };
 
     for call in route_outcome.chained_calls.iter().take(3) {
+        op_cancel.check_synthesis()?;
         match call {
             crate::voice_router::ParsedFunctionGemmaCall::Substrate(sub) => {
+                let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+                op_cancel.check_synthesis()?;
                 let mut sub_resolved = sub.clone();
                 sub_resolved.arguments = substitute_chain_placeholders(
                     &sub.arguments,
@@ -8728,11 +9751,12 @@ fn dispatch_chained_voice_calls(
                     last_ws_id = Some(ws.to_string());
                 }
                 let step_json = dispatch_substrate_voice_command(
-                    state,
+                    &mut state,
                     &sub_resolved,
                     route_outcome,
                     transcript,
-                )?;
+                )
+                .map_err(SynthesisError::Other)?;
                 let step_ok = step_json
                     .get("ok")
                     .and_then(Value::as_bool)
@@ -8809,9 +9833,23 @@ fn dispatch_chained_voice_calls(
                             .and_then(Value::as_str)
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(transcript);
-                        let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
-                            state, prompt, None, on_token, user_data,
+                        // Unlocked callback streaming + CAS commit!
+                        let committed = synthesize_and_persist_via_handle(
+                            op_guard,
+                            op_cancel,
+                            prompt,
+                            None,
+                            None,
+                            PersistStrategy::PutOrUpgrade,
+                            token_cb,
                         )?;
+                        let bundle = committed.envelope.bundle;
+                        let builder_telemetry = committed.builder_telemetry.unwrap_or_else(|| {
+                            NeuralTelemetry::deterministic_fallback(
+                                "deterministic-local-builder",
+                                "LFM3-1.7B GGUF weights not loaded".to_string(),
+                            )
+                        });
                         created_app_ids.push(bundle.id.clone());
                         rollback_targets.push(ChainRollbackTarget {
                             kind: "micro_app_version".to_string(),
@@ -8822,11 +9860,7 @@ fn dispatch_chained_voice_calls(
                             created_in_chain: true,
                         });
                         last_app_id = Some(bundle.id.clone());
-                        let data = state
-                            .vault
-                            .load_data(&bundle.id)
-                            .map_err(|e| e.to_string())?;
-                        let rendered = render_app_state(&bundle, &data, None, None);
+                        let rendered = render_app_state(&bundle, &committed.data, None, None);
                         last_bundle = json!(bundle);
                         last_rendered = json!(rendered);
                         replies.push(format!("Created local micro-app '{}'.", bundle.title));
@@ -8837,15 +9871,93 @@ fn dispatch_chained_voice_calls(
                             "builder_telemetry": builder_telemetry,
                         }));
                     }
+                    MobileToolName::EditMicroApp => {
+                        let (target_id, prev_ver_opt) = {
+                            let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+                            let existing_ids = state
+                                .vault
+                                .list_app_ids()
+                                .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                            let tid = resolve_existing_app_id(
+                                resolved_args.get("app_id").and_then(Value::as_str),
+                                last_app_id.as_deref(),
+                                &existing_ids,
+                            )
+                            .ok_or_else(|| {
+                                SynthesisError::Other(
+                                    "no installed micro-app available to edit in chain".to_string(),
+                                )
+                            })?;
+                            let pv = state.vault.load_bundle(&tid).ok().map(|b| b.version);
+                            (tid, pv)
+                        };
+                        if is_layout_locked_app_id(&target_id) {
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": "edit_micro_app",
+                                "app_id": target_id,
+                                "error_code": "layout_locked",
+                            }));
+                            break;
+                        }
+                        if !edited_app_prev_versions.contains_key(&target_id)
+                            && !created_app_ids.contains(&target_id)
+                        {
+                            if let Some(pv) = prev_ver_opt {
+                                edited_app_prev_versions.insert(target_id.clone(), pv);
+                                rollback_targets.push(ChainRollbackTarget {
+                                    kind: "micro_app_version".to_string(),
+                                    workspace_id: None,
+                                    target_ref: None,
+                                    app_id: Some(target_id.clone()),
+                                    target_version: Some(pv),
+                                    created_in_chain: false,
+                                });
+                            }
+                        }
+                        let instruction = resolved_args
+                            .get("instruction")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(transcript);
+                        let committed = synthesize_and_persist_via_handle(
+                            op_guard,
+                            op_cancel,
+                            instruction,
+                            Some(&target_id),
+                            None,
+                            PersistStrategy::PutOrUpgrade,
+                            token_cb,
+                        )?;
+                        let bundle = committed.envelope.bundle;
+                        let rendered = render_app_state(&bundle, &committed.data, None, None);
+                        last_app_id = Some(bundle.id.clone());
+                        last_bundle = json!(bundle);
+                        last_rendered = json!(rendered);
+                        replies.push(format!("Edited local micro-app '{}'.", bundle.title));
+                        steps_out.push(json!({
+                            "ok": true,
+                            "tool": "edit_micro_app",
+                            "app_id": bundle.id,
+                            "new_version": bundle.version,
+                        }));
+                    }
                     MobileToolName::EditMicroAppDirect => {
-                        let existing_ids = state.vault.list_app_ids().map_err(|e| e.to_string())?;
+                        let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+                        op_cancel.check_synthesis()?;
+                        let existing_ids = state
+                            .vault
+                            .list_app_ids()
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
                         let target_id = resolve_existing_app_id(
                             resolved_args.get("app_id").and_then(Value::as_str),
                             last_app_id.as_deref(),
                             &existing_ids,
                         )
                         .ok_or_else(|| {
-                            "no installed micro-app available to edit in chain".to_string()
+                            SynthesisError::Other(
+                                "no installed micro-app available to edit in chain".to_string(),
+                            )
                         })?;
                         if is_layout_locked_app_id(&target_id) {
                             steps_out.push(json!({
@@ -8880,11 +9992,11 @@ fn dispatch_chained_voice_calls(
                                 &target_id,
                                 &patch,
                             )
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
                         let envelope = state
                             .vault
                             .load_bundle_envelope(&receipt.app_id)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
                         last_app_id = Some(receipt.app_id.clone());
                         last_bundle = json!(envelope.bundle);
                         last_rendered = json!(receipt.rendered_state);
@@ -8899,19 +10011,26 @@ fn dispatch_chained_voice_calls(
                         }));
                     }
                     MobileToolName::RunMicroAppAction => {
-                        let existing_ids = state.vault.list_app_ids().map_err(|e| e.to_string())?;
+                        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+                        op_cancel.check_synthesis()?;
+                        let existing_ids = state
+                            .vault
+                            .list_app_ids()
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
                         let target_id = resolve_existing_app_id(
                             resolved_args.get("app_id").and_then(Value::as_str),
                             last_app_id.as_deref(),
                             &existing_ids,
                         )
                         .ok_or_else(|| {
-                            "no installed micro-app available for chained action".to_string()
+                            SynthesisError::Other(
+                                "no installed micro-app available for chained action".to_string(),
+                            )
                         })?;
                         let bundle = state
                             .vault
                             .load_bundle(&target_id)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
                         let req_action = resolved_args
                             .get("action_id")
                             .and_then(Value::as_str)
@@ -8954,7 +10073,7 @@ fn dispatch_chained_voice_calls(
                             is_foreground,
                             privacy_mode,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| SynthesisError::Other(e.to_string()))?;
                         last_rendered = json!(action_res.rendered_state);
                         if let Some(reply) = action_res.spoken_reply.clone() {
                             replies.push(reply);
@@ -8967,6 +10086,7 @@ fn dispatch_chained_voice_calls(
                         }));
                     }
                     MobileToolName::CheckPrivacyLedger => {
+                        let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
                         replies
                             .push("Verified local privacy ledger (0 B cloud egress).".to_string());
                         steps_out.push(json!({
@@ -8998,15 +10118,20 @@ fn dispatch_chained_voice_calls(
         });
     }
     let can_rollback = !rollback_targets.is_empty();
-    if can_rollback {
-        state.last_chain_snapshot = Some(ChainRollbackSnapshot {
-            snapshot_id: snap_id.clone(),
-            created_app_ids,
-            edited_app_prev_versions,
-            touched_workspace_pre_heads,
-            targets: rollback_targets.clone(),
-        });
-    }
+    let cloud_egress_bytes = {
+        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+        op_cancel.check_synthesis()?;
+        if can_rollback {
+            state.last_chain_snapshot = Some(ChainRollbackSnapshot {
+                snapshot_id: snap_id.clone(),
+                created_app_ids,
+                edited_app_prev_versions,
+                touched_workspace_pre_heads,
+                targets: rollback_targets.clone(),
+            });
+        }
+        state.ledger.cloud_bytes_sent
+    };
 
     let all_ok = steps_out
         .iter()
@@ -9029,7 +10154,7 @@ fn dispatch_chained_voice_calls(
         "spoken_reply": replies.join(" "),
         "inference_mode": route_outcome.telemetry.inference_mode,
         "router_telemetry": route_outcome.telemetry,
-        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        "cloud_egress_bytes": cloud_egress_bytes,
     }))
 }
 
@@ -12258,5 +13383,528 @@ mod tests {
         assert_eq!(doc_res["cycle_free"], true);
         assert_eq!(doc_res["offline_loopback_termination_guaranteed"], true);
         assert_eq!(doc_res["terminal_offline_loopback_alias"], "bundled_270m");
+    }
+
+    struct ReentryCallbackCtx {
+        handle: *mut SwMobileHandle,
+        calls: usize,
+        saw_unlocked_state: bool,
+        ledger_ok: bool,
+        probe_ok: bool,
+        trigger_cancel_on_first: bool,
+        cancel_returned_true: bool,
+    }
+
+    unsafe extern "C" fn reentry_cb_v2(token_utf8: *const c_char, user_data: *mut c_void) -> bool {
+        assert!(!token_utf8.is_null() && !user_data.is_null());
+        let ctx = unsafe { &mut *user_data.cast::<ReentryCallbackCtx>() };
+        ctx.calls += 1;
+        if current_thread_held_state_locks() != 0 {
+            ctx.saw_unlocked_state = false;
+        }
+        if ctx.calls == 1 {
+            let ledger = take_c_json(unsafe { sw_mobile_privacy_ledger_json(ctx.handle) });
+            ctx.ledger_ok = ledger["ok"] == true;
+            let probe = take_c_json(unsafe { sw_mobile_probe_device_json(ctx.handle) });
+            ctx.probe_ok = probe["ok"] == true;
+            if ctx.trigger_cancel_on_first {
+                ctx.cancel_returned_true = unsafe { sw_mobile_cancel_active(ctx.handle) };
+            }
+        }
+        true
+    }
+
+    unsafe extern "C" fn reentry_cb_v1(token_utf8: *const c_char, user_data: *mut c_void) {
+        let _ = unsafe { reentry_cb_v2(token_utf8, user_data) };
+    }
+
+    #[test]
+    fn p0_1_callback_reentry_does_not_deadlock() {
+        let sb = FfiSandbox::new("p0_1_reentry");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x91u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        // 1. Re-enter `sw_mobile_privacy_ledger_json` and `sw_mobile_probe_device_json` inside
+        //    `on_token_v2` on the exact same handle -> zero deadlock and outer synthesis commits!
+        let mut ctx_ok = ReentryCallbackCtx {
+            handle,
+            calls: 0,
+            saw_unlocked_state: true,
+            ledger_ok: false,
+            probe_ok: false,
+            trigger_cancel_on_first: false,
+            cancel_returned_true: false,
+        };
+        let prompt1 = CString::new("Create a private hydration tracker with daily goal").unwrap();
+        let res1 = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                prompt1.as_ptr(),
+                ptr::null(),
+                Some(reentry_cb_v2),
+                (&mut ctx_ok as *mut ReentryCallbackCtx).cast::<c_void>(),
+            )
+        });
+        assert_eq!(
+            res1["ok"], true,
+            "reentrant voice_command_v2 failed: {res1}"
+        );
+        assert!(ctx_ok.calls >= 2);
+        assert!(
+            ctx_ok.saw_unlocked_state,
+            "state mutex must never be held during foreign callback"
+        );
+        assert!(ctx_ok.ledger_ok);
+        assert!(ctx_ok.probe_ok);
+
+        // 2. Also verify V1 `sw_mobile_voice_command` callback reentry succeeds without deadlock
+        //    and re-entering `sw_mobile_cancel_active(handle)` halts streaming immediately without
+        //    committing the cancelled app.
+        let mut ctx_cancel = ReentryCallbackCtx {
+            handle,
+            calls: 0,
+            saw_unlocked_state: true,
+            ledger_ok: false,
+            probe_ok: false,
+            trigger_cancel_on_first: true,
+            cancel_returned_true: false,
+        };
+        let prompt2 =
+            CString::new("Create a private workout reps tracker with weekly chart").unwrap();
+        let res2 = take_c_json(unsafe {
+            sw_mobile_voice_command(
+                handle,
+                prompt2.as_ptr(),
+                ptr::null(),
+                Some(reentry_cb_v1),
+                (&mut ctx_cancel as *mut ReentryCallbackCtx).cast::<c_void>(),
+            )
+        });
+        assert_eq!(res2["ok"], false);
+        assert_eq!(res2["cancelled"], true);
+        assert_eq!(res2["error_code"], "cancelled");
+        assert_eq!(
+            ctx_cancel.calls, 1,
+            "sw_mobile_cancel_active inside callback must stop further chunks immediately"
+        );
+        assert!(ctx_cancel.saw_unlocked_state);
+        assert!(ctx_cancel.ledger_ok);
+        assert!(ctx_cancel.probe_ok);
+        assert!(ctx_cancel.cancel_returned_true);
+
+        // Vault must contain ONLY the first committed app, not the cancelled second app.
+        let apps = take_c_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+        assert_eq!(apps["apps"].as_array().unwrap().len(), 1);
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    struct SelfDestroyCallbackCtx {
+        handle: *mut SwMobileHandle,
+        calls: usize,
+        post_destroy_probe_failed_closed: bool,
+    }
+
+    unsafe extern "C" fn self_destroy_cb_v2(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> bool {
+        let ctx = unsafe { &mut *user_data.cast::<SelfDestroyCallbackCtx>() };
+        ctx.calls += 1;
+        // Destroy the exact active handle mid-stream from inside the callback!
+        unsafe { sw_mobile_destroy(ctx.handle) };
+        // Also prove touching `handle` after self-destroy fails closed without UAF!
+        let post_probe = take_c_json(unsafe { sw_mobile_probe_device_json(ctx.handle) });
+        ctx.post_destroy_probe_failed_closed = post_probe["ok"] == false;
+        true
+    }
+
+    #[test]
+    fn p0_1_callback_triggered_destroy_does_not_uaf_or_deadlock() {
+        let sb = FfiSandbox::new("p0_1_self_destroy");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x92u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        let mut ctx = SelfDestroyCallbackCtx {
+            handle,
+            calls: 0,
+            post_destroy_probe_failed_closed: false,
+        };
+        let prompt = CString::new("Create a private reading log with notes").unwrap();
+        let res = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                prompt.as_ptr(),
+                ptr::null(),
+                Some(self_destroy_cb_v2),
+                (&mut ctx as *mut SelfDestroyCallbackCtx).cast::<c_void>(),
+            )
+        });
+
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["cancelled"], true);
+        assert_eq!(res["destroying"], true);
+        assert_eq!(res["error_code"], "handle_destroying");
+        assert_eq!(ctx.calls, 1, "stream must halt immediately on self-destroy");
+        assert!(ctx.post_destroy_probe_failed_closed);
+        let persisted_entries = sb
+            .dir
+            .join("apps")
+            .read_dir()
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            persisted_entries, 0,
+            "post-destroy synthesis must never commit bundles to disk"
+        );
+    }
+
+    struct ConcurrentDrainCtx {
+        entered: Arc<AtomicBool>,
+        callback_sleeping_done: Arc<AtomicBool>,
+        calls: AtomicUsize,
+    }
+
+    unsafe extern "C" fn slow_stream_cb_v2(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> bool {
+        let ctx = unsafe { &*user_data.cast::<ConcurrentDrainCtx>() };
+        let call_num = ctx.calls.fetch_add(1, Ordering::SeqCst);
+        if call_num == 0 {
+            ctx.entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            ctx.callback_sleeping_done.store(true, Ordering::SeqCst);
+        }
+        true
+    }
+
+    #[test]
+    fn p0_1_concurrent_multithreaded_destroy_drains_cleanly_and_fails_closed() {
+        let sb = FfiSandbox::new("p0_1_concurrent_drain");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x93u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+        let handle_addr = handle as usize;
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let callback_sleeping_done = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::new(ConcurrentDrainCtx {
+            entered: Arc::clone(&entered),
+            callback_sleeping_done: Arc::clone(&callback_sleeping_done),
+            calls: AtomicUsize::new(0),
+        });
+
+        let ctx_a = Arc::clone(&ctx);
+        let worker_a = std::thread::spawn(move || {
+            let h = handle_addr as *mut SwMobileHandle;
+            let prompt = CString::new("Create a private sleep quality tracker").unwrap();
+            let ctx_ptr = (Arc::as_ptr(&ctx_a) as *mut ConcurrentDrainCtx).cast::<c_void>();
+            take_c_json(unsafe {
+                sw_mobile_voice_command_v2(
+                    h,
+                    prompt.as_ptr(),
+                    ptr::null(),
+                    Some(slow_stream_cb_v2),
+                    ctx_ptr,
+                )
+            })
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let callback_done_b = Arc::clone(&callback_sleeping_done);
+        let worker_b = std::thread::spawn(move || {
+            let h = handle_addr as *mut SwMobileHandle;
+            unsafe { sw_mobile_destroy(h) };
+            // When `sw_mobile_destroy` returns on Thread B, Thread A's callback MUST have finished!
+            callback_done_b.load(Ordering::Acquire)
+        });
+
+        let drained_after_cb = worker_b.join().expect("Thread B destroy join");
+        let res_a = worker_a.join().expect("Thread A voice_command_v2 join");
+
+        assert!(
+            drained_after_cb,
+            "sw_mobile_destroy on Thread B must wait until Thread A's active callback finishes"
+        );
+        assert_eq!(res_a["ok"], false);
+        assert_eq!(res_a["cancelled"], true);
+        assert_eq!(ctx.calls.load(Ordering::Acquire), 1);
+        let persisted_entries = sb
+            .dir
+            .join("apps")
+            .read_dir()
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            persisted_entries, 0,
+            "cancelled concurrent synthesis must not commit to vault"
+        );
+
+        // Subsequent calls on the destroyed handle fail closed cleanly with zero UAF.
+        let post_probe = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(post_probe["ok"], false);
+        let post_list = take_c_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+        assert_eq!(post_list["ok"], false);
+        assert!(!unsafe { sw_mobile_cancel_active(handle) });
+        assert!(!unsafe { sw_mobile_notify_lifecycle_urgent(handle, 0, 0) });
+        // Idempotent second destroy is a safe fail-closed no-op.
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    unsafe extern "C" fn halt_on_first_token_cb(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> bool {
+        let count = unsafe { &mut *user_data.cast::<usize>() };
+        *count += 1;
+        false
+    }
+
+    unsafe extern "C" fn accept_all_tokens_cb(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> bool {
+        let count = unsafe { &mut *user_data.cast::<usize>() };
+        *count += 1;
+        true
+    }
+
+    #[test]
+    fn p1_5_token_callback_v2_returning_false_halts_stream_and_prevents_mutation() {
+        let sb = FfiSandbox::new("p1_5_cb_v2_false");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x94u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        // 1. Returning `false` on token #1 during creation halts immediately; vault stays empty.
+        let mut count_cancel = 0usize;
+        let create_prompt = CString::new("Create a private budget expense tracker").unwrap();
+        let cancelled = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                create_prompt.as_ptr(),
+                ptr::null(),
+                Some(halt_on_first_token_cb),
+                (&mut count_cancel as *mut usize).cast::<c_void>(),
+            )
+        });
+        assert_eq!(count_cancel, 1, "must halt immediately on token #1");
+        assert_eq!(cancelled["ok"], false);
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(cancelled["cancelled_by"], "callback");
+        assert_eq!(cancelled["error_code"], "cancelled");
+
+        let apps_empty = take_c_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+        assert!(apps_empty["apps"].as_array().unwrap().is_empty());
+
+        // 2. Fresh operation resets cancellation cleanly and commits v1.
+        let mut count_ok = 0usize;
+        let created = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                create_prompt.as_ptr(),
+                ptr::null(),
+                Some(accept_all_tokens_cb),
+                (&mut count_ok as *mut usize).cast::<c_void>(),
+            )
+        });
+        assert_eq!(created["ok"], true);
+        assert!(count_ok >= 2);
+        let app_id = created["bundle"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["bundle"]["version"], 1);
+
+        // 3. Editing existing v1 with `on_token_v2` returning `false` on token #1 leaves v1 intact!
+        let mut edit_cancel_count = 0usize;
+        let edit_prompt = CString::new("Add a monthly savings goal meter").unwrap();
+        let app_id_c = CString::new(app_id.as_str()).unwrap();
+        let edit_cancelled = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                edit_prompt.as_ptr(),
+                app_id_c.as_ptr(),
+                ptr::null(),
+                Some(halt_on_first_token_cb),
+                (&mut edit_cancel_count as *mut usize).cast::<c_void>(),
+            )
+        });
+        assert_eq!(edit_cancel_count, 1);
+        assert_eq!(edit_cancelled["ok"], false);
+        assert_eq!(edit_cancelled["cancelled"], true);
+
+        let fetched =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, app_id_c.as_ptr()) });
+        assert_eq!(fetched["ok"], true);
+        assert_eq!(
+            fetched["bundle"]["version"], 1,
+            "cancelled edit must not bump bundle version or mutate vault"
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p1_5_lock_free_urgent_lifecycle_and_cancel_active_under_held_state_mutex() {
+        let sb = FfiSandbox::new("p1_5_lock_free_urgent");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x95u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        // Null handle checks return false cleanly.
+        assert!(!unsafe { sw_mobile_cancel_active(ptr::null_mut()) });
+        assert!(!unsafe { sw_mobile_notify_lifecycle_urgent(ptr::null_mut(), 0, 0) });
+
+        // Hold `state: Mutex<MobileRuntimeState>` on Thread A while Thread B invokes
+        // `sw_mobile_cancel_active` and `sw_mobile_notify_lifecycle_urgent` (`Serious` = 2).
+        let held_state = lock_handle(handle).expect("lock_handle on Thread A");
+        let handle_addr = handle as usize;
+        let (cancel_us, urgent_us) = std::thread::spawn(move || {
+            let h = handle_addr as *mut SwMobileHandle;
+            let t0 = std::time::Instant::now();
+            let ok_cancel = unsafe { sw_mobile_cancel_active(h) };
+            let d_cancel = t0.elapsed();
+            assert!(ok_cancel);
+
+            let t1 = std::time::Instant::now();
+            let ok_urgent = unsafe { sw_mobile_notify_lifecycle_urgent(h, 0, 2) };
+            let d_urgent = t1.elapsed();
+            assert!(ok_urgent);
+            (d_cancel.as_micros(), d_urgent.as_micros())
+        })
+        .join()
+        .expect("join lock-free urgent thread");
+
+        assert!(
+            cancel_us < 1_000,
+            "sw_mobile_cancel_active took {cancel_us} us (>= 1 ms) while state mutex held"
+        );
+        assert!(
+            urgent_us < 1_000,
+            "sw_mobile_notify_lifecycle_urgent took {urgent_us} us (>= 1 ms) while state mutex held"
+        );
+        drop(held_state);
+
+        // Deferred `pending_urgent_sync` must apply automatically on next state lock (`Serious`).
+        let probe_serious = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_serious["ok"], true);
+        assert_eq!(probe_serious["profile"]["thermal_state"], "serious");
+        assert_eq!(probe_serious["urgent_thermal_code"], 2);
+        assert!(probe_serious["plan"]["worker_threads"].as_u64().unwrap() <= 2);
+
+        // Direct `try_lock()` path when unlocked: `Background (2)` + `Critical (3)`.
+        let t2 = std::time::Instant::now();
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 2, 3) });
+        assert!(t2.elapsed() < std::time::Duration::from_millis(1));
+
+        let probe_critical = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_critical["ok"], true);
+        assert_eq!(probe_critical["profile"]["thermal_state"], "critical");
+        assert_eq!(probe_critical["urgent_lifecycle_state"], 2);
+        assert_eq!(probe_critical["urgent_thermal_code"], 3);
+        assert_eq!(
+            probe_critical["plan"]["recommended_tier"],
+            "tier1_router_only"
+        );
+        assert_eq!(probe_critical["plan"]["max_context_tokens"], 2048);
+        assert_eq!(probe_critical["plan"]["worker_threads"], 1);
+        assert_eq!(probe_critical["lifecycle"]["last_event"], "background");
+        assert_eq!(probe_critical["lifecycle"]["active_model_loaded"], false);
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    struct ConcurrentEditCallbackCtx {
+        handle: *mut SwMobileHandle,
+        app_id_c: CString,
+        mutated: bool,
+    }
+
+    unsafe extern "C" fn concurrent_edit_during_stream_cb(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> bool {
+        let ctx = unsafe { &mut *user_data.cast::<ConcurrentEditCallbackCtx>() };
+        if !ctx.mutated {
+            ctx.mutated = true;
+            let patch =
+                CString::new(json!({ "title": "Concurrent V2 Title" }).to_string()).unwrap();
+            let direct = take_c_json(unsafe {
+                sw_mobile_edit_micro_app_direct_json(
+                    ctx.handle,
+                    ctx.app_id_c.as_ptr(),
+                    patch.as_ptr(),
+                )
+            });
+            assert_eq!(direct["ok"], true);
+            assert_eq!(direct["new_version"], 2);
+        }
+        true
+    }
+
+    #[test]
+    fn p0_1_cas_commit_detects_concurrent_version_modification_during_callback() {
+        let sb = FfiSandbox::new("p0_1_cas_conflict");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x96u8; 32];
+        // SAFETY: Valid vault path and 32-byte key.
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        let create_c = CString::new("Create a private habit streak tracker").unwrap();
+        let created = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                create_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(created["ok"], true);
+        let app_id = created["bundle"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["bundle"]["version"], 1);
+
+        let mut ctx = ConcurrentEditCallbackCtx {
+            handle,
+            app_id_c: CString::new(app_id.as_str()).unwrap(),
+            mutated: false,
+        };
+        let edit_c = CString::new("Add a weekly summary chart").unwrap();
+        let conflict = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                edit_c.as_ptr(),
+                ctx.app_id_c.as_ptr(),
+                ptr::null(),
+                Some(concurrent_edit_during_stream_cb),
+                (&mut ctx as *mut ConcurrentEditCallbackCtx).cast::<c_void>(),
+            )
+        });
+        assert_eq!(conflict["ok"], false);
+        assert_eq!(conflict["error_code"], "concurrent_version_conflict");
+
+        // Concurrent v2 edit remains intact and was NOT overwritten!
+        let fetched =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, ctx.app_id_c.as_ptr()) });
+        assert_eq!(fetched["bundle"]["version"], 2);
+        assert_eq!(fetched["bundle"]["title"], "Concurrent V2 Title");
+
+        unsafe { sw_mobile_destroy(handle) };
     }
 }

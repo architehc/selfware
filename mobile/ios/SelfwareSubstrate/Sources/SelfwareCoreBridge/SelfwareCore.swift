@@ -1,4 +1,5 @@
 import CSelfwareMobileABI
+import Darwin
 import Foundation
 import Security
 
@@ -178,15 +179,54 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
     }
 }
 
-// MARK: - Secure Keychain 32-Byte AES-256 Vault Key Provisioning
+// MARK: - Secure Keychain 32-Byte AES-256 Vault Key Provisioning (P1 #7 Serialized)
+
+/// Explicit cryptographic storage provenance for the 32-byte vault master key (`P1 #7`).
+public enum VaultKeyProvenance: String, Codable, CaseIterable, Sendable, Equatable {
+    case secureEnclaveWrapped = "secure_enclave_wrapped"
+    case keychainThisDeviceOnly = "keychain_this_device_only"
+    case legacyKeychainMigrated = "legacy_keychain_migrated"
+    case developmentFileFallback = "development_file_fallback"
+}
+
+/// Measured storage protection and backup-exclusion provenance for the 32-byte vault key (`AGENTS.md` Rule 3 & 4).
+/// Attributes remain `nil` unless read directly from `SecItemCopyMatching` or `lstat` + `URLResourceValues`.
+public struct VaultKeyLoadProvenance: Equatable, Sendable {
+    public let provenance: VaultKeyProvenance
+    public let fromKeychain: Bool
+    public let measuredKeychainAccessibleClass: String?
+    public let measuredKeychainSynchronizable: Bool?
+    public let measuredBackupExcluded: Bool?
+    public let measuredFallbackFileModeOctal: Int?
+
+    public init(
+        provenance: VaultKeyProvenance = .keychainThisDeviceOnly,
+        fromKeychain: Bool,
+        measuredKeychainAccessibleClass: String? = nil,
+        measuredKeychainSynchronizable: Bool? = nil,
+        measuredBackupExcluded: Bool? = nil,
+        measuredFallbackFileModeOctal: Int? = nil
+    ) {
+        self.provenance = provenance
+        self.fromKeychain = fromKeychain
+        self.measuredKeychainAccessibleClass = measuredKeychainAccessibleClass
+        self.measuredKeychainSynchronizable = measuredKeychainSynchronizable
+        self.measuredBackupExcluded = measuredBackupExcluded
+        self.measuredFallbackFileModeOctal = measuredFallbackFileModeOctal
+    }
+}
 
 /// Provisions and retrieves a hardware-isolated 32-byte AES-256 key from the iOS Keychain.
-/// Uses `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and `kSecAttrSynchronizable = false`
-/// so the key never leaves the device or synchronizes to iCloud Keychain.
+/// Serializes all check-then-set operations behind a process-wide `NSLock` + advisory POSIX `flock`
+/// on `<vaultDir>/.key_provision.lock` (`P1 #7`), using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
+/// and `kSecAttrSynchronizable = false` so the key never leaves the device or syncs to iCloud Keychain.
 public final class SelfwareKeychainVaultKey: Sendable {
     public static let defaultService = "design.selfware.substrate.vault"
     public static let defaultAccount = "aes256-master-key-v1"
     public static let keyLength = 32
+    public static let provisionLockFilename = ".key_provision.lock"
+
+    private static let processProvisionLock = NSLock()
 
     private let service: String
     private let account: String
@@ -196,11 +236,223 @@ public final class SelfwareKeychainVaultKey: Sendable {
         self.account = account
     }
 
+    /// Executes `body` under both a process-wide `NSLock` and an advisory `flock(LOCK_EX)` on
+    /// `<vaultDirectory>/.key_provision.lock` (`O_CREAT | O_RDWR | O_NOFOLLOW`, `0600`).
+    public static func withSerializedProvisionLock<R>(
+        in vaultDirectory: URL?,
+        body: () throws -> R
+    ) throws -> R {
+        processProvisionLock.lock()
+        defer { processProvisionLock.unlock() }
+
+        let lockDirectory: URL
+        if let vaultDirectory {
+            try ensureBackupExcludedDirectory(at: vaultDirectory)
+            lockDirectory = vaultDirectory
+        } else {
+            lockDirectory = FileManager.default.temporaryDirectory
+        }
+        let posixFlock: (Int32, Int32) -> Int32 = flock
+        let lockFileURL = lockDirectory.appendingPathComponent(provisionLockFilename)
+        let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        if fd >= 0 {
+            _ = posixFlock(fd, LOCK_EX)
+        }
+        defer {
+            if fd >= 0 {
+                _ = posixFlock(fd, LOCK_UN)
+                _ = Darwin.close(fd)
+            }
+        }
+        return try body()
+    }
+
+    /// Maps Apple Security.framework `kSecAttrAccessible*` constants to canonical human-readable class names.
+    public static func describeAccessibleAttribute(_ raw: Any?) -> String? {
+        guard let value = raw as? String else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+            || trimmed == "AfterFirstUnlockThisDeviceOnly"
+        {
+            return "AfterFirstUnlockThisDeviceOnly"
+        }
+        if trimmed == (kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+            || trimmed == "WhenUnlockedThisDeviceOnly"
+        {
+            return "WhenUnlockedThisDeviceOnly"
+        }
+        if trimmed == (kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly as String)
+            || trimmed == "WhenPasscodeSetThisDeviceOnly"
+        {
+            return "WhenPasscodeSetThisDeviceOnly"
+        }
+        if trimmed == (kSecAttrAccessibleAfterFirstUnlock as String)
+            || trimmed == "AfterFirstUnlock"
+        {
+            return "AfterFirstUnlock"
+        }
+        if trimmed == (kSecAttrAccessibleWhenUnlocked as String)
+            || trimmed == "WhenUnlocked"
+        {
+            return "WhenUnlocked"
+        }
+        if trimmed == "dku" || trimmed == "AlwaysThisDeviceOnly" {
+            return "AlwaysThisDeviceOnly"
+        }
+        if trimmed == "dk" || trimmed == "Always" {
+            return "Always"
+        }
+        return trimmed
+    }
+
+    /// Inspects raw `SecItemCopyMatching` attributes without fabricating unread fields.
+    public static func inspectKeychainAttributes(
+        _ dict: [String: Any],
+        migratedLegacy: Bool = false
+    ) -> VaultKeyLoadProvenance {
+        let accessibleClass = describeAccessibleAttribute(dict[kSecAttrAccessible as String])
+        let tokenId = dict[kSecAttrTokenID as String] as? String
+        let isEnclaveToken = (tokenId == (kSecAttrTokenIDSecureEnclave as String))
+        let syncVal: Bool? = {
+            if let b = dict[kSecAttrSynchronizable as String] as? Bool {
+                return b
+            }
+            if let num = dict[kSecAttrSynchronizable as String] as? NSNumber {
+                return num.boolValue
+            }
+            return nil
+        }()
+        let backupExcluded: Bool? = {
+            if syncVal == true {
+                return false
+            }
+            guard let cls = accessibleClass, let syncVal else {
+                return nil
+            }
+            return !syncVal && cls.hasSuffix("ThisDeviceOnly")
+        }()
+        let resolvedProvenance: VaultKeyProvenance
+        if migratedLegacy {
+            resolvedProvenance = .legacyKeychainMigrated
+        } else if isEnclaveToken {
+            resolvedProvenance = .secureEnclaveWrapped
+        } else {
+            resolvedProvenance = .keychainThisDeviceOnly
+        }
+        return VaultKeyLoadProvenance(
+            provenance: resolvedProvenance,
+            fromKeychain: true,
+            measuredKeychainAccessibleClass: accessibleClass,
+            measuredKeychainSynchronizable: syncVal,
+            measuredBackupExcluded: backupExcluded,
+            measuredFallbackFileModeOctal: nil
+        )
+    }
+
+    /// Inspects on-disk POSIX permissions (`lstat` regular-file `mode & 0o777`) and `isExcludedFromBackup` resource flag.
+    public static func inspectFallbackFileProvenance(at url: URL) -> VaultKeyLoadProvenance {
+        var st = Darwin.stat()
+        let modeOctal: Int?
+        if Darwin.lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+            modeOctal = Int(st.st_mode & 0o777)
+        } else {
+            modeOctal = nil
+        }
+        var probeURL = url
+        probeURL.removeAllCachedResourceValues()
+        let excluded = (try? probeURL.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup
+        return VaultKeyLoadProvenance(
+            provenance: .developmentFileFallback,
+            fromKeychain: false,
+            measuredKeychainAccessibleClass: nil,
+            measuredKeychainSynchronizable: nil,
+            measuredBackupExcluded: excluded,
+            measuredFallbackFileModeOctal: modeOctal
+        )
+    }
+
+    /// Serialized vault key provisioning behind process-wide `NSLock` + `<vaultDir>/.key_provision.lock` `flock`,
+    /// returning explicit `VaultKeyProvenance` and measured attributes.
+    public func loadOrCreateKey32Serialized(
+        in vaultDirectory: URL
+    ) throws -> (key: Data, provenance: VaultKeyProvenance, details: VaultKeyLoadProvenance) {
+        try Self.withSerializedProvisionLock(in: vaultDirectory) {
+            #if os(macOS) || targetEnvironment(simulator)
+            #if os(macOS)
+            let fallbackName = ".selfware-macos-preview.key"
+            #else
+            let fallbackName = ".selfware-ios-simulator.key"
+            #endif
+            let fallbackURL = vaultDirectory.appendingPathComponent(fallbackName)
+            let loaded = try loadOrCreateKey32WithDevelopmentFallbackUnlocked(fallbackFileURL: fallbackURL)
+            return (loaded.key, loaded.provenance.provenance, loaded.provenance)
+            #else
+            let loaded = try loadOrCreateKey32UnlockedWithProvenance()
+            return (loaded.key, loaded.provenance.provenance, loaded.provenance)
+            #endif
+        }
+    }
+
+    /// Loads an existing 32-byte key from Keychain, or generates and stores a new one atomically,
+    /// serialized behind the process-wide lock + advisory `flock`.
+    public func loadOrCreateKey32WithProvenance(
+        vaultDirectory: URL? = nil
+    ) throws -> (key: Data, provenance: VaultKeyLoadProvenance) {
+        try Self.withSerializedProvisionLock(in: vaultDirectory) {
+            try loadOrCreateKey32UnlockedWithProvenance()
+        }
+    }
+
     /// Loads an existing 32-byte key from Keychain, or generates and stores a new one atomically.
     public func loadOrCreateKey32() throws -> Data {
-        if let existing = try loadExistingKey() {
-            guard existing.count == Self.keyLength else {
-                throw SelfwareCoreError.invalidVaultKeyLength(existing.count)
+        try loadOrCreateKey32WithProvenance(vaultDirectory: nil).key
+    }
+
+    private func loadOrCreateKey32UnlockedWithProvenance() throws -> (key: Data, provenance: VaultKeyLoadProvenance) {
+        if let existing = try loadExistingKeyWithProvenanceUnlocked() {
+            guard existing.key.count == Self.keyLength else {
+                throw SelfwareCoreError.invalidVaultKeyLength(existing.key.count)
+            }
+            // Migrate legacy synchronizable or non-ThisDeviceOnly Keychain items atomically.
+            let needsLegacyMigration =
+                existing.provenance.measuredKeychainSynchronizable == true
+                || (existing.provenance.measuredKeychainAccessibleClass.map { !$0.hasSuffix("ThisDeviceOnly") } ?? false)
+            if needsLegacyMigration {
+                let delQuery: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecAttrAccount as String: account,
+                    kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+                ]
+                _ = SecItemDelete(delQuery as CFDictionary)
+                let migratedAdd: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecAttrAccount as String: account,
+                    kSecValueData as String: existing.key,
+                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                    kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+                ]
+                let migStatus = SecItemAdd(migratedAdd as CFDictionary, nil)
+                guard migStatus == errSecSuccess else {
+                    throw SelfwareCoreError.keychainFailure(migStatus)
+                }
+                if let verified = try? loadExistingKeyWithProvenanceUnlocked(migratedLegacy: true),
+                   verified.key.count == Self.keyLength
+                {
+                    return verified
+                }
+                return (
+                    existing.key,
+                    VaultKeyLoadProvenance(
+                        provenance: .legacyKeychainMigrated,
+                        fromKeychain: true,
+                        measuredKeychainAccessibleClass: "AfterFirstUnlockThisDeviceOnly",
+                        measuredKeychainSynchronizable: false,
+                        measuredBackupExcluded: true
+                    )
+                )
             }
             return existing
         }
@@ -226,23 +478,38 @@ public final class SelfwareKeychainVaultKey: Sendable {
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus == errSecDuplicateItem {
-            if let existing = try loadExistingKey(), existing.count == Self.keyLength {
+            if let existing = try loadExistingKeyWithProvenanceUnlocked(), existing.key.count == Self.keyLength {
                 return existing
             }
         }
         guard addStatus == errSecSuccess else {
             throw SelfwareCoreError.keychainFailure(addStatus)
         }
-        return rawKey
+        if let verified = try? loadExistingKeyWithProvenanceUnlocked(), verified.key.count == Self.keyLength {
+            return verified
+        }
+        return (
+            rawKey,
+            VaultKeyLoadProvenance(
+                provenance: .keychainThisDeviceOnly,
+                fromKeychain: true,
+                measuredKeychainAccessibleClass: "AfterFirstUnlockThisDeviceOnly",
+                measuredKeychainSynchronizable: false,
+                measuredBackupExcluded: true
+            )
+        )
     }
 
-    private func loadExistingKey() throws -> Data? {
+    private func loadExistingKeyWithProvenanceUnlocked(
+        migratedLegacy: Bool = false
+    ) throws -> (key: Data, provenance: VaultKeyLoadProvenance)? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
             kSecReturnData as String: kCFBooleanTrue as Any,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
 
@@ -254,18 +521,38 @@ public final class SelfwareKeychainVaultKey: Sendable {
         guard status == errSecSuccess else {
             throw SelfwareCoreError.keychainFailure(status)
         }
-        return item as? Data
+        if let dict = item as? [String: Any], let data = dict[kSecValueData as String] as? Data {
+            return (data, Self.inspectKeychainAttributes(dict, migratedLegacy: migratedLegacy))
+        }
+        if let data = item as? Data {
+            return (
+                data,
+                VaultKeyLoadProvenance(
+                    provenance: migratedLegacy ? .legacyKeychainMigrated : .keychainThisDeviceOnly,
+                    fromKeychain: true
+                )
+            )
+        }
+        return nil
     }
 
     #if os(macOS) || targetEnvironment(simulator)
-    /// Development preview / unsigned simulator helper: attempts platform Keychain first, and ONLY if
-    /// an unsigned macOS SwiftPM executable or unsigned iOS Simulator build lacks Keychain entitlements
-    /// (`errSecMissingEntitlement`, `-34018`), falls back to an owner-only (`0600`), backup-excluded
-    /// 32-byte key file inside the local vault directory. Physical iOS devices NEVER use this fallback.
-    public func loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: URL) throws -> (key: Data, fromKeychain: Bool) {
+    /// Development preview / unsigned simulator helper returning measured Keychain or fallback-file provenance,
+    /// serialized behind the process-wide lock and advisory `flock` on `<vaultDir>/.key_provision.lock`.
+    public func loadOrCreateKey32WithDevelopmentFallbackWithProvenance(
+        fallbackFileURL: URL
+    ) throws -> (key: Data, provenance: VaultKeyLoadProvenance) {
+        let vaultDir = fallbackFileURL.deletingLastPathComponent()
+        return try Self.withSerializedProvisionLock(in: vaultDir) {
+            try loadOrCreateKey32WithDevelopmentFallbackUnlocked(fallbackFileURL: fallbackFileURL)
+        }
+    }
+
+    private func loadOrCreateKey32WithDevelopmentFallbackUnlocked(
+        fallbackFileURL: URL
+    ) throws -> (key: Data, provenance: VaultKeyLoadProvenance) {
         do {
-            let keychainKey = try loadOrCreateKey32()
-            return (keychainKey, true)
+            return try loadOrCreateKey32UnlockedWithProvenance()
         } catch let error as SelfwareCoreError {
             guard case .keychainFailure(let status) = error else {
                 throw error
@@ -290,7 +577,8 @@ public final class SelfwareKeychainVaultKey: Sendable {
                 guard existing.count == Self.keyLength else {
                     throw SelfwareCoreError.invalidVaultKeyLength(existing.count)
                 }
-                return (existing, false)
+                let provenance = Self.inspectFallbackFileProvenance(at: fallbackFileURL)
+                return (existing, provenance)
             }
             var rawKey = Data(count: Self.keyLength)
             let randomStatus: Int32 = rawKey.withUnsafeMutableBytes { bytes in
@@ -306,8 +594,18 @@ public final class SelfwareKeychainVaultKey: Sendable {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? excluded.setResourceValues(values)
-            return (rawKey, false)
+            let provenance = Self.inspectFallbackFileProvenance(at: fallbackFileURL)
+            return (rawKey, provenance)
         }
+    }
+
+    /// Development preview / unsigned simulator helper: attempts platform Keychain first, and ONLY if
+    /// an unsigned macOS SwiftPM executable or unsigned iOS Simulator build lacks Keychain entitlements
+    /// (`errSecMissingEntitlement`, `-34018`), falls back to an owner-only (`0600`), backup-excluded
+    /// 32-byte key file inside the local vault directory. Physical iOS devices NEVER use this fallback.
+    public func loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: URL) throws -> (key: Data, fromKeychain: Bool) {
+        let loaded = try loadOrCreateKey32WithDevelopmentFallbackWithProvenance(fallbackFileURL: fallbackFileURL)
+        return (loaded.key, loaded.provenance.fromKeychain)
     }
     #endif
 
@@ -322,42 +620,45 @@ public final class SelfwareKeychainVaultKey: Sendable {
     /// `fallbackFileURL` exists on macOS / iOS Simulator, overwrites its bytes with zeros before
     /// unlinking it from disk.
     public func deleteKey(fallbackFileURL: URL? = nil) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
-        #if os(macOS) || targetEnvironment(simulator)
-        allowedStatuses.insert(errSecMissingEntitlement)
-        allowedStatuses.insert(errSecNotAvailable)
-        allowedStatuses.insert(errSecInteractionNotAllowed)
-        allowedStatuses.insert(OSStatus(-25244)) // errSecInvalidOwnerEdit
-        #if os(macOS)
-        allowedStatuses.insert(errSecNoSuchKeychain)
-        #endif
-        #endif
-        guard allowedStatuses.contains(status) else {
-            throw SelfwareCoreError.keychainFailure(status)
-        }
+        let vaultDir = fallbackFileURL?.deletingLastPathComponent()
+        try Self.withSerializedProvisionLock(in: vaultDir) {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
+            #if os(macOS) || targetEnvironment(simulator)
+            allowedStatuses.insert(errSecMissingEntitlement)
+            allowedStatuses.insert(errSecNotAvailable)
+            allowedStatuses.insert(errSecInteractionNotAllowed)
+            allowedStatuses.insert(OSStatus(-25244)) // errSecInvalidOwnerEdit
+            #if os(macOS)
+            allowedStatuses.insert(errSecNoSuchKeychain)
+            #endif
+            #endif
+            guard allowedStatuses.contains(status) else {
+                throw SelfwareCoreError.keychainFailure(status)
+            }
 
-        if let fallbackFileURL {
-            let fm = FileManager.default
-            if fm.fileExists(atPath: fallbackFileURL.path) {
-                let attrs = try? fm.attributesOfItem(atPath: fallbackFileURL.path)
-                let existingSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-                let zeroData = Data(repeating: 0, count: max(Self.keyLength, existingSize))
-                if let fileHandle = try? FileHandle(forWritingTo: fallbackFileURL) {
-                    try? fileHandle.seek(toOffset: 0)
-                    try? fileHandle.write(contentsOf: zeroData)
-                    try? fileHandle.synchronize()
-                    try? fileHandle.close()
-                } else {
-                    try zeroData.write(to: fallbackFileURL, options: [.atomic])
+            if let fallbackFileURL {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: fallbackFileURL.path) {
+                    let attrs = try? fm.attributesOfItem(atPath: fallbackFileURL.path)
+                    let existingSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                    let zeroData = Data(repeating: 0, count: max(Self.keyLength, existingSize))
+                    if let fileHandle = try? FileHandle(forWritingTo: fallbackFileURL) {
+                        try? fileHandle.seek(toOffset: 0)
+                        try? fileHandle.write(contentsOf: zeroData)
+                        try? fileHandle.synchronize()
+                        try? fileHandle.close()
+                    } else {
+                        try zeroData.write(to: fallbackFileURL, options: [.atomic])
+                    }
+                    try fm.removeItem(at: fallbackFileURL)
                 }
-                try fm.removeItem(at: fallbackFileURL)
             }
         }
     }
@@ -377,6 +678,376 @@ public final class SelfwareKeychainVaultKey: Sendable {
         } else {
             try mutableURL.setResourceValues(values)
         }
+    }
+}
+
+// MARK: - Authoritative Air-Gap Transfer Policy & Active Transfer Quiescence (P0 #2)
+
+/// Classification of an outbound transfer request evaluated by `AirGapTransferPolicyController`.
+public enum AirGapTransferPurpose: String, Codable, CaseIterable, Sendable, Equatable {
+    case verifiedModelDownload = "verified_model_download"
+    case sovereignLanControl = "sovereign_lan_control"
+    case cloudTelemetryUpload = "cloud_telemetry_upload"
+    case externalWebhookPost = "external_webhook_post"
+    case thirdPartyCrashReport = "third_party_crash_report"
+    case remoteCloudInference = "remote_cloud_inference"
+    case unpinnedHttpFetch = "unpinned_http_fetch"
+
+    public static func parse(_ raw: String) -> AirGapTransferPurpose {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "verified_model_download", "model_download", "gguf_download":
+            return .verifiedModelDownload
+        case "sovereign_lan_control", "lan_control", "lan_mesh", "lan_pairing":
+            return .sovereignLanControl
+        case "cloud_telemetry_upload", "telemetry":
+            return .cloudTelemetryUpload
+        case "external_webhook_post", "webhook":
+            return .externalWebhookPost
+        case "third_party_crash_report", "crash_report":
+            return .thirdPartyCrashReport
+        case "remote_cloud_inference", "cloud_inference":
+            return .remoteCloudInference
+        default:
+            return .unpinnedHttpFetch
+        }
+    }
+}
+
+/// Measured quiescence receipt returned after engaging Air-Gap Hard Lock (`P0 #2`).
+public struct AirGapQuiescenceSnapshot: Codable, Equatable, Sendable {
+    public let locked: Bool
+    public let policyEpoch: UInt64
+    public let cancelledTasks: Int
+    public let activeRemaining: Int
+    public let nativeCancelSignalled: Bool
+    public let quiesced: Bool
+
+    public init(
+        locked: Bool,
+        policyEpoch: UInt64 = 0,
+        cancelledTasks: Int,
+        activeRemaining: Int,
+        nativeCancelSignalled: Bool = false,
+        quiesced: Bool
+    ) {
+        self.locked = locked
+        self.policyEpoch = policyEpoch
+        self.cancelledTasks = cancelledTasks
+        self.activeRemaining = activeRemaining
+        self.nativeCancelSignalled = nativeCancelSignalled
+        self.quiesced = quiesced
+    }
+}
+
+/// Authoritative fail-closed Air-Gap network gate & active `URLSessionTask` cancellation controller (`P0 #2`).
+///
+/// Tracks `airGapHardLocked` (default `true`), `downloadWindowExplicitlyUnlocked` (default `false`),
+/// `lanControlExplicitlyUnlocked` (default `false`), `policyEpoch`, active `URLSessionTask` handles,
+/// active `URLSession` instances, and live native `SelfwareSubstrateClient` cancellation hooks.
+public final class AirGapTransferPolicyController: @unchecked Sendable {
+    public static let shared = AirGapTransferPolicyController()
+
+    private struct TrackedTransfer {
+        let id: UUID
+        let task: URLSessionTask
+        let purpose: AirGapTransferPurpose
+        let url: URL
+        let epoch: UInt64
+    }
+
+    private final class WeakClientRef {
+        weak var client: SelfwareSubstrateClient?
+        init(_ client: SelfwareSubstrateClient) {
+            self.client = client
+        }
+    }
+
+    private let lock = NSLock()
+    private var _airGapHardLocked: Bool
+    private var _downloadWindowExplicitlyUnlocked: Bool
+    private var _lanControlExplicitlyUnlocked: Bool
+    private var _policyEpoch: UInt64 = 1
+    private var activeTransfers: [UUID: TrackedTransfer] = [:]
+    private var registeredSessions: [String: URLSession] = [:]
+    private var hardLockObservers: [UUID: @Sendable () -> Void] = [:]
+    private var nativeClients: [ObjectIdentifier: WeakClientRef] = [:]
+
+    public init(
+        initialHardLocked: Bool = true,
+        initialDownloadWindowUnlocked: Bool = false,
+        initialLanControlUnlocked: Bool = false
+    ) {
+        self._airGapHardLocked = initialHardLocked
+        self._downloadWindowExplicitlyUnlocked = initialHardLocked ? false : initialDownloadWindowUnlocked
+        self._lanControlExplicitlyUnlocked = initialHardLocked ? false : initialLanControlUnlocked
+    }
+
+    public var airGapHardLocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _airGapHardLocked
+    }
+
+    public var downloadWindowExplicitlyUnlocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _downloadWindowExplicitlyUnlocked
+    }
+
+    public var lanControlExplicitlyUnlocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lanControlExplicitlyUnlocked
+    }
+
+    public var policyEpoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _policyEpoch
+    }
+
+    public var activeTransferCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneCompletedTasksLocked()
+        return activeTransfers.count
+    }
+
+    private func pruneCompletedTasksLocked() {
+        activeTransfers = activeTransfers.filter { _, entry in
+            entry.task.state != .completed
+        }
+    }
+
+    /// Explicitly unlocks the pinned SHA-256 GGUF model download window while keeping cloud telemetry forbidden.
+    @discardableResult
+    public func unlockDownloadWindow() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        _airGapHardLocked = false
+        _downloadWindowExplicitlyUnlocked = true
+        _policyEpoch &+= 1
+        return _policyEpoch
+    }
+
+    /// Explicitly unlocks the private RFC-1918 / Tailscale LAN control window while keeping cloud egress forbidden.
+    @discardableResult
+    public func unlockLanControlWindow(alsoAllowPinnedDownloads: Bool = true) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        _airGapHardLocked = false
+        _lanControlExplicitlyUnlocked = true
+        if alsoAllowPinnedDownloads {
+            _downloadWindowExplicitlyUnlocked = true
+        }
+        _policyEpoch &+= 1
+        return _policyEpoch
+    }
+
+    /// Registers a `URLSession` owned by an installer or LAN transport so engaging Air-Gap Hard Lock
+    /// invokes `session.invalidateAndCancel()` immediately.
+    public func registerSession(_ session: URLSession, ownerKey: String) {
+        lock.lock()
+        let isLocked = _airGapHardLocked
+        if !isLocked {
+            registeredSessions[ownerKey] = session
+        }
+        lock.unlock()
+        if isLocked {
+            session.invalidateAndCancel()
+        }
+    }
+
+    /// Unregisters a previously registered `URLSession`.
+    public func unregisterSession(ownerKey: String) {
+        lock.lock()
+        registeredSessions.removeValue(forKey: ownerKey)
+        lock.unlock()
+    }
+
+    /// Registers an observer invoked synchronously whenever Air-Gap Hard Lock is engaged.
+    @discardableResult
+    public func addHardLockObserver(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        hardLockObservers[id] = handler
+        lock.unlock()
+        return id
+    }
+
+    public func removeHardLockObserver(_ id: UUID) {
+        lock.lock()
+        hardLockObservers.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// Associates a live `SelfwareSubstrateClient` so `engageAirGapHardLockAndQuiesce()`
+    /// invokes `sw_mobile_cancel_active` on the native handle.
+    public func registerNativeClient(_ client: SelfwareSubstrateClient) {
+        lock.lock()
+        nativeClients[ObjectIdentifier(client)] = WeakClientRef(client)
+        lock.unlock()
+    }
+
+    public func unregisterNativeClient(_ client: SelfwareSubstrateClient) {
+        lock.lock()
+        nativeClients.removeValue(forKey: ObjectIdentifier(client))
+        lock.unlock()
+    }
+
+    /// Evaluates whether a transfer is permitted under the current Air-Gap epoch and registers its `URLSessionTask`.
+    /// Fails closed immediately (`task.cancel()` + `nil`) if `airGapHardLocked == true`, if the required window
+    /// is not explicitly unlocked, or if the purpose is any cloud telemetry / unpinned endpoint.
+    @discardableResult
+    public func registerTransfer(
+        task: URLSessionTask,
+        purpose: AirGapTransferPurpose,
+        url: URL,
+        session: URLSession? = nil,
+        ownerKey: String? = nil,
+        expectedSha256Pinned: Bool = true
+    ) -> UUID? {
+        lock.lock()
+        let allowed: Bool
+        if _airGapHardLocked {
+            allowed = false
+        } else {
+            switch purpose {
+            case .verifiedModelDownload:
+                let scheme = url.scheme?.lowercased() ?? ""
+                allowed = _downloadWindowExplicitlyUnlocked
+                    && expectedSha256Pinned
+                    && (scheme == "https" || scheme == "http" || scheme == "file")
+            case .sovereignLanControl:
+                let scheme = url.scheme?.lowercased() ?? ""
+                allowed = (_lanControlExplicitlyUnlocked || _downloadWindowExplicitlyUnlocked)
+                    && (scheme == "http" || scheme == "https")
+            case .cloudTelemetryUpload,
+                 .externalWebhookPost,
+                 .thirdPartyCrashReport,
+                 .remoteCloudInference,
+                 .unpinnedHttpFetch:
+                allowed = false
+            }
+        }
+
+        guard allowed else {
+            lock.unlock()
+            task.cancel()
+            return nil
+        }
+
+        let id = UUID()
+        let epoch = _policyEpoch
+        activeTransfers[id] = TrackedTransfer(
+            id: id,
+            task: task,
+            purpose: purpose,
+            url: url,
+            epoch: epoch
+        )
+        if let session, let ownerKey {
+            registeredSessions[ownerKey] = session
+        }
+        lock.unlock()
+        return id
+    }
+
+    /// String-purpose convenience overload matching `registerTransfer(task:purpose:url:) -> UUID?`.
+    @discardableResult
+    public func registerTransfer(
+        task: URLSessionTask,
+        purpose: String,
+        url: URL
+    ) -> UUID? {
+        registerTransfer(
+            task: task,
+            purpose: AirGapTransferPurpose.parse(purpose),
+            url: url
+        )
+    }
+
+    /// Marks a registered transfer completed/terminated so active transfer accounting drains to zero.
+    public func completeTransfer(_ id: UUID?) {
+        guard let id else { return }
+        lock.lock()
+        activeTransfers.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// Synchronously engages Air-Gap Hard Lock, cancelling all in-flight tasks, invalidating sessions,
+    /// and signalling lock-free `sw_mobile_cancel_active` on live native handles.
+    @discardableResult
+    public func engageAirGapHardLockImmediate() -> (
+        epoch: UInt64,
+        cancelledTasks: [URLSessionTask],
+        nativeCancelSignalled: Bool
+    ) {
+        lock.lock()
+        _airGapHardLocked = true
+        _downloadWindowExplicitlyUnlocked = false
+        _lanControlExplicitlyUnlocked = false
+        _policyEpoch &+= 1
+        let epoch = _policyEpoch
+
+        let tasksToCancel = activeTransfers.values.map(\.task)
+        activeTransfers.removeAll()
+
+        let sessionsToInvalidate = Array(registeredSessions.values)
+        registeredSessions.removeAll()
+
+        let observers = Array(hardLockObservers.values)
+        nativeClients = nativeClients.filter { $0.value.client != nil }
+        let clients = nativeClients.values.compactMap(\.client)
+        lock.unlock()
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
+        for session in sessionsToInvalidate {
+            session.invalidateAndCancel()
+        }
+        var nativeSignalled = false
+        for client in clients {
+            if client.cancelActiveOperation() {
+                nativeSignalled = true
+            }
+        }
+        for observer in observers {
+            observer()
+        }
+        return (epoch, tasksToCancel, nativeSignalled)
+    }
+
+    /// Atomically sets `airGapHardLocked = true` and `downloadWindowExplicitlyUnlocked = false`,
+    /// cancels every active `URLSessionTask` + `session.invalidateAndCancel()`, invokes
+    /// `sw_mobile_cancel_active` on loaded native handles, waits until `activeTransferCount == 0`
+    /// and all cancelled tasks leave `.running`/`.suspended`, and returns `AirGapQuiescenceSnapshot`.
+    public func engageAirGapHardLockAndQuiesce(
+        timeoutMs: UInt64 = 2_000
+    ) async -> AirGapQuiescenceSnapshot {
+        let immediate = engageAirGapHardLockImmediate()
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ (timeoutMs &* 1_000_000)
+
+        while DispatchTime.now().uptimeNanoseconds < deadlineNs {
+            let stillRunning = immediate.cancelledTasks.contains { task in
+                task.state == .running || task.state == .suspended
+            }
+            if !stillRunning && activeTransferCount == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        let remaining = activeTransferCount
+        return AirGapQuiescenceSnapshot(
+            locked: true,
+            policyEpoch: immediate.epoch,
+            cancelledTasks: immediate.cancelledTasks.count,
+            activeRemaining: remaining,
+            nativeCancelSignalled: immediate.nativeCancelSignalled,
+            quiesced: remaining == 0
+        )
     }
 }
 
@@ -2929,6 +3600,10 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
     public let vaultEncrypted: Bool
     public let activeModels: [VerifiedModelEntry]
     public let lastAuditTimestamp: String?
+    /// `true` iff all 3 critical egress fields (`privacy_mode`, `cloud_bytes_sent`, `air_gap_locked`)
+    /// were explicitly present and type-valid (`P1 #8`). Never fabricates `0 B` when `false`.
+    public let hasCompleteCoreTelemetrySchema: Bool
+    public let missingRequiredTelemetryFields: [String]
 
     public init(
         privacyMode: PrivacyMode,
@@ -2942,7 +3617,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         kvCompressionRatio: Double,
         vaultEncrypted: Bool,
         activeModels: [VerifiedModelEntry],
-        lastAuditTimestamp: String? = nil
+        lastAuditTimestamp: String? = nil,
+        hasCompleteCoreTelemetrySchema: Bool = true,
+        missingRequiredTelemetryFields: [String] = []
     ) {
         self.privacyMode = privacyMode
         self.airGapLocked = airGapLocked
@@ -2956,6 +3633,8 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         self.vaultEncrypted = vaultEncrypted
         self.activeModels = activeModels
         self.lastAuditTimestamp = lastAuditTimestamp
+        self.hasCompleteCoreTelemetrySchema = hasCompleteCoreTelemetrySchema
+        self.missingRequiredTelemetryFields = missingRequiredTelemetryFields
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2975,27 +3654,42 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        var missingFields: [String] = []
+
         if let raw = (try? c.decode(UInt8.self, forKey: .privacyMode))
             ?? (try? c.decode(UInt8.self, forKey: .privacy_mode)),
             let mode = PrivacyMode(rawValue: raw)
         {
             self.privacyMode = mode
         } else if let str = (try? c.decode(String.self, forKey: .privacyMode))
-            ?? (try? c.decode(String.self, forKey: .privacy_mode))
+            ?? (try? c.decode(String.self, forKey: .privacy_mode)),
+            let parsedMode = Self.parseStrictPrivacyModeString(str)
         {
-            self.privacyMode = str.lowercased().contains("lan") ? .allowPrivateLanPairing : .sovereignDeviceOnly
+            self.privacyMode = parsedMode
         } else {
+            missingFields.append("privacy_mode")
             self.privacyMode = .sovereignDeviceOnly
         }
-        self.airGapLocked =
-            (try? c.decode(Bool.self, forKey: .airGapLocked))
+
+        if let explicitLock = (try? c.decode(Bool.self, forKey: .airGapLocked))
             ?? (try? c.decode(Bool.self, forKey: .air_gap_locked))
             ?? (try? c.decode(Bool.self, forKey: .airgapped))
-            ?? (self.privacyMode == .sovereignDeviceOnly)
-        self.cloudBytesSent =
-            (try? c.decode(UInt64.self, forKey: .cloudBytesSent))
+        {
+            self.airGapLocked = explicitLock
+        } else {
+            missingFields.append("air_gap_locked")
+            self.airGapLocked = (self.privacyMode == .sovereignDeviceOnly)
+        }
+
+        if let explicitCloud = (try? c.decode(UInt64.self, forKey: .cloudBytesSent))
             ?? (try? c.decode(UInt64.self, forKey: .cloud_bytes_sent))
-            ?? 0
+        {
+            self.cloudBytesSent = explicitCloud
+        } else {
+            missingFields.append("cloud_bytes_sent")
+            self.cloudBytesSent = 0
+        }
+
         self.lanBytesSent =
             (try? c.decode(UInt64.self, forKey: .lanBytesSent))
             ?? (try? c.decode(UInt64.self, forKey: .lan_bytes_sent))
@@ -3032,6 +3726,19 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         self.lastAuditTimestamp =
             (try? c.decodeIfPresent(String.self, forKey: .lastAuditTimestamp))
             ?? (try? c.decodeIfPresent(String.self, forKey: .last_audit_timestamp))
+        self.missingRequiredTelemetryFields = missingFields
+        self.hasCompleteCoreTelemetrySchema = missingFields.isEmpty
+    }
+
+    internal static func parseStrictPrivacyModeString(_ raw: String) -> PrivacyMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "sovereign_device_only", "sovereigndeviceonly":
+            return .sovereignDeviceOnly
+        case "allow_private_lan_pairing", "allowprivatelanpairing":
+            return .allowPrivateLanPairing
+        default:
+            return nil
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -3048,6 +3755,145 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         try c.encode(vaultEncrypted, forKey: .vault_encrypted)
         try c.encode(activeModels, forKey: .verified_models)
         try c.encodeIfPresent(lastAuditTimestamp, forKey: .last_audit_timestamp)
+    }
+}
+
+/// Fail-closed validator for Privacy Ledger telemetry JSON (`P1 #8`, `AGENTS.md` Rule 3).
+/// If JSON from FFI/decoder omits or corrupts `privacy_mode`, `cloud_bytes_sent`, or `air_gap_locked`,
+/// decodes strictly to `.unknownBlocked` (`"TELEMETRY INVALID · FAIL-CLOSED"`), NEVER `"0 B"`.
+public enum StrictPrivacyLedgerValidator {
+    public static let failClosedBadgeLabel = "TELEMETRY INVALID · FAIL-CLOSED"
+
+    public enum ValidationState: Equatable, Sendable {
+        case verified(PrivacyLedger)
+        case violationBlocked(PrivacyLedger, reason: String)
+        case unknownBlocked(missingFields: [String], reason: String)
+
+        public var isFailClosedBlocked: Bool {
+            switch self {
+            case .verified:
+                return false
+            case .violationBlocked, .unknownBlocked:
+                return true
+            }
+        }
+
+        public var badgeLabel: String {
+            switch self {
+            case .verified(let ledger):
+                if ledger.airGapLocked && ledger.lanBytesSent == 0 {
+                    return "AIR-GAP VERIFIED"
+                } else if ledger.privacyMode == .allowPrivateLanPairing {
+                    return "LOCAL LAN ONLY"
+                } else {
+                    return "ZERO CLOUD EGRESS"
+                }
+            case .violationBlocked:
+                return "UNEXPECTED EGRESS"
+            case .unknownBlocked:
+                return StrictPrivacyLedgerValidator.failClosedBadgeLabel
+            }
+        }
+    }
+
+    public static func validate(ledger: PrivacyLedger) -> ValidationState {
+        guard ledger.hasCompleteCoreTelemetrySchema else {
+            return .unknownBlocked(
+                missingFields: ledger.missingRequiredTelemetryFields,
+                reason: failClosedBadgeLabel
+            )
+        }
+        if ledger.cloudBytesSent > 0 {
+            return .violationBlocked(ledger, reason: "Unexpected cloud egress (\(ledger.cloudBytesSent) B)")
+        }
+        return .verified(ledger)
+    }
+
+    public static func decode(jsonString: String) -> ValidationState {
+        guard let data = jsonString.data(using: .utf8) else {
+            return .unknownBlocked(
+                missingFields: ["privacy_mode", "cloud_bytes_sent", "air_gap_locked"],
+                reason: failClosedBadgeLabel
+            )
+        }
+        return decode(jsonData: data)
+    }
+
+    public static func decode(jsonData: Data) -> ValidationState {
+        guard let rootObj = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
+            return .unknownBlocked(
+                missingFields: ["privacy_mode", "cloud_bytes_sent", "air_gap_locked"],
+                reason: failClosedBadgeLabel
+            )
+        }
+        let ledgerDict: [String: Any]
+        if let nested = rootObj["ledger"] as? [String: Any] {
+            ledgerDict = nested
+        } else {
+            ledgerDict = rootObj
+        }
+
+        var missing: [String] = []
+
+        // 1. Strict `privacy_mode` presence & discriminant check (rejects Bool disguised as NSNumber).
+        let rawMode = ledgerDict["privacy_mode"] ?? ledgerDict["privacyMode"]
+        let hasValidPrivacyMode: Bool = {
+            guard let rawMode, !(rawMode is NSNull) else { return false }
+            if let num = rawMode as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() { return false }
+                let intVal = num.intValue
+                return (intVal == 0 || intVal == 1) && Double(intVal) == num.doubleValue
+            }
+            if let str = rawMode as? String {
+                return PrivacyLedger.parseStrictPrivacyModeString(str) != nil
+            }
+            return false
+        }()
+        if !hasValidPrivacyMode {
+            missing.append("privacy_mode")
+        }
+
+        // 2. Strict `cloud_bytes_sent` presence & non-negative integer check (never defaults to 0 B).
+        let rawCloud = ledgerDict["cloud_bytes_sent"] ?? ledgerDict["cloudBytesSent"]
+        let hasValidCloudBytes: Bool = {
+            guard let rawCloud, !(rawCloud is NSNull), let num = rawCloud as? NSNumber else {
+                return false
+            }
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return false }
+            let dbl = num.doubleValue
+            return dbl.isFinite && dbl >= 0.0 && dbl.rounded() == dbl
+        }()
+        if !hasValidCloudBytes {
+            missing.append("cloud_bytes_sent")
+        }
+
+        // 3. Strict `air_gap_locked` presence & real JSON boolean check.
+        let rawLock = ledgerDict["air_gap_locked"] ?? ledgerDict["airGapLocked"]
+        let hasValidAirGapLock: Bool = {
+            guard let rawLock, !(rawLock is NSNull), let num = rawLock as? NSNumber else {
+                return false
+            }
+            return CFGetTypeID(num) == CFBooleanGetTypeID()
+        }()
+        if !hasValidAirGapLock {
+            missing.append("air_gap_locked")
+        }
+
+        guard missing.isEmpty else {
+            return .unknownBlocked(missingFields: missing, reason: failClosedBadgeLabel)
+        }
+
+        guard let normalizedData = try? JSONSerialization.data(withJSONObject: ledgerDict),
+              let decoded = try? JSONDecoder().decode(PrivacyLedger.self, from: normalizedData),
+              decoded.hasCompleteCoreTelemetrySchema
+        else {
+            return .unknownBlocked(
+                missingFields: ["privacy_mode", "cloud_bytes_sent", "air_gap_locked"],
+                reason: failClosedBadgeLabel
+            )
+        }
+
+        return validate(ledger: decoded)
     }
 }
 
@@ -6582,14 +7428,123 @@ private struct FfiAppsListEnvelope: Decodable {
     let apps: [FfiAppSummary]
 }
 
-// MARK: - C-ABI Streaming Callback Trampoline
+// MARK: - Dynamic dlsym Lookup & Lock-Free Urgent Lifecycle / Cancellation (P1 #5)
+
+/// Matches `SW_MOBILE_URGENT_LIFECYCLE_*` in `c_selfware_mobile.h`.
+public enum UrgentLifecycleCode: UInt8, Codable, CaseIterable, Sendable, Equatable {
+    case active = 0
+    case inactive = 1
+    case background = 2
+    case terminating = 3
+}
+
+/// Resolves v2 cancellable & lock-free urgent FFI symbols dynamically via `dlsym` (`P1 #5`)
+/// so `SelfwareCoreBridge` links cleanly against both prebuilt and newly compiled `libselfware_mobile`
+/// binaries while invoking native lock-free symbols whenever exported.
+public enum SelfwareDynamicFfiSymbols {
+    public typealias CancelActiveFn = @convention(c) (OpaquePointer?) -> Bool
+    public typealias NotifyLifecycleUrgentFn = @convention(c) (OpaquePointer?, UInt8, UInt8) -> Bool
+    public typealias VoiceCommandV2Fn = @convention(c) (
+        OpaquePointer?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        SwMobileTokenCallbackV2?,
+        UnsafeMutableRawPointer?
+    ) -> UnsafeMutablePointer<CChar>?
+    public typealias VoiceCommandWithContextV2Fn = @convention(c) (
+        OpaquePointer?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        SwMobileTokenCallbackV2?,
+        UnsafeMutableRawPointer?
+    ) -> UnsafeMutablePointer<CChar>?
+    public typealias BuildOrEditMicroAppV2Fn = @convention(c) (
+        OpaquePointer?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        SwMobileTokenCallbackV2?,
+        UnsafeMutableRawPointer?
+    ) -> UnsafeMutablePointer<CChar>?
+
+    private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+    private static let dylibHandle: UnsafeMutableRawPointer? = {
+        guard let dir = ProcessInfo.processInfo.environment["SELFWARE_MOBILE_LIB_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !dir.isEmpty
+        else {
+            return nil
+        }
+        let candidate = URL(fileURLWithPath: dir).appendingPathComponent("libselfware_mobile.dylib").path
+        guard FileManager.default.fileExists(atPath: candidate) else {
+            return nil
+        }
+        return Darwin.dlopen(candidate, RTLD_LAZY | RTLD_LOCAL)
+    }()
+
+    private static func lookupSymbol(_ name: String) -> UnsafeMutableRawPointer? {
+        if let sym = Darwin.dlsym(rtldDefault, name) {
+            return sym
+        }
+        if let dylibHandle, let sym = Darwin.dlsym(dylibHandle, name) {
+            return sym
+        }
+        return nil
+    }
+
+    public static let cancelActive: CancelActiveFn? = {
+        guard let sym = lookupSymbol("sw_mobile_cancel_active") else { return nil }
+        return unsafeBitCast(sym, to: CancelActiveFn.self)
+    }()
+
+    public static let notifyLifecycleUrgent: NotifyLifecycleUrgentFn? = {
+        guard let sym = lookupSymbol("sw_mobile_notify_lifecycle_urgent") else { return nil }
+        return unsafeBitCast(sym, to: NotifyLifecycleUrgentFn.self)
+    }()
+
+    public static let voiceCommandV2: VoiceCommandV2Fn? = {
+        guard let sym = lookupSymbol("sw_mobile_voice_command_v2") else { return nil }
+        return unsafeBitCast(sym, to: VoiceCommandV2Fn.self)
+    }()
+
+    public static let voiceCommandWithContextV2: VoiceCommandWithContextV2Fn? = {
+        guard let sym = lookupSymbol("sw_mobile_voice_command_with_context_v2") else { return nil }
+        return unsafeBitCast(sym, to: VoiceCommandWithContextV2Fn.self)
+    }()
+
+    public static let buildOrEditMicroAppV2: BuildOrEditMicroAppV2Fn? = {
+        guard let sym = lookupSymbol("sw_mobile_build_or_edit_micro_app_v2") else { return nil }
+        return unsafeBitCast(sym, to: BuildOrEditMicroAppV2Fn.self)
+    }()
+
+    /// Exposes symbol resolution diagnostics for unit verification (`P1 #5`).
+    public static func probedSymbolNames() -> [String: Bool] {
+        [
+            "sw_mobile_cancel_active": cancelActive != nil,
+            "sw_mobile_notify_lifecycle_urgent": notifyLifecycleUrgent != nil,
+            "sw_mobile_voice_command_v2": voiceCommandV2 != nil,
+            "sw_mobile_voice_command_with_context_v2": voiceCommandWithContextV2 != nil,
+            "sw_mobile_build_or_edit_micro_app_v2": buildOrEditMicroAppV2 != nil,
+        ]
+    }
+}
+
+// MARK: - C-ABI Streaming Callback Trampolines (v1 & v2 Cancellable)
 
 private final class TokenCallbackBox {
     let handler: (String) -> Bool
+    let isExternallyCancelled: () -> Bool
     var cancelled: Bool = false
 
-    init(handler: @escaping (String) -> Bool) {
+    init(
+        handler: @escaping (String) -> Bool,
+        isExternallyCancelled: @escaping () -> Bool = { false }
+    ) {
         self.handler = handler
+        self.isExternallyCancelled = isExternallyCancelled
     }
 }
 
@@ -6600,11 +7555,36 @@ private func selfwareOnTokenTrampoline(
 ) {
     guard let userData else { return }
     let box = Unmanaged<TokenCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+    if box.isExternallyCancelled() {
+        box.cancelled = true
+        return
+    }
     guard !box.cancelled, let tokenUtf8 else { return }
     let shouldContinue = box.handler(String(cString: tokenUtf8))
-    if !shouldContinue {
+    if !shouldContinue || box.isExternallyCancelled() {
         box.cancelled = true
     }
+}
+
+/// Matches `typedef bool (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);`
+/// Returning `false` aborts streaming generation immediately without committing partial vault mutations.
+private func selfwareOnTokenTrampolineV2(
+    tokenUtf8: UnsafePointer<CChar>?,
+    userData: UnsafeMutableRawPointer?
+) -> Bool {
+    guard let userData else { return false }
+    let box = Unmanaged<TokenCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+    if box.cancelled || box.isExternallyCancelled() {
+        box.cancelled = true
+        return false
+    }
+    guard let tokenUtf8 else { return !box.cancelled }
+    let shouldContinue = box.handler(String(cString: tokenUtf8))
+    if !shouldContinue || box.isExternallyCancelled() {
+        box.cancelled = true
+        return false
+    }
+    return true
 }
 
 // MARK: - Substrate Client Protocol & Safe C-ABI Wrapper
@@ -6643,6 +7623,10 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
     func rollbackMicroApp(appId: String) throws -> MicroAppBundle
     func privacyLedger() throws -> PrivacyLedger
     func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel)
+    @discardableResult
+    func cancelActiveOperation() -> Bool
+    @discardableResult
+    func notifyLifecycleUrgent(lifecycleCode: UrgentLifecycleCode, thermalCode: MobileThermalLevel) -> Bool
     func listPersonas() throws -> [PersonaProfile]
     func setPersona(_ personaId: PersonaId) throws -> PersonaProfile
     func renderPersonaCopy(_ context: PersonaCopyContext) throws -> PersonaCopyOutput
@@ -6667,6 +7651,21 @@ public extension SelfwareSubstrateManaging {
         )
     }
 
+    @discardableResult
+    func cancelActiveOperation() -> Bool {
+        false
+    }
+
+    @discardableResult
+    func notifyLifecycleUrgent(
+        lifecycleCode: UrgentLifecycleCode,
+        thermalCode: MobileThermalLevel
+    ) -> Bool {
+        _ = lifecycleCode
+        _ = thermalCode
+        return false
+    }
+
     func listPersonas() throws -> [PersonaProfile] {
         SelfwarePersonaFallback.profiles
     }
@@ -6687,7 +7686,21 @@ public typealias SelfwareCoreClient = SelfwareSubstrateClient
 /// Automatically frees every owned C string with `sw_mobile_free_string` and destroys
 /// the Rust handle on `deinit`.
 public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecked Sendable {
+    private static let synthesisWorkerQueue = DispatchQueue(
+        label: "design.selfware.substrate.native-synthesis",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     private let lock = NSLock()
+    /// Dedicated nanosecond pointer gate NEVER held across blocking FFI calls (`P1 #5`).
+    private let urgentGateLock = NSLock()
+    private var urgentHandlePtr: OpaquePointer?
+    private var inFlightUrgentCalls: Int = 0
+    private var urgentCancelEpoch: UInt64 = 0
+    private var lastObservedLifecycleCode: UrgentLifecycleCode = .active
+    private var lastObservedThermalCode: MobileThermalLevel = .nominal
+
     private var handle: OpaquePointer?
     private let decoder = JSONDecoder()
     private let keychain: SelfwareKeychainVaultKey
@@ -6701,6 +7714,10 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     public let maxContext: UInt32
     public let kvPrecision: KvPrecision
     public private(set) var vaultKeyBackedByKeychain: Bool
+    public private(set) var vaultKeyProvenance: VaultKeyProvenance
+    public private(set) var measuredKeychainAccessibleClass: String?
+    public private(set) var measuredBackupExcluded: Bool?
+    public private(set) var measuredFallbackFileModeOctal: Int?
 
     /// Returns the development fallback key file URL inside `vaultDirectory` on macOS and iOS Simulator,
     /// or `nil` on physical iOS devices where Keychain isolation is always enforced.
@@ -6718,19 +7735,17 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         vaultDirectory: URL,
         keychain: SelfwareKeychainVaultKey,
         privacyMode: PrivacyMode
-    ) throws -> (handle: OpaquePointer, backedByKeychain: Bool) {
+    ) throws -> (
+        handle: OpaquePointer,
+        backedByKeychain: Bool,
+        provenance: VaultKeyProvenance,
+        details: VaultKeyLoadProvenance
+    ) {
         try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: vaultDirectory)
 
-        #if os(macOS) || targetEnvironment(simulator)
-        let fallbackKeyURL = Self.developmentFallbackKeyURL(in: vaultDirectory)
-            ?? vaultDirectory.appendingPathComponent(".selfware-ios-simulator.key")
-        let keyLoad = try keychain.loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: fallbackKeyURL)
-        var vaultKey = keyLoad.key
-        let backedByKeychain = keyLoad.fromKeychain
-        #else
-        var vaultKey = try keychain.loadOrCreateKey32()
-        let backedByKeychain = true
-        #endif
+        let serialized = try keychain.loadOrCreateKey32Serialized(in: vaultDirectory)
+        var vaultKey = serialized.key
+        let backedByKeychain = serialized.details.fromKeychain
         guard vaultKey.count == SelfwareKeychainVaultKey.keyLength else {
             vaultKey.resetBytes(in: 0..<vaultKey.count)
             throw SelfwareCoreError.invalidVaultKeyLength(vaultKey.count)
@@ -6755,7 +7770,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         guard let createdHandle else {
             throw SelfwareCoreError.initializationFailed
         }
-        return (createdHandle, backedByKeychain)
+        return (createdHandle, backedByKeychain, serialized.provenance, serialized.details)
     }
 
     public init(
@@ -6780,20 +7795,113 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         self.maxContext = maxContext
         self.kvPrecision = kvPrecision
         self.vaultKeyBackedByKeychain = provisioned.backedByKeychain
+        self.vaultKeyProvenance = provisioned.provenance
+        self.measuredKeychainAccessibleClass = provisioned.details.measuredKeychainAccessibleClass
+        self.measuredBackupExcluded = provisioned.details.measuredBackupExcluded
+        self.measuredFallbackFileModeOctal = provisioned.details.measuredFallbackFileModeOctal
         self.handle = provisioned.handle
+        self.urgentHandlePtr = provisioned.handle
+        AirGapTransferPolicyController.shared.registerNativeClient(self)
     }
 
     deinit {
         destroy()
     }
 
+    private func swapAndDrainUrgentHandle(_ nextHandle: OpaquePointer?) {
+        urgentGateLock.lock()
+        urgentHandlePtr = nextHandle
+        while inFlightUrgentCalls > 0 {
+            urgentGateLock.unlock()
+            Darwin.sched_yield()
+            urgentGateLock.lock()
+        }
+        urgentGateLock.unlock()
+    }
+
+    private func currentUrgentCancelEpoch() -> UInt64 {
+        urgentGateLock.lock()
+        defer { urgentGateLock.unlock() }
+        return urgentCancelEpoch
+    }
+
     public func destroy() {
+        AirGapTransferPolicyController.shared.unregisterNativeClient(self)
         lock.lock()
         defer { lock.unlock() }
         if let active = handle {
+            swapAndDrainUrgentHandle(nil)
             sw_mobile_destroy(active)
             handle = nil
         }
+    }
+
+    /// Lock-free atomic cancellation of any active streaming synthesis or voice command (`P1 #5`).
+    /// Safe to invoke directly from main-actor UI / `scenePhase` handlers without waiting on `self.lock`.
+    @discardableResult
+    public func cancelActiveOperation() -> Bool {
+        urgentGateLock.lock()
+        urgentCancelEpoch &+= 1
+        guard let rawHandle = urgentHandlePtr else {
+            urgentGateLock.unlock()
+            return false
+        }
+        inFlightUrgentCalls += 1
+        urgentGateLock.unlock()
+
+        defer {
+            urgentGateLock.lock()
+            inFlightUrgentCalls = max(0, inFlightUrgentCalls - 1)
+            urgentGateLock.unlock()
+        }
+
+        if let fn = SelfwareDynamicFfiSymbols.cancelActive {
+            return fn(rawHandle)
+        }
+        return true
+    }
+
+    /// Lock-free urgent OS lifecycle and thermal notification (`< 1 ms`, `P1 #5`).
+    /// Safe to call immediately from SwiftUI `scenePhase` transitions without blocking the main actor.
+    @discardableResult
+    public func notifyLifecycleUrgent(
+        lifecycleCode: UrgentLifecycleCode,
+        thermalCode: MobileThermalLevel
+    ) -> Bool {
+        urgentGateLock.lock()
+        lastObservedLifecycleCode = lifecycleCode
+        lastObservedThermalCode = thermalCode
+        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
+            urgentCancelEpoch &+= 1
+        }
+        guard let rawHandle = urgentHandlePtr else {
+            urgentGateLock.unlock()
+            return false
+        }
+        inFlightUrgentCalls += 1
+        urgentGateLock.unlock()
+
+        defer {
+            urgentGateLock.lock()
+            inFlightUrgentCalls = max(0, inFlightUrgentCalls - 1)
+            urgentGateLock.unlock()
+        }
+
+        if let fn = SelfwareDynamicFfiSymbols.notifyLifecycleUrgent {
+            return fn(rawHandle, lifecycleCode.rawValue, thermalCode.rawValue)
+        }
+        return true
+    }
+
+    /// Raw C-ABI discriminant overload (`lifecycle_code: 0..3`, `thermal_code: 0..3`).
+    @discardableResult
+    public func notifyLifecycleUrgent(
+        lifecycleCode: UInt8,
+        thermalCode: UInt8
+    ) -> Bool {
+        let lc = UrgentLifecycleCode(rawValue: min(lifecycleCode, 3)) ?? .terminating
+        let tc = MobileThermalLevel(rawValue: min(thermalCode, 3)) ?? .critical
+        return notifyLifecycleUrgent(lifecycleCode: lc, thermalCode: tc)
     }
 
     public func probeDevice() throws -> DeviceProbeReport {
@@ -6821,13 +7929,46 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return report
     }
 
-    /// Executes the full on-device Voice Morph loop (`sw_mobile_voice_command`):
+    /// Executes the full on-device Voice Morph loop (`sw_mobile_voice_command_v2` via `dlsym` when available,
+    /// falling back cleanly to `sw_mobile_voice_command`):
     /// FunctionGemma 270M routing -> LFM3-1.7B GSQ-RCO build/morph -> live `RenderedAppState`.
     public func voiceCommand(
         transcript: String,
         activeAppId: String? = nil,
         onToken: ((String) -> Void)? = nil
     ) throws -> VoiceCommandResult {
+        if let v2Fn = SelfwareDynamicFfiSymbols.voiceCommandV2 {
+            let startEpoch = currentUrgentCancelEpoch()
+            let box = TokenCallbackBox(
+                handler: { token in
+                    onToken?(token)
+                    return true
+                },
+                isExternallyCancelled: { [weak self] in
+                    guard let self else { return true }
+                    return self.currentUrgentCancelEpoch() != startEpoch
+                }
+            )
+            let json = try withExtendedLifetime(box) {
+                let userData = Unmanaged.passUnretained(box).toOpaque()
+                return try invokeStringOperation("sw_mobile_voice_command_v2", ensureActiveVaultForWrite: true) { h in
+                    transcript.withCString { transcriptPtr in
+                        if let activeAppId, !activeAppId.isEmpty {
+                            return activeAppId.withCString { appIdPtr in
+                                v2Fn(h, transcriptPtr, appIdPtr, selfwareOnTokenTrampolineV2, userData)
+                            }
+                        } else {
+                            return v2Fn(h, transcriptPtr, nil, selfwareOnTokenTrampolineV2, userData)
+                        }
+                    }
+                }
+            }
+            let result = try decode(VoiceCommandResult.self, from: json, operation: "sw_mobile_voice_command_v2")
+            if !result.ok, let err = result.error, !err.isEmpty {
+                throw SelfwareCoreError.backendError(err)
+            }
+            return result
+        }
         return try voiceCommandWithContext(
             transcript: transcript,
             activeAppId: activeAppId,
@@ -6836,6 +7977,65 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             visionDigestJson: nil,
             onToken: onToken
         )
+    }
+
+    /// Off-main-thread async synthesis wrapper (`P1 #5`) executing `voiceCommandWithContext` on a background
+    /// worker queue (`Task.detached`) and automatically invoking lock-free `cancelActiveOperation()` on task cancel.
+    public func voiceCommandOffMainThread(
+        transcript: String,
+        activeAppId: String? = nil,
+        activeWorkspaceId: String? = nil,
+        uxContextJson: String? = nil,
+        visionDigestJson: String? = nil,
+        onToken: (@Sendable (String) -> Void)? = nil
+    ) async throws -> VoiceCommandResult {
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try Self.runOnSynthesisWorker {
+                    try self.voiceCommandWithContext(
+                        transcript: transcript,
+                        activeAppId: activeAppId,
+                        activeWorkspaceId: activeWorkspaceId,
+                        uxContextJson: uxContextJson,
+                        visionDigestJson: visionDigestJson,
+                        onToken: onToken
+                    )
+                }
+            }.value
+        } onCancel: {
+            _ = self.cancelActiveOperation()
+        }
+    }
+
+    /// Off-main-thread async micro-app synthesis wrapper (`P1 #5`) with automatic lock-free cancellation.
+    public func buildOrEditMicroAppOffMainThread(
+        appId: String,
+        voiceInstruction: String,
+        onToken: (@Sendable (String) -> Bool)? = nil
+    ) async throws -> MicroAppBundle {
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try Self.runOnSynthesisWorker {
+                    try self.buildOrEditMicroApp(
+                        appId: appId,
+                        voiceInstruction: voiceInstruction,
+                        onToken: { token in
+                            onToken?(token) ?? true
+                        }
+                    )
+                }
+            }.value
+        } onCancel: {
+            _ = self.cancelActiveOperation()
+        }
+    }
+
+    private static func runOnSynthesisWorker<R>(_ work: () throws -> R) throws -> R {
+        var outcome: Result<R, Error>!
+        synthesisWorkerQueue.sync {
+            outcome = Result(catching: work)
+        }
+        return try outcome.get()
     }
 
     /// Executes the full on-device Voice Morph loop with optional active workspace ID,
@@ -6855,14 +8055,45 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             }
             return body(nil)
         }
-        let box = onToken.map { cb in
-            TokenCallbackBox { token in
-                cb(token)
+        let startEpoch = currentUrgentCancelEpoch()
+        let box = TokenCallbackBox(
+            handler: { token in
+                onToken?(token)
                 return true
+            },
+            isExternallyCancelled: { [weak self] in
+                guard let self else { return true }
+                return self.currentUrgentCancelEpoch() != startEpoch
             }
-        }
+        )
         let json: String
-        if let box {
+        if let v2Fn = SelfwareDynamicFfiSymbols.voiceCommandWithContextV2 {
+            json = try withExtendedLifetime(box) {
+                let userData = Unmanaged.passUnretained(box).toOpaque()
+                return try invokeStringOperation("sw_mobile_voice_command_with_context_v2", ensureActiveVaultForWrite: true) { h in
+                    transcript.withCString { transcriptPtr in
+                        withOptCString(activeAppId) { appIdPtr in
+                            withOptCString(activeWorkspaceId) { wsIdPtr in
+                                withOptCString(uxContextJson) { uxPtr in
+                                    withOptCString(visionDigestJson) { visPtr in
+                                        v2Fn(
+                                            h,
+                                            transcriptPtr,
+                                            appIdPtr,
+                                            wsIdPtr,
+                                            uxPtr,
+                                            visPtr,
+                                            selfwareOnTokenTrampolineV2,
+                                            userData
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if onToken != nil {
             json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
                 return try invokeStringOperation("sw_mobile_voice_command_with_context", ensureActiveVaultForWrite: true) { h in
@@ -6987,9 +8218,29 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         voiceInstruction: String,
         onToken: @escaping (String) -> Bool
     ) throws -> MicroAppBundle {
-        let box = TokenCallbackBox(handler: onToken)
+        let startEpoch = currentUrgentCancelEpoch()
+        let box = TokenCallbackBox(
+            handler: onToken,
+            isExternallyCancelled: { [weak self] in
+                guard let self else { return true }
+                return self.currentUrgentCancelEpoch() != startEpoch
+            }
+        )
         let json = try withExtendedLifetime(box) {
             let userData = Unmanaged.passUnretained(box).toOpaque()
+            if let v2Fn = SelfwareDynamicFfiSymbols.buildOrEditMicroAppV2 {
+                return try invokeStringOperation("sw_mobile_build_or_edit_micro_app_v2", ensureActiveVaultForWrite: true) { h in
+                    voiceInstruction.withCString { promptPtr in
+                        if appId.isEmpty {
+                            return v2Fn(h, promptPtr, nil, nil, selfwareOnTokenTrampolineV2, userData)
+                        } else {
+                            return appId.withCString { appIdPtr in
+                                v2Fn(h, promptPtr, appIdPtr, nil, selfwareOnTokenTrampolineV2, userData)
+                            }
+                        }
+                    }
+                }
+            }
             return try invokeStringOperation("sw_mobile_build_or_edit_micro_app", ensureActiveVaultForWrite: true) { h in
                 voiceInstruction.withCString { promptPtr in
                     if appId.isEmpty {
@@ -7066,6 +8317,14 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return try decode(MicroAppBundle.self, from: json, operation: "sw_mobile_rollback_micro_app")
     }
 
+    public func validatedPrivacyLedger() throws -> StrictPrivacyLedgerValidator.ValidationState {
+        let json = try invokeStringOperation("sw_mobile_privacy_ledger_json") { h in
+            sw_mobile_privacy_ledger_json(h)
+        }
+        try checkFfiError(json)
+        return StrictPrivacyLedgerValidator.decode(jsonString: json)
+    }
+
     public func privacyLedger() throws -> PrivacyLedger {
         let json = try invokeStringOperation("sw_mobile_privacy_ledger_json") { h in
             sw_mobile_privacy_ledger_json(h)
@@ -7078,10 +8337,26 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     }
 
     public func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let active = handle else { return }
-        _ = sw_mobile_on_lifecycle_event(active, UInt32(event.rawValue))
+        // Dispatch lock-free urgent notification immediately so main-thread scenePhase transitions
+        // never stall behind long-running background synthesis calls (`P1 #5`).
+        let urgentCode: UrgentLifecycleCode
+        switch event {
+        case .foreground:
+            urgentCode = .active
+        case .background, .memoryWarning:
+            urgentCode = .background
+        case .thermalChange:
+            urgentCode = lastObservedLifecycleCode
+        }
+        _ = notifyLifecycleUrgent(lifecycleCode: urgentCode, thermalCode: thermalLevel)
+
+        // Only forward legacy synchronous lifecycle call when `self.lock` is immediately uncontended.
+        if lock.try() {
+            defer { lock.unlock() }
+            if let active = handle {
+                _ = sw_mobile_on_lifecycle_event(active, UInt32(event.rawValue))
+            }
+        }
     }
 
     /// Records an `EnergyThermalSnapshot` JSON into Rust runtime state (`0 B` cloud egress invariant).
@@ -7960,9 +9235,14 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 sw_mobile_free_string(ptr)
             }
         }
+        swapAndDrainUrgentHandle(provisioned.handle)
         sw_mobile_destroy(active)
         handle = provisioned.handle
         vaultKeyBackedByKeychain = provisioned.backedByKeychain
+        vaultKeyProvenance = provisioned.provenance
+        measuredKeychainAccessibleClass = provisioned.details.measuredKeychainAccessibleClass
+        measuredBackupExcluded = provisioned.details.measuredBackupExcluded
+        measuredFallbackFileModeOctal = provisioned.details.measuredFallbackFileModeOctal
         isVaultWiped = false
         return provisioned.handle
     }

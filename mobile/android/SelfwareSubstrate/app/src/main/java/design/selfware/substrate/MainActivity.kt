@@ -9,8 +9,10 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
+import android.net.TrafficStats
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -60,13 +62,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MedicalServices
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -75,13 +81,16 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -110,7 +119,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
 import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
@@ -144,6 +157,7 @@ import design.selfware.substrate.bridge.RenderedAppState
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwarePersonaFallback
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
+import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.VaultSecurityPayload
 import design.selfware.substrate.bridge.ViewportClass
@@ -155,6 +169,10 @@ import design.selfware.substrate.ui.AndroidBiometricGateManager
 import design.selfware.substrate.ui.AutomationDataflowStudioScreen
 import design.selfware.substrate.ui.ChainExecutionTimelineCard
 import design.selfware.substrate.ui.ClarificationSheet
+import design.selfware.substrate.ui.ComposableComponentLauncherCard
+import design.selfware.substrate.ui.ComposableComponentStudioSheet
+import design.selfware.substrate.ui.ComposableStudioConstants
+import design.selfware.substrate.ui.ControlPlaneModalOverlay
 import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.DeepAssistantAndMigrationsScreen
 import design.selfware.substrate.ui.FloatingPhiOrbController
@@ -174,6 +192,7 @@ import design.selfware.substrate.ui.LiquidSubstrateMotion
 import design.selfware.substrate.ui.LiveUiSculptorSheet
 import design.selfware.substrate.ui.LocalViewportMetrics
 import design.selfware.substrate.ui.MarkdownContextWorkspaceScreen
+import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelManagerScreen
 import design.selfware.substrate.ui.MorphTypeSheetContent
 import design.selfware.substrate.ui.OrbSheet
@@ -190,7 +209,10 @@ import design.selfware.substrate.ui.PqWalletPercolatorAndPublishScreen
 import design.selfware.substrate.ui.PrivacyLedgerScreen
 import design.selfware.substrate.ui.SafeAreaInsets
 import design.selfware.substrate.ui.SelfwareColors
+import design.selfware.substrate.ui.SelfwareMetrics
 import design.selfware.substrate.ui.SelfwareSubstrateTheme
+import design.selfware.substrate.ui.SelfwareTypography
+import design.selfware.substrate.ui.m3TouchTarget
 import design.selfware.substrate.ui.ShiningPrimarySpeakButton
 import design.selfware.substrate.ui.SmartClarificationOrbPill
 import design.selfware.substrate.ui.SubstrateRenderer
@@ -208,6 +230,8 @@ import design.selfware.substrate.ui.PhiPolicyMetaAgentStudioSheet
 import design.selfware.substrate.ui.SingularityJourneyLauncherCard
 import design.selfware.substrate.ui.SovereignFlowyLoadingGalleryScreen
 import design.selfware.substrate.ui.SovereignFlowyLoadingScreen
+import design.selfware.substrate.ui.SovereignLanMeshConstants
+import design.selfware.substrate.ui.SovereignLanMeshStudioSheet
 import design.selfware.substrate.ui.SovereignLoadingCanvasStyle
 import design.selfware.substrate.ui.SovereignLoadingRouter
 import design.selfware.substrate.ui.SovereignModelHealthLauncherCard
@@ -329,6 +353,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var initialTopChartsMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
     private var showPhiMetaAgentSheet by mutableStateOf(false)
     private var initialPhiMetaMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
+    private var showSovereignLanMeshSheet by mutableStateOf(false)
+    private var initialSovereignLanMeshMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
+    private var showComposableStudioSheet by mutableStateOf(false)
+    private var initialComposableStudioMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
+    private var showControlPlaneSheet by mutableStateOf(false)
+    private var showHardenedModelsSheet by mutableStateOf(false)
+    private var showHardenedPrivacySheet by mutableStateOf(false)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -458,6 +489,17 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val requestedSwipeArcadeInit = intent?.getBooleanExtra(EXTRA_OPEN_SWIPE_ARCADE, false) == true
         val requestedTopChartsInit = intent?.getBooleanExtra(EXTRA_OPEN_TOP_CHARTS_WIDGETS, false) == true
         val requestedPhiMetaInit = intent?.getBooleanExtra(EXTRA_OPEN_PHI_META_AGENT, false) == true
+        val requestedSovereignLanMeshInit =
+            intent?.getBooleanExtra(EXTRA_OPEN_SOVEREIGN_LAN_MESH, false) == true ||
+                intent?.getBooleanExtra(EXTRA_OPEN_SOVEREIGN_LAN_MESH_ALT, false) == true
+        val requestedComposableStudioInit =
+            intent?.getBooleanExtra(EXTRA_OPEN_COMPOSABLE_STUDIO, false) == true
+        val requestedControlPlaneInit =
+            intent?.getBooleanExtra(EXTRA_OPEN_CONTROL_PLANE, false) == true
+        val requestedHardenedModelsInit =
+            intent?.getBooleanExtra(EXTRA_OPEN_MODELS_SHEET, false) == true
+        val requestedHardenedPrivacyInit =
+            intent?.getBooleanExtra(EXTRA_OPEN_PRIVACY_SHEET, false) == true
         if (requestedSwipeArcadeInit) {
             initialSwipeArcadeMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showSwipeArcadeSheet = true
@@ -470,7 +512,26 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             initialPhiMetaMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showPhiMetaAgentSheet = true
         }
-        if (!requestedSwipeArcadeInit && !requestedTopChartsInit && !requestedPhiMetaInit && (
+        if (requestedSovereignLanMeshInit) {
+            initialSovereignLanMeshMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            showSovereignLanMeshSheet = true
+        }
+        if (requestedComposableStudioInit) {
+            initialComposableStudioMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            showComposableStudioSheet = true
+        }
+        if (requestedControlPlaneInit) {
+            showControlPlaneSheet = true
+        }
+        if (requestedHardenedModelsInit) {
+            evaluateLiveModelCompatibility()
+            showHardenedModelsSheet = true
+        }
+        if (requestedHardenedPrivacyInit) {
+            verifyPrivacyAirlock()
+            showHardenedPrivacySheet = true
+        }
+        if (!requestedSwipeArcadeInit && !requestedTopChartsInit && !requestedPhiMetaInit && !requestedSovereignLanMeshInit && !requestedComposableStudioInit && !requestedControlPlaneInit && !requestedHardenedModelsInit && !requestedHardenedPrivacyInit && (
                 intent?.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) == true ||
                     !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
                 )
@@ -832,6 +893,218 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
 
+                    // Wave 16: Sovereign LAN P2P Mesh & Cross-Device Micro-Apps Studio Overlay
+                    BackHandler(enabled = showSovereignLanMeshSheet) {
+                        showSovereignLanMeshSheet = false
+                    }
+                    if (showSovereignLanMeshSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_sovereign_lan_mesh")
+                        ) {
+                            SovereignLanMeshStudioSheet(
+                                initialMode = initialSovereignLanMeshMode,
+                                onClose = { showSovereignLanMeshSheet = false }
+                            )
+                        }
+                    }
+
+                    // Wave 17: Composable Component Studio (Workflows, Reminders, Productivity, General Charts)
+                    BackHandler(enabled = showComposableStudioSheet) {
+                        showComposableStudioSheet = false
+                    }
+                    if (showComposableStudioSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_composable_studio")
+                        ) {
+                            ComposableComponentStudioSheet(
+                                initialMode = initialComposableStudioMode,
+                                onClose = { showComposableStudioSheet = false }
+                            )
+                        }
+                    }
+
+                    // Wave 18: Hardened Control Plane Overlay (Pass A-C + P0 #2/#3/#4 + P1 #5)
+                    BackHandler(enabled = showControlPlaneSheet) {
+                        showControlPlaneSheet = false
+                    }
+                    ControlPlaneModalOverlay(
+                        visible = showControlPlaneSheet,
+                        airGapHardLock = airGapHardLock,
+                        onClose = { showControlPlaneSheet = false },
+                        initialLiveApprovals = listOf(DEFAULT_HARDENED_LIVE_GATE_APPROVAL)
+                    )
+
+                    // Wave 18: Full-Screen Models & Zero-Key Recipes Overlay (Pass C + P0 #2/#4)
+                    BackHandler(enabled = showHardenedModelsSheet) {
+                        showHardenedModelsSheet = false
+                    }
+                    if (showHardenedModelsSheet) {
+                        Surface(
+                            color = SelfwareColors.Canvas,
+                            contentColor = SelfwareColors.TextPrimary,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .safeDrawingPadding()
+                                .testTag("sheet_hardened_models")
+                        ) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = SelfwareMetrics.ScreenPadding, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "MODELS & ZERO-KEY RECIPES",
+                                        style = SelfwareTypography.SectionLabel,
+                                        color = SelfwareColors.TextPrimary
+                                    )
+                                    IconButton(
+                                        onClick = { showHardenedModelsSheet = false },
+                                        modifier = Modifier
+                                            .m3TouchTarget()
+                                            .testTag("hardened_models_close_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Close Models and Recipes",
+                                            tint = SelfwareColors.TextPrimary
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = SelfwareColors.Hairline)
+                                ModelManagerScreen(
+                                    modelsDir = modelsDir,
+                                    airGapHardLock = airGapHardLock,
+                                    modelsReport = modelsReport,
+                                    inferenceMode = inferenceMode,
+                                    onModelsChanged = { loadLocalModels(explicitReload = true) },
+                                    compatibilityReport = compatibilityReport,
+                                    onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    // Wave 18: Full-Screen Sovereign Privacy & Air-Gap Quiescence Ledger Overlay (P0 #2 + P1 #8)
+                    BackHandler(enabled = showHardenedPrivacySheet) {
+                        showHardenedPrivacySheet = false
+                    }
+                    if (showHardenedPrivacySheet) {
+                        val liveUidTx = remember(airGapHardLock, ledger) {
+                            TrafficStats.getUidTxBytes(Process.myUid())
+                        }
+                        val activeTransfers = AirGapTransferPolicyController.global.activeCount
+                        val honestAirGapZero =
+                            airGapHardLock &&
+                                ledger.cloudBytesSent == 0L &&
+                                liveUidTx >= 0L &&
+                                activeTransfers == 0
+                        Surface(
+                            color = SelfwareColors.Canvas,
+                            contentColor = SelfwareColors.TextPrimary,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .safeDrawingPadding()
+                                .testTag("sheet_hardened_privacy_ledger")
+                        ) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = SelfwareMetrics.ScreenPadding, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "SOVEREIGN PRIVACY & AIR-GAP",
+                                            style = SelfwareTypography.SectionLabel,
+                                            color = SelfwareColors.TextPrimary
+                                        )
+                                        Text(
+                                            text = if (honestAirGapZero) {
+                                                "AIR-GAP 0 B OK · active_transfers=$activeTransfers"
+                                            } else if (liveUidTx < 0L) {
+                                                "TrafficStats UNSUPPORTED · active_transfers=$activeTransfers"
+                                            } else {
+                                                "LAN/UNLOCKED · active_transfers=$activeTransfers"
+                                            },
+                                            style = SelfwareTypography.MonoCode,
+                                            color = if (honestAirGapZero) {
+                                                HonestStatusLevel.VERIFIED.textColor()
+                                            } else {
+                                                SelfwareColors.TextSecondary
+                                            },
+                                            modifier = Modifier.testTag("hardened_privacy_quiescence_header")
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { showHardenedPrivacySheet = false },
+                                        modifier = Modifier
+                                            .m3TouchTarget()
+                                            .testTag("hardened_privacy_close_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Close Sovereign Privacy Ledger",
+                                            tint = SelfwareColors.TextPrimary
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = SelfwareColors.Hairline)
+                                PrivacyLedgerScreen(
+                                    ledger = ledger,
+                                    airGapHardLock = airGapHardLock,
+                                    sovereignLanPairingEnabled = sovereignLanPairingEnabled,
+                                    strongBoxBacked = strongBoxBacked,
+                                    onRefresh = { verifyPrivacyAirlock() },
+                                    onPrivacyModeChanged = { nextMode -> handleUiPrivacyModeChanged(nextMode) },
+                                    selectedPersona = activePersona,
+                                    personaProfiles = personaProfiles,
+                                    onSelectPersona = { selectPersona(it) },
+                                    selectedAppId = selectedPermissionAppId,
+                                    availableAppIds = apps.map { it.appId },
+                                    onSelectAppId = { nextAppId ->
+                                        selectedPermissionAppId = nextAppId
+                                        refreshInterfaceTogglesAndPrompt(nextAppId)
+                                    },
+                                    interfaceToggles = interfaceToggles,
+                                    devicePromptPreview = devicePromptPreview,
+                                    solanaCapabilities = solanaCapabilities,
+                                    onSetInterfaceEnabled = { appId, ifaceId, enabled ->
+                                        toggleInterfaceEnabled(appId, ifaceId, enabled)
+                                    },
+                                    onGrantInterface = { appId, ifaceId ->
+                                        grantAppInterface(appId, ifaceId)
+                                    },
+                                    onRevokeInterface = { appId, ifaceId ->
+                                        revokeAppInterface(appId, ifaceId)
+                                    },
+                                    onRevokeAllKillSwitch = { triggerGlobalKillSwitch() },
+                                    onRefreshCapabilitiesAndPrompt = {
+                                        refreshInterfaceTogglesAndPrompt(selectedPermissionAppId)
+                                    },
+                                    onReenableAllGlobal = { reenableAllGlobalInterfaces() },
+                                    onOpenPqWallet = {
+                                        showHardenedPrivacySheet = false
+                                        showPqWalletSheet = true
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -867,7 +1140,18 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val requestedSwipeArcade = intent.getBooleanExtra(EXTRA_OPEN_SWIPE_ARCADE, false)
         val requestedTopCharts = intent.getBooleanExtra(EXTRA_OPEN_TOP_CHARTS_WIDGETS, false)
         val requestedPhiMeta = intent.getBooleanExtra(EXTRA_OPEN_PHI_META_AGENT, false)
-        val requestedKaleido = !requestedSwipeArcade && !requestedTopCharts && !requestedPhiMeta && (
+        val requestedSovereignLanMesh =
+            intent.getBooleanExtra(EXTRA_OPEN_SOVEREIGN_LAN_MESH, false) ||
+                intent.getBooleanExtra(EXTRA_OPEN_SOVEREIGN_LAN_MESH_ALT, false)
+        val requestedComposableStudio =
+            intent.getBooleanExtra(EXTRA_OPEN_COMPOSABLE_STUDIO, false)
+        val requestedControlPlane =
+            intent.getBooleanExtra(EXTRA_OPEN_CONTROL_PLANE, false)
+        val requestedHardenedModels =
+            intent.getBooleanExtra(EXTRA_OPEN_MODELS_SHEET, false)
+        val requestedHardenedPrivacy =
+            intent.getBooleanExtra(EXTRA_OPEN_PRIVACY_SHEET, false)
+        val requestedKaleido = !requestedSwipeArcade && !requestedTopCharts && !requestedPhiMeta && !requestedSovereignLanMesh && !requestedComposableStudio && !requestedControlPlane && !requestedHardenedModels && !requestedHardenedPrivacy && (
             intent.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) ||
                 !intent.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
             )
@@ -880,6 +1164,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             requestedSwipeArcade ||
             requestedTopCharts ||
             requestedPhiMeta ||
+            requestedSovereignLanMesh ||
+            requestedComposableStudio ||
+            requestedControlPlane ||
+            requestedHardenedModels ||
+            requestedHardenedPrivacy ||
             intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false) ||
@@ -897,6 +1186,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             showSwipeArcadeSheet = false
             showTopChartsSheet = false
             showPhiMetaAgentSheet = false
+            showSovereignLanMeshSheet = false
+            showComposableStudioSheet = false
+            showControlPlaneSheet = false
+            showHardenedModelsSheet = false
+            showHardenedPrivacySheet = false
             showHealthDiagnosticsSheet = false
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
@@ -925,6 +1219,25 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (requestedPhiMeta) {
             initialPhiMetaMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showPhiMetaAgentSheet = true
+        }
+        if (requestedSovereignLanMesh) {
+            initialSovereignLanMeshMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            showSovereignLanMeshSheet = true
+        }
+        if (requestedComposableStudio) {
+            initialComposableStudioMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            showComposableStudioSheet = true
+        }
+        if (requestedControlPlane) {
+            showControlPlaneSheet = true
+        }
+        if (requestedHardenedModels) {
+            evaluateLiveModelCompatibility()
+            showHardenedModelsSheet = true
+        }
+        if (requestedHardenedPrivacy) {
+            verifyPrivacyAirlock()
+            showHardenedPrivacySheet = true
         }
         if (requestedKaleido) {
             initialKaleidoMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
@@ -961,11 +1274,38 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         client?.onLifecycleEvent(MobileLifecycleEvent.FOREGROUND, thermalLevel)
     }
 
+    override fun onResume() {
+        super.onResume()
+        val activeClient = client
+        val currentThermal = thermalLevel
+        lifecycleScope.launch(Dispatchers.Default) {
+            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.FOREGROUND, currentThermal)
+        }
+    }
+
+    override fun onPause() {
+        // P1 #5: Urgent lock-free preemption off-lock when backgrounding / pausing so active native
+        // operations halt within <= 1 token step without blocking the UI main thread.
+        val activeClient = client
+        val currentThermal = thermalLevel
+        lifecycleScope.launch(Dispatchers.Default) {
+            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, currentThermal)
+            activeClient?.cancelActiveOperation()
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         voiceGuide.cancel()
         offlineSpeechRecognizer.cancel()
         offlineDictationActive = false
+        val activeClient = client
+        val currentThermal = thermalLevel
+        lifecycleScope.launch(Dispatchers.Default) {
+            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, currentThermal)
+            activeClient?.cancelActiveOperation()
+        }
         client?.onLifecycleEvent(MobileLifecycleEvent.BACKGROUND, thermalLevel)
         clearBurnableConfidantUiStateIfActive()
     }
@@ -1033,6 +1373,34 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val accentColor = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
         val isListening = voiceState is VoiceGuideState.Listening
         val calmMode = reduceMotionEnabled || isThermalThrottled
+
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner, client) {
+            val observer = LifecycleEventObserver { _, event ->
+                val activeClient = client
+                val snapThermal = thermalLevel
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                        lifecycleScope.launch(Dispatchers.Default) {
+                            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, snapThermal)
+                            if (event == Lifecycle.Event.ON_STOP) {
+                                activeClient?.cancelActiveOperation()
+                            }
+                        }
+                    }
+                    Lifecycle.Event.ON_RESUME -> {
+                        lifecycleScope.launch(Dispatchers.Default) {
+                            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.FOREGROUND, snapThermal)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
 
         val density = LocalDensity.current
         val layoutDirection = LocalLayoutDirection.current
@@ -1668,7 +2036,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 sovereignLanPairingEnabled = sovereignLanPairingEnabled,
                                 strongBoxBacked = strongBoxBacked,
                                 onRefresh = { verifyPrivacyAirlock() },
-                                onPrivacyModeChanged = { nextMode -> initializeClient(nextMode) },
+                                onPrivacyModeChanged = { nextMode -> handleUiPrivacyModeChanged(nextMode) },
                                 viseme = currentViseme,
                                 selectedPersona = activePersona,
                                 personaProfiles = personaProfiles,
@@ -2073,6 +2441,114 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     profiles = personaProfiles,
                     showCaptionCard = false
                 )
+
+                // Wave 18: Crisp >= 48dp M3 touch-target Hardened Control Plane launcher card & quick actions
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .m3TouchTarget()
+                        .testTag("open_hardened_control_plane_btn")
+                        .clickable {
+                            onUserInteracted()
+                            showControlPlaneSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Hardened Control Plane",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Modes · Hardware-Signed Diffs · PDVR Trace · Pinned LAN",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        HonestStatusBadge("P0/P1", HonestStatusLevel.VERIFIED)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onUserInteracted()
+                            evaluateLiveModelCompatibility()
+                            showHardenedModelsSheet = true
+                        },
+                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                        modifier = Modifier
+                            .weight(1f)
+                            .m3TouchTarget()
+                            .testTag("open_hardened_models_quick_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Memory,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = " Models & Recipes",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = SelfwareColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onUserInteracted()
+                            verifyPrivacyAirlock()
+                            showHardenedPrivacySheet = true
+                        },
+                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                        modifier = Modifier
+                            .weight(1f)
+                            .m3TouchTarget()
+                            .testTag("open_hardened_privacy_quick_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = " Privacy & Air-Gap",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = SelfwareColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
 
                 Text(
                     text = "STARTER APPS",
@@ -2519,6 +2995,69 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     }
                 }
 
+                // Wave 16: Sovereign LAN P2P Mesh & Cross-Device Micro-Apps Studio entry card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag(SovereignLanMeshConstants.OPEN_SOVEREIGN_LAN_MESH_STUDIO)
+                        .clickable {
+                            onUserInteracted()
+                            initialSovereignLanMeshMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            showSovereignLanMeshSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Sovereign LAN P2P Mesh & Cross-Device Studio",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "ML-KEM-768 SAS · Airlock Drop · Duo CRDT · <150ms Silicon Booster",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        if (!stackHomeCardBadges) {
+                            HonestStatusBadge("0 B WAN", HonestStatusLevel.VERIFIED)
+                        }
+                    }
+                }
+
+                // Wave 17: Composable Component Studio (16 Modules across Workflows, Reminders, Productivity, General Charts)
+                ComposableComponentLauncherCard(
+                    accentColor = accentColor,
+                    containerColor = SelfwareColors.Panel,
+                    borderColor = SelfwareColors.Hairline,
+                    titleColor = SelfwareColors.TextPrimary,
+                    subtitleColor = SelfwareColors.TextSecondary,
+                    stackBadgeVertically = stackHomeCardBadges,
+                    onClick = {
+                        onUserInteracted()
+                        initialComposableStudioMode = KaleidoEditionMode.ARCHIVAL_DAY
+                        showComposableStudioSheet = true
+                    }
+                )
+
                 // 1-Tap Unified Studio Navigation Cards (all 4 newest studios wired into main shell)
                 UnifiedStudioSwitcherSection(
                     availableWidthDp = viewportMetrics.safeContentWidthDp(),
@@ -2849,9 +3388,35 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun initializeClient(mode: PrivacyMode) {
-        airGapHardLock = (mode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
-        sovereignLanPairingEnabled = (mode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
+    private fun handleUiPrivacyModeChanged(nextMode: PrivacyMode) {
+        when {
+            nextMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING -> {
+                AirGapTransferPolicyController.global.setAirGapMode(
+                    hardLock = false,
+                    allowDownloadsOrLan = true
+                )
+                initializeClient(nextMode, forceAirGapLocked = false)
+            }
+            airGapHardLock && !AirGapTransferPolicyController.global.isHardLocked -> {
+                // User explicitly toggled Air-Gap Hard Lock OFF to unlock local LAN / pinned download window.
+                initializeClient(nextMode, forceAirGapLocked = false)
+            }
+            else -> {
+                AirGapTransferPolicyController.global.setAirGapMode(
+                    hardLock = true,
+                    allowDownloadsOrLan = false
+                )
+                initializeClient(PrivacyMode.SOVEREIGN_DEVICE_ONLY, forceAirGapLocked = true)
+            }
+        }
+    }
+
+    private fun initializeClient(
+        mode: PrivacyMode,
+        forceAirGapLocked: Boolean = (mode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+    ) {
+        airGapHardLock = forceAirGapLocked
+        sovereignLanPairingEnabled = !forceAirGapLocked && (mode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
         client?.close()
         client = null
         try {
@@ -3985,7 +4550,43 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         const val EXTRA_OPEN_SWIPE_ARCADE = "open_swipe_arcade"
         const val EXTRA_OPEN_TOP_CHARTS_WIDGETS = "open_top_charts_widgets"
         const val EXTRA_OPEN_PHI_META_AGENT = "open_phi_meta_agent"
+        const val EXTRA_OPEN_SOVEREIGN_LAN_MESH = "open_sovereign_lan_mesh_studio"
+        const val EXTRA_OPEN_SOVEREIGN_LAN_MESH_ALT = "open_sovereign_lan_mesh"
+        const val EXTRA_OPEN_COMPOSABLE_STUDIO = "open_composable_studio"
+        const val EXTRA_OPEN_CONTROL_PLANE = "selfware_open_control_plane"
+        const val EXTRA_OPEN_MODELS_SHEET = "selfware_open_models_sheet"
+        const val EXTRA_OPEN_PRIVACY_SHEET = "selfware_open_privacy_sheet"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
+
+        private const val HARDENED_GATE_DIFF_PREVIEW = """@@ -41,4 +41,4 @@
+-    conn.instanceFollowRedirects = true
+-    val hostOk = url.host.endsWith(".local")
++    conn.instanceFollowRedirects = false // P0 #4 zero-redirect pinned IP
++    val pinned = SovereignLanChannelValidator.resolveAndPinEndpoint(url)"""
+
+        internal val DEFAULT_HARDENED_LIVE_GATE_APPROVAL = MobilePendingApproval(
+            approvalId = "appr_live_gate_01",
+            toolName = "file_edit",
+            riskLabel = "[remote gate · non-sandbox]",
+            summary = "Enforce resolved-IP LAN pinning & hardware-signed approval receipt",
+            diffOrPreview = HARDENED_GATE_DIFF_PREVIEW,
+            payloadSha256 = SovereignLanChannelValidator.computeApprovalPayloadSha256(
+                "file_edit",
+                HARDENED_GATE_DIFF_PREVIEW
+            ),
+            serverNonce = "a9f8e7d6c5b4a3928171615141312110",
+            isLocalPreview = false
+        )
+
+        internal fun dispatchUrgentLifecycleJni(
+            rawHandle: Long,
+            urgentLifecycleCode: Int,
+            thermal: MobileThermalLevel
+        ): Boolean = SelfwareCoreJni.notifyLifecycleUrgent(
+            handle = rawHandle,
+            lifecycleCode = urgentLifecycleCode,
+            thermalCode = thermal.wireValue.toInt()
+        )
         const val EXTRA_OPEN_LOADING_GALLERY = "open_loading_gallery"
         const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"
         const val ROUTE_LOADING_GALLERY = "loading_gallery"

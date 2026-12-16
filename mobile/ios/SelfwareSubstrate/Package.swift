@@ -5,18 +5,34 @@ import Foundation
 import PackageDescription
 
 func resolveLinkedRustLibDir() -> String? {
-    guard let raw = ProcessInfo.processInfo.environment["SELFWARE_MOBILE_LIB_DIR"]?
+    let env = ProcessInfo.processInfo.environment
+    if let raw = env["SELFWARE_MOBILE_LIB_DIR"]?
         .trimmingCharacters(in: .whitespacesAndNewlines),
-        !raw.isEmpty
-    else {
+       !raw.isEmpty
+    {
+        let resolved = URL(fileURLWithPath: raw).standardizedFileURL.path
+        let staticLib = URL(fileURLWithPath: resolved).appendingPathComponent("libselfware_mobile.a").path
+        if FileManager.default.fileExists(atPath: staticLib) {
+            return resolved
+        }
         return nil
     }
-    let resolved = URL(fileURLWithPath: raw).standardizedFileURL.path
-    let staticLib = URL(fileURLWithPath: resolved).appendingPathComponent("libselfware_mobile.a").path
-    guard FileManager.default.fileExists(atPath: staticLib) else {
+    // Never inject macOS `.unsafeFlags` when resolved as a package dependency inside Xcode / xcodebuild iOS builds.
+    let isXcodeBuild = env["XCODE_PRODUCT_BUILD_VERSION"] != nil
+        || env["__CFBundleIdentifier"] == "com.apple.dt.Xcode"
+        || (env["SDKROOT"] ?? "").lowercased().contains("iphone")
+    guard !isXcodeBuild else {
         return nil
     }
-    return resolved
+    let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    for candidateRel in ["../../../target/release", "../../../target/debug"] {
+        let candidateDir = packageDir.appendingPathComponent(candidateRel).standardizedFileURL
+        let staticLib = candidateDir.appendingPathComponent("libselfware_mobile.a").path
+        if FileManager.default.fileExists(atPath: staticLib) {
+            return candidateDir.path
+        }
+    }
+    return nil
 }
 
 let linkedRustLibDir = resolveLinkedRustLibDir()
@@ -34,8 +50,8 @@ var products: [Product] = [
 
 let macRustLinkerSettings: [LinkerSetting] = linkedRustLibDir.map { rustLibDir in
     [
-        .unsafeFlags(["-L\(rustLibDir)", "\(rustLibDir)/libselfware_mobile.a"]),
-        .linkedLibrary("objc"),
+        .unsafeFlags(["-L\(rustLibDir)", "\(rustLibDir)/libselfware_mobile.a"], .when(platforms: [.macOS])),
+        .linkedLibrary("objc", .when(platforms: [.macOS])),
         .linkedFramework("Metal", .when(platforms: [.macOS])),
         .linkedFramework("Foundation", .when(platforms: [.macOS])),
         .linkedFramework("Security", .when(platforms: [.macOS])),
@@ -128,7 +144,7 @@ let package = Package(
     name: "SelfwareSubstrate",
     defaultLocalization: "en",
     platforms: [
-        .iOS(.v16),
+        .iOS(.v17),
         .macOS(.v14),
     ],
     products: products,

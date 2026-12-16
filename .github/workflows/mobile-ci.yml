@@ -8,6 +8,8 @@ on:
       - "mobile/**"
       - "src/engine/**"
       - "scripts/mobile_simulator_validation.sh"
+      - "scripts/verify_mobile_artifact_bound_evidence.py"
+      - "scripts/tests/test_verify_mobile_artifact_bound_evidence.py"
       - ".github/workflows/mobile-ci.yml"
   pull_request:
     branches: [main]
@@ -16,6 +18,8 @@ on:
       - "mobile/**"
       - "src/engine/**"
       - "scripts/mobile_simulator_validation.sh"
+      - "scripts/verify_mobile_artifact_bound_evidence.py"
+      - "scripts/tests/test_verify_mobile_artifact_bound_evidence.py"
       - ".github/workflows/mobile-ci.yml"
   workflow_dispatch:
 
@@ -42,6 +46,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Verify C99 header byte-parity, ABI export counts & stdlib MS8 evidence unit tests
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/mobile-evidence-bare-venv
+          python3 -m venv --without-pip /tmp/mobile-evidence-bare-venv
+          /tmp/mobile-evidence-bare-venv/bin/python -m unittest discover \
+            -s scripts/tests \
+            -p "test_verify_mobile_artifact_bound_evidence.py" \
+            -v
+          /tmp/mobile-evidence-bare-venv/bin/python \
+            scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
+          rm -rf /tmp/mobile-evidence-bare-venv
 
       - name: Install Rust stable (rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -87,6 +106,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Verify C99 header byte-parity, ABI export counts & stdlib MS8 evidence unit tests
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/mobile-evidence-bare-venv
+          python3 -m venv --without-pip /tmp/mobile-evidence-bare-venv
+          /tmp/mobile-evidence-bare-venv/bin/python -m unittest discover \
+            -s scripts/tests \
+            -p "test_verify_mobile_artifact_bound_evidence.py" \
+            -v
+          /tmp/mobile-evidence-bare-venv/bin/python \
+            scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
+          rm -rf /tmp/mobile-evidence-bare-venv
 
       - name: Install Rust stable with iOS targets
         uses: dtolnay/rust-toolchain@stable
@@ -135,15 +169,24 @@ jobs:
 
           ls -la build/SelfwareCore.xcframework
 
-      - name: Verify iOS Swift sources parse cleanly and build SwiftPM package
+      - name: Verify iOS 17.0+ targets, parse Swift sources, build and run SwiftPM package tests
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           set -euo pipefail
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
+          cargo build --release -p selfware-mobile
+          HOST_RUST_LIB_DIR="$PWD/target/release"
+          test -f "$HOST_RUST_LIB_DIR/libselfware_mobile.a"
           cd mobile/ios/SelfwareSubstrate
           for f in Package.swift Sources/*/*.swift Tests/*/*.swift; do
             swiftc -parse "$f"
           done
           swift package dump-package > /dev/null
-          swift build
+          SELFWARE_MOBILE_LIB_DIR="$HOST_RUST_LIB_DIR" swift build
+          SELFWARE_MOBILE_LIB_DIR="$HOST_RUST_LIB_DIR" swift test
 
       - name: Generate and validate iOS Xcode project via XcodeGen
         run: |
@@ -253,12 +296,26 @@ jobs:
               build-for-testing
           fi
 
+      - name: Emit and verify SHA-256 receipt for SelfwareCore.xcframework
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --emit-receipt build/ios_xcframework_receipt.json \
+            --artifact xcframework=build/SelfwareCore.xcframework \
+            --outcome ios_swiftpm_tests=passed \
+            --outcome ios_simulator_tests=passed
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt build/ios_xcframework_receipt.json \
+            --required-artifacts xcframework \
+            --artifact xcframework=build/SelfwareCore.xcframework
+
       - name: Upload SelfwareCore.xcframework and XcodeGen project artifacts
         uses: actions/upload-artifact@v4
         with:
           name: SelfwareCore-xcframework
           path: |
             build/SelfwareCore.xcframework
+            build/ios_xcframework_receipt.json
             mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           if-no-files-found: error
 
@@ -270,6 +327,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Verify C99 header byte-parity, ABI export counts & stdlib MS8 evidence unit tests
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/mobile-evidence-bare-venv
+          python3 -m venv --without-pip /tmp/mobile-evidence-bare-venv
+          /tmp/mobile-evidence-bare-venv/bin/python -m unittest discover \
+            -s scripts/tests \
+            -p "test_verify_mobile_artifact_bound_evidence.py" \
+            -v
+          /tmp/mobile-evidence-bare-venv/bin/python \
+            scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
+          rm -rf /tmp/mobile-evidence-bare-venv
 
       - name: Install Rust stable with Android arm64 target
         uses: dtolnay/rust-toolchain@stable
@@ -397,10 +469,17 @@ jobs:
       - name: Run Android JVM unit tests and assemble arm64-v8a debug + androidTest APKs
         run: |
           set -euo pipefail
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
           cd mobile/android/SelfwareSubstrate
-          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+          if [ -x ./gradlew ]; then
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+          else
+            gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+          fi
 
-      - name: Verify sideloadable APK contents and stage artifact
+      - name: Verify sideloadable APK contents, emit SHA-256 receipt, and stage artifacts
         run: |
           set -euo pipefail
           APK_SRC="mobile/android/SelfwareSubstrate/app/build/outputs/apk/debug/app-debug.apk"
@@ -414,6 +493,16 @@ jobs:
           cp "$APK_SRC" selfware-substrate-arm64-debug.apk
           cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
           ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --emit-receipt android_apk_build_receipt.json \
+            --artifact apk=selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
+            --outcome android_jvm_unit_tests=passed
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt android_apk_build_receipt.json \
+            --required-artifacts apk,android_test_apk \
+            --artifact apk=selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk
 
       - name: Upload Android arm64-v8a native library artifacts
         uses: actions/upload-artifact@v4
@@ -424,11 +513,144 @@ jobs:
             mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so
           if-no-files-found: error
 
-      - name: Upload sideloadable Android arm64-v8a APKs (app + androidTest)
+      - name: Upload sideloadable Android arm64-v8a APKs (app + androidTest + SHA-256 receipt)
         uses: actions/upload-artifact@v4
         with:
           name: android-arm64-v8a-apk
           path: |
             selfware-substrate-arm64-debug.apk
             selfware-substrate-arm64-debug-androidTest.apk
+            android_apk_build_receipt.json
+          if-no-files-found: error
+
+  android-connected-emulator-evidence:
+    name: Connected Android arm64-v8a Emulator Tests & MS8 Artifact-Bound Evidence
+    needs: [ios-xcframework, android-arm64-aar]
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download built iOS SelfwareCore.xcframework + receipt
+        uses: actions/download-artifact@v4
+        with:
+          name: SelfwareCore-xcframework
+          path: staged-ios
+
+      - name: Download built Android arm64-v8a APKs + SHA-256 build receipt
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-v8a-apk
+          path: staged-android-apk
+
+      - name: Download built Android arm64-v8a JNI shared libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-v8a-libselfware-mobile
+          path: mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a
+
+      - name: Pre-flight verify upstream .apk, androidTest.apk, and .xcframework SHA-256 receipts
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
+            --required-artifacts xcframework \
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt staged-android-apk/android_apk_build_receipt.json \
+            --required-artifacts apk,android_test_apk \
+            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Run connected Android arm64-v8a emulator instrumentation tests against staged APKs
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: arm64-v8a
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -euo pipefail
+            mkdir -p build/evidence
+            adb wait-for-device
+            adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
+            adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+            adb shell am instrument -w -e debug false \
+              -e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.SelfwareSubstrateInstrumentedTest \
+              design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
+              | tee build/evidence/android_emulator_instrument.log
+            grep -qE "^OK \([0-9]+ tests?\)" build/evidence/android_emulator_instrument.log
+            if grep -q "FAILURES!!!" build/evidence/android_emulator_instrument.log; then
+              echo "Android connected instrumentation reported failures" >&2
+              exit 1
+            fi
+            (
+              cd mobile/android/SelfwareSubstrate
+              if [ -x ./gradlew ]; then
+                ./gradlew :app:connectedDebugAndroidTest \
+                  -Pandroid.testInstrumentationRunnerArguments.class=design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest \
+                  --no-daemon --stacktrace
+              else
+                gradle :app:connectedDebugAndroidTest \
+                  -Pandroid.testInstrumentationRunnerArguments.class=design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest \
+                  --no-daemon --stacktrace
+              fi
+            )
+
+      - name: Emit and verify unified MS8 artifact-bound CI receipt (.apk + androidTest.apk + .xcframework)
+        run: |
+          set -euo pipefail
+          # Re-verify upstream build receipts so post-build mutation or rebuild drift fails closed
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt staged-android-apk/android_apk_build_receipt.json \
+            --required-artifacts apk,android_test_apk \
+            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
+            --required-artifacts xcframework \
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework
+
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --emit-receipt build/evidence/mobile_ci_artifact_bound_receipt.json \
+            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
+            --outcome repo_abi_and_version_contracts=passed \
+            --outcome ios_swiftpm_and_simulator_tests=passed \
+            --outcome android_jvm_unit_tests=passed \
+            --outcome android_connected_emulator_tests=passed
+
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt build/evidence/mobile_ci_artifact_bound_receipt.json \
+            --required-artifacts apk,android_test_apk,xcframework \
+            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework
+
+      - name: Upload artifact-bound mobile CI evidence receipt and emulator log
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-ci-artifact-bound-evidence
+          path: |
+            build/evidence/mobile_ci_artifact_bound_receipt.json
+            build/evidence/android_emulator_instrument.log
           if-no-files-found: error

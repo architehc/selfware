@@ -8,34 +8,39 @@
 //! lifecycle hooks wired directly to [`crate::engine::gpu_metal`] and
 //! `advise_release_weight_pages()`.
 
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+#[cfg(any(not(unix), target_os = "linux", target_os = "android", test))]
+use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{info, warn};
 
-use crate::engine::gguf_preflight::KvCacheDtype;
+use crate::engine::gguf_preflight::{inspect_gguf_reader, KvCacheDtype};
 use crate::engine::{
     assess_medgemma_e4b_capability, format_chat_prompt_for_arch, inspect_gguf_file,
     is_gpu_backgrounded, medgemma_e4b_fits_budget, pause_gpu_for_background,
-    resume_gpu_from_background, Gemma4GenerationOutput, Gemma4MultimodalInput, HardwareProfile,
-    KvPrecision, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MetalLifecycleGuard,
-    MobileThermalLevel, NativeBonsaiEngine, NativeCausalModel, NativeChatMessage,
-    NativeGemma3Engine, NativeGemma4Engine, NativeInkling2Engine, NativeLfm3Engine,
+    resume_gpu_from_background, Gemma4GenerationOutput, Gemma4MultimodalInput, GgufModelFile,
+    GgufPreflight, HardwareProfile, KvPrecision, MedGemmaE4bCapability, MedGemmaE4bResidencyTier,
+    MetalLifecycleGuard, MobileThermalLevel, NativeBonsaiEngine, NativeCausalModel,
+    NativeChatMessage, NativeGemma3Engine, NativeGemma4Engine, NativeInkling2Engine,
+    NativeLfm3Engine, NativeStreamResult,
 };
 use crate::grammar::{
     normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
-    verify_bundled_functiongemma_file, verify_functiongemma_onnx_gqa_dir, verify_model_file,
-    verify_model_file_against_digest, PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge,
-    FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
+    open_and_verify_bundled_functiongemma_fd, open_and_verify_model_file_against_digest,
+    open_and_verify_pinned_model_fd, verify_functiongemma_onnx_gqa_dir, PrivacyError,
+    PrivacyLedger, PrivacyMode, VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+    FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
     build_promptless_v4_4_router_prompt, build_promptless_v4_5_router_prompt,
@@ -244,6 +249,43 @@ pub enum InferenceMode {
     DeterministicFallback,
 }
 
+/// Honest readiness gate classification for `Neural Live` execution (`P1 #8`, `AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuralLiveReadiness {
+    /// FunctionGemma router passed FD-bound SHA-256 verification and runtime is foregrounded and uncancelled.
+    Ready,
+    /// No FunctionGemma router weights or verified descriptor are present.
+    RouterAbsent,
+    /// Router engine is present without FD-bound SHA-256 verification (`Neural Live` forbidden).
+    RouterUnverified,
+    /// Metal/GPU lifecycle is currently paused while the app is backgrounded.
+    Backgrounded,
+    /// Cooperative cancellation token is currently asserted.
+    Cancelled,
+}
+
+/// Active thermal and context ceiling applied to [`MobileNeuralRuntime`] (`P1 #5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedEngineClamp {
+    /// Active maximum KV context window enforced across router and builder engines.
+    pub max_context_tokens: usize,
+    /// Active maximum completion decode token budget per generation call.
+    pub max_decode_tokens: usize,
+    /// Active maximum agentic/self-repair/tool-chain loop depth (`1..=4`).
+    pub max_loop_depth: u8,
+}
+
+impl Default for AppliedEngineClamp {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 8_192,
+            max_decode_tokens: 2_048,
+            max_loop_depth: 4,
+        }
+    }
+}
+
 /// Typed errors returned by [`MobileNeuralRuntime`].
 #[derive(Debug, Error)]
 pub enum NeuralError {
@@ -264,6 +306,14 @@ pub enum NeuralError {
     /// Builder model is not loaded or available on this device/state.
     #[error("on-device builder model unavailable: {0}")]
     BuilderUnavailable(String),
+    /// Cooperative prefill or decode cancellation triggered via `cancel_token`.
+    #[error("neural inference cancelled during {phase} after {completed_tokens} token(s)")]
+    Cancelled {
+        /// Execution phase where cancellation fired (`"prefill"` or `"decode"`).
+        phase: &'static str,
+        /// Number of completion tokens emitted prior to cancellation.
+        completed_tokens: usize,
+    },
     /// Builder output still failed strict schema/Air-Gap validation after bounded repair.
     #[error("builder JSON failed strict validation after {attempts} attempt(s): {last_error}")]
     ValidationFailed {
@@ -711,10 +761,16 @@ pub struct MobileNeuralRuntime {
     privacy_mode: PrivacyMode,
     residency_policy: ResidencyPolicy,
     router_path: Option<PathBuf>,
+    router_verified_file: Option<File>,
+    router_verified_size: Option<u64>,
+    router_fd_sha256_verified: bool,
+    router_max_context: usize,
     router_model_id: Option<String>,
     router_quant_format: Option<String>,
     router_device_group_id: String,
     builder_path: Option<PathBuf>,
+    builder_verified_file: Option<File>,
+    builder_verified_size: Option<u64>,
     builder_model_id: Option<String>,
     builder_max_context: usize,
     router_kv_precision: KvPrecision,
@@ -723,6 +779,8 @@ pub struct MobileNeuralRuntime {
     router_engine: Option<NativeGemma3Engine>,
     builder_engine: Option<NativeLfm3Engine>,
     health_path: Option<PathBuf>,
+    health_verified_file: Option<File>,
+    health_verified_size: Option<u64>,
     health_model_id: Option<String>,
     health_engine: Option<NativeGemma4Engine>,
     health_capability: Option<MedGemmaE4bCapability>,
@@ -732,6 +790,8 @@ pub struct MobileNeuralRuntime {
     cumulative_grammar_stats: GrammarMaskStats,
     isolated_gpu_guard: Option<MetalLifecycleGuard>,
     gpu_backgrounded: bool,
+    cancel_token: Arc<AtomicBool>,
+    applied_thermal_clamp: AppliedEngineClamp,
 }
 
 impl std::fmt::Debug for MobileNeuralRuntime {
@@ -740,12 +800,20 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("privacy_mode", &self.privacy_mode)
             .field("residency_policy", &self.residency_policy)
             .field("router_loaded", &self.router_engine.is_some())
+            .field("router_fd_sha256_verified", &self.router_fd_sha256_verified)
+            .field("router_max_context", &self.router_max_context)
             .field("router_quant_format", &self.router_quant_format)
             .field("router_device_group_id", &self.router_device_group_id)
             .field("builder_loaded", &self.builder_engine.is_some())
-            .field("builder_available", &self.builder_path.is_some())
+            .field(
+                "builder_available",
+                &(self.builder_path.is_some() || self.builder_verified_file.is_some()),
+            )
             .field("health_loaded", &self.health_engine.is_some())
-            .field("health_available", &self.health_path.is_some())
+            .field(
+                "health_available",
+                &(self.health_path.is_some() || self.health_verified_file.is_some()),
+            )
             .field("health_ephemeral_active", &self.health_ephemeral_active)
             .field("builder_max_context", &self.builder_max_context)
             .field(
@@ -754,6 +822,8 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             )
             .field("last_grammar_stats", &self.last_grammar_stats)
             .field("gpu_backgrounded", &self.gpu_backgrounded)
+            .field("cancelled", &self.cancel_token.load(Ordering::Acquire))
+            .field("applied_thermal_clamp", &self.applied_thermal_clamp)
             .finish()
     }
 }
@@ -765,10 +835,16 @@ impl MobileNeuralRuntime {
             privacy_mode,
             residency_policy: ResidencyPolicy::DualResident,
             router_path: None,
+            router_verified_file: None,
+            router_verified_size: None,
+            router_fd_sha256_verified: false,
+            router_max_context: ROUTER_MAX_CONTEXT,
             router_model_id: None,
             router_quant_format: None,
             router_device_group_id: "dg3_ios_flagship_sme2".to_string(),
             builder_path: None,
+            builder_verified_file: None,
+            builder_verified_size: None,
             builder_model_id: None,
             builder_max_context: 8_192,
             router_kv_precision: KvPrecision::RotatedQ4_0,
@@ -777,6 +853,8 @@ impl MobileNeuralRuntime {
             router_engine: None,
             builder_engine: None,
             health_path: None,
+            health_verified_file: None,
+            health_verified_size: None,
             health_model_id: None,
             health_engine: None,
             health_capability: None,
@@ -786,6 +864,8 @@ impl MobileNeuralRuntime {
             cumulative_grammar_stats: GrammarMaskStats::default(),
             isolated_gpu_guard: None,
             gpu_backgrounded: false,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            applied_thermal_clamp: AppliedEngineClamp::default(),
         }
     }
 
@@ -798,7 +878,11 @@ impl MobileNeuralRuntime {
     }
 
     /// Construct a runtime pre-populated with already-loaded synthetic or test engines
-    /// (useful for deterministic unit tests exercising real inference & lifecycle hooks).
+    /// (useful for deterministic unit tests exercising residency & lifecycle hooks).
+    ///
+    /// Note (`P1 #8`): Because pre-supplied engines bypass FD-bound SHA-256 verification,
+    /// `router_fd_sha256_verified` remains `false` (`NeuralLiveReadiness::RouterUnverified`)
+    /// until an FD-verified router artifact is registered.
     pub fn from_loaded_engines(
         privacy_mode: PrivacyMode,
         residency_policy: ResidencyPolicy,
@@ -806,6 +890,10 @@ impl MobileNeuralRuntime {
         builder_engine: Option<NativeLfm3Engine>,
     ) -> Self {
         let router_model_id = router_engine.as_ref().map(|e| e.model_id().to_string());
+        let router_max_context = router_engine
+            .as_ref()
+            .map(NativeCausalModel::max_context)
+            .unwrap_or(ROUTER_MAX_CONTEXT);
         let builder_model_id = builder_engine
             .as_ref()
             .map(|e| NativeCausalModel::model_id(e).to_string());
@@ -820,10 +908,16 @@ impl MobileNeuralRuntime {
             privacy_mode,
             residency_policy,
             router_path: None,
+            router_verified_file: None,
+            router_verified_size: None,
+            router_fd_sha256_verified: false,
+            router_max_context,
             router_model_id,
             router_quant_format: None,
             router_device_group_id: "dg3_ios_flagship_sme2".to_string(),
             builder_path: None,
+            builder_verified_file: None,
+            builder_verified_size: None,
             builder_model_id,
             builder_max_context,
             router_kv_precision: router_engine
@@ -838,6 +932,8 @@ impl MobileNeuralRuntime {
             router_engine,
             builder_engine,
             health_path: None,
+            health_verified_file: None,
+            health_verified_size: None,
             health_model_id: None,
             health_engine: None,
             health_capability: None,
@@ -847,6 +943,235 @@ impl MobileNeuralRuntime {
             cumulative_grammar_stats: GrammarMaskStats::default(),
             isolated_gpu_guard: Some(MetalLifecycleGuard::new()),
             gpu_backgrounded: false,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            applied_thermal_clamp: AppliedEngineClamp {
+                max_context_tokens: builder_max_context,
+                ..AppliedEngineClamp::default()
+            },
+        }
+    }
+
+    /// Return a clone of the cooperative atomic prefill/decode cancellation token (`P1 #5`).
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_token)
+    }
+
+    /// Bind an external cooperative atomic cancellation token (`P1 #5`).
+    pub fn set_cancel_token(&mut self, token: Arc<AtomicBool>) {
+        self.cancel_token = token;
+    }
+
+    /// Assert cooperative cancellation for any in-flight or upcoming prefill/decode loop.
+    pub fn request_cancel(&self) {
+        self.cancel_token.store(true, Ordering::Release);
+    }
+
+    /// Clear the cooperative cancellation flag prior to a fresh inference turn.
+    pub fn reset_cancel(&self) {
+        self.cancel_token.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` when cooperative cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.load(Ordering::Acquire)
+    }
+
+    /// Return the currently applied thermal and context clamp (`P1 #5`).
+    pub const fn applied_thermal_clamp(&self) -> AppliedEngineClamp {
+        self.applied_thermal_clamp
+    }
+
+    /// Apply measured OS thermal state (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `>= 3 = Critical`)
+    /// and requested context ceiling directly to the runtime's active engines (`P1 #5`).
+    ///
+    /// Enforces:
+    /// - `Serious` (`2`): `max_context_tokens <= 2048`, `max_loop_depth <= 2`, `max_decode_tokens <= 512`,
+    ///   and steps residency down to [`ResidencyPolicy::SingleResidentSwap`].
+    /// - `Critical` (`>= 3`): `max_context_tokens <= 1024`, `max_loop_depth = 1`,
+    ///   `max_decode_tokens <= 128`, steps residency down to [`ResidencyPolicy::SingleResidentSwap`],
+    ///   and immediately evicts resident Tier 2 / MedGemma engines.
+    /// - Evicts any resident router or builder whose allocated `max_context()` exceeds the
+    ///   newly clamped context ceiling so subsequent turns reload at the clamped KV ceiling.
+    pub fn apply_measured_thermal_and_context_settings(
+        &mut self,
+        thermal_code: u8,
+        requested_max_context: usize,
+    ) -> AppliedEngineClamp {
+        let safe_requested = if requested_max_context == 0 {
+            self.builder_max_context.max(512)
+        } else {
+            requested_max_context.max(64)
+        };
+        let clamp = match thermal_code {
+            0 => AppliedEngineClamp {
+                max_context_tokens: safe_requested.min(32_768),
+                max_decode_tokens: 2_048,
+                max_loop_depth: 4,
+            },
+            1 => AppliedEngineClamp {
+                max_context_tokens: safe_requested.min(16_384),
+                max_decode_tokens: 1_400,
+                max_loop_depth: 3,
+            },
+            2 => AppliedEngineClamp {
+                max_context_tokens: safe_requested.min(2_048),
+                max_decode_tokens: 512,
+                max_loop_depth: 2,
+            },
+            _ => AppliedEngineClamp {
+                max_context_tokens: safe_requested.min(1_024),
+                max_decode_tokens: 128,
+                max_loop_depth: 1,
+            },
+        };
+
+        self.applied_thermal_clamp = clamp;
+        self.builder_max_context = clamp.max_context_tokens;
+        self.router_max_context = ROUTER_MAX_CONTEXT.min(clamp.max_context_tokens);
+
+        if thermal_code >= 2 {
+            self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+            self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+        }
+
+        if thermal_code >= 3 {
+            let _ = self.evict_builder_after_coder_swap();
+            if let Some(mut health) = self.health_engine.take() {
+                health.burn_ephemeral_session();
+                health.set_ephemeral_cpu_only(false);
+                let _ = health.advise_release_weight_pages();
+                self.health_ephemeral_active = false;
+            }
+        } else if self
+            .builder_engine
+            .as_ref()
+            .is_some_and(|e| NativeCausalModel::max_context(e) > clamp.max_context_tokens)
+        {
+            let _ = self.evict_builder_after_coder_swap();
+        }
+
+        if self
+            .router_engine
+            .as_ref()
+            .is_some_and(|e| NativeCausalModel::max_context(e) > self.router_max_context)
+        {
+            if self.router_verified_file.is_some() || self.router_path.is_some() {
+                if let Some(router) = self.router_engine.take() {
+                    let _ = router.advise_release_weight_pages();
+                }
+            } else if let Some(router) = self.router_engine.as_mut() {
+                router.reset_kv();
+            }
+        }
+
+        clamp
+    }
+
+    /// Returns `true` iff the active FunctionGemma router artifact passed FD-bound SHA-256 verification.
+    pub const fn is_router_fd_verified(&self) -> bool {
+        self.router_fd_sha256_verified
+    }
+
+    /// Return the honest [`NeuralLiveReadiness`] classification (`P1 #8`).
+    ///
+    /// Never reports [`NeuralLiveReadiness::Ready`] when the router artifact has not
+    /// passed FD-bound SHA-256 verification.
+    pub fn neural_live_readiness(&self) -> NeuralLiveReadiness {
+        if self.is_cancelled() {
+            return NeuralLiveReadiness::Cancelled;
+        }
+        if self.is_backgrounded() {
+            return NeuralLiveReadiness::Backgrounded;
+        }
+        if !self.has_router() {
+            return NeuralLiveReadiness::RouterAbsent;
+        }
+        if !self.router_fd_sha256_verified {
+            return NeuralLiveReadiness::RouterUnverified;
+        }
+        NeuralLiveReadiness::Ready
+    }
+
+    /// Returns `true` **iff** [`Self::neural_live_readiness`] is [`NeuralLiveReadiness::Ready`] (`P1 #8`).
+    pub fn is_neural_live_ready(&self) -> bool {
+        matches!(self.neural_live_readiness(), NeuralLiveReadiness::Ready)
+    }
+
+    /// Open `path` once with `O_NOFOLLOW | O_CLOEXEC`, cryptographically verify its pinned
+    /// size and SHA-256 digest over that exact descriptor, register its badge in `ledger`,
+    /// and retain the open verified [`File`] descriptor for zero-TOCTOU GGUF loading (`P1 #7`).
+    pub fn register_verified_model(
+        &mut self,
+        model_id: &str,
+        path: &Path,
+        ledger: &mut PrivacyLedger,
+    ) -> Result<VerifiedModelBadge, NeuralError> {
+        let (file, badge) = if model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID {
+            open_and_verify_bundled_functiongemma_fd(path)?
+        } else {
+            open_and_verify_pinned_model_fd(model_id, path)?
+        };
+        let is_router = model_id == TIER1_ROUTER_MODEL_ID
+            || model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID
+            || badge.model_id == TIER1_ROUTER_MODEL_ID
+            || badge.model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID;
+        self.install_verified_model_fd(file, &badge, path, is_router, ledger);
+        Ok(badge)
+    }
+
+    /// Open `path` once with `O_NOFOLLOW | O_CLOEXEC`, stream-verify its exact size and
+    /// expected SHA-256 digest over that open [`File`], register its badge in `ledger`,
+    /// and bind the open verified descriptor into the router (`is_router = true`) or
+    /// builder (`is_router = false`) slot (`P1 #7`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_verified_model_against_digest(
+        &mut self,
+        model_id: &str,
+        quant_format: &str,
+        kv_precision: &str,
+        path: &Path,
+        expected_sha256: &str,
+        expected_size_bytes: u64,
+        is_router: bool,
+        ledger: &mut PrivacyLedger,
+    ) -> Result<VerifiedModelBadge, NeuralError> {
+        let (file, badge) = open_and_verify_model_file_against_digest(
+            model_id,
+            quant_format,
+            kv_precision,
+            path,
+            expected_sha256,
+            expected_size_bytes,
+        )?;
+        self.install_verified_model_fd(file, &badge, path, is_router, ledger);
+        Ok(badge)
+    }
+
+    fn install_verified_model_fd(
+        &mut self,
+        file: File,
+        badge: &VerifiedModelBadge,
+        path: &Path,
+        is_router: bool,
+        ledger: &mut PrivacyLedger,
+    ) {
+        ledger.register_verified_model(badge.clone());
+        if is_router {
+            if let Some(prev) = self.router_engine.take() {
+                let _ = prev.advise_release_weight_pages();
+            }
+            self.router_quant_format = Some(badge.quant_format.clone());
+            self.router_path = Some(path.to_path_buf());
+            self.router_verified_file = Some(file);
+            self.router_verified_size = Some(badge.size_bytes);
+            self.router_fd_sha256_verified = badge.sha256_verified;
+            self.router_model_id = Some(badge.model_id.clone());
+        } else {
+            let _ = self.evict_builder_after_coder_swap();
+            self.builder_path = Some(path.to_path_buf());
+            self.builder_verified_file = Some(file);
+            self.builder_verified_size = Some(badge.size_bytes);
+            self.builder_model_id = Some(badge.model_id.clone());
         }
     }
 
@@ -951,9 +1276,11 @@ impl MobileNeuralRuntime {
         self.health_ephemeral_active = false;
     }
 
-    /// Returns `true` when MedGemma 2 E4B is loaded in RAM or has a verified GGUF path ready.
+    /// Returns `true` when MedGemma 2 E4B is loaded in RAM or has a verified GGUF path/descriptor ready.
     pub fn has_health_engine(&self) -> bool {
-        self.health_engine.is_some() || self.health_path.is_some()
+        self.health_engine.is_some()
+            || self.health_verified_file.is_some()
+            || self.health_path.is_some()
     }
 
     /// Returns `true` when the MedGemma 2 E4B engine is currently resident in RAM.
@@ -1039,14 +1366,18 @@ impl MobileNeuralRuntime {
         self.privacy_mode = mode;
     }
 
-    /// Returns `true` when FunctionGemma 270M IT is loaded or has a verified path ready to swap in.
+    /// Returns `true` when FunctionGemma 270M IT is loaded or has a verified path/descriptor ready to swap in.
     pub fn has_router(&self) -> bool {
-        self.router_engine.is_some() || self.router_path.is_some()
+        self.router_engine.is_some()
+            || self.router_verified_file.is_some()
+            || self.router_path.is_some()
     }
 
-    /// Returns `true` when LFM3-1.7B GSQ-RCO is loaded or has a verified path ready to load.
+    /// Returns `true` when LFM3-1.7B GSQ-RCO is loaded or has a verified path/descriptor ready to load.
     pub fn has_builder(&self) -> bool {
-        self.builder_engine.is_some() || self.builder_path.is_some()
+        self.builder_engine.is_some()
+            || self.builder_verified_file.is_some()
+            || self.builder_path.is_some()
     }
 
     /// Returns `true` when the Tier 1 FunctionGemma engine is currently resident in RAM.
@@ -1243,7 +1574,7 @@ impl MobileNeuralRuntime {
         } else {
             ResidencyPolicy::DualResident
         };
-        self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+        let planned_ctx = plan.max_context_tokens.clamp(4_096, 32_768);
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision =
             sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
@@ -1253,10 +1584,19 @@ impl MobileNeuralRuntime {
         // Release any previously loaded engines before switching directories.
         self.unload_all();
 
+        let thermal_code = match device.thermal_state {
+            ThermalState::Nominal => 0,
+            ThermalState::Fair => 1,
+            ThermalState::Serious => 2,
+            ThermalState::Critical => 3,
+        };
+        let clamp = self.apply_measured_thermal_and_context_settings(thermal_code, planned_ctx);
+        self.builder_max_context = clamp.max_context_tokens;
+
         let mut verified_badges = Vec::new();
         let mut warnings = Vec::new();
 
-        // 1. Discover & SHA-256-verify Tier 1 Router across:
+        // 1. Discover & FD-bound SHA-256-verify Tier 1 Router across:
         //    (a) pinned Unsloth GGUF (`functiongemma-270m-it-UD-Q6_K_XL.gguf`),
         //    (b) pre-bundled surgical ONNX-GQA / Selfware v3 / Promptless v4 GGUF
         //        (`functiongemma-270m-it-bundled.gguf`), or
@@ -1265,8 +1605,12 @@ impl MobileNeuralRuntime {
         let router_bundled_candidate = models_dir.join(ROUTER_BUNDLED_GGUF_FILENAME);
         let router_onnx_candidate = models_dir.join(ROUTER_ONNX_GQA_FILENAME);
         if router_gguf_candidate.exists() || router_gguf_candidate.symlink_metadata().is_ok() {
-            let badge = verify_model_file(TIER1_ROUTER_MODEL_ID, &router_gguf_candidate)?;
+            let (router_file, badge) =
+                open_and_verify_pinned_model_fd(TIER1_ROUTER_MODEL_ID, &router_gguf_candidate)?;
             self.router_quant_format = Some(badge.quant_format.clone());
+            self.router_verified_file = Some(router_file);
+            self.router_verified_size = Some(badge.size_bytes);
+            self.router_fd_sha256_verified = badge.sha256_verified;
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.router_path = Some(router_gguf_candidate);
@@ -1274,8 +1618,12 @@ impl MobileNeuralRuntime {
         } else if router_bundled_candidate.exists()
             || router_bundled_candidate.symlink_metadata().is_ok()
         {
-            let badge = verify_bundled_functiongemma_file(&router_bundled_candidate)?;
+            let (router_file, badge) =
+                open_and_verify_bundled_functiongemma_fd(&router_bundled_candidate)?;
             self.router_quant_format = Some(badge.quant_format.clone());
+            self.router_verified_file = Some(router_file);
+            self.router_verified_size = Some(badge.size_bytes);
+            self.router_fd_sha256_verified = badge.sha256_verified;
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.router_path = Some(router_bundled_candidate);
@@ -1284,6 +1632,7 @@ impl MobileNeuralRuntime {
         {
             let badge = verify_functiongemma_onnx_gqa_dir(models_dir)?;
             self.router_quant_format = Some(badge.quant_format.clone());
+            self.router_fd_sha256_verified = badge.sha256_verified;
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.router_path = Some(router_onnx_candidate);
@@ -1295,7 +1644,7 @@ impl MobileNeuralRuntime {
             ));
         }
 
-        // 2. Discover & SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ only when live
+        // 2. Discover & FD-bound SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ only when live
         //    available RAM / Jetsam ceiling >= 3,800 MiB and thermals are nominal/fair).
         let slq_candidate = models_dir.join(BUILDER_SLQ_GGUF_FILENAME);
         let gsq_1gb_candidate = models_dir.join(BUILDER_1GB_GGUF_FILENAME);
@@ -1319,7 +1668,9 @@ impl MobileNeuralRuntime {
         };
 
         if let Some((builder_id, builder_path)) = chosen_builder {
-            let badge = verify_model_file(builder_id, &builder_path)?;
+            let (builder_file, badge) = open_and_verify_pinned_model_fd(builder_id, &builder_path)?;
+            self.builder_verified_file = Some(builder_file);
+            self.builder_verified_size = Some(badge.size_bytes);
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.builder_path = Some(builder_path);
@@ -1331,9 +1682,8 @@ impl MobileNeuralRuntime {
             ));
         }
 
-        // 3. Eagerly load FunctionGemma 270M IT in DualResident mode (keeping LFM3-1.7B lazy
-        //    to minimize cold-start latency & RSS until a build/edit request arrives).
-        if self.residency_policy == ResidencyPolicy::DualResident && self.router_path.is_some() {
+        // 3. Eagerly load FunctionGemma 270M IT in DualResident mode from the verified open FD.
+        if self.residency_policy == ResidencyPolicy::DualResident && self.has_router() {
             self.ensure_router_loaded()?;
         }
 
@@ -1387,18 +1737,12 @@ impl MobileNeuralRuntime {
         gguf_path: &Path,
         kv_precision: KvPrecision,
     ) -> Result<(), NeuralError> {
-        let sym_meta = fs::symlink_metadata(gguf_path).map_err(|err| {
+        let (mut file, file_len) = open_regular_gguf_nofollow(gguf_path).map_err(|err| {
             NeuralError::BuilderUnavailable(format!(
                 "LFM3 GGUF '{}' is unavailable: {err}",
                 gguf_path.display()
             ))
         })?;
-        if !sym_meta.file_type().is_file() {
-            return Err(NeuralError::BuilderUnavailable(format!(
-                "refusing non-regular or symlinked LFM3 GGUF '{}'",
-                gguf_path.display()
-            )));
-        }
         if let Some(prev) = self.builder_engine.take() {
             let _ = prev.advise_release_weight_pages();
         }
@@ -1416,23 +1760,37 @@ impl MobileNeuralRuntime {
                 let _ = health.advise_release_weight_pages();
             }
         }
-        let engine =
-            NativeLfm3Engine::load_with_kv(gguf_path, self.builder_max_context, Some(kv_precision))
-                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
         let file_name_lower = gguf_path
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let model_id = if file_name_lower.contains("q6_k_slq") {
+        let initial_model_id = if file_name_lower.contains("q6_k_slq") {
             TIER2_SLQ_BUILDER_MODEL_ID.to_string()
         } else if file_name_lower.contains("iq4_xs_rco") || file_name_lower.contains("gsq-1gb") {
             TIER2_BUILDER_MODEL_ID.to_string()
         } else {
-            NativeCausalModel::model_id(&engine).to_string()
+            gguf_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(TIER2_BUILDER_MODEL_ID)
+                .to_string()
         };
+        let gguf = load_gguf_from_verified_file(&mut file, Some(file_len))
+            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B GGUF fd read failed: {e}")))?;
+        let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
+            gguf,
+            self.builder_max_context,
+            Some(kv_precision),
+            initial_model_id,
+            true,
+        )
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
+        let model_id = NativeCausalModel::model_id(&engine).to_string();
         let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
         self.builder_path = Some(gguf_path.to_path_buf());
+        self.builder_verified_file = Some(file);
+        self.builder_verified_size = Some(file_len);
         self.builder_model_id = Some(model_id);
         self.builder_kv_precision = kv_precision;
         self.builder_kv_precision_override = Some(kv_precision);
@@ -1502,6 +1860,12 @@ impl MobileNeuralRuntime {
         installed_app_ids: &[String],
     ) -> Result<NeuralRouteOutcome, NeuralError> {
         let trimmed = transcript.trim();
+        if self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         if self.is_backgrounded() {
             return Ok(deterministic_route_fallback(
                 trimmed,
@@ -1516,6 +1880,14 @@ impl MobileNeuralRuntime {
                 active_app_id,
                 installed_app_ids,
                 "FunctionGemma 270M GGUF weights not loaded".to_string(),
+            ));
+        }
+        if !self.router_fd_sha256_verified {
+            return Ok(deterministic_route_fallback(
+                trimmed,
+                active_app_id,
+                installed_app_ids,
+                "RouterUnverified: FunctionGemma router artifact has not passed FD-bound SHA-256 verification".to_string(),
             ));
         }
 
@@ -1607,11 +1979,16 @@ impl MobileNeuralRuntime {
             }
         }
 
-        let router_max_tokens = if is_v44_chain {
+        let base_router_max_tokens = if is_v44_chain {
             ROUTER_CHAIN_MAX_TOKENS
         } else {
             ROUTER_MAX_TOKENS
         };
+        let router_max_tokens =
+            base_router_max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let max_chain_steps =
+            MAX_CHAIN_STEPS.min(self.applied_thermal_clamp.max_loop_depth.max(1) as usize);
+        let cancel_token = Arc::clone(&self.cancel_token);
         let mut streamed = String::new();
         let mut on_piece = |piece: &str| -> bool {
             streamed.push_str(piece);
@@ -1620,7 +1997,7 @@ impl MobileNeuralRuntime {
             }
             if is_v44_chain {
                 let end_calls = streamed.matches("<end_function_call>").count();
-                if end_calls >= MAX_CHAIN_STEPS {
+                if end_calls >= max_chain_steps {
                     return false;
                 }
                 if end_calls >= 1 && streamed.contains("call:ask_clarification{") {
@@ -1632,19 +2009,17 @@ impl MobileNeuralRuntime {
             }
         };
 
-        let gen_res = NativeCausalModel::generate_streaming_with_prefix_reuse(
+        let gen_res = run_gemma3_cancellable_generation(
             engine,
             &prompt,
             router_max_tokens,
-            0.0,
-            40,
-            0.95,
-            42,
+            &cancel_token,
             &mut on_piece,
         );
 
         let (stream_res, reused_prefix) = match gen_res {
             Ok(pair) => pair,
+            Err(cancelled @ NeuralError::Cancelled { .. }) => return Err(cancelled),
             Err(err) => {
                 warn!(error = %err, "FunctionGemma inference error; falling back to deterministic router");
                 return Ok(deterministic_route_fallback(
@@ -1732,7 +2107,7 @@ impl MobileNeuralRuntime {
         let parsed_chain = parse_functiongemma_call_chain(
             &full_output,
             trimmed,
-            if is_v44_chain { MAX_CHAIN_STEPS } else { 1 },
+            if is_v44_chain { max_chain_steps } else { 1 },
         );
         match parsed_chain {
             Ok(chain) if matches!(chain.first(), Some(ParsedFunctionGemmaCall::Substrate(_))) => {
@@ -1917,6 +2292,12 @@ impl MobileNeuralRuntime {
     where
         F: FnMut(&str),
     {
+        if self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         if self.is_backgrounded() {
             return Err(NeuralError::BuilderUnavailable(
                 "GPU paused while app is backgrounded".to_string(),
@@ -1982,6 +2363,9 @@ impl MobileNeuralRuntime {
             built
         };
 
+        let decode_budget = 1_400usize.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let max_loop_depth = self.applied_thermal_clamp.max_loop_depth.max(1);
+        let cancel_token = Arc::clone(&self.cancel_token);
         let engine = self
             .builder_engine
             .as_mut()
@@ -1990,14 +2374,15 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
 
-        // Attempt 1 with schema-guided JSON/enum token-mask decoding (temp = 0.2, max_tokens = 1400).
+        // Attempt 1 with schema-guided JSON/enum token-mask decoding (temp = 0.2, clamped budget).
         let mut grammar_mask = MicroAppGrammarMask::new(grammar_vocab);
         let (res1, reused1) = run_lfm3_json_generation(
             engine,
             &chat_prompt,
-            1_400,
+            decode_budget,
             0.2,
             42,
+            &cancel_token,
             &mut grammar_mask,
             &mut on_token,
         )?;
@@ -2038,6 +2423,36 @@ impl MobileNeuralRuntime {
                 Err(err) => err,
             };
 
+        if max_loop_depth < 2 {
+            self.last_grammar_stats = stats1;
+            self.cumulative_grammar_stats.merge(stats1);
+            let failed_tel = NeuralTelemetry {
+                inference_mode: InferenceMode::DeterministicFallback,
+                model_id: model_label,
+                compute_backend: backend_label,
+                kv_precision: active_kv_label.to_string(),
+                prompt_tokens: res1.prompt_tokens,
+                reused_prefix_tokens: reused1,
+                generated_tokens: res1.token_ids.len(),
+                prefill_ms: res1.prefill_ms,
+                decode_ms: res1.decode_ms,
+                prompt_tps: res1.prompt_tps,
+                decode_tps: res1.decode_tps,
+                repair_attempts: 0,
+                fallback_reason: Some(first_err.clone()),
+                peak_rss_mb: read_process_peak_rss_mb(),
+                pre_energy: None,
+                post_energy: None,
+                cloud_egress_bytes: 0,
+            };
+            return Err(NeuralError::ValidationFailed {
+                attempts: 1,
+                last_error: first_err,
+                raw_output: out1,
+                telemetry: Box::new(failed_tel),
+            });
+        }
+
         // Bounded Self-Repair Loop (max 1 retry feeding back exact typed validation error).
         info!(error = %first_err, "LFM3 builder attempt 1 failed validation; running 1 bounded self-repair turn");
         let repair_messages = vec![
@@ -2059,9 +2474,10 @@ impl MobileNeuralRuntime {
         let (res2, reused2) = run_lfm3_json_generation(
             engine,
             &repair_prompt,
-            1_400,
+            decode_budget,
             0.0,
             43,
+            &cancel_token,
             &mut grammar_mask,
             &mut on_token,
         )?;
@@ -2128,6 +2544,12 @@ impl MobileNeuralRuntime {
         user_prompt: &str,
         max_tokens: usize,
     ) -> Result<NeuralCodePatchOutput, NeuralError> {
+        if self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         if self.is_backgrounded() {
             return Err(NeuralError::BuilderUnavailable(
                 "GPU paused while app is backgrounded".to_string(),
@@ -2155,32 +2577,17 @@ impl MobileNeuralRuntime {
             .builder_model_id
             .clone()
             .unwrap_or_else(|| TIER2_BUILDER_MODEL_ID.to_string());
+        let token_budget = max_tokens
+            .clamp(1, 2_048)
+            .min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let cancel_token = Arc::clone(&self.cancel_token);
         let engine = self
             .builder_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("LFM3 engine missing".to_string()))?;
 
-        let token_budget = max_tokens.clamp(1, 2_048);
-        let mut accumulated = String::new();
-        let mut on_piece = |piece: &str| -> bool {
-            accumulated.push_str(piece);
-            if accumulated.contains("<|im_end|>") || accumulated.contains("<|endoftext|>") {
-                return false;
-            }
-            !has_complete_coder_json_object(&accumulated)
-        };
-
-        let (stream_res, _reused_prefix) = NativeCausalModel::generate_streaming_with_prefix_reuse(
-            engine,
-            &chat_prompt,
-            token_budget,
-            0.0,
-            1,
-            1.0,
-            42,
-            &mut on_piece,
-        )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B coder generation failed: {e}")))?;
+        let (stream_res, _reused_prefix) =
+            run_lfm3_coder_generation(engine, &chat_prompt, token_budget, &cancel_token)?;
 
         let compute_backend = NativeCausalModel::compute_backend(engine)
             .as_str()
@@ -2298,11 +2705,18 @@ impl MobileNeuralRuntime {
             let _ = health.advise_release_weight_pages();
         }
         self.router_path = None;
+        self.router_verified_file = None;
+        self.router_verified_size = None;
+        self.router_fd_sha256_verified = false;
         self.router_model_id = None;
         self.router_quant_format = None;
         self.builder_path = None;
+        self.builder_verified_file = None;
+        self.builder_verified_size = None;
         self.builder_model_id = None;
         self.health_path = None;
+        self.health_verified_file = None;
+        self.health_verified_size = None;
         self.health_model_id = None;
         self.health_capability = None;
         self.health_ephemeral_active = false;
@@ -2311,8 +2725,8 @@ impl MobileNeuralRuntime {
     /// Verify and load a MedGemma 2 4B (E4B) Gemma 4 GGUF file according to the host RAM capability gate.
     ///
     /// Fails closed before allocating weights if device RAM/thermal posture is unsupported or
-    /// if the GGUF preflight budget exceeds available RAM headroom. In `SingleResidentSwap`
-    /// mode, evicts sibling router/builder engines before loading MedGemma.
+    /// if the GGUF preflight budget exceeds available RAM headroom. Opens the artifact once with
+    /// `O_NOFOLLOW | O_CLOEXEC` and inspects/loads directly from that open [`File`] descriptor (`P1 #7`).
     pub fn load_medgemma_e4b_from_path(
         &mut self,
         path: &Path,
@@ -2337,19 +2751,25 @@ impl MobileNeuralRuntime {
             return Err(NeuralError::BuilderUnavailable(cap.reason));
         }
 
-        if let Some((expected_sha, expected_size)) = expected_sha256_and_size {
-            let badge = verify_model_file_against_digest(
-                MEDGEMMA_E4B_MODEL_ID,
-                "gemma4",
-                "RotatedQ4_0",
-                path,
-                expected_sha,
-                expected_size,
-            )?;
-            ledger.register_verified_model(badge);
-        }
+        let (mut verified_file, verified_size) =
+            if let Some((expected_sha, expected_size)) = expected_sha256_and_size {
+                let (file, badge) = open_and_verify_model_file_against_digest(
+                    MEDGEMMA_E4B_MODEL_ID,
+                    "gemma4",
+                    "RotatedQ4_0",
+                    path,
+                    expected_sha,
+                    expected_size,
+                )?;
+                let sz = badge.size_bytes;
+                ledger.register_verified_model(badge);
+                (file, sz)
+            } else {
+                open_regular_gguf_nofollow(path)
+                    .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF open failed: {e}")))?
+            };
 
-        let preflight = inspect_gguf_file(path)
+        let preflight = inspect_gguf_verified_file(&mut verified_file)
             .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF preflight failed: {e}")))?;
         let budget = preflight.estimate_memory_budget(
             cap.recommended_context.max(512),
@@ -2416,10 +2836,17 @@ impl MobileNeuralRuntime {
             self.builder_grammar_vocab = None;
         }
 
+        let effective_ctx = cap
+            .recommended_context
+            .min(self.applied_thermal_clamp.max_context_tokens.max(512));
+        let gguf = load_gguf_from_verified_file(&mut verified_file, Some(verified_size))
+            .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B GGUF fd read failed: {e}")))?;
         let engine =
-            NativeGemma4Engine::from_gguf_file(path, cap.recommended_context, cap.kv_precision)
+            NativeGemma4Engine::from_gguf_with_kv(gguf, effective_ctx, Some(cap.kv_precision))
                 .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B load failed: {e}")))?;
         self.health_path = Some(path.to_path_buf());
+        self.health_verified_file = Some(verified_file);
+        self.health_verified_size = Some(verified_size);
         self.health_model_id = Some(MEDGEMMA_E4B_MODEL_ID.to_string());
         self.health_engine = Some(engine);
         self.health_ephemeral_active = false;
@@ -2439,12 +2866,20 @@ impl MobileNeuralRuntime {
         seed: u64,
         ephemeral: bool,
     ) -> Result<Gemma4GenerationOutput, NeuralError> {
+        if self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         if self.is_backgrounded() {
             return Err(NeuralError::Engine(
                 "GPU/neural runtime paused while app is backgrounded".to_string(),
             ));
         }
         self.ensure_health_engine_loaded()?;
+        let clamped_max_tokens =
+            max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let engine = self
             .health_engine
             .as_mut()
@@ -2453,7 +2888,7 @@ impl MobileNeuralRuntime {
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
         guard
             .engine
-            .generate_deterministic(prompt, max_tokens, seed, true)
+            .generate_deterministic(prompt, clamped_max_tokens, seed, true)
             .map_err(|e| NeuralError::Engine(e.to_string()))
     }
 
@@ -2468,12 +2903,20 @@ impl MobileNeuralRuntime {
         seed: u64,
         ephemeral: bool,
     ) -> Result<Gemma4GenerationOutput, NeuralError> {
+        if self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         if self.is_backgrounded() {
             return Err(NeuralError::Engine(
                 "GPU/neural runtime paused while app is backgrounded".to_string(),
             ));
         }
         self.ensure_health_engine_loaded()?;
+        let clamped_max_tokens =
+            max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let engine = self
             .health_engine
             .as_mut()
@@ -2482,7 +2925,7 @@ impl MobileNeuralRuntime {
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
         guard
             .engine
-            .generate_multimodal_embeddings(input, max_tokens, seed, true)
+            .generate_multimodal_embeddings(input, clamped_max_tokens, seed, true)
             .map_err(|e| NeuralError::Engine(e.to_string()))
     }
 
@@ -2503,11 +2946,11 @@ impl MobileNeuralRuntime {
         if self.health_engine.is_some() {
             return Ok(());
         }
-        let Some(path) = self.health_path.clone() else {
+        if self.health_verified_file.is_none() && self.health_path.is_none() {
             return Err(NeuralError::BuilderUnavailable(
                 "MedGemma 2 E4B GGUF weights not loaded".to_string(),
             ));
-        };
+        }
         let swap_needed = self.residency_policy == ResidencyPolicy::SingleResidentSwap
             || self
                 .health_capability
@@ -2522,13 +2965,28 @@ impl MobileNeuralRuntime {
             }
             self.builder_grammar_vocab = None;
         }
-        let (ctx, kv) = self
+        let (base_ctx, kv) = self
             .health_capability
             .as_ref()
             .map(|c| (c.recommended_context.max(512), c.kv_precision))
             .unwrap_or((8_192, KvPrecision::RotatedQ4_0));
-        let engine = NativeGemma4Engine::from_gguf_file(&path, ctx, kv)
-            .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?;
+        let ctx = base_ctx.min(self.applied_thermal_clamp.max_context_tokens.max(512));
+        let engine = if let Some(file) = self.health_verified_file.as_mut() {
+            let gguf = load_gguf_from_verified_file(file, self.health_verified_size)
+                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B fd read failed: {e}")))?;
+            NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
+                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?
+        } else {
+            let path = self.health_path.as_ref().expect("checked health_path");
+            let (mut file, len) = open_regular_gguf_nofollow(path)
+                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B open failed: {e}")))?;
+            let gguf = load_gguf_from_verified_file(&mut file, Some(len))
+                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B fd read failed: {e}")))?;
+            self.health_verified_file = Some(file);
+            self.health_verified_size = Some(len);
+            NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
+                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?
+        };
         self.health_engine = Some(engine);
         Ok(())
     }
@@ -2537,11 +2995,11 @@ impl MobileNeuralRuntime {
         if self.router_engine.is_some() {
             return Ok(());
         }
-        let Some(path) = self.router_path.clone() else {
+        if self.router_verified_file.is_none() && self.router_path.is_none() {
             return Err(NeuralError::Engine(
-                "no verified FunctionGemma router GGUF path".to_string(),
+                "no verified FunctionGemma router GGUF descriptor or path".to_string(),
             ));
-        };
+        }
         if self.residency_policy == ResidencyPolicy::SingleResidentSwap {
             if let Some(builder) = self.builder_engine.take() {
                 let _ = builder.advise_release_weight_pages();
@@ -2557,9 +3015,22 @@ impl MobileNeuralRuntime {
             }
         }
         let active_router_kv = self.active_router_kv_precision();
-        let engine =
-            NativeGemma3Engine::load_with_kv(&path, ROUTER_MAX_CONTEXT, Some(active_router_kv))
-                .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
+        let router_ctx = self.router_max_context.max(64);
+        let engine = if let Some(file) = self.router_verified_file.as_mut() {
+            let gguf = load_gguf_from_verified_file(file, self.router_verified_size)
+                .map_err(|e| NeuralError::Engine(format!("FunctionGemma fd read failed: {e}")))?;
+            NativeGemma3Engine::from_gguf_with_kv_opts(
+                gguf,
+                router_ctx,
+                Some(active_router_kv),
+                true,
+            )
+            .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?
+        } else {
+            let path = self.router_path.as_ref().expect("checked router_path");
+            NativeGemma3Engine::load_with_kv_opts(path, router_ctx, Some(active_router_kv), true)
+                .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?
+        };
         self.router_engine = Some(engine);
         Ok(())
     }
@@ -2575,11 +3046,11 @@ impl MobileNeuralRuntime {
             }
             return Ok(());
         }
-        let Some(path) = self.builder_path.clone() else {
+        if self.builder_verified_file.is_none() && self.builder_path.is_none() {
             return Err(NeuralError::BuilderUnavailable(
-                "no verified LFM3-1.7B builder GGUF path".to_string(),
+                "no verified LFM3-1.7B builder GGUF descriptor or path".to_string(),
             ));
-        };
+        }
         if self.residency_policy == ResidencyPolicy::SingleResidentSwap {
             if let Some(router) = self.router_engine.take() {
                 let _ = router.advise_release_weight_pages();
@@ -2594,9 +3065,39 @@ impl MobileNeuralRuntime {
             }
         }
         let active_kv = self.active_builder_kv_precision();
-        let engine =
-            NativeLfm3Engine::load_with_kv(&path, self.builder_max_context, Some(active_kv))
-                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
+        let builder_ctx = self.builder_max_context.max(64);
+        let model_id = self
+            .builder_model_id
+            .clone()
+            .unwrap_or_else(|| TIER2_BUILDER_MODEL_ID.to_string());
+        let engine = if let Some(file) = self.builder_verified_file.as_mut() {
+            let gguf = load_gguf_from_verified_file(file, self.builder_verified_size)
+                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B fd read failed: {e}")))?;
+            NativeLfm3Engine::from_gguf_with_kv_opts(
+                gguf,
+                builder_ctx,
+                Some(active_kv),
+                model_id,
+                true,
+            )
+            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?
+        } else {
+            let path = self.builder_path.as_ref().expect("checked builder_path");
+            let (mut file, len) =
+                open_regular_gguf_nofollow(path).map_err(NeuralError::BuilderUnavailable)?;
+            let gguf = load_gguf_from_verified_file(&mut file, Some(len))
+                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B fd read failed: {e}")))?;
+            self.builder_verified_file = Some(file);
+            self.builder_verified_size = Some(len);
+            NativeLfm3Engine::from_gguf_with_kv_opts(
+                gguf,
+                builder_ctx,
+                Some(active_kv),
+                model_id,
+                true,
+            )
+            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?
+        };
         let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
         self.builder_grammar_vocab = Some(grammar_vocab);
         self.builder_engine = Some(engine);
@@ -2640,33 +3141,340 @@ impl Drop for EphemeralMedGemmaGuard<'_> {
     }
 }
 
+const PREFILL_CANCEL_CHUNK_BYTES: usize = 96;
+const FD_IN_MEMORY_GGUF_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn open_regular_gguf_nofollow(path: &Path) -> Result<(File, u64), String> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if !sym_meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular or symlinked GGUF '{}'",
+                path.display()
+            ));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open '{}' with O_NOFOLLOW: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat open fd for '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular GGUF descriptor for '{}'",
+            path.display()
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
+fn inspect_gguf_verified_file(file: &mut File) -> Result<GgufPreflight, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek verified GGUF fd to start: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, &mut *file);
+    let preflight =
+        inspect_gguf_reader(&mut reader).map_err(|e| format!("GGUF header parse failed: {e}"))?;
+    drop(reader);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to rewind verified GGUF fd after preflight: {e}"))?;
+    Ok(preflight)
+}
+
+fn load_gguf_from_verified_file(
+    file: &mut File,
+    expected_size: Option<u64>,
+) -> Result<GgufModelFile, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek verified GGUF fd to 0: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat verified GGUF fd: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("refusing non-regular GGUF file descriptor".to_string());
+    }
+    let len = meta.len();
+    if let Some(expected) = expected_size {
+        if len != expected {
+            return Err(format!(
+                "verified GGUF fd length changed: expected {expected} bytes, got {len} bytes"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    if len > FD_IN_MEMORY_GGUF_MAX_BYTES {
+        use std::os::unix::io::AsRawFd;
+        let fd_path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+        if let Ok(mapped) = GgufModelFile::open(&fd_path) {
+            let _ = file.seek(SeekFrom::Start(0));
+            return Ok(mapped);
+        }
+    }
+
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed rewinding verified GGUF fd: {e}"))?;
+    if bytes.len() as u64 != len {
+        return Err(format!(
+            "short read from verified GGUF fd: expected {len} bytes, read {} bytes",
+            bytes.len()
+        ));
+    }
+    GgufModelFile::from_bytes(bytes).map_err(|e| format!("GGUF fd parse failed: {e}"))
+}
+
+fn split_prompt_prefill_prefixes(
+    prompt: &str,
+    min_prefix_offset: usize,
+    target_chunk_bytes: usize,
+) -> Vec<usize> {
+    let chunk_step = target_chunk_bytes.max(32);
+    if prompt.len() <= min_prefix_offset.saturating_add(chunk_step) {
+        return Vec::new();
+    }
+    let mut ends = Vec::new();
+    let mut next_target = min_prefix_offset.saturating_add(chunk_step);
+    for (idx, ch) in prompt.char_indices() {
+        let after = idx + ch.len_utf8();
+        if after >= prompt.len() {
+            break;
+        }
+        if after >= next_target {
+            ends.push(after);
+            next_target = after.saturating_add(chunk_step);
+        }
+    }
+    ends
+}
+
+fn run_gemma3_cancellable_generation<F>(
+    engine: &mut NativeGemma3Engine,
+    prompt: &str,
+    max_tokens: usize,
+    cancel_token: &AtomicBool,
+    on_piece: &mut F,
+) -> Result<(NativeStreamResult, usize), NeuralError>
+where
+    F: FnMut(&str) -> bool,
+{
+    if cancel_token.load(Ordering::Acquire) {
+        return Err(NeuralError::Cancelled {
+            phase: "prefill",
+            completed_tokens: 0,
+        });
+    }
+    const USER_TURN_MARKER: &str = "<start_of_turn>user\n";
+    let min_offset = prompt
+        .find(USER_TURN_MARKER)
+        .map(|idx| idx + USER_TURN_MARKER.len())
+        .unwrap_or(0);
+    let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
+
+    let prefill_wall_start = Instant::now();
+    let mut initial_reused: Option<usize> = None;
+    for end_idx in &chunk_ends {
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+        let (_chunk_res, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            engine,
+            &prompt[..*end_idx],
+            0,
+            0.0,
+            40,
+            0.95,
+            42,
+            &mut |_| true,
+        )
+        .map_err(|e| NeuralError::Engine(e.to_string()))?;
+        if initial_reused.is_none() {
+            initial_reused = Some(reused);
+        }
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+    }
+
+    let mut emitted_steps = 0usize;
+    let mut cancelled_in_decode = false;
+    let mut clean_text = String::new();
+    let mut wrapped_on_piece = |piece: &str| -> bool {
+        if cancel_token.load(Ordering::Acquire) {
+            cancelled_in_decode = true;
+            return false;
+        }
+        emitted_steps += 1;
+        let visible = piece
+            .replace("<pad>", "")
+            .replace("<bos>", "")
+            .replace("<unk>", "");
+        let keep_going = if visible.is_empty() {
+            true
+        } else {
+            clean_text.push_str(&visible);
+            on_piece(&visible)
+        };
+        if cancel_token.load(Ordering::Acquire) {
+            cancelled_in_decode = true;
+            return false;
+        }
+        keep_going
+    };
+
+    let opts = crate::engine::NativeGenOptions {
+        max_tokens,
+        temperature: 0.0,
+        top_k: 40,
+        top_p: 0.95,
+        seed: 42,
+        include_special_tokens: true,
+        stop_token_ids: Vec::new(),
+    };
+    let (gen_res, final_reused) = engine
+        .generate_streaming_with_prefix_reuse(prompt, &opts, &mut wrapped_on_piece)
+        .map_err(|e| NeuralError::Engine(e.to_string()))?;
+
+    let mut final_res = NativeStreamResult {
+        text: clean_text,
+        token_ids: gen_res.token_ids,
+        prompt_tokens: gen_res.prompt_tokens,
+        prefill_ms: gen_res.prefill_ms,
+        decode_ms: gen_res.decode_ms,
+        prompt_tps: gen_res.prompt_tps,
+        decode_tps: gen_res.decode_tps,
+        finish_reason: if cancelled_in_decode {
+            "cancelled".to_string()
+        } else {
+            "stop".to_string()
+        },
+        kv_stats: gen_res.kv_stats,
+    };
+
+    if cancelled_in_decode || cancel_token.load(Ordering::Acquire) {
+        return Err(NeuralError::Cancelled {
+            phase: "decode",
+            completed_tokens: emitted_steps.min(final_res.token_ids.len()),
+        });
+    }
+
+    if !chunk_ends.is_empty() {
+        let total_prefill_ms =
+            (prefill_wall_start.elapsed().as_secs_f64() * 1000.0) - final_res.decode_ms;
+        if total_prefill_ms > final_res.prefill_ms {
+            final_res.prefill_ms = total_prefill_ms;
+        }
+    }
+    Ok((final_res, initial_reused.unwrap_or(final_reused)))
+}
+
+fn force_eog_on_cancel(engine_eos_id: u32, logits: &mut [f32]) {
+    for v in logits.iter_mut() {
+        *v = f32::NEG_INFINITY;
+    }
+    let idx = (engine_eos_id as usize).min(logits.len().saturating_sub(1));
+    if let Some(slot) = logits.get_mut(idx) {
+        *slot = 0.0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_lfm3_json_generation<F>(
     engine: &mut NativeLfm3Engine,
     prompt: &str,
     max_tokens: usize,
     temperature: f32,
     seed: u64,
+    cancel_token: &AtomicBool,
     grammar_mask: &mut MicroAppGrammarMask,
     on_token: &mut F,
-) -> Result<(crate::engine::NativeStreamResult, usize), NeuralError>
+) -> Result<(NativeStreamResult, usize), NeuralError>
 where
     F: FnMut(&str),
 {
+    if cancel_token.load(Ordering::Acquire) {
+        return Err(NeuralError::Cancelled {
+            phase: "prefill",
+            completed_tokens: 0,
+        });
+    }
+    const LFM3_USER_MARKER: &str = "<|im_start|>user\n";
+    let min_offset = prompt
+        .find(LFM3_USER_MARKER)
+        .map(|idx| idx + LFM3_USER_MARKER.len())
+        .unwrap_or(0);
+    let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
+    let mut initial_reused: Option<usize> = None;
+    for end_idx in &chunk_ends {
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+        let (_chunk_res, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            engine,
+            &prompt[..*end_idx],
+            0,
+            temperature,
+            40,
+            0.95,
+            seed,
+            &mut |_| true,
+        )
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B prefill failed: {e}")))?;
+        if initial_reused.is_none() {
+            initial_reused = Some(reused);
+        }
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+    }
+
+    let eos_id = engine.tokenizer().eos_id;
     let mut accumulated = String::new();
     let mut extra_after_complete = 0usize;
+    let mut emitted_pieces = 0usize;
+    let cancelled_in_decode = AtomicBool::new(false);
     let on_piece = |piece: &str| -> bool {
+        if cancel_token.load(Ordering::Acquire) {
+            cancelled_in_decode.store(true, Ordering::Release);
+            return false;
+        }
+        emitted_pieces += 1;
         on_token(piece);
+        if cancel_token.load(Ordering::Acquire) {
+            cancelled_in_decode.store(true, Ordering::Release);
+            return false;
+        }
         accumulated.push_str(piece);
-        // Let the grammar mask force a clean EOG stop right after root `}` closes so
-        // LFM3 records its turn-boundary KV prefix checkpoint; keep a bounded failsafe
-        // in case a fail-open step ever emits trailing text.
         if has_complete_json_object(&accumulated) {
             extra_after_complete += 1;
             return extra_after_complete < 4;
         }
         true
     };
-    engine
+    let (res, final_reused) = engine
         .generate_streaming_with_prefix_reuse_and_logit_mask(
             prompt,
             max_tokens,
@@ -2675,9 +3483,115 @@ where
             0.95,
             seed,
             on_piece,
-            |logits, last_sampled| grammar_mask.apply_logits(logits, last_sampled),
+            |logits, last_sampled| {
+                if cancel_token.load(Ordering::Acquire) {
+                    cancelled_in_decode.store(true, Ordering::Release);
+                    force_eog_on_cancel(eos_id, logits);
+                } else {
+                    grammar_mask.apply_logits(logits, last_sampled);
+                }
+            },
         )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}")))
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}")))?;
+
+    if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.load(Ordering::Acquire) {
+        return Err(NeuralError::Cancelled {
+            phase: "decode",
+            completed_tokens: emitted_pieces.min(res.token_ids.len()),
+        });
+    }
+    Ok((res, initial_reused.unwrap_or(final_reused)))
+}
+
+fn run_lfm3_coder_generation(
+    engine: &mut NativeLfm3Engine,
+    prompt: &str,
+    max_tokens: usize,
+    cancel_token: &AtomicBool,
+) -> Result<(NativeStreamResult, usize), NeuralError> {
+    if cancel_token.load(Ordering::Acquire) {
+        return Err(NeuralError::Cancelled {
+            phase: "prefill",
+            completed_tokens: 0,
+        });
+    }
+    const LFM3_USER_MARKER: &str = "<|im_start|>user\n";
+    let min_offset = prompt
+        .find(LFM3_USER_MARKER)
+        .map(|idx| idx + LFM3_USER_MARKER.len())
+        .unwrap_or(0);
+    let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
+    let mut initial_reused: Option<usize> = None;
+    for end_idx in &chunk_ends {
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+        let (_chunk_res, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            engine,
+            &prompt[..*end_idx],
+            0,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut |_| true,
+        )
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B coder prefill failed: {e}")))?;
+        if initial_reused.is_none() {
+            initial_reused = Some(reused);
+        }
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+    }
+
+    let eos_id = engine.tokenizer().eos_id;
+    let mut accumulated = String::new();
+    let mut emitted_pieces = 0usize;
+    let cancelled_in_decode = AtomicBool::new(false);
+    let on_piece = |piece: &str| -> bool {
+        if cancel_token.load(Ordering::Acquire) {
+            cancelled_in_decode.store(true, Ordering::Release);
+            return false;
+        }
+        emitted_pieces += 1;
+        accumulated.push_str(piece);
+        if accumulated.contains("<|im_end|>") || accumulated.contains("<|endoftext|>") {
+            return false;
+        }
+        !has_complete_coder_json_object(&accumulated)
+    };
+    let (res, final_reused) = engine
+        .generate_streaming_with_prefix_reuse_and_logit_mask(
+            prompt,
+            max_tokens,
+            0.0,
+            1,
+            1.0,
+            42,
+            on_piece,
+            |logits, _last_sampled| {
+                if cancel_token.load(Ordering::Acquire) {
+                    cancelled_in_decode.store(true, Ordering::Release);
+                    force_eog_on_cancel(eos_id, logits);
+                }
+            },
+        )
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B coder generation failed: {e}")))?;
+
+    if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.load(Ordering::Acquire) {
+        return Err(NeuralError::Cancelled {
+            phase: "decode",
+            completed_tokens: emitted_pieces.min(res.token_ids.len()),
+        });
+    }
+    Ok((res, initial_reused.unwrap_or(final_reused)))
 }
 
 fn has_complete_json_object(raw: &str) -> bool {
@@ -3341,57 +4255,25 @@ pub fn evaluate_catalog_feasibility(
         .collect()
 }
 
-fn verify_local_gguf_artifact(spec: &BenchmarkModelSpec, path: &Path) -> Result<(), String> {
+fn open_and_verify_local_gguf_artifact_fd(
+    spec: &BenchmarkModelSpec,
+    path: &Path,
+) -> Result<File, String> {
     if spec.pinned_in_privacy {
-        verify_model_file(spec.model_id, path)
-            .map(|_| ())
+        open_and_verify_pinned_model_fd(spec.model_id, path)
+            .map(|(file, _badge)| file)
             .map_err(|e| e.to_string())
     } else {
-        let sym_meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
-        if !sym_meta.file_type().is_file() {
-            return Err("refusing symlinked or non-regular model artifact".to_string());
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        }
-        let mut file = opts
-            .open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-        if meta.len() != spec.size_bytes {
-            return Err(format!(
-                "size mismatch for {}: expected {} bytes, got {} bytes",
-                spec.model_id,
-                spec.size_bytes,
-                meta.len()
-            ));
-        }
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("read error verifying {}: {e}", spec.model_id))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let actual = hex::encode(hasher.finalize());
-        if actual != spec.sha256 {
-            return Err(format!(
-                "SHA-256 mismatch for {}: expected {}, got {actual}",
-                spec.model_id, spec.sha256
-            ));
-        }
-        Ok(())
+        open_and_verify_model_file_against_digest(
+            spec.model_id,
+            "GGUF",
+            &format!("{:?}", spec.kv_precision),
+            path,
+            spec.sha256,
+            spec.size_bytes,
+        )
+        .map(|(file, _badge)| file)
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -3547,27 +4429,30 @@ pub fn benchmark_local_model_with_kv(
         .sanitized();
     };
 
-    if let Err(err) = verify_local_gguf_artifact(&spec, path) {
-        return ModelBenchmarkRecord {
-            model_id: spec.model_id.to_string(),
-            size_bytes: spec.size_bytes,
-            device_model: device_model.to_string(),
-            platform: platform.to_string(),
-            status: ModelBenchmarkStatus::Unsupported,
-            prefill_tps: None,
-            decode_tps: None,
-            peak_rss_mb: read_process_peak_rss_mb(),
-            pre_energy: effective_pre,
-            post_energy,
-            cloud_egress_bytes: 0,
-            refusal_reason: Some(format!("model verification failed: {err}")),
-            required_ram_mb: feasibility.required_ram_mb,
-            available_ram_mb: feasibility.available_ram_mb,
-            compute_backend: None,
-            kv_precision: Some(format!("{effective_kv:?}")),
+    let mut verified_file = match open_and_verify_local_gguf_artifact_fd(&spec, path) {
+        Ok(file) => file,
+        Err(err) => {
+            return ModelBenchmarkRecord {
+                model_id: spec.model_id.to_string(),
+                size_bytes: spec.size_bytes,
+                device_model: device_model.to_string(),
+                platform: platform.to_string(),
+                status: ModelBenchmarkStatus::Unsupported,
+                prefill_tps: None,
+                decode_tps: None,
+                peak_rss_mb: read_process_peak_rss_mb(),
+                pre_energy: effective_pre,
+                post_energy,
+                cloud_egress_bytes: 0,
+                refusal_reason: Some(format!("model verification failed: {err}")),
+                required_ram_mb: feasibility.required_ram_mb,
+                available_ram_mb: feasibility.available_ram_mb,
+                compute_backend: None,
+                kv_precision: Some(format!("{effective_kv:?}")),
+            }
+            .sanitized();
         }
-        .sanitized();
-    }
+    };
 
     let ctx = context_len.clamp(512, 32_768);
     let gen_tokens = max_tokens.clamp(1, 256);
@@ -3578,85 +4463,96 @@ pub fn benchmark_local_model_with_kv(
     };
     let messages = vec![NativeChatMessage::new("user", user_prompt)];
 
-    let exec_res: Result<(f64, f64, String, String), String> = match spec.kind {
-        BenchmarkModelKind::FunctionGemma270M => {
-            NativeGemma3Engine::load_with_kv(path, ctx, Some(effective_kv))
-                .map_err(|e| format!("FunctionGemma load failed: {e}"))
-                .and_then(|mut engine| {
-                    let formatted = format_chat_prompt_for_arch("gemma3", &messages, None);
-                    let res = NativeCausalModel::generate_streaming(
-                        &mut engine,
-                        &formatted,
-                        gen_tokens,
-                        0.0,
-                        40,
-                        0.95,
-                        42,
-                        &mut |_| true,
+    let exec_res: Result<(f64, f64, String, String), String> =
+        load_gguf_from_verified_file(&mut verified_file, Some(spec.size_bytes)).and_then(|gguf| {
+            match spec.kind {
+                BenchmarkModelKind::FunctionGemma270M => {
+                    NativeGemma3Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
+                        .map_err(|e| format!("FunctionGemma load failed: {e}"))
+                        .and_then(|mut engine| {
+                            let formatted = format_chat_prompt_for_arch("gemma3", &messages, None);
+                            let res = NativeCausalModel::generate_streaming(
+                                &mut engine,
+                                &formatted,
+                                gen_tokens,
+                                0.0,
+                                40,
+                                0.95,
+                                42,
+                                &mut |_| true,
+                            )
+                            .map_err(|e| format!("FunctionGemma inference failed: {e}"))?;
+                            Ok((
+                                res.prompt_tps,
+                                res.decode_tps,
+                                engine.compute_backend().as_str().to_string(),
+                                format!("{:?}", engine.kv_stats().precision),
+                            ))
+                        })
+                }
+                BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
+                    NativeLfm3Engine::from_gguf_with_kv(
+                        gguf,
+                        ctx,
+                        Some(effective_kv),
+                        spec.model_id.to_string(),
                     )
-                    .map_err(|e| format!("FunctionGemma inference failed: {e}"))?;
-                    Ok((
-                        res.prompt_tps,
-                        res.decode_tps,
-                        engine.compute_backend().as_str().to_string(),
-                        format!("{:?}", engine.kv_stats().precision),
-                    ))
-                })
-        }
-        BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
-            NativeLfm3Engine::load_with_kv(path, ctx, Some(effective_kv))
-                .map_err(|e| format!("LFM3 load failed: {e}"))
-                .and_then(|mut engine| {
-                    let formatted = format_chat_prompt_for_arch("lfm3", &messages, None);
-                    let res = NativeCausalModel::generate_streaming(
-                        &mut engine,
-                        &formatted,
-                        gen_tokens,
-                        0.0,
-                        40,
-                        0.95,
-                        42,
-                        &mut |_| true,
-                    )
-                    .map_err(|e| format!("LFM3 inference failed: {e}"))?;
-                    Ok((
-                        res.prompt_tps,
-                        res.decode_tps,
-                        NativeCausalModel::compute_backend(&engine)
-                            .as_str()
-                            .to_string(),
-                        format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
-                    ))
-                })
-        }
-        BenchmarkModelKind::Bonsai27B => {
-            NativeBonsaiEngine::load_with_kv(path, ctx, Some(effective_kv))
-                .map_err(|e| format!("Ternary-Bonsai load failed: {e}"))
-                .and_then(|mut engine| {
-                    let formatted = format_chat_prompt_for_arch("qwen35", &messages, None);
-                    let res = NativeCausalModel::generate_streaming(
-                        &mut engine,
-                        &formatted,
-                        gen_tokens,
-                        0.0,
-                        40,
-                        0.95,
-                        42,
-                        &mut |_| true,
-                    )
-                    .map_err(|e| format!("Ternary-Bonsai inference failed: {e}"))?;
-                    Ok((
-                        res.prompt_tps,
-                        res.decode_tps,
-                        NativeCausalModel::compute_backend(&engine)
-                            .as_str()
-                            .to_string(),
-                        format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
-                    ))
-                })
-        }
-        BenchmarkModelKind::Inkling2Mini => {
-            NativeInkling2Engine::load_with_kv(path, ctx, Some(effective_kv))
+                    .map_err(|e| format!("LFM3 load failed: {e}"))
+                    .and_then(|mut engine| {
+                        let formatted = format_chat_prompt_for_arch("lfm3", &messages, None);
+                        let res = NativeCausalModel::generate_streaming(
+                            &mut engine,
+                            &formatted,
+                            gen_tokens,
+                            0.0,
+                            40,
+                            0.95,
+                            42,
+                            &mut |_| true,
+                        )
+                        .map_err(|e| format!("LFM3 inference failed: {e}"))?;
+                        Ok((
+                            res.prompt_tps,
+                            res.decode_tps,
+                            NativeCausalModel::compute_backend(&engine)
+                                .as_str()
+                                .to_string(),
+                            format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                        ))
+                    })
+                }
+                BenchmarkModelKind::Bonsai27B => {
+                    NativeBonsaiEngine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
+                        .map_err(|e| format!("Ternary-Bonsai load failed: {e}"))
+                        .and_then(|mut engine| {
+                            let formatted = format_chat_prompt_for_arch("qwen35", &messages, None);
+                            let res = NativeCausalModel::generate_streaming(
+                                &mut engine,
+                                &formatted,
+                                gen_tokens,
+                                0.0,
+                                40,
+                                0.95,
+                                42,
+                                &mut |_| true,
+                            )
+                            .map_err(|e| format!("Ternary-Bonsai inference failed: {e}"))?;
+                            Ok((
+                                res.prompt_tps,
+                                res.decode_tps,
+                                NativeCausalModel::compute_backend(&engine)
+                                    .as_str()
+                                    .to_string(),
+                                format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                            ))
+                        })
+                }
+                BenchmarkModelKind::Inkling2Mini => NativeInkling2Engine::from_gguf_with_kv(
+                    gguf,
+                    ctx,
+                    Some(effective_kv),
+                    spec.model_id.to_string(),
+                )
                 .map_err(|e| format!("Inkling-2-Mini load failed: {e}"))
                 .and_then(|mut engine| {
                     let formatted = NativeCausalModel::format_chat_prompt(&engine, &messages, None);
@@ -3679,9 +4575,9 @@ pub fn benchmark_local_model_with_kv(
                             .to_string(),
                         format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
                     ))
-                })
-        }
-    };
+                }),
+            }
+        });
 
     let effective_post =
         post_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
@@ -3751,6 +4647,9 @@ fn compact_raw_preview(raw: &str, max_chars: usize) -> String {
 pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
     json!({
         "residency_policy": rt.residency_policy(),
+        "neural_live_ready": rt.is_neural_live_ready(),
+        "neural_live_readiness": rt.neural_live_readiness(),
+        "router_fd_verified": rt.is_router_fd_verified(),
         "router_loaded": rt.is_router_loaded(),
         "router_available": rt.has_router(),
         "router_quant_format": rt.router_quant_format(),
@@ -3764,7 +4663,9 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
         "kv_precision": canonical_kv_precision_label(rt.active_builder_kv_precision()),
+        "applied_thermal_clamp": rt.applied_thermal_clamp(),
         "gpu_backgrounded": rt.is_backgrounded(),
+        "cancelled": rt.is_cancelled(),
     })
 }
 
@@ -4329,5 +5230,541 @@ mod tests {
             MobileToolName::EditMicroApp | MobileToolName::CreateMicroApp
         ));
         assert!(out3.telemetry.fallback_reason.is_none());
+    }
+
+    fn build_synthetic_router_gguf_bytes(context_len: u32) -> Vec<u8> {
+        use crate::engine::gguf_loader::{TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+        use crate::engine::gguf_preflight::GGUF_MAGIC;
+        use crate::engine::quant_kernels::quantize_q8_0_block;
+        use crate::engine::GgmlType;
+
+        fn write_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+            write_str(out, k);
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
+            write_str(out, k);
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
+            write_str(out, k);
+            out.extend_from_slice(&7u32.to_le_bytes());
+            out.push(u8::from(v));
+        }
+        fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+            write_str(out, k);
+            out.extend_from_slice(&8u32.to_le_bytes());
+            write_str(out, v);
+        }
+        fn kv_str_arr(out: &mut Vec<u8>, k: &str, vals: &[String]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for s in vals {
+                write_str(out, s);
+            }
+        }
+        fn kv_i32_arr(out: &mut Vec<u8>, k: &str, vals: &[i32]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn kv_f32_arr(out: &mut Vec<u8>, k: &str, vals: &[f32]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn enc_f32(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        fn enc_q8(rows: usize, cols: usize) -> Vec<u8> {
+            let zeros = [0.01f32; 32];
+            let blk = quantize_q8_0_block(&zeros);
+            let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
+            for _ in 0..(rows * (cols / 32)) {
+                out.extend_from_slice(&blk);
+            }
+            out
+        }
+
+        const ALIGN: usize = 32;
+        let n_layers = 1usize;
+        let n_embd = 64usize;
+        let n_ff = 128usize;
+        let n_head = 2usize;
+        let n_head_kv = 1usize;
+        let head_dim = 32usize;
+        let vocab_size = 32usize;
+
+        let mut tokens = vec![
+            "<pad>".to_string(),
+            "<eos>".to_string(),
+            "<bos>".to_string(),
+            "<unk>".to_string(),
+        ];
+        let mut token_types = vec![
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+        ];
+        for idx in 4..vocab_size {
+            let ch = (b'a' + ((idx - 4) as u8 % 26)) as char;
+            tokens.push(ch.to_string());
+            token_types.push(TOKEN_TYPE_NORMAL);
+        }
+        let scores = vec![0.0f32; vocab_size];
+
+        let mut kv_buf = Vec::new();
+        let mut kv_count = 0u64;
+        kv_str(&mut kv_buf, "general.architecture", "gemma3");
+        kv_count += 1;
+        kv_str(&mut kv_buf, "general.name", "synthetic-fg270m-sec2-test");
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.block_count", n_layers as u32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.context_length", context_len);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.embedding_length", n_embd as u32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.feed_forward_length", n_ff as u32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.attention.head_count", n_head as u32);
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma3.attention.head_count_kv",
+            n_head_kv as u32,
+        );
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.attention.key_length", head_dim as u32);
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma3.attention.value_length",
+            head_dim as u32,
+        );
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.attention.sliding_window", 32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma3.attention.sliding_window_pattern", 2);
+        kv_count += 1;
+        kv_f32(&mut kv_buf, "gemma3.rope.freq_base", 1_000_000.0);
+        kv_count += 1;
+        kv_f32(&mut kv_buf, "gemma3.rope.freq_base_swa", 10_000.0);
+        kv_count += 1;
+        kv_f32(&mut kv_buf, "gemma3.attention.layer_norm_rms_epsilon", 1e-6);
+        kv_count += 1;
+        kv_str(&mut kv_buf, "tokenizer.ggml.model", "llama");
+        kv_count += 1;
+        kv_str_arr(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+        kv_count += 1;
+        kv_i32_arr(&mut kv_buf, "tokenizer.ggml.token_type", &token_types);
+        kv_count += 1;
+        kv_f32_arr(&mut kv_buf, "tokenizer.ggml.scores", &scores);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 2);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 1);
+        kv_count += 1;
+        kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+        kv_count += 1;
+
+        let embd_data = {
+            let low_pos_blk = quantize_q8_0_block(&[0.02f32; 32]);
+            let hi_pos_blk = quantize_q8_0_block(&[0.50f32; 32]);
+            let blocks_per_row = n_embd / 32;
+            let mut buf = Vec::with_capacity(vocab_size * blocks_per_row * 34);
+            for row in 0..vocab_size {
+                let blk = if row == 4 { &hi_pos_blk } else { &low_pos_blk };
+                for _ in 0..blocks_per_row {
+                    buf.extend_from_slice(blk);
+                }
+            }
+            buf
+        };
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = vec![
+            (
+                "token_embd.weight".into(),
+                vec![n_embd as u64, vocab_size as u64],
+                GgmlType::Q8_0,
+                embd_data,
+            ),
+            (
+                "output_norm.weight".into(),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                "blk.0.attn_norm.weight".into(),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                "blk.0.attn_q.weight".into(),
+                vec![n_embd as u64, (n_head * head_dim) as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_head * head_dim, n_embd),
+            ),
+            (
+                "blk.0.attn_k.weight".into(),
+                vec![n_embd as u64, (n_head_kv * head_dim) as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_head_kv * head_dim, n_embd),
+            ),
+            (
+                "blk.0.attn_v.weight".into(),
+                vec![n_embd as u64, (n_head_kv * head_dim) as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_head_kv * head_dim, n_embd),
+            ),
+            (
+                "blk.0.attn_q_norm.weight".into(),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; head_dim]),
+            ),
+            (
+                "blk.0.attn_k_norm.weight".into(),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; head_dim]),
+            ),
+            (
+                "blk.0.attn_output.weight".into(),
+                vec![(n_head * head_dim) as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_embd, n_head * head_dim),
+            ),
+            (
+                "blk.0.post_attention_norm.weight".into(),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                "blk.0.ffn_norm.weight".into(),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                "blk.0.ffn_gate.weight".into(),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_ff, n_embd),
+            ),
+            (
+                "blk.0.ffn_up.weight".into(),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_ff, n_embd),
+            ),
+            (
+                "blk.0.ffn_down.weight".into(),
+                vec![n_ff as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_embd, n_ff),
+            ),
+            (
+                "blk.0.post_ffw_norm.weight".into(),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+        ];
+
+        let mut offsets = Vec::with_capacity(tensors.len());
+        let mut cursor = 0usize;
+        for (_, _, _, data) in &tensors {
+            let aligned = cursor.div_ceil(ALIGN) * ALIGN;
+            offsets.push(aligned);
+            cursor = aligned + data.len();
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&GGUF_MAGIC);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&kv_count.to_le_bytes());
+        out.extend_from_slice(&kv_buf);
+        for ((name, dims, qtype, _), &off) in tensors.iter().zip(offsets.iter()) {
+            write_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&qtype.id().to_le_bytes());
+            out.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        let data_start = out.len().div_ceil(ALIGN) * ALIGN;
+        out.resize(data_start, 0);
+        for ((_, _, _, data), &off) in tensors.drain(..).zip(offsets.iter()) {
+            let target = data_start + off;
+            if out.len() < target {
+                out.resize(target, 0);
+            }
+            out.extend_from_slice(&data);
+        }
+        out
+    }
+
+    #[test]
+    fn p1_fd_bound_verify_and_load_survives_path_unlink_replacement_and_gates_neural_live() {
+        use sha2::{Digest, Sha256};
+
+        // 1. P1 #8: Unverified router engine passed via `from_loaded_engines` MUST NOT report Neural Live ready.
+        let gguf_bytes = build_synthetic_router_gguf_bytes(4_096);
+        let unverified_gguf = GgufModelFile::from_bytes(gguf_bytes.clone()).expect("parse gguf");
+        let unverified_router =
+            NativeGemma3Engine::from_gguf(unverified_gguf, 512).expect("build synthetic router");
+        let mut unverified_rt = MobileNeuralRuntime::from_loaded_engines(
+            PrivacyMode::SovereignDeviceOnly,
+            ResidencyPolicy::DualResident,
+            Some(unverified_router),
+            None,
+        );
+        assert!(unverified_rt.is_router_loaded());
+        assert!(!unverified_rt.is_router_fd_verified());
+        assert!(!unverified_rt.is_neural_live_ready());
+        assert_eq!(
+            unverified_rt.neural_live_readiness(),
+            NeuralLiveReadiness::RouterUnverified
+        );
+        let status_unverified = neural_runtime_status_json(&unverified_rt);
+        assert_eq!(status_unverified["neural_live_ready"], json!(false));
+        assert_eq!(
+            status_unverified["neural_live_readiness"],
+            json!("router_unverified")
+        );
+        let blocked_route = unverified_rt
+            .route_voice_with_functiongemma("check privacy ledger", None, &[])
+            .expect("unverified router must fall back cleanly");
+        assert_eq!(
+            blocked_route.telemetry.inference_mode,
+            InferenceMode::DeterministicFallback
+        );
+        assert!(blocked_route
+            .telemetry
+            .fallback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("RouterUnverified"));
+
+        // 2. P1 #7: FD-bound `O_NOFOLLOW` verify-and-load rejects symlinks and survives TOCTOU path unlink/replacement.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_sec2_fd_verify_load_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let gguf_path = tmp_dir.join("router-fd-test.gguf");
+        fs::write(&gguf_path, &gguf_bytes).expect("write synthetic gguf");
+        let expected_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let expected_size = gguf_bytes.len() as u64;
+
+        let mut ledger = PrivacyLedger::default();
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        rt.residency_policy = ResidencyPolicy::SingleResidentSwap;
+
+        #[cfg(unix)]
+        {
+            let symlink_path = tmp_dir.join("router-symlink.gguf");
+            std::os::unix::fs::symlink(&gguf_path, &symlink_path).expect("create symlink");
+            let sym_err = rt
+                .register_verified_model_against_digest(
+                    TIER1_ROUTER_MODEL_ID,
+                    "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+                    "Q8_0",
+                    &symlink_path,
+                    &expected_sha,
+                    expected_size,
+                    true,
+                    &mut ledger,
+                )
+                .expect_err("symlinked GGUF must be rejected by O_NOFOLLOW");
+            assert!(matches!(
+                sym_err,
+                NeuralError::Privacy(PrivacyError::ArtifactReadError { .. })
+            ));
+        }
+
+        let badge = rt
+            .register_verified_model_against_digest(
+                TIER1_ROUTER_MODEL_ID,
+                "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+                "Q8_0",
+                &gguf_path,
+                &expected_sha,
+                expected_size,
+                true,
+                &mut ledger,
+            )
+            .expect("FD-bound verification of regular GGUF must succeed");
+        assert!(badge.sha256_verified);
+        assert!(
+            !rt.is_router_loaded(),
+            "swap policy keeps router lazy until needed"
+        );
+        assert!(rt.is_router_fd_verified());
+        assert!(rt.is_neural_live_ready());
+        assert_eq!(rt.neural_live_readiness(), NeuralLiveReadiness::Ready);
+
+        // Simulate TOCTOU attacker replacing the file on disk AFTER verification but BEFORE engine load!
+        fs::remove_file(&gguf_path).expect("unlink original path");
+        fs::write(&gguf_path, b"CORRUPTED-TOCTOU-ATTACK-NOT-A-GGUF")
+            .expect("write corrupt replacement at original path");
+
+        // Loading the router now reads exclusively from the verified open File descriptor!
+        rt.ensure_router_loaded()
+            .expect("ensure_router_loaded must load intact GGUF from open verified fd");
+        assert!(rt.is_router_loaded());
+
+        // Evict in SingleResidentSwap and reload a SECOND time while path on disk is still corrupt!
+        assert!(rt.evict_router_for_coder_swap());
+        assert!(!rt.is_router_loaded());
+        rt.ensure_router_loaded()
+            .expect("second swap reload must also read intact GGUF from open verified fd");
+        assert!(rt.is_router_loaded());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_atomic_prefill_and_decode_cancellation_and_applied_thermal_clamps() {
+        use sha2::{Digest, Sha256};
+
+        let gguf_bytes = build_synthetic_router_gguf_bytes(4_096);
+        let expected_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let expected_size = gguf_bytes.len() as u64;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_sec2_cancel_thermal_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let gguf_path = tmp_dir.join("router-thermal.gguf");
+        fs::write(&gguf_path, &gguf_bytes).expect("write synthetic gguf");
+
+        let mut ledger = PrivacyLedger::default();
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        rt.register_verified_model_against_digest(
+            TIER1_ROUTER_MODEL_ID,
+            "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+            "Q8_0",
+            &gguf_path,
+            &expected_sha,
+            expected_size,
+            true,
+            &mut ledger,
+        )
+        .expect("register verified router");
+        rt.ensure_router_loaded().expect("load 4096-ctx router");
+        assert_eq!(
+            rt.router_engine
+                .as_ref()
+                .map(NativeCausalModel::max_context),
+            Some(4_096)
+        );
+
+        // 1. Serious thermal clamp (`thermal_code = 2`) actually clamps context <= 2048 & loop_depth <= 2
+        //    and evicts any resident engine whose context exceeded 2048 so reload honors 2048.
+        let serious = rt.apply_measured_thermal_and_context_settings(2, 16_384);
+        assert_eq!(serious.max_context_tokens, 2_048);
+        assert!(serious.max_loop_depth <= 2);
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert!(
+            !rt.is_router_loaded(),
+            "resident 4096-ctx router must be evicted to enforce 2048 clamp"
+        );
+        rt.ensure_router_loaded()
+            .expect("reload router at Serious 2048 clamp");
+        assert_eq!(
+            rt.router_engine
+                .as_ref()
+                .map(NativeCausalModel::max_context),
+            Some(2_048)
+        );
+
+        // 2. Critical thermal clamp (`thermal_code = 3`) clamps context <= 1024, loop_depth = 1, max_decode <= 128.
+        let critical = rt.apply_measured_thermal_and_context_settings(3, 16_384);
+        assert_eq!(critical.max_context_tokens, 1_024);
+        assert_eq!(critical.max_loop_depth, 1);
+        assert!(critical.max_decode_tokens <= 128);
+        assert!(!rt.is_router_loaded());
+        rt.ensure_router_loaded()
+            .expect("reload router at Critical 1024 clamp");
+        assert_eq!(
+            rt.router_engine
+                .as_ref()
+                .map(NativeCausalModel::max_context),
+            Some(1_024)
+        );
+
+        // 3. Atomic prefill cancellation via `cancel_token`.
+        rt.request_cancel();
+        assert_eq!(rt.neural_live_readiness(), NeuralLiveReadiness::Cancelled);
+        let long_prompt = "abcd ".repeat(80);
+        let prefill_err = rt
+            .route_voice_with_functiongemma(&long_prompt, None, &[])
+            .expect_err("cancelled runtime must abort during prefill");
+        assert!(matches!(
+            prefill_err,
+            NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0
+            }
+        ));
+
+        // 4. Atomic mid-decode cancellation checked before every decode step.
+        rt.reset_cancel();
+        let cancel_tok = rt.cancel_token();
+        let engine = rt.router_engine.as_mut().expect("router loaded");
+        let mut seen_pieces = 0usize;
+        let mut on_piece = |_piece: &str| -> bool {
+            seen_pieces += 1;
+            if seen_pieces >= 2 {
+                cancel_tok.store(true, Ordering::Release);
+            }
+            true
+        };
+        let decode_err =
+            run_gemma3_cancellable_generation(engine, &long_prompt, 32, &cancel_tok, &mut on_piece)
+                .expect_err("asserting cancel_token on piece 2 must abort decode immediately");
+        match decode_err {
+            NeuralError::Cancelled {
+                phase,
+                completed_tokens,
+            } => {
+                assert_eq!(phase, "decode");
+                assert!(completed_tokens <= 2);
+            }
+            other => panic!("expected NeuralError::Cancelled, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

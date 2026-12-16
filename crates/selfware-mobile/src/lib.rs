@@ -73,6 +73,13 @@
 //!   Supervisory Safety Shield (`VoC` 0-token-first compute escalation, 18-LoRA Grassmannian
 //!   `b08`-locked subspace router, focus-mode zero-popup sovereignty, multi-app portfolio
 //!   gene-splice/snapshot-hibernate governor, and `< 16 KiB` contextual trust bandit).
+//! - [`sovereign_lan_mesh_apps`]: Sovereign Cross-Device LAN P2P Mesh (`ML-KEM-768` + `ML-DSA-65`
+//!   mutual pairing, `< 150 ms` zero-loss compute split router, causal HLC + LWW CRDT sync, and
+//!   4 playable cross-device micro-apps with `0 B` WAN egress).
+//! - [`composable_component_pipeline`]: Composable Mobile Component Pipeline (`16` canonical
+//!   components across `workflows`, `reminders`, `productivity`, and `general_charts`, port-typed
+//!   over [`formal_conformance::CompositionPortType`], Kaleido Day/Night WCAG contrast audits, and
+//!   Phone/Tablet 1:1 Android Compose & iOS SwiftUI contracts with `0 B` cloud egress).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -82,6 +89,7 @@ pub mod app_archetype_catalog;
 pub mod assistant;
 pub mod automation_graph;
 pub mod clarification;
+pub mod composable_component_pipeline;
 pub mod default_app_scaffolds;
 pub mod delegate_coder;
 pub mod device_probe;
@@ -117,6 +125,7 @@ pub mod pq_singularity_proof;
 pub mod privacy;
 pub mod runtime;
 pub mod social_airlock;
+pub mod sovereign_lan_mesh_apps;
 pub mod sovereign_vfs;
 pub mod speech_transcribe;
 pub mod swipe_arcade_and_productivity;
@@ -745,15 +754,32 @@ mod tests {
         assert_eq!(ledger.lan_bytes_sent, 0);
         assert_eq!(ledger.egress_blocks, (blocked_cases.len() + 1) as u64);
 
-        // ONLY explicit user-initiated download against exact pinned SHA-256 HuggingFace URL succeeds!
+        // Default SovereignDeviceOnly Air-Gap Hard Lock blocks even pinned HF downloads until explicitly unlocked!
         let pinned_fg = find_pinned_model(TIER1_ROUTER_MODEL_ID).expect("pinned FunctionGemma");
         let pinned_lfm = find_pinned_model(TIER2_BUILDER_MODEL_ID).expect("pinned LFM3-1.7B");
+        assert!(matches!(
+            ledger.authorize_network_egress(pinned_fg.url, EgressPurpose::VerifiedModelDownload),
+            Err(PrivacyError::AirGapBlocked {
+                purpose: EgressPurpose::VerifiedModelDownload
+            })
+        ));
+        assert_eq!(ledger.egress_blocks, (blocked_cases.len() + 2) as u64);
+
+        // ONLY explicit user-initiated download with unlocked download window against exact pinned SHA-256 HuggingFace URL succeeds!
+        assert!(ledger.set_verified_download_window_unlocked(true));
         ledger
             .authorize_network_egress(pinned_fg.url, EgressPurpose::VerifiedModelDownload)
             .expect("pinned FunctionGemma HTTPS URL allowed for explicit model download");
         ledger
             .authorize_network_egress(pinned_lfm.url, EgressPurpose::VerifiedModelDownload)
             .expect("pinned LFM3-1.7B HTTPS URL allowed for explicit model download");
+        ledger.set_verified_download_window_unlocked(false);
+        assert!(matches!(
+            ledger.authorize_network_egress(pinned_fg.url, EgressPurpose::VerifiedModelDownload),
+            Err(PrivacyError::AirGapBlocked {
+                purpose: EgressPurpose::VerifiedModelDownload
+            })
+        ));
         assert_eq!(ledger.cloud_bytes_sent, 0);
     }
 

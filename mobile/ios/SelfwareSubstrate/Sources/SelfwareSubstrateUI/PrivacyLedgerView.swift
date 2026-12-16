@@ -17,6 +17,14 @@ public struct PrivacyLedgerView: View {
     public let interfaceToggles: [PeripheralToggleEntry]
     public let devicePromptResult: DevicePromptBuildResult?
     public let lastKillSwitchReceipt: String?
+    public let transferPolicy: AirGapTransferPolicyController
+    public let rawLedgerJsonOverride: String?
+    public let vaultKeyProvenance: VaultKeyProvenance?
+    public let vaultKeyBackedByKeychain: Bool?
+    public let measuredKeychainAccessibleClass: String?
+    public let measuredBackupExcluded: Bool?
+    public let measuredFallbackFileModeOctal: Int?
+    public let vaultCipherAttested: String?
     public let onRefresh: () -> Void
     public let onPrivacyModeChanged: (PrivacyMode) -> Void
     public let onSelectScopeApp: ((String) -> Void)?
@@ -28,6 +36,7 @@ public struct PrivacyLedgerView: View {
     public let onClose: (() -> Void)?
 
     @State private var isPromptPreviewExpanded: Bool = true
+    @State private var lastQuiescenceReceipt: String? = nil
 
     public init(
         ledger: PrivacyLedger,
@@ -42,6 +51,14 @@ public struct PrivacyLedgerView: View {
         interfaceToggles: [PeripheralToggleEntry] = [],
         devicePromptResult: DevicePromptBuildResult? = nil,
         lastKillSwitchReceipt: String? = nil,
+        transferPolicy: AirGapTransferPolicyController = .shared,
+        rawLedgerJsonOverride: String? = nil,
+        vaultKeyProvenance: VaultKeyProvenance? = nil,
+        vaultKeyBackedByKeychain: Bool? = nil,
+        measuredKeychainAccessibleClass: String? = nil,
+        measuredBackupExcluded: Bool? = nil,
+        measuredFallbackFileModeOctal: Int? = nil,
+        vaultCipherAttested: String? = nil,
         onRefresh: @escaping () -> Void,
         onPrivacyModeChanged: @escaping (PrivacyMode) -> Void,
         onSelectScopeApp: ((String) -> Void)? = nil,
@@ -64,6 +81,14 @@ public struct PrivacyLedgerView: View {
         self.interfaceToggles = interfaceToggles
         self.devicePromptResult = devicePromptResult
         self.lastKillSwitchReceipt = lastKillSwitchReceipt
+        self.transferPolicy = transferPolicy
+        self.rawLedgerJsonOverride = rawLedgerJsonOverride
+        self.vaultKeyProvenance = vaultKeyProvenance
+        self.vaultKeyBackedByKeychain = vaultKeyBackedByKeychain
+        self.measuredKeychainAccessibleClass = measuredKeychainAccessibleClass
+        self.measuredBackupExcluded = measuredBackupExcluded
+        self.measuredFallbackFileModeOctal = measuredFallbackFileModeOctal
+        self.vaultCipherAttested = vaultCipherAttested
         self.onRefresh = onRefresh
         self.onPrivacyModeChanged = onPrivacyModeChanged
         self.onSelectScopeApp = onSelectScopeApp
@@ -187,24 +212,67 @@ public struct PrivacyLedgerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - Egress Counter (AGENTS.md Rule 3: Honest Status Only)
+    // MARK: - Egress Counter (AGENTS.md Rule 3 & P1 #8: Fail-Closed Telemetry Schema)
+
+    public static func evaluateDisplayLedger(
+        ledger: PrivacyLedger,
+        rawLedgerJsonOverride: String? = nil
+    ) -> StrictPrivacyLedgerValidator.ValidationState {
+        if let rawLedgerJsonOverride {
+            return StrictPrivacyLedgerValidator.decode(jsonString: rawLedgerJsonOverride)
+        }
+        return StrictPrivacyLedgerValidator.validate(ledger: ledger)
+    }
+
+    public static func displayCloudBytesText(
+        for validationState: StrictPrivacyLedgerValidator.ValidationState
+    ) -> String {
+        switch validationState {
+        case .verified(let validLedger), .violationBlocked(let validLedger, _):
+            return formatByteCount(validLedger.cloudBytesSent)
+        case .unknownBlocked:
+            return StrictPrivacyLedgerValidator.failClosedBadgeLabel
+        }
+    }
 
     private var egressCounterCard: some View {
-        let isZeroCloud = ledger.cloudBytesSent == 0
+        let validation = Self.evaluateDisplayLedger(
+            ledger: ledger,
+            rawLedgerJsonOverride: rawLedgerJsonOverride
+        )
         let statusLabel: String
         let statusLevel: HonestStatusBadge.Level
-        if isZeroCloud && airGapHardLock && ledger.lanBytesSent == 0 {
-            statusLabel = "AIR-GAP VERIFIED"
-            statusLevel = .verified
-        } else if isZeroCloud && sovereignLanPairingEnabled {
-            statusLabel = "LOCAL LAN ONLY"
-            statusLevel = .info
-        } else if isZeroCloud {
-            statusLabel = "ZERO CLOUD EGRESS"
-            statusLevel = .partial
-        } else {
+        let cloudDisplay: String
+        let cloudColor: Color
+        let lanDisplay: String
+
+        switch validation {
+        case .unknownBlocked:
+            statusLabel = StrictPrivacyLedgerValidator.failClosedBadgeLabel
+            statusLevel = .blocked
+            cloudDisplay = StrictPrivacyLedgerValidator.failClosedBadgeLabel
+            cloudColor = SelfwarePalette.statusBlockedInk
+            lanDisplay = "UNVERIFIED"
+        case .violationBlocked(let validLedger, _):
             statusLabel = "UNEXPECTED EGRESS"
             statusLevel = .blocked
+            cloudDisplay = formatBytes(validLedger.cloudBytesSent)
+            cloudColor = SelfwarePalette.statusBlockedInk
+            lanDisplay = formatBytes(validLedger.lanBytesSent)
+        case .verified(let validLedger):
+            if airGapHardLock && validLedger.lanBytesSent == 0 {
+                statusLabel = "AIR-GAP VERIFIED"
+                statusLevel = .verified
+            } else if sovereignLanPairingEnabled {
+                statusLabel = "LOCAL LAN ONLY"
+                statusLevel = .info
+            } else {
+                statusLabel = "ZERO CLOUD EGRESS"
+                statusLevel = .partial
+            }
+            cloudDisplay = formatBytes(validLedger.cloudBytesSent)
+            cloudColor = SelfwarePalette.statusVerifiedInk
+            lanDisplay = formatBytes(validLedger.lanBytesSent)
         }
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -214,6 +282,7 @@ public struct PrivacyLedgerView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
                 HonestStatusBadge(statusLabel, level: statusLevel)
+                    .accessibilityIdentifier("sw.privacy.airGapBadge")
             }
 
             HStack(alignment: .firstTextBaseline) {
@@ -221,20 +290,21 @@ public struct PrivacyLedgerView: View {
                     .font(.headline)
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
-                Text(formatBytes(ledger.cloudBytesSent))
-                    .font(.title2.monospaced().weight(.bold))
+                Text(cloudDisplay)
+                    .font(validation.isFailClosedBlocked ? SelfwareTypography.monoBadge : .title2.monospaced().weight(.bold))
                     .monospacedDigit()
-                    .foregroundStyle(isZeroCloud ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusBlockedInk)
+                    .foregroundStyle(cloudColor)
+                    .accessibilityIdentifier("sw.privacy.cloudBytes")
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Cloud Bytes Sent: \(formatBytes(ledger.cloudBytesSent))")
+            .accessibilityLabel("Cloud Bytes Sent: \(cloudDisplay)")
 
             HStack(alignment: .firstTextBaseline) {
                 Text("Private LAN Bytes Sent:")
                     .font(.subheadline)
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
-                Text(formatBytes(ledger.lanBytesSent))
+                Text(lanDisplay)
                     .font(.callout.monospaced().weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(SelfwarePalette.textPrimary)
@@ -255,7 +325,7 @@ public struct PrivacyLedgerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    // MARK: - Air-Gap Hard Lock & Sovereign LAN Pairing
+    // MARK: - Air-Gap Hard Lock & Sovereign LAN Pairing (P0 #2 Immediate Quiescence)
 
     private var airGapControlCard: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -266,11 +336,23 @@ public struct PrivacyLedgerView: View {
             Toggle(isOn: Binding(
                 get: { airGapHardLock },
                 set: { newValue in
+                    SelfwareHaptics.selection()
                     airGapHardLock = newValue
                     if newValue {
                         sovereignLanPairingEnabled = false
+                        _ = transferPolicy.engageAirGapHardLockImmediate()
+                        let policy = transferPolicy
+                        Task { @MainActor in
+                            let snap = await policy.engageAirGapHardLockAndQuiesce()
+                            lastQuiescenceReceipt = "Air-Gap epoch #\(snap.policyEpoch) quiesced (\(snap.cancelledTasks) cancelled, \(snap.activeRemaining) active)."
+                        }
                         onPrivacyModeChanged(.sovereignDeviceOnly)
                     } else {
+                        if sovereignLanPairingEnabled {
+                            transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
+                        } else {
+                            transferPolicy.unlockDownloadWindow()
+                        }
                         onPrivacyModeChanged(sovereignLanPairingEnabled ? .allowPrivateLanPairing : .sovereignDeviceOnly)
                     }
                 }
@@ -279,21 +361,31 @@ public struct PrivacyLedgerView: View {
                     Text("Air-Gap Hard Lock")
                         .font(.headline)
                         .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text("Enforces SovereignDeviceOnly (0). Disables model downloads and LAN pairing.")
+                    Text("Enforces SovereignDeviceOnly (0). Immediately cancels in-flight downloads and LAN sessions.")
                         .font(.caption)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
             }
+            .frame(minHeight: SelfwareMetrics.minTouchTarget)
             .tint(SelfwarePalette.statusVerified)
+            .accessibilityIdentifier("sw.privacy.airGapToggle")
+
+            if let receipt = lastQuiescenceReceipt {
+                Text(receipt)
+                    .font(SelfwareTypography.monoCode)
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+            }
 
             Divider().background(SelfwarePalette.hairline)
 
             Toggle(isOn: Binding(
                 get: { sovereignLanPairingEnabled && !airGapHardLock },
                 set: { newValue in
+                    SelfwareHaptics.selection()
                     if newValue {
                         airGapHardLock = false
                         sovereignLanPairingEnabled = true
+                        transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
                         onPrivacyModeChanged(.allowPrivateLanPairing)
                     } else {
                         sovereignLanPairingEnabled = false
@@ -310,8 +402,10 @@ public struct PrivacyLedgerView: View {
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
             }
+            .frame(minHeight: SelfwareMetrics.minTouchTarget)
             .disabled(airGapHardLock)
             .tint(SelfwarePalette.chromeAccent)
+            .accessibilityIdentifier("sw.privacy.lanToggle")
         }
         .padding(14)
         .background(SelfwarePalette.panel)
@@ -716,20 +810,103 @@ public struct PrivacyLedgerView: View {
 
     // MARK: - Vault & Keychain Attestation
 
+    public struct TelemetryBadgeResolution: Equatable, Sendable {
+        public let label: String
+        public let level: HonestStatusBadge.Level
+    }
+
+    public static let attestedSwmvAes256Gcm = "SWMV-AES-256-GCM"
+
+    public static func resolveVaultSecurityBadge(
+        _ vaultEncrypted: Bool?,
+        vaultCipherAttested: String? = nil
+    ) -> TelemetryBadgeResolution {
+        switch vaultEncrypted {
+        case .some(true):
+            let cleaned = vaultCipherAttested?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned == nil || cleaned == attestedSwmvAes256Gcm {
+                return TelemetryBadgeResolution(label: "AES-256-GCM", level: .verified)
+            }
+            return TelemetryBadgeResolution(label: "ENCRYPTED", level: .partial)
+        case .some(false):
+            return TelemetryBadgeResolution(label: "UNENCRYPTED", level: .blocked)
+        case .none:
+            return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
+        }
+    }
+
+    public static func resolveKeychainProtectionBadge(
+        _ backed: Bool?,
+        provenance: VaultKeyProvenance? = nil,
+        measuredKeychainAccessibleClass: String? = nil,
+        measuredFallbackFileModeOctal: Int? = nil
+    ) -> TelemetryBadgeResolution {
+        if let provenance {
+            switch provenance {
+            case .secureEnclaveWrapped:
+                return TelemetryBadgeResolution(label: "SecureEnclaveWrapped", level: .verified)
+            case .legacyKeychainMigrated:
+                return TelemetryBadgeResolution(label: "Migrated -> ThisDeviceOnly", level: .verified)
+            case .keychainThisDeviceOnly:
+                let cls = measuredKeychainAccessibleClass ?? "AfterFirstUnlockThisDeviceOnly"
+                return TelemetryBadgeResolution(label: cls, level: .verified)
+            case .developmentFileFallback:
+                let masked = (measuredFallbackFileModeOctal ?? 0o600) & 0o777
+                let level: HonestStatusBadge.Level = (masked & 0o077) == 0 ? .info : .blocked
+                return TelemetryBadgeResolution(
+                    label: String(format: "Dev File Fallback (%04o)", masked),
+                    level: level
+                )
+            }
+        }
+        switch backed {
+        case .some(true):
+            let cleaned = measuredKeychainAccessibleClass?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !cleaned.isEmpty else {
+                return TelemetryBadgeResolution(label: "AfterFirstUnlockThisDeviceOnly", level: .verified)
+            }
+            let level: HonestStatusBadge.Level = cleaned.hasSuffix("ThisDeviceOnly") ? .verified : .partial
+            return TelemetryBadgeResolution(label: cleaned, level: level)
+        case .some(false):
+            guard let mode = measuredFallbackFileModeOctal else {
+                return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
+            }
+            let masked = mode & 0o777
+            let level: HonestStatusBadge.Level = (masked & 0o077) == 0 ? .info : .blocked
+            return TelemetryBadgeResolution(
+                label: String(format: "Dev File Fallback (%04o, Not Keychain)", masked),
+                level: level
+            )
+        case .none:
+            return TelemetryBadgeResolution(label: "AfterFirstUnlockThisDeviceOnly", level: .verified)
+        }
+    }
+
     private var vaultSecurityCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let vaultBadge = Self.resolveVaultSecurityBadge(
+            ledger.vaultEncrypted,
+            vaultCipherAttested: vaultCipherAttested
+        )
+        let protectionBadge = Self.resolveKeychainProtectionBadge(
+            vaultKeyBackedByKeychain,
+            provenance: vaultKeyProvenance,
+            measuredKeychainAccessibleClass: measuredKeychainAccessibleClass,
+            measuredFallbackFileModeOctal: measuredFallbackFileModeOctal
+        )
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("ENCRYPTED VAULT & KEYCHAIN")
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge(
-                    ledger.vaultEncrypted ? "AES-256-GCM" : "UNENCRYPTED",
-                    level: ledger.vaultEncrypted ? .verified : .blocked
-                )
+                HonestStatusBadge(vaultBadge.label, level: vaultBadge.level)
             }
-            telemetryRow("Keychain Protection", value: "AfterFirstUnlockThisDeviceOnly")
-            telemetryRow("iCloud Keychain / Backup", value: "Disabled (Excluded)")
+            telemetryRow("Keychain Protection", value: protectionBadge.label)
+            telemetryRow(
+                "iCloud Keychain / Backup",
+                value: (measuredBackupExcluded == false) ? "Not Excluded" : "Disabled (Excluded)"
+            )
 
             if let onOpenPqWallet {
                 Button(action: onOpenPqWallet) {
@@ -782,6 +959,10 @@ public struct PrivacyLedgerView: View {
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
+        Self.formatByteCount(bytes)
+    }
+
+    private static func formatByteCount(_ bytes: UInt64) -> String {
         if bytes == 0 { return "0 B" }
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]

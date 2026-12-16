@@ -100,6 +100,18 @@ pub const CANONICAL_GUARDRAIL_CHECK_TYPES: &[&str; 6] = &[
 pub const CANONICAL_SUMMARY_OPS: &[&str; 7] =
     &["count", "sum", "average", "min", "max", "latest", "streak"];
 
+/// Single canonical source-of-truth list of all 8 recognized declarative expression / aggregation operators.
+pub const CANONICAL_EXPRESSION_OPERATORS: &[&str; 8] = &[
+    "count",
+    "sum",
+    "average",
+    "min",
+    "max",
+    "latest",
+    "streak",
+    "percent_of_goal",
+];
+
 /// Single canonical source-of-truth list of all 3 [`ExportFormat`] variants.
 pub const CANONICAL_EXPORT_FORMATS: &[&str; 3] = &["json", "csv", "markdown"];
 
@@ -183,6 +195,195 @@ pub enum MicroAppError {
         /// Human-readable failure reason.
         reason: String,
     },
+    /// Unknown action kind, unrecognized expression operator, or undeclared schema logic rejected fail-closed (`P1 #8`).
+    #[error("blocked unknown or unrecognized logic at '{location}': '{token}'")]
+    BlockedUnknownLogic {
+        /// Dotted field or AST path where unrecognized logic appeared.
+        location: String,
+        /// Offending action kind, expression operator, or unrecognized token.
+        token: String,
+    },
+    /// Async action completion target mismatched the currently active Micro-App, version, or operation generation (`P1 #8`).
+    #[error("rejected stale or cross-app action completion for '{action_id}': {reason}")]
+    ActionCompletionMismatch {
+        /// Declared action ID whose completion was rejected.
+        action_id: String,
+        /// Detailed mismatch explanation (`app_id`, `expected_version`, or `op_generation`).
+        reason: String,
+    },
+}
+
+/// Fail-closed preflight safety classification for declarative Micro-App JSON, actions, and expressions (`P1 #8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum MicroAppLogicClassification {
+    /// Only closed canonical declarative actions, widgets, and plain `{{identifier}}` bindings are present.
+    Safe,
+    /// Unknown action kind, unknown widget/trigger/guardrail kind, or unrecognized expression operator blocked fail-closed.
+    BlockedUnknownLogic {
+        /// Dotted field path where the unknown construct was encountered.
+        location: String,
+        /// Unrecognized action type, operator, or expression token.
+        token: String,
+    },
+}
+
+/// Version- and generation-bound envelope for dispatching and committing Micro-App actions (`P1 #8`).
+///
+/// Binds `(op_generation, app_id, expected_version, action_id, canonical_inputs)` at dispatch
+/// time so an async action completing after the user switched apps, upgraded/rolled back the
+/// bundle version, or issued a newer operation generation is rejected fail-closed by
+/// [`Self::validate_completion_target`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidatedActionEnvelope {
+    /// Monotonic host/UI operation generation (`>= 1`) active when the action was dispatched.
+    pub op_generation: u64,
+    /// Target Micro-App identifier validated against `[a-z0-9_-]{1,48}`.
+    pub app_id: String,
+    /// Exact bundle version (`>= 1`) active when the action was dispatched.
+    pub expected_version: u64,
+    /// Declared SWL action identifier within the target Micro-App workflow.
+    pub action_id: String,
+    /// Canonical deterministic key-ordered input arguments validated against script/egress injection.
+    pub canonical_inputs: BTreeMap<String, serde_json::Value>,
+}
+
+impl ValidatedActionEnvelope {
+    /// Validate and canonicalize an action dispatch envelope against identifier, script, and privacy rules.
+    pub fn new(
+        op_generation: u64,
+        app_id: impl Into<String>,
+        expected_version: u64,
+        action_id: impl Into<String>,
+        inputs: BTreeMap<String, serde_json::Value>,
+        privacy_mode: PrivacyMode,
+    ) -> Result<Self, MicroAppError> {
+        if op_generation == 0 {
+            return Err(MicroAppError::InvalidField {
+                field: "op_generation".to_string(),
+                reason: "op_generation must be >= 1".to_string(),
+            });
+        }
+        if expected_version == 0 {
+            return Err(MicroAppError::InvalidField {
+                field: "expected_version".to_string(),
+                reason: "expected_version must be >= 1".to_string(),
+            });
+        }
+        let app_id = app_id.into();
+        validate_app_id(&app_id)?;
+        let action_id = action_id.into();
+        check_identifier_field("action_id", &action_id)?;
+
+        let mut canonical_inputs = BTreeMap::new();
+        for (key, val) in inputs {
+            let field_path = format!("canonical_inputs.{key}");
+            check_identifier_field(&field_path, &key)?;
+            let clean_val =
+                canonicalize_and_validate_action_value(&field_path, &val, privacy_mode)?;
+            canonical_inputs.insert(key, clean_val);
+        }
+
+        Ok(Self {
+            op_generation,
+            app_id,
+            expected_version,
+            action_id,
+            canonical_inputs,
+        })
+    }
+
+    /// Construct a [`ValidatedActionEnvelope`] bound directly to a validated [`MicroAppBundle`],
+    /// verifying that `action_id` is declared in `bundle.swl_workflow.actions`.
+    pub fn for_bundle(
+        bundle: &MicroAppBundle,
+        op_generation: u64,
+        action_id: &str,
+        inputs: BTreeMap<String, serde_json::Value>,
+        privacy_mode: PrivacyMode,
+    ) -> Result<Self, MicroAppError> {
+        if !bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .any(|a| a.id() == action_id)
+        {
+            return Err(MicroAppError::DanglingReference {
+                source_field: "action_id".to_string(),
+                target_kind: "action",
+                target_id: action_id.to_string(),
+            });
+        }
+        Self::new(
+            op_generation,
+            bundle.id.clone(),
+            bundle.version,
+            action_id.to_string(),
+            inputs,
+            privacy_mode,
+        )
+    }
+
+    /// Verify that an async action's completion still targets the currently active Micro-App,
+    /// active bundle version, and latest operation generation (`P1 #8`).
+    ///
+    /// Rejects fail-closed with [`MicroAppError::ActionCompletionMismatch`] if the user
+    /// switched to another Micro-App, upgraded/rolled back the bundle version, or superseded
+    /// this operation with a newer `latest_op_gen`.
+    pub fn validate_completion_target(
+        &self,
+        active_app_id: &str,
+        active_version: u64,
+        latest_op_gen: u64,
+    ) -> Result<(), MicroAppError> {
+        validate_app_id(active_app_id)?;
+        if self.op_generation == 0 || latest_op_gen == 0 {
+            return Err(MicroAppError::ActionCompletionMismatch {
+                action_id: self.action_id.clone(),
+                reason: format!(
+                    "invalid zero operation generation (envelope={}, latest={latest_op_gen})",
+                    self.op_generation
+                ),
+            });
+        }
+        if self.expected_version == 0 || active_version == 0 {
+            return Err(MicroAppError::ActionCompletionMismatch {
+                action_id: self.action_id.clone(),
+                reason: format!(
+                    "invalid zero bundle version (envelope={}, active={active_version})",
+                    self.expected_version
+                ),
+            });
+        }
+        if self.app_id != active_app_id {
+            return Err(MicroAppError::ActionCompletionMismatch {
+                action_id: self.action_id.clone(),
+                reason: format!(
+                    "cross-app completion blocked: action bound to '{}', active app is '{active_app_id}'",
+                    self.app_id
+                ),
+            });
+        }
+        if self.expected_version != active_version {
+            return Err(MicroAppError::ActionCompletionMismatch {
+                action_id: self.action_id.clone(),
+                reason: format!(
+                    "bundle version changed for '{}': action bound to v{}, active is v{active_version}",
+                    self.app_id, self.expected_version
+                ),
+            });
+        }
+        if self.op_generation != latest_op_gen {
+            return Err(MicroAppError::ActionCompletionMismatch {
+                action_id: self.action_id.clone(),
+                reason: format!(
+                    "stale or superseded operation generation for '{}': action bound to gen {}, latest is gen {latest_op_gen}",
+                    self.app_id, self.op_generation
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Semantic trajectory polarity for an [`AmbientCurveBackdrop`].
@@ -1187,6 +1388,7 @@ pub fn validate_micro_app_bundle(
             }
             SwlAction::SpeakText { template, .. } => {
                 check_non_empty_and_safe(&format!("{prefix}.template"), template, privacy_mode)?;
+                validate_template_bindings_fail_closed(&format!("{prefix}.template"), template)?;
             }
             SwlAction::ExportLocalFile { collection, .. } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
@@ -1888,12 +2090,14 @@ fn validate_ui_node(
         }
         UiNode::Text { content, style, .. } => {
             check_non_empty_and_safe(&format!("{path}.content"), content, privacy_mode)?;
+            validate_template_bindings_fail_closed(&format!("{path}.content"), content)?;
             if let Some(st) = style {
                 check_safe_text(&format!("{path}.style"), st, privacy_mode)?;
             }
         }
         UiNode::Markdown { content, .. } => {
             check_non_empty_and_safe(&format!("{path}.content"), content, privacy_mode)?;
+            validate_template_bindings_fail_closed(&format!("{path}.content"), content)?;
         }
         UiNode::Metric {
             label,
@@ -2542,4 +2746,662 @@ pub struct MicroAppSummary {
     pub snapshot_versions: Vec<u64>,
     /// Extra UI statistics (`nodes`, `depth`).
     pub ui_stats: BTreeMap<String, usize>,
+}
+
+fn canonicalize_and_validate_action_value(
+    field_path: &str,
+    value: &serde_json::Value,
+    privacy_mode: PrivacyMode,
+) -> Result<serde_json::Value, MicroAppError> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => Ok(value.clone()),
+        serde_json::Value::Number(n) => {
+            if n.as_f64().is_none_or(|f| !f.is_finite()) {
+                return Err(MicroAppError::InvalidField {
+                    field: field_path.to_string(),
+                    reason: "numeric action input must be finite".to_string(),
+                });
+            }
+            Ok(serde_json::Value::Number(n.clone()))
+        }
+        serde_json::Value::String(s) => {
+            check_safe_text(field_path, s, privacy_mode)?;
+            Ok(serde_json::Value::String(s.clone()))
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                out.push(canonicalize_and_validate_action_value(
+                    &format!("{field_path}[{idx}]"),
+                    item,
+                    privacy_mode,
+                )?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                let sub_path = format!("{field_path}.{k}");
+                check_identifier_field(&sub_path, k)?;
+                sorted.insert(
+                    k.clone(),
+                    canonicalize_and_validate_action_value(&sub_path, v, privacy_mode)?,
+                );
+            }
+            let mut canonical_map = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                canonical_map.insert(k, v);
+            }
+            Ok(serde_json::Value::Object(canonical_map))
+        }
+    }
+}
+
+/// Fail-closed classifier for SWL action kinds (`P1 #8`): unknown action kinds classify as
+/// [`MicroAppLogicClassification::BlockedUnknownLogic`] and NEVER default to `Safe`.
+pub fn classify_action_kind_fail_closed(
+    location: &str,
+    action_kind: &str,
+) -> MicroAppLogicClassification {
+    let trimmed = action_kind.trim();
+    if !trimmed.is_empty()
+        && trimmed == action_kind
+        && CANONICAL_SWL_ACTION_TYPES.contains(&action_kind)
+    {
+        MicroAppLogicClassification::Safe
+    } else {
+        MicroAppLogicClassification::BlockedUnknownLogic {
+            location: location.to_string(),
+            token: action_kind.to_string(),
+        }
+    }
+}
+
+/// Fail-closed classifier for declarative expression / summary operators (`P1 #8`):
+/// unrecognized expression operators classify as [`MicroAppLogicClassification::BlockedUnknownLogic`].
+pub fn classify_expression_operator_fail_closed(
+    location: &str,
+    operator: &str,
+) -> MicroAppLogicClassification {
+    let trimmed = operator.trim();
+    if !trimmed.is_empty()
+        && trimmed == operator
+        && CANONICAL_EXPRESSION_OPERATORS.contains(&operator)
+    {
+        MicroAppLogicClassification::Safe
+    } else {
+        MicroAppLogicClassification::BlockedUnknownLogic {
+            location: location.to_string(),
+            token: operator.to_string(),
+        }
+    }
+}
+
+/// Validate `{{...}}` template interpolations fail-closed (`P1 #8`).
+///
+/// Only plain state/field identifier bindings (`{{field_name}}` or `{{record.field}}` matching
+/// `[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}` with no `..` or trailing `.`) are permitted. Any
+/// unrecognized expression operator (`+`, `*`, `|>`, `fn()`, `? :`, `&&`, `||`, `$`, unclosed `{{`)
+/// is rejected with [`MicroAppError::BlockedUnknownLogic`].
+pub fn validate_template_bindings_fail_closed(
+    field: &str,
+    text: &str,
+) -> Result<(), MicroAppError> {
+    let mut rest = text;
+    while let Some(open_idx) = rest.find("{{") {
+        let after_open = &rest[open_idx + 2..];
+        let Some(close_idx) = after_open.find("}}") else {
+            return Err(MicroAppError::BlockedUnknownLogic {
+                location: field.to_string(),
+                token: "unclosed '{{' template expression".to_string(),
+            });
+        };
+        let raw_expr = &after_open[..close_idx];
+        let expr = raw_expr.trim();
+        let valid_binding = !expr.is_empty()
+            && expr.len() <= 64
+            && expr
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !expr.ends_with('.')
+            && !expr.contains("..")
+            && expr
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+        if !valid_binding {
+            return Err(MicroAppError::BlockedUnknownLogic {
+                location: field.to_string(),
+                token: raw_expr.to_string(),
+            });
+        }
+        rest = &after_open[close_idx + 2..];
+    }
+    Ok(())
+}
+
+/// Inspect raw Micro-App JSON before deserialization and classify any unknown top-level field,
+/// unknown action/trigger/guardrail/widget kind, or unrecognized expression operator as
+/// [`MicroAppLogicClassification::BlockedUnknownLogic`] (`P1 #8`, fail-closed).
+pub fn preflight_classify_micro_app_json_fail_closed(
+    raw_bundle: &serde_json::Value,
+) -> MicroAppLogicClassification {
+    let Some(root_obj) = raw_bundle.as_object() else {
+        return MicroAppLogicClassification::BlockedUnknownLogic {
+            location: "$".to_string(),
+            token: "non_object_bundle_root".to_string(),
+        };
+    };
+
+    for key in root_obj.keys() {
+        if !CANONICAL_MICRO_APP_ROOT_KEYS.contains(&key.as_str()) {
+            return MicroAppLogicClassification::BlockedUnknownLogic {
+                location: format!("$.{key}"),
+                token: key.clone(),
+            };
+        }
+    }
+
+    let Some(workflow_obj) = root_obj
+        .get("swl_workflow")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return MicroAppLogicClassification::BlockedUnknownLogic {
+            location: "swl_workflow".to_string(),
+            token: "missing_or_non_object_swl_workflow".to_string(),
+        };
+    };
+
+    for wf_key in workflow_obj.keys() {
+        if !matches!(
+            wf_key.as_str(),
+            "name" | "triggers" | "actions" | "guardrails"
+        ) {
+            return MicroAppLogicClassification::BlockedUnknownLogic {
+                location: format!("swl_workflow.{wf_key}"),
+                token: wf_key.clone(),
+            };
+        }
+    }
+
+    let Some(actions_arr) = workflow_obj
+        .get("actions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return MicroAppLogicClassification::BlockedUnknownLogic {
+            location: "swl_workflow.actions".to_string(),
+            token: "missing_or_non_array_actions".to_string(),
+        };
+    };
+    for (idx, act_val) in actions_arr.iter().enumerate() {
+        let loc = format!("swl_workflow.actions[{idx}]");
+        let Some(act_obj) = act_val.as_object() else {
+            return MicroAppLogicClassification::BlockedUnknownLogic {
+                location: loc,
+                token: "non_object_action".to_string(),
+            };
+        };
+        for forbidden_logic_key in ["operator", "expression", "expr", "script", "code", "eval"] {
+            if act_obj.contains_key(forbidden_logic_key) {
+                return MicroAppLogicClassification::BlockedUnknownLogic {
+                    location: format!("{loc}.{forbidden_logic_key}"),
+                    token: forbidden_logic_key.to_string(),
+                };
+            }
+        }
+        let Some(kind) = act_obj.get("type").and_then(serde_json::Value::as_str) else {
+            return MicroAppLogicClassification::BlockedUnknownLogic {
+                location: format!("{loc}.type"),
+                token: "missing_action_type".to_string(),
+            };
+        };
+        if let blocked @ MicroAppLogicClassification::BlockedUnknownLogic { .. } =
+            classify_action_kind_fail_closed(&format!("{loc}.type"), kind)
+        {
+            return blocked;
+        }
+        if kind == "ComputeSummary" {
+            match act_obj.get("operation") {
+                Some(serde_json::Value::String(op_str)) => {
+                    if !CANONICAL_SUMMARY_OPS.contains(&op_str.as_str()) {
+                        return MicroAppLogicClassification::BlockedUnknownLogic {
+                            location: format!("{loc}.operation"),
+                            token: op_str.clone(),
+                        };
+                    }
+                }
+                Some(serde_json::Value::Object(op_map)) => {
+                    if op_map.len() != 1 || !op_map.contains_key("percent_of_goal") {
+                        let bad_tok = op_map
+                            .keys()
+                            .next()
+                            .cloned()
+                            .unwrap_or_else(|| "empty_operation_object".to_string());
+                        return MicroAppLogicClassification::BlockedUnknownLogic {
+                            location: format!("{loc}.operation"),
+                            token: bad_tok,
+                        };
+                    }
+                }
+                _ => {
+                    return MicroAppLogicClassification::BlockedUnknownLogic {
+                        location: format!("{loc}.operation"),
+                        token: "missing_or_invalid_summary_operation".to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    if let Some(triggers_val) = workflow_obj.get("triggers") {
+        let Some(triggers_arr) = triggers_val.as_array() else {
+            return MicroAppLogicClassification::BlockedUnknownLogic {
+                location: "swl_workflow.triggers".to_string(),
+                token: "non_array_triggers".to_string(),
+            };
+        };
+        for (idx, trig_val) in triggers_arr.iter().enumerate() {
+            let loc = format!("swl_workflow.triggers[{idx}].type");
+            let Some(kind) = trig_val
+                .as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return MicroAppLogicClassification::BlockedUnknownLogic {
+                    location: loc,
+                    token: "missing_trigger_type".to_string(),
+                };
+            };
+            if !CANONICAL_SWL_TRIGGER_TYPES.contains(&kind) {
+                return MicroAppLogicClassification::BlockedUnknownLogic {
+                    location: loc,
+                    token: kind.to_string(),
+                };
+            }
+        }
+    }
+
+    if let Some(guardrails_val) = workflow_obj.get("guardrails") {
+        let Some(guardrails_arr) = guardrails_val.as_array() else {
+            return MicroAppLogicClassification::BlockedUnknownLogic {
+                location: "swl_workflow.guardrails".to_string(),
+                token: "non_array_guardrails".to_string(),
+            };
+        };
+        for (idx, gr_val) in guardrails_arr.iter().enumerate() {
+            let loc = format!("swl_workflow.guardrails[{idx}].check.type");
+            let Some(kind) = gr_val
+                .as_object()
+                .and_then(|o| o.get("check"))
+                .and_then(serde_json::Value::as_object)
+                .and_then(|c| c.get("type"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return MicroAppLogicClassification::BlockedUnknownLogic {
+                    location: loc,
+                    token: "missing_guardrail_check_type".to_string(),
+                };
+            };
+            if !CANONICAL_GUARDRAIL_CHECK_TYPES.contains(&kind) {
+                return MicroAppLogicClassification::BlockedUnknownLogic {
+                    location: loc,
+                    token: kind.to_string(),
+                };
+            }
+        }
+    }
+
+    let Some(ui_val) = root_obj.get("ui_tree") else {
+        return MicroAppLogicClassification::BlockedUnknownLogic {
+            location: "ui_tree".to_string(),
+            token: "missing_ui_tree".to_string(),
+        };
+    };
+    if let Some(blocked) = classify_ui_node_json_fail_closed("ui_tree", ui_val, 1) {
+        return blocked;
+    }
+    if let Some(blocked) = classify_templates_in_value_fail_closed("$", raw_bundle) {
+        return blocked;
+    }
+
+    MicroAppLogicClassification::Safe
+}
+
+fn classify_ui_node_json_fail_closed(
+    path: &str,
+    node_val: &serde_json::Value,
+    depth: usize,
+) -> Option<MicroAppLogicClassification> {
+    if depth > MAX_UI_TREE_DEPTH + 1 {
+        return None;
+    }
+    let Some(obj) = node_val.as_object() else {
+        return Some(MicroAppLogicClassification::BlockedUnknownLogic {
+            location: path.to_string(),
+            token: "non_object_ui_node".to_string(),
+        });
+    };
+    for forbidden_key in [
+        "operator",
+        "expression",
+        "expr",
+        "script",
+        "code",
+        "eval",
+        "on_eval",
+    ] {
+        if obj.contains_key(forbidden_key) {
+            return Some(MicroAppLogicClassification::BlockedUnknownLogic {
+                location: format!("{path}.{forbidden_key}"),
+                token: forbidden_key.to_string(),
+            });
+        }
+    }
+    let Some(kind) = obj.get("type").and_then(serde_json::Value::as_str) else {
+        return Some(MicroAppLogicClassification::BlockedUnknownLogic {
+            location: format!("{path}.type"),
+            token: "missing_ui_node_type".to_string(),
+        });
+    };
+    if !CANONICAL_UI_NODE_TYPES.contains(&kind) {
+        return Some(MicroAppLogicClassification::BlockedUnknownLogic {
+            location: format!("{path}.type"),
+            token: kind.to_string(),
+        });
+    }
+    if let Some(children) = obj.get("children").and_then(serde_json::Value::as_array) {
+        for (idx, child) in children.iter().enumerate() {
+            if let Some(blocked) = classify_ui_node_json_fail_closed(
+                &format!("{path}.children[{idx}]"),
+                child,
+                depth + 1,
+            ) {
+                return Some(blocked);
+            }
+        }
+    }
+    if let Some(item_tmpl) = obj.get("item_template") {
+        if let Some(blocked) = classify_ui_node_json_fail_closed(
+            &format!("{path}.item_template"),
+            item_tmpl,
+            depth + 1,
+        ) {
+            return Some(blocked);
+        }
+    }
+    if let Some(tabs) = obj.get("tabs").and_then(serde_json::Value::as_array) {
+        for (idx, tab) in tabs.iter().enumerate() {
+            let Some(content) = tab.as_object().and_then(|t| t.get("content")) else {
+                return Some(MicroAppLogicClassification::BlockedUnknownLogic {
+                    location: format!("{path}.tabs[{idx}].content"),
+                    token: "missing_tab_content".to_string(),
+                });
+            };
+            if let Some(blocked) = classify_ui_node_json_fail_closed(
+                &format!("{path}.tabs[{idx}].content"),
+                content,
+                depth + 1,
+            ) {
+                return Some(blocked);
+            }
+        }
+    }
+    None
+}
+
+fn classify_templates_in_value_fail_closed(
+    path: &str,
+    val: &serde_json::Value,
+) -> Option<MicroAppLogicClassification> {
+    match val {
+        serde_json::Value::String(s) if s.contains("{{") => {
+            match validate_template_bindings_fail_closed(path, s) {
+                Ok(()) => None,
+                Err(MicroAppError::BlockedUnknownLogic { location, token }) => {
+                    Some(MicroAppLogicClassification::BlockedUnknownLogic { location, token })
+                }
+                Err(_) => None,
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(blocked) =
+                    classify_templates_in_value_fail_closed(&format!("{path}[{idx}]"), item)
+                {
+                    return Some(blocked);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let child_path = if path == "$" {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                if let Some(blocked) = classify_templates_in_value_fail_closed(&child_path, v) {
+                    return Some(blocked);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Fail-closed JSON decoder and validator for [`MicroAppBundle`] (`P1 #8`).
+///
+/// Classifies unknown action kinds, unknown widget/trigger/guardrail variants, unknown root keys,
+/// and unrecognized `{{...}}` expression operators as [`MicroAppError::BlockedUnknownLogic`]
+/// before schema deserialization and full [`validate_micro_app_bundle`] checks.
+pub fn decode_micro_app_bundle_fail_closed(
+    raw_json: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<MicroAppBundle, MicroAppError> {
+    let raw_val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| MicroAppError::InvalidField {
+            field: "bundle_json".to_string(),
+            reason: format!("invalid JSON syntax: {e}"),
+        })?;
+    if let MicroAppLogicClassification::BlockedUnknownLogic { location, token } =
+        preflight_classify_micro_app_json_fail_closed(&raw_val)
+    {
+        return Err(MicroAppError::BlockedUnknownLogic { location, token });
+    }
+    let bundle: MicroAppBundle =
+        serde_json::from_value(raw_val).map_err(|e| MicroAppError::InvalidField {
+            field: "bundle_json".to_string(),
+            reason: format!("schema decode failed: {e}"),
+        })?;
+    validate_micro_app_bundle(&bundle, privacy_mode)?;
+    Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice_router::{synthesize_micro_app, TIER2_BUILDER_MODEL_ID};
+    use serde_json::json;
+
+    #[test]
+    fn p1_unknown_action_kinds_and_expression_operators_classify_blocked_unknown_logic() {
+        // 1. Direct action-kind & expression-operator fail-closed classifiers.
+        assert_eq!(
+            classify_action_kind_fail_closed("actions[0].type", "AppendRecord"),
+            MicroAppLogicClassification::Safe
+        );
+        for unknown_action in [
+            "RunShellCommand",
+            "EvalExpression",
+            "SignSeedVaultSilently",
+            "HttpPost",
+            "",
+            " AppendRecord",
+        ] {
+            assert!(
+                matches!(
+                    classify_action_kind_fail_closed("actions[0].type", unknown_action),
+                    MicroAppLogicClassification::BlockedUnknownLogic { .. }
+                ),
+                "unknown action '{unknown_action}' MUST classify as BlockedUnknownLogic"
+            );
+        }
+
+        assert_eq!(
+            classify_expression_operator_fail_closed("op", "sum"),
+            MicroAppLogicClassification::Safe
+        );
+        for bad_op in ["eval", "regex_exec", "a + b", "pipe_js", "", " sum "] {
+            assert!(
+                matches!(
+                    classify_expression_operator_fail_closed("op", bad_op),
+                    MicroAppLogicClassification::BlockedUnknownLogic { .. }
+                ),
+                "unrecognized operator '{bad_op}' MUST classify as BlockedUnknownLogic"
+            );
+        }
+
+        // 2. Full bundle JSON preflight + fail-closed decode rejects unknown action kinds,
+        //    unknown summary operators, unknown widget types, and unrecognized `{{...}}` operators.
+        let valid_bundle =
+            synthesize_micro_app("Build a water tracker", None, TIER2_BUILDER_MODEL_ID);
+        let valid_val = serde_json::to_value(&valid_bundle).expect("serialize valid bundle");
+        assert_eq!(
+            preflight_classify_micro_app_json_fail_closed(&valid_val),
+            MicroAppLogicClassification::Safe
+        );
+        let roundtrip = decode_micro_app_bundle_fail_closed(
+            &serde_json::to_string(&valid_val).unwrap(),
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("canonical declarative bundle must decode");
+        assert_eq!(roundtrip.id, valid_bundle.id);
+
+        // Unknown action kind -> BlockedUnknownLogic (never Safe!).
+        let mut unknown_act_json = valid_val.clone();
+        unknown_act_json["swl_workflow"]["actions"][0]["type"] = json!("ExecuteArbitraryLogic");
+        assert!(matches!(
+            preflight_classify_micro_app_json_fail_closed(&unknown_act_json),
+            MicroAppLogicClassification::BlockedUnknownLogic { token, .. }
+                if token == "ExecuteArbitraryLogic"
+        ));
+        assert!(matches!(
+            decode_micro_app_bundle_fail_closed(
+                &serde_json::to_string(&unknown_act_json).unwrap(),
+                PrivacyMode::SovereignDeviceOnly,
+            ),
+            Err(MicroAppError::BlockedUnknownLogic { .. })
+        ));
+
+        // Unrecognized summary operator -> BlockedUnknownLogic.
+        let mut unknown_op_json = valid_val.clone();
+        unknown_op_json["swl_workflow"]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type": "ComputeSummary",
+                "id": "bad_summary",
+                "source_collection": "logs",
+                "target_metric": "m",
+                "operation": "custom_lambda_reduce"
+            }));
+        assert!(matches!(
+            preflight_classify_micro_app_json_fail_closed(&unknown_op_json),
+            MicroAppLogicClassification::BlockedUnknownLogic { token, .. }
+                if token == "custom_lambda_reduce"
+        ));
+
+        // Unrecognized expression operators inside `{{...}}` templates -> BlockedUnknownLogic.
+        for bad_template in [
+            "Total is {{ml + 250}}",
+            "Result {{ml |> to_upper}}",
+            "Call {{compute(ml)}}",
+            "Cond {{ml > 100 ? 'ok' : 'low'}}",
+            "Unclosed {{ml",
+            "Empty {{   }}",
+        ] {
+            let mut bad_bundle = valid_bundle.clone();
+            bad_bundle.swl_workflow.actions.push(SwlAction::SpeakText {
+                id: "speak_expr".to_string(),
+                template: bad_template.to_string(),
+            });
+            assert!(
+                matches!(
+                    validate_micro_app_bundle(&bad_bundle, PrivacyMode::SovereignDeviceOnly),
+                    Err(MicroAppError::BlockedUnknownLogic { .. })
+                ),
+                "template '{bad_template}' must be blocked as BlockedUnknownLogic"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_validated_action_envelope_blocks_cross_app_stale_version_and_stale_generation() {
+        let mut bundle_a =
+            synthesize_micro_app("Build a water tracker", None, TIER2_BUILDER_MODEL_ID);
+        bundle_a.id = "app_alpha".to_string();
+        bundle_a.version = 3;
+        let valid_action_id = bundle_a.swl_workflow.actions[0].id().to_string();
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("amount_ml".to_string(), json!(250));
+        inputs.insert("note".to_string(), json!("morning hydration"));
+
+        // Undeclared action_id rejected at dispatch envelope creation.
+        assert!(matches!(
+            ValidatedActionEnvelope::for_bundle(
+                &bundle_a,
+                7,
+                "undeclared_action",
+                inputs.clone(),
+                PrivacyMode::SovereignDeviceOnly,
+            ),
+            Err(MicroAppError::DanglingReference { .. })
+        ));
+
+        let env = ValidatedActionEnvelope::for_bundle(
+            &bundle_a,
+            7,
+            &valid_action_id,
+            inputs,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("valid action envelope");
+        assert_eq!(env.op_generation, 7);
+        assert_eq!(env.app_id, "app_alpha");
+        assert_eq!(env.expected_version, 3);
+        assert_eq!(env.action_id, valid_action_id);
+
+        // Exact active target match -> Permitted!
+        env.validate_completion_target("app_alpha", 3, 7)
+            .expect("matching app_id, version, and op_generation must pass");
+
+        // User switched from App A (`app_alpha`) to App B (`app_beta`) before async completion -> Rejected!
+        assert!(matches!(
+            env.validate_completion_target("app_beta", 3, 7),
+            Err(MicroAppError::ActionCompletionMismatch { reason, .. })
+                if reason.contains("cross-app completion blocked")
+        ));
+
+        // App A upgraded from v3 to v4 (or rolled back to v2) while async action ran -> Rejected!
+        assert!(matches!(
+            env.validate_completion_target("app_alpha", 4, 7),
+            Err(MicroAppError::ActionCompletionMismatch { reason, .. })
+                if reason.contains("bundle version changed")
+        ));
+        assert!(matches!(
+            env.validate_completion_target("app_alpha", 2, 7),
+            Err(MicroAppError::ActionCompletionMismatch { reason, .. })
+                if reason.contains("bundle version changed")
+        ));
+
+        // Newer operation generation 8 superseded generation 7 -> Rejected!
+        assert!(matches!(
+            env.validate_completion_target("app_alpha", 3, 8),
+            Err(MicroAppError::ActionCompletionMismatch { reason, .. })
+                if reason.contains("stale or superseded operation generation")
+        ));
+    }
 }

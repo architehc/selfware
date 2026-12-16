@@ -2683,3 +2683,312 @@ object SelfwareJsonParser {
         return null
     }
 }
+
+// MARK: - Sovereign LAN Mesh Pairing & Approval Bundles (Pass B / Pass C)
+
+/** Validated `selfware://mesh/pair?...` metadata returned by `meshParsePairingUri`. */
+data class MeshParsedPairingUri(
+    val version: Int,
+    val endpoint: String,
+    val desktopPublicKeyHex: String,
+    val fingerprint: String,
+    val fingerprintVerified: Boolean,
+    val privacyTier: String,
+    val totpCode: String,
+    val timestampMs: Long
+)
+
+/** Signed pairing handshake bundle for a Sovereign LAN desktop workstation. */
+data class MeshPairHandshakeBundle(
+    val endpoint: String,
+    val pairUrl: String,
+    val desktopPublicKeyHex: String,
+    val desktopFingerprintHex: String,
+    val deviceId: String,
+    val devicePublicKeyHex: String,
+    val deviceFingerprintHex: String,
+    val totpCode: String,
+    val timestampMs: Long,
+    val requestBodyJson: String,
+    val cloudBytesSent: Long = 0L
+)
+
+/** Signed remote tool approval decision bundle. */
+data class MeshApprovalDecisionBundle(
+    val approvalId: String,
+    val decision: String,
+    val biometricModality: String,
+    val deviceId: String,
+    val devicePublicKeyHex: String,
+    val timestampMs: Long,
+    val requestBodyJson: String,
+    val cloudBytesSent: Long = 0L
+)
+
+// MARK: - P1 #8: Fail-Closed Privacy Ledger Snapshot Schema & Parser
+
+/**
+ * Fail-closed decode outcome for `sw_mobile_privacy_ledger_json` (`P1 #8`, `AGENTS.md` Rule 3).
+ * Never fabricates `0L` cloud bytes or `true` air-gap lock when telemetry fields are absent or corrupt.
+ */
+sealed class PrivacyDecodeState {
+    abstract val badgeLabel: String
+    abstract val isVerifiedFailClosed: Boolean
+
+    data class Verified(
+        val ledger: PrivacyLedger,
+        override val badgeLabel: String = when {
+            ledger.cloudBytesSent != 0L -> "UNEXPECTED EGRESS"
+            ledger.airGapLocked && ledger.lanBytesSent == 0L -> "AIR-GAP VERIFIED"
+            ledger.privacyMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING -> "LOCAL LAN ONLY"
+            else -> "ZERO CLOUD EGRESS"
+        }
+    ) : PrivacyDecodeState() {
+        override val isVerifiedFailClosed: Boolean
+            get() = ledger.cloudBytesSent == 0L
+    }
+
+    data class UnknownBlocked(
+        val reason: String,
+        val missingOrInvalidFields: List<String> = emptyList(),
+        override val badgeLabel: String = BLOCKED_BADGE_LABEL
+    ) : PrivacyDecodeState() {
+        override val isVerifiedFailClosed: Boolean = false
+
+        companion object {
+            const val BLOCKED_BADGE_LABEL: String = "TELEMETRY INVALID · BLOCKED"
+        }
+    }
+}
+
+/**
+ * Fail-closed JSON schema validator for Rust privacy ledger telemetry (`P1 #8`).
+ *
+ * Missing, null, wrong-typed, or inconsistent `privacy_mode`, `cloud_bytes_sent`, or
+ * `air_gap_locked` fields return [PrivacyDecodeState.UnknownBlocked] (`"TELEMETRY INVALID · BLOCKED"`),
+ * NEVER defaulting missing fields to `0L` or `true`.
+ */
+object StrictPrivacySnapshotParser {
+
+    fun parseFailClosed(rawJson: String?): PrivacyDecodeState {
+        if (rawJson.isNullOrBlank()) {
+            return PrivacyDecodeState.UnknownBlocked(
+                reason = "Privacy telemetry JSON is null or blank.",
+                missingOrInvalidFields = listOf("payload")
+            )
+        }
+        val root = try {
+            JSONObject(rawJson)
+        } catch (err: Exception) {
+            return PrivacyDecodeState.UnknownBlocked(
+                reason = "Malformed privacy telemetry JSON: ${err.message ?: err.javaClass.simpleName}",
+                missingOrInvalidFields = listOf("json")
+            )
+        }
+
+        if (root.has("ok")) {
+            val okRaw = root.opt("ok")
+            if (okRaw !is Boolean || !okRaw) {
+                return PrivacyDecodeState.UnknownBlocked(
+                    reason = root.optString("error", "Core reported ok=false or invalid ok flag."),
+                    missingOrInvalidFields = listOf("ok")
+                )
+            }
+        }
+
+        val obj: JSONObject = if (root.has("ledger") && !root.isNull("ledger")) {
+            root.optJSONObject("ledger") ?: return PrivacyDecodeState.UnknownBlocked(
+                reason = "Field 'ledger' must be a JSON object.",
+                missingOrInvalidFields = listOf("ledger")
+            )
+        } else {
+            root
+        }
+
+        val invalidFields = mutableListOf<String>()
+
+        val parsedMode = parseStrictPrivacyMode(obj)
+        if (parsedMode == null) {
+            invalidFields.add("privacy_mode")
+        }
+
+        val parsedCloudBytes = parseStrictNonNegativeLong(obj, "cloud_bytes_sent", "cloudBytesSent")
+        if (parsedCloudBytes == null) {
+            invalidFields.add("cloud_bytes_sent")
+        }
+
+        val parsedAirGapLocked = parseStrictBoolean(obj, "air_gap_locked", "airGapLocked")
+        if (parsedAirGapLocked == null) {
+            invalidFields.add("air_gap_locked")
+        }
+
+        val lanFieldPresent = hasAnyNonNullKey(obj, "lan_bytes_sent", "lanBytesSent")
+        val parsedLanBytes = if (lanFieldPresent) {
+            parseStrictNonNegativeLong(obj, "lan_bytes_sent", "lanBytesSent").also {
+                if (it == null) invalidFields.add("lan_bytes_sent")
+            }
+        } else {
+            0L
+        }
+
+        val vaultEncPresent = hasAnyNonNullKey(obj, "vault_encrypted", "vaultEncrypted")
+        val parsedVaultEncrypted = if (vaultEncPresent) {
+            parseStrictBoolean(obj, "vault_encrypted", "vaultEncrypted").also {
+                if (it == null) invalidFields.add("vault_encrypted")
+            }
+        } else {
+            false
+        }
+
+        if (parsedMode != null && parsedAirGapLocked != null) {
+            if (parsedAirGapLocked && parsedMode != PrivacyMode.SOVEREIGN_DEVICE_ONLY) {
+                invalidFields.add("air_gap_locked_mode_mismatch")
+            }
+        }
+
+        if (invalidFields.isNotEmpty() || parsedMode == null || parsedCloudBytes == null || parsedAirGapLocked == null) {
+            return PrivacyDecodeState.UnknownBlocked(
+                reason = "Missing or invalid required privacy telemetry field(s): ${invalidFields.joinToString(", ")}",
+                missingOrInvalidFields = invalidFields
+            )
+        }
+
+        val models = mutableListOf<VerifiedModelEntry>()
+        val rawModels = obj.optJSONArray("verified_models")
+            ?: obj.optJSONArray("active_models")
+            ?: obj.optJSONArray("activeModels")
+        if (rawModels != null) {
+            for (i in 0 until rawModels.length()) {
+                val m = rawModels.optJSONObject(i)
+                if (m == null) {
+                    return PrivacyDecodeState.UnknownBlocked(
+                        reason = "Invalid model entry at index $i in privacy ledger.",
+                        missingOrInvalidFields = listOf("active_models[$i]")
+                    )
+                }
+                val modelId = (m.opt("model_id") as? String)?.takeIf { it.isNotBlank() }
+                    ?: (m.opt("id") as? String)?.takeIf { it.isNotBlank() }
+                    ?: "local-model-$i"
+                val shaVerified = (m.opt("sha256_verified") as? Boolean)
+                    ?: (m.opt("sha256Verified") as? Boolean)
+                    ?: false
+                val sizeBytes = parseStrictNonNegativeLong(m, "size_bytes", "sizeBytes") ?: 0L
+                models.add(
+                    VerifiedModelEntry(
+                        id = modelId,
+                        name = (m.opt("name") as? String)?.takeIf { it.isNotBlank() } ?: modelId,
+                        filename = (m.opt("filename") as? String)?.takeIf { it.isNotBlank() } ?: "$modelId.gguf",
+                        role = (m.opt("role") as? String)?.takeIf { it.isNotBlank() } ?: "verified-local-model",
+                        quantization = (m.opt("quantization") as? String)
+                            ?: (m.opt("quant_format") as? String)
+                            ?: "unknown",
+                        sizeBytes = sizeBytes,
+                        sha256 = (m.opt("sha256") as? String).orEmpty(),
+                        sha256Verified = shaVerified,
+                        loaded = (m.opt("loaded") as? Boolean) ?: true
+                    )
+                )
+            }
+        }
+
+        val kvPrecision = KvPrecision.fromJsonAny(obj.opt("kv_precision") ?: obj.opt("kvPrecision"))
+        val kvCacheBytes = parseStrictNonNegativeLong(obj, "kv_cache_bytes", "kvCacheBytes") ?: 0L
+        val kvRatioRaw = obj.opt("kv_compression_ratio") ?: obj.opt("kvCompressionRatio")
+        val kvRatio = when (kvRatioRaw) {
+            is Number -> kvRatioRaw.toDouble().takeIf { it.isFinite() && it >= 0.0 } ?: 1.0
+            else -> 1.0
+        }
+        val auditTs = ((obj.opt("last_audit_timestamp") as? String)
+            ?: (obj.opt("lastAuditTimestamp") as? String))
+            ?.takeIf { it.isNotBlank() }
+
+        return PrivacyDecodeState.Verified(
+            ledger = PrivacyLedger(
+                privacyMode = parsedMode,
+                airGapLocked = parsedAirGapLocked,
+                cloudBytesSent = parsedCloudBytes,
+                lanBytesSent = parsedLanBytes ?: 0L,
+                kvPrecision = kvPrecision,
+                kvCacheBytes = kvCacheBytes,
+                kvCompressionRatio = kvRatio,
+                vaultEncrypted = parsedVaultEncrypted ?: false,
+                activeModels = models,
+                lastAuditTimestamp = auditTs
+            )
+        )
+    }
+
+    private fun hasAnyNonNullKey(obj: JSONObject, vararg keys: String): Boolean =
+        keys.any { k -> obj.has(k) && !obj.isNull(k) }
+
+    private fun parseStrictPrivacyMode(obj: JSONObject): PrivacyMode? {
+        val raw = when {
+            obj.has("privacy_mode") && !obj.isNull("privacy_mode") -> obj.opt("privacy_mode")
+            obj.has("privacyMode") && !obj.isNull("privacyMode") -> obj.opt("privacyMode")
+            else -> return null
+        }
+        return when (raw) {
+            is Int -> when (raw) {
+                0 -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+                1 -> PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                else -> null
+            }
+            is Long -> when (raw) {
+                0L -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+                1L -> PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                else -> null
+            }
+            is Number -> {
+                val d = raw.toDouble()
+                if (!d.isFinite() || d % 1.0 != 0.0) null
+                else when (d.toInt()) {
+                    0 -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+                    1 -> PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                    else -> null
+                }
+            }
+            is String -> when (raw.trim().lowercase(Locale.US)) {
+                "sovereign_device_only", "sovereigndeviceonly", "air_gap", "airgap", "0" ->
+                    PrivacyMode.SOVEREIGN_DEVICE_ONLY
+                "allow_private_lan_pairing", "allowprivatelanpairing", "private_lan_pairing", "private_lan", "1" ->
+                    PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    private fun parseStrictNonNegativeLong(obj: JSONObject, vararg keys: String): Long? {
+        for (k in keys) {
+            if (!obj.has(k)) continue
+            if (obj.isNull(k)) return null
+            val raw = obj.opt(k)
+            return when (raw) {
+                is Long -> raw.takeIf { it >= 0L }
+                is Int -> raw.toLong().takeIf { it >= 0L }
+                is Short -> raw.toLong().takeIf { it >= 0L }
+                is Byte -> raw.toLong().takeIf { it >= 0L }
+                is Number -> {
+                    val d = raw.toDouble()
+                    if (!d.isFinite() || d % 1.0 != 0.0 || d < 0.0 || d > Long.MAX_VALUE.toDouble()) {
+                        null
+                    } else {
+                        raw.toLong().takeIf { it >= 0L }
+                    }
+                }
+                else -> null
+            }
+        }
+        return null
+    }
+
+    private fun parseStrictBoolean(obj: JSONObject, vararg keys: String): Boolean? {
+        for (k in keys) {
+            if (!obj.has(k)) continue
+            if (obj.isNull(k)) return null
+            val raw = obj.opt(k)
+            return raw as? Boolean
+        }
+        return null
+    }
+}

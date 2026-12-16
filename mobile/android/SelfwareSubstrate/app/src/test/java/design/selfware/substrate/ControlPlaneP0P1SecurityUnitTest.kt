@@ -1,0 +1,1344 @@
+package design.selfware.substrate
+
+import android.os.Build
+import android.security.keystore.KeyProperties
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.unit.dp
+import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.HardwareApprovalAssertion
+import design.selfware.substrate.bridge.MobileLifecycleEvent
+import design.selfware.substrate.bridge.MobileThermalLevel
+import design.selfware.substrate.bridge.PrivacyDecodeState
+import design.selfware.substrate.bridge.PrivacyLedger
+import design.selfware.substrate.bridge.PrivacyMode
+import design.selfware.substrate.bridge.RenderedAppState
+import design.selfware.substrate.bridge.SelfwareCoreJni
+import design.selfware.substrate.bridge.SelfwareOffMainThreadOrchestrator
+import design.selfware.substrate.bridge.SovereignLanChannelValidator
+import design.selfware.substrate.bridge.StrictPrivacySnapshotParser
+import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.bridge.StrongBoxKeystoreManager.KeyProvenance
+import design.selfware.substrate.bridge.VerifiedLanHttpResponse
+import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.ui.AllPinnedModelCatalog
+import design.selfware.substrate.ui.AndroidModelCatalogEntry
+import design.selfware.substrate.ui.ApprovalTransactionOutcome
+import design.selfware.substrate.ui.DefaultBootRecipes
+import design.selfware.substrate.ui.HonestStatusLevel
+import design.selfware.substrate.ui.LiveApprovalLifecycleState
+import design.selfware.substrate.ui.MobilePendingApproval
+import design.selfware.substrate.ui.ModelDownloadState
+import design.selfware.substrate.ui.PreviewApprovalCard
+import design.selfware.substrate.ui.RemoteApprovalTransactionCoordinator
+import design.selfware.substrate.ui.SelfwareColors
+import design.selfware.substrate.ui.SelfwareHaptics
+import design.selfware.substrate.ui.SelfwareMetrics
+import design.selfware.substrate.ui.SelfwarePalette
+import design.selfware.substrate.ui.SelfwareTypography
+import design.selfware.substrate.ui.SovereignLanControlClient
+import design.selfware.substrate.ui.SubstrateDispatchFenceController
+import design.selfware.substrate.ui.downloadResumableSha256
+import design.selfware.substrate.ui.isSovereignLanEndpoint
+import design.selfware.substrate.ui.resolveHeroAirGapBadge
+import design.selfware.substrate.ui.resolvePrivacyLedgerBadge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Comprehensive JUnit verification suite for Android Pass A–C & Security Fixes
+ * (`P0 #2`, `P0 #3`, `P0 #4`, `P1 #5`, `P1 #7`, `P1 #8`).
+ */
+class ControlPlaneP0P1SecurityUnitTest {
+
+    // =========================================================================
+    // 1. Pass A: Semantic OLED Dark Tokens, WCAG AA Contrast, Typography & 48dp
+    // =========================================================================
+
+    @Test
+    fun passA_oledSurfaceLadderIsMonotonicallyElevatedWithNoPureBlackVoid() {
+        val oled = SelfwarePalette.OledDark
+        assertEquals(Color(0xFF0D1117), oled.canvas)
+        assertEquals(Color(0xFF161B22), oled.surface)
+        assertEquals(Color(0xFF1C232D), oled.surfaceElevated)
+        assertNotNull(SelfwareColors.OledCanvas)
+        assertTrue(oled.canvas.luminance() > 0f)
+        assertTrue(oled.surface.luminance() > oled.canvas.luminance())
+        assertTrue(oled.surfaceElevated.luminance() > oled.surface.luminance())
+    }
+
+    @Test
+    fun passA_textMutedClears48To1WcagAaAcrossAllOledSurfaces() {
+        val surfaces = listOf(
+            SelfwareColors.OledCanvas,
+            SelfwareColors.Surface,
+            SelfwareColors.SurfaceElevated
+        )
+        for (bg in surfaces) {
+            val mutedRatio = SelfwareColors.contrastRatio(SelfwareColors.OledTextMuted, bg)
+            assertTrue(
+                "Expected #8B98A8 TextMuted >= 4.8:1 on $bg, got $mutedRatio",
+                mutedRatio >= 4.8
+            )
+            val secondaryRatio = SelfwareColors.contrastRatio(SelfwareColors.OledTextSecondary, bg)
+            assertTrue(
+                "Expected TextSecondary >= 7.0:1 on $bg, got $secondaryRatio",
+                secondaryRatio >= 7.0
+            )
+            val primaryRatio = SelfwareColors.contrastRatio(SelfwareColors.OledTextPrimary, bg)
+            assertTrue(
+                "Expected TextPrimary >= 12.0:1 on $bg, got $primaryRatio",
+                primaryRatio >= 12.0
+            )
+        }
+    }
+
+    @Test
+    fun passA_semanticControlPlaneStateTokensClearWcagAaOnAllOledSurfaces() {
+        assertEquals(Color(0xFF58A6FF), SelfwareColors.StateRunning)
+        assertEquals(Color(0xFFE5A93B), SelfwareColors.StateApproval)
+        assertEquals(Color(0xFF3FB950), SelfwareColors.StateVerified)
+        assertEquals(Color(0xFFF85149), SelfwareColors.StateGuardrail)
+
+        val states = listOf(
+            SelfwareColors.StateRunning,
+            SelfwareColors.StateApproval,
+            SelfwareColors.StateVerified,
+            SelfwareColors.StateGuardrail,
+            SelfwareColors.PhiAmber,
+            SelfwareColors.PhiGold
+        )
+        val surfaces = listOf(
+            SelfwareColors.OledCanvas,
+            SelfwareColors.Surface,
+            SelfwareColors.SurfaceElevated
+        )
+        for (fg in states) {
+            for (bg in surfaces) {
+                val ratio = SelfwareColors.contrastRatio(fg, bg)
+                assertTrue("State token $fg on $bg must clear 4.5:1 AA, got $ratio", ratio >= 4.5)
+            }
+        }
+    }
+
+    @Test
+    fun passA_typographyTouchTargetsAndHapticsBoundsMeetDesignConstitution() {
+        val expectedFeatures = "\"liga\" 0, \"calt\" 0, \"tnum\" 1"
+        assertEquals(48.dp, SelfwareMetrics.MinTouchTarget)
+        assertTrue(SelfwareHaptics.MAX_FEEDBACK_LATENCY_MS <= 100)
+
+        assertTrue(SelfwareTypography.Material3Typography.bodyLarge.fontSize.value >= 16f)
+        assertTrue(SelfwareTypography.Material3Typography.bodyMedium.fontSize.value >= 16f)
+
+        val monoStyles = listOf(
+            SelfwareTypography.MonoCode,
+            SelfwareTypography.MonoBadge,
+            SelfwareTypography.SectionLabel,
+            SelfwareTypography.MonoMetric,
+            SelfwareTypography.Material3Typography.labelMedium
+        )
+        for (style in monoStyles) {
+            assertTrue("Mono font size ${style.fontSize.value} < 13sp", style.fontSize.value >= 13f)
+            assertEquals(expectedFeatures, style.fontFeatureSettings)
+        }
+    }
+
+    @Test
+    fun passAC_preservesBackwardCompatiblePalettesBootRecipesAndTenModelCatalog() {
+        assertEquals(Color(0xFFF8F9FA), SelfwarePalette.Light.canvas)
+        assertEquals(Color(0xFF0A0C0F), SelfwarePalette.Dark.canvas)
+        assertEquals(4, DefaultBootRecipes.size)
+        assertTrue(DefaultBootRecipes.any { it.isLanOffload && it.id == "desktop-lan" })
+        assertEquals(10, AllPinnedModelCatalog.size)
+    }
+
+    // =========================================================================
+    // 2. P0 #2: AirGapTransferPolicyController & Active Transfer Quiescence
+    // =========================================================================
+
+    @Test
+    fun p0_2_controllerDefaultsHardLockedAndRejectsTransferInitiationFailClosed() {
+        val controller = AirGapTransferPolicyController()
+        assertTrue(controller.isHardLocked)
+        assertFalse(controller.isDownloadWindowUnlocked)
+        assertNull(controller.beginTransfer("gguf", "https://example.invalid/model.gguf"))
+        assertThrows(SecurityException::class.java) {
+            controller.beginTransferOrThrow("gguf", "https://example.invalid/model.gguf")
+        }
+    }
+
+    @Test
+    fun p0_2_engageHardLockDisconnectsConnectionsCancelsJobsInvokesNativeHookAndQuiesces() {
+        val nativeCancelledHandle = AtomicInteger(0)
+        val controller = AirGapTransferPolicyController(
+            initialHardLocked = false,
+            initialDownloadWindowUnlocked = true,
+            nativeCancelHook = { h ->
+                nativeCancelledHandle.set(h.toInt())
+                true
+            }
+        )
+        controller.registerNativeHandle(77L)
+
+        val disconnected1 = AtomicBoolean(false)
+        val disconnected2 = AtomicBoolean(false)
+        val workerStarted = CountDownLatch(1)
+        val unblockWorker = CountDownLatch(1)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val runningJob: Job = scope.launch {
+            delay(60_000L)
+        }
+
+        val h1 = controller.beginTransfer(
+            purpose = "gguf_1",
+            url = "https://huggingface.co/model1.gguf",
+            job = runningJob,
+            disconnectFn = { disconnected1.set(true) }
+        )
+        assertNotNull(h1)
+
+        val h2 = controller.beginTransfer(
+            purpose = "lan_poll",
+            url = "http://192.168.1.42:8080/api/v1/mobile/approvals",
+            disconnectFn = {
+                disconnected2.set(true)
+                unblockWorker.countDown()
+            }
+        )
+        assertNotNull(h2)
+
+        val bgThread = Thread {
+            h2!!.executeTransfer {
+                workerStarted.countDown()
+                unblockWorker.await(3, TimeUnit.SECONDS)
+            }
+        }.apply { start() }
+
+        assertTrue(workerStarted.await(2, TimeUnit.SECONDS))
+        assertEquals(2, controller.activeCount)
+
+        val receipt = controller.engageHardLockAndAwaitQuiescence(timeoutMs = 2_500L)
+        bgThread.join(2_000L)
+
+        assertTrue(receipt.locked)
+        assertEquals(2, receipt.cancelledCount)
+        assertEquals(0, receipt.activeRemaining)
+        assertTrue(receipt.quiesced)
+        assertTrue(receipt.nativeCoreCancelled)
+        assertEquals(77, nativeCancelledHandle.get())
+        assertTrue(disconnected1.get())
+        assertTrue(disconnected2.get())
+        assertTrue(runningJob.isCancelled)
+        assertNull(controller.beginTransfer("after_lock", "http://192.168.1.42:8080"))
+    }
+
+    @Test
+    fun p0_2_downloadResumableSha256AbortsMidStreamWhenHardLockEngagesWithoutPromotingPartFile() = runBlocking {
+        val tempDir = Files.createTempDirectory("sw_p0_2_dl").toFile()
+        try {
+            val controller = AirGapTransferPolicyController(
+                initialHardLocked = false,
+                initialDownloadWindowUnlocked = true
+            )
+            val entry = AndroidModelCatalogEntry(
+                id = "test-model",
+                displayName = "Test Model",
+                filename = "test-model.gguf",
+                role = "Test",
+                quantization = "Q4",
+                approxSizeBytes = 1024L * 1024L,
+                minRamGiB = 4,
+                expectedSha256 = "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759",
+                downloadUrl = "https://huggingface.co/test/test-model.gguf"
+            )
+
+            val firstChunkRead = CountDownLatch(1)
+            val releaseSecondRead = CountDownLatch(1)
+            val connDisconnected = AtomicBoolean(false)
+
+            val slowStream = object : InputStream() {
+                private var chunksEmitted = 0
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (chunksEmitted == 0) {
+                        chunksEmitted++
+                        val n = minOf(len, 1024)
+                        for (i in 0 until n) b[off + i] = 0x42
+                        firstChunkRead.countDown()
+                        return n
+                    }
+                    releaseSecondRead.await(3, TimeUnit.SECONDS)
+                    if (connDisconnected.get()) {
+                        throw java.io.IOException("Socket closed by disconnect()")
+                    }
+                    return -1
+                }
+
+                override fun read(): Int = -1
+            }
+
+            val fakeConn = FakeHttpURLConnection(
+                url = URL(entry.downloadUrl),
+                statusCode = 200,
+                responseStream = slowStream,
+                onDisconnect = {
+                    connDisconnected.set(true)
+                    releaseSecondRead.countDown()
+                }
+            )
+
+            val states = Collections.synchronizedList(mutableListOf<ModelDownloadState>())
+            val dlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val dlJob = dlScope.launch {
+                try {
+                    downloadResumableSha256(
+                        entry = entry,
+                        modelsDir = tempDir,
+                        policyController = controller,
+                        connectionFactory = { fakeConn },
+                        onState = { states.add(it) }
+                    )
+                } catch (_: CancellationException) {
+                    // Expected on hard-lock cancellation
+                }
+            }
+
+            assertTrue(firstChunkRead.await(2, TimeUnit.SECONDS))
+            val receipt = controller.engageHardLockAndAwaitQuiescence(timeoutMs = 2_000L)
+            dlJob.join()
+
+            assertTrue(receipt.locked)
+            assertTrue(receipt.cancelledCount >= 1)
+            assertEquals(0, receipt.activeRemaining)
+            assertTrue(receipt.quiesced)
+            assertTrue(connDisconnected.get())
+            assertFalse("Unverified .part file must NEVER be promoted on hard-lock abort", File(tempDir, entry.filename).exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p0_2_policyEpochBumpInvalidatesHandleEvenAcrossUnlockLockReunlockCycle() {
+        val controller = AirGapTransferPolicyController(
+            initialHardLocked = false,
+            initialDownloadWindowUnlocked = true
+        )
+        val handle = controller.beginTransferOrThrow("gguf", "https://huggingface.co/m.gguf")
+        controller.engageHardLockAndAwaitQuiescence(timeoutMs = 500L)
+        controller.unlockDownloadWindow()
+
+        assertTrue("Old-epoch handle must remain permanently cancelled after re-unlock", handle.isCancelled)
+        assertThrows(SecurityException::class.java) {
+            handle.ensurePermittedOrThrow()
+        }
+    }
+
+    // =========================================================================
+    // 3. P0 #3: Transactional, Nonce-Bound, Hardware-Attested Remote Approval
+    // =========================================================================
+
+    @Test
+    fun p0_3_previewSandboxCardNeverMutatesLiveApprovalsOrSynthesizesServerReceipt() {
+        val liveCard = makeValidLiveApproval("appr_live_01")
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = listOf(PreviewApprovalCard),
+            initialLiveApprovals = listOf(liveCard),
+            policyController = unlockedController()
+        )
+        var signerInvoked = false
+        var remoteInvoked = false
+
+        val outcome = coordinator.executeDecision(
+            approval = PreviewApprovalCard,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { _, _ ->
+                signerInvoked = true
+                null
+            },
+            onSubmitRemoteDecision = { _, _, _, _ ->
+                remoteInvoked = true
+                null
+            }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.PreviewSandboxSimulated)
+        assertTrue(coordinator.previewSandboxBanner.orEmpty().contains("[PREVIEW SANDBOX]"))
+        assertFalse(signerInvoked)
+        assertFalse(remoteInvoked)
+        assertNull("Preview sandbox must never set live lastReceipt", coordinator.lastReceipt)
+        assertEquals(1, coordinator.livePendingApprovals.size)
+    }
+
+    @Test
+    fun p0_3_nullHardwareSignatureBlocksFailClosedKeepsCardPendingAndFiresGuardrail() {
+        val liveCard = makeValidLiveApproval("appr_live_null_sig")
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = emptyList(),
+            initialLiveApprovals = listOf(liveCard),
+            policyController = unlockedController()
+        )
+        var guardrailFired = false
+
+        val outcome = coordinator.executeDecision(
+            approval = liveCard,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { _, _ -> null },
+            onSubmitRemoteDecision = { _, _, _, _ ->
+                VerifiedLanHttpResponse(200, """{"ok":true}""", "0".repeat(64), "a".repeat(64), "192.168.1.10")
+            },
+            onGuardrailHaptic = { guardrailFired = true }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.BlockedFailClosed)
+        assertTrue(guardrailFired)
+        assertEquals(1, coordinator.livePendingApprovals.size)
+        assertEquals(LiveApprovalLifecycleState.PENDING, coordinator.stateFor(liveCard.approvalId))
+        assertNull("Must NEVER set Approved once when signature is null", coordinator.lastReceipt)
+        assertTrue(
+            coordinator.blockedBanner.orEmpty().startsWith("BLOCKED: Hardware signature or server receipt missing")
+        )
+    }
+
+    @Test
+    fun p0_3_shortOrBlankServerNonceIsRejectedFailClosedBeforeSigning() {
+        val diff = "@@ -1 +1 @@\n-old\n+new"
+        val badNonceCard = MobilePendingApproval(
+            approvalId = "appr_short_nonce",
+            toolName = "file_edit",
+            riskLabel = "[writes workspace]",
+            summary = "Short nonce test",
+            diffOrPreview = diff,
+            payloadSha256 = SovereignLanChannelValidator.computeApprovalPayloadSha256("file_edit", diff),
+            serverNonce = "short_12345",
+            isLocalPreview = false
+        )
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = emptyList(),
+            initialLiveApprovals = listOf(badNonceCard),
+            policyController = unlockedController()
+        )
+        var signerCalled = false
+
+        val outcome = coordinator.executeDecision(
+            approval = badNonceCard,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { _, _ ->
+                signerCalled = true
+                null
+            }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.BlockedFailClosed)
+        assertFalse(signerCalled)
+        assertEquals(1, coordinator.livePendingApprovals.size)
+        assertNull(coordinator.lastReceipt)
+    }
+
+    @Test
+    fun p0_3_mismatchedPayloadSha256AgainstDiffIsRejectedFailClosed() {
+        val liveCard = makeValidLiveApproval("appr_tampered_diff").copy(
+            diffOrPreview = "@@ -1 +1 @@\n+rm -rf /"
+        )
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = emptyList(),
+            initialLiveApprovals = listOf(liveCard),
+            policyController = unlockedController()
+        )
+        val keyPair = generateTestEcKeyPair()
+
+        val outcome = coordinator.executeDecision(
+            approval = liveCard,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { item, dec ->
+                signTestAssertion(keyPair, item, dec, KeyProvenance.HARDWARE_STRONGBOX)
+            }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.BlockedFailClosed)
+        assertEquals(1, coordinator.livePendingApprovals.size)
+        assertNull(coordinator.lastReceipt)
+    }
+
+    @Test
+    fun p0_3_softwareFallbackAndLegacyMigratedProvenanceAreRejectedFailClosed() {
+        val keyPair = generateTestEcKeyPair()
+        for (disallowedProvenance in listOf(KeyProvenance.SOFTWARE_FALLBACK, KeyProvenance.LEGACY_MIGRATED)) {
+            val card = makeValidLiveApproval("appr_${disallowedProvenance.name}")
+            val coordinator = RemoteApprovalTransactionCoordinator(
+                initialPreviewApprovals = emptyList(),
+                initialLiveApprovals = listOf(card),
+                policyController = unlockedController()
+            )
+            val outcome = coordinator.executeDecision(
+                approval = card,
+                decision = "once",
+                airGapHardLock = false,
+                onSignHardwareApproval = { item, dec ->
+                    signTestAssertion(keyPair, item, dec, disallowedProvenance)
+                },
+                onSubmitRemoteDecision = { _, _, _, _ ->
+                    VerifiedLanHttpResponse(200, """{"ok":true}""", "0".repeat(64), "a".repeat(64), "192.168.1.10")
+                }
+            )
+            assertTrue("Must reject $disallowedProvenance", outcome is ApprovalTransactionOutcome.BlockedFailClosed)
+            assertEquals(1, coordinator.livePendingApprovals.size)
+            assertNull(coordinator.lastReceipt)
+        }
+    }
+
+    @Test
+    fun p0_3_forgedEcdsaSignatureOrSoftwareSeedStringIsRejectedFailClosed() {
+        val card = makeValidLiveApproval("appr_forged_sig")
+        val keyPair = generateTestEcKeyPair()
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = emptyList(),
+            initialLiveApprovals = listOf(card),
+            policyController = unlockedController()
+        )
+
+        val forgedAssertion = HardwareApprovalAssertion(
+            signatureBase64 = Base64.getEncoder().encodeToString("software-biometric-seed-12345".toByteArray()),
+            publicKeyBase64 = Base64.getEncoder().encodeToString(keyPair.public.encoded),
+            nonce = card.serverNonce,
+            payloadSha256 = card.payloadSha256,
+            provenance = KeyProvenance.HARDWARE_STRONGBOX,
+            approvalId = card.approvalId,
+            decision = "once"
+        )
+
+        val outcome = coordinator.executeDecision(
+            approval = card,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { _, _ -> forgedAssertion },
+            onSubmitRemoteDecision = { _, _, _, _ ->
+                VerifiedLanHttpResponse(200, """{"ok":true}""", "0".repeat(64), "a".repeat(64), "192.168.1.10")
+            }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.BlockedFailClosed)
+        assertEquals(1, coordinator.livePendingApprovals.size)
+        assertNull(coordinator.lastReceipt)
+    }
+
+    @Test
+    fun p0_3_non2xxServerResponseRevertsToPendingAndNeverRemovesLiveCard() {
+        val card = makeValidLiveApproval("appr_http_500")
+        val keyPair = generateTestEcKeyPair()
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = emptyList(),
+            initialLiveApprovals = listOf(card),
+            policyController = unlockedController()
+        )
+
+        val outcome = coordinator.executeDecision(
+            approval = card,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { item, dec ->
+                signTestAssertion(keyPair, item, dec, KeyProvenance.HARDWARE_TEE)
+            },
+            onSubmitRemoteDecision = { _, _, _, _ ->
+                VerifiedLanHttpResponse(503, """{"error":"desktop busy"}""", "0".repeat(64), "b".repeat(64), "192.168.1.10")
+            }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.BlockedFailClosed)
+        assertEquals(1, coordinator.livePendingApprovals.size)
+        assertEquals(LiveApprovalLifecycleState.PENDING, coordinator.stateFor(card.approvalId))
+        assertNull(coordinator.lastReceipt)
+    }
+
+    @Test
+    fun p0_3_verifiedHardwareSignatureAndAuthenticated2xxReceiptCommitsAndRemovesLiveCard() {
+        val card = makeValidLiveApproval("appr_verified_200")
+        val keyPair = generateTestEcKeyPair()
+        val coordinator = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = listOf(PreviewApprovalCard),
+            initialLiveApprovals = listOf(card),
+            policyController = unlockedController()
+        )
+        var verifiedHaptic = false
+
+        val outcome = coordinator.executeDecision(
+            approval = card,
+            decision = "once",
+            airGapHardLock = false,
+            onSignHardwareApproval = { item, dec ->
+                signTestAssertion(keyPair, item, dec, KeyProvenance.HARDWARE_STRONGBOX)
+            },
+            onSubmitRemoteDecision = { _, _, _, _ ->
+                VerifiedLanHttpResponse(
+                    statusCode = 200,
+                    bodyUtf8 = """{"ok":true,"receipt":"Desktop committed appr_verified_200"}""",
+                    bodySha256 = "c".repeat(64),
+                    transcriptMacHex = "d".repeat(64),
+                    pinnedIpLiteral = "192.168.1.10"
+                )
+            },
+            onVerifiedHaptic = { verifiedHaptic = true }
+        )
+
+        assertTrue(outcome is ApprovalTransactionOutcome.CommittedRemoteReceipt)
+        assertTrue(verifiedHaptic)
+        assertTrue(coordinator.livePendingApprovals.isEmpty())
+        assertEquals(1, coordinator.previewApprovals.size)
+        assertEquals(LiveApprovalLifecycleState.APPROVED, coordinator.stateFor(card.approvalId))
+        assertEquals("Desktop committed appr_verified_200", coordinator.lastReceipt)
+        assertNull(coordinator.blockedBanner)
+    }
+
+    // =========================================================================
+    // 4. P0 #4: SovereignLanChannelValidator (DNS Rebinding, Pinning, No-Redirect, MAC)
+    // =========================================================================
+
+    @Test
+    fun p0_4_syntacticValidatorBlocksCredentialsTraversalAndDottedIpHostSpoofing() {
+        val forbiddenUrls = listOf(
+            "ftp://192.168.1.10:8080/api",
+            "http://admin:secret@192.168.1.10:8080/api",
+            "http://192.168.1.10@evil.com:8080/api",
+            "http://10.1.2.3.attacker.com:8080/api",
+            "http://10.1.2.3.evil.local:8080/api",
+            "http://192.168.1.1.rebind.ts.net:8080/api",
+            "http://.local:8080/api",
+            "http://workstation..local:8080/api",
+            "http://192.168.1.10:8080/api/../../etc/passwd",
+            "http://0177.0.0.1:8080/api",
+            "http://2130706433:8080/api",
+            "https://api.openai.com/v1/chat"
+        )
+        for (bad in forbiddenUrls) {
+            assertThrows("Expected syntactic SecurityException for $bad", SecurityException::class.java) {
+                SovereignLanChannelValidator.validateSyntactic(bad)
+            }
+            assertFalse("isSovereignLanEndpoint must reject $bad", isSovereignLanEndpoint(bad))
+        }
+    }
+
+    @Test
+    fun p0_4_cloudMetadataImdsAddressesAreHardBlockedAcrossIpv4TailscaleCgnatAndIpv6() {
+        val imdsEndpoints = listOf(
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
+            "http://0.0.0.0:8080/"
+        )
+        for (imds in imdsEndpoints) {
+            assertThrows("IMDS endpoint must be blocked: $imds", SecurityException::class.java) {
+                SovereignLanChannelValidator.resolveAndPinEndpoint(imds)
+            }
+        }
+    }
+
+    @Test
+    fun p0_4_dnsRebindingSinglePublicAndDualRecordMixedResolutionAreHardBlockedBeforeSocketOpen() {
+        val dualRebindResolver: (String) -> Array<InetAddress> = {
+            arrayOf(
+                InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 5)),
+                InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+            )
+        }
+        val wanIpv6Resolver: (String) -> Array<InetAddress> = {
+            arrayOf(InetAddress.getByName("2001:4860:4860::8888"))
+        }
+        val imdsRebindResolver: (String) -> Array<InetAddress> = {
+            arrayOf(InetAddress.getByAddress(byteArrayOf(100, 100, 100, 200.toByte())))
+        }
+        val emptyResolver: (String) -> Array<InetAddress> = { emptyArray() }
+
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.resolveAndPinEndpoint("http://workstation.local:8080/api", dualRebindResolver)
+        }
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.resolveAndPinEndpoint("http://node.ts.net:8080/api", wanIpv6Resolver)
+        }
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.resolveAndPinEndpoint("http://box.lan:8080/api", imdsRebindResolver)
+        }
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.resolveAndPinEndpoint("http://box.local:8080/api", emptyResolver)
+        }
+    }
+
+    @Test
+    fun p0_4_validLanAndTailscaleHostsPinDirectlyToVerifiedIpLiteralWithHostHeader() {
+        val privateResolver: (String) -> Array<InetAddress> = { host ->
+            when (host) {
+                "mac-studio.local" -> arrayOf(
+                    InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 50, 12))
+                )
+                "devbox.tailnet.ts.net" -> arrayOf(
+                    InetAddress.getByAddress(byteArrayOf(100, 96, 14, 8))
+                )
+                "ula-box.lan" -> arrayOf(
+                    InetAddress.getByName("fd12:3456:789a::42")
+                )
+                else -> error("unexpected host $host")
+            }
+        }
+
+        val pinnedLan = SovereignLanChannelValidator.resolveAndPinEndpoint(
+            "http://mac-studio.local:8844/api/v1/mobile/approvals?limit=10",
+            privateResolver
+        )
+        assertEquals("192.168.50.12", pinnedLan.pinnedIpLiteral)
+        assertEquals("http://192.168.50.12:8844/api/v1/mobile/approvals?limit=10", pinnedLan.pinnedUrl)
+        assertEquals("mac-studio.local:8844", pinnedLan.hostHeader)
+
+        val pinnedTailscale = SovereignLanChannelValidator.resolveAndPinEndpoint(
+            "http://devbox.tailnet.ts.net:9000/status",
+            privateResolver
+        )
+        assertEquals("100.96.14.8", pinnedTailscale.pinnedIpLiteral)
+        assertEquals("http://100.96.14.8:9000/status", pinnedTailscale.pinnedUrl)
+
+        val pinnedUla = SovereignLanChannelValidator.resolveAndPinEndpoint(
+            "http://ula-box.lan:8080/health",
+            privateResolver
+        )
+        assertTrue(pinnedUla.pinnedIpLiteral.startsWith("[fd12:"))
+        assertEquals("ula-box.lan:8080", pinnedUla.hostHeader)
+    }
+
+    @Test
+    fun p0_4_authenticatedTransportPinsSocketDisablesRedirectsAndRejects3xxFailClosed() {
+        val sessionKey = ByteArray(32) { (it + 1).toByte() }
+        val nonce = "nonce_redirect_block_0001"
+        var capturedConnectedUrl: URL? = null
+        var capturedFollowRedirects: Boolean? = null
+        var capturedHostHeader: String? = null
+
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+                endpointUrl = "http://desktop.local:8080/api/v1/mobile/approvals",
+                method = "GET",
+                requestNonce = nonce,
+                sessionKey = sessionKey,
+                policyController = unlockedController(),
+                dnsResolver = {
+                    arrayOf(InetAddress.getByAddress(byteArrayOf(10, 0, 0, 44)))
+                },
+                connectionFactory = { url ->
+                    capturedConnectedUrl = url
+                    FakeHttpURLConnection(
+                        url = url,
+                        statusCode = 302,
+                        responseHeaders = mapOf("Location" to "https://evil.attacker.com/steal")
+                    ).also { conn ->
+                        conn.onConnectHook = {
+                            capturedFollowRedirects = conn.instanceFollowRedirects
+                            capturedHostHeader = conn.getRequestProperty("Host")
+                        }
+                    }
+                }
+            )
+        }
+
+        assertEquals("http://10.0.0.44:8080/api/v1/mobile/approvals", capturedConnectedUrl?.toString())
+        assertEquals(false, capturedFollowRedirects)
+        assertEquals("desktop.local:8080", capturedHostHeader)
+    }
+
+    @Test
+    fun p0_4_mutualTranscriptMacRejectsMissingOrTamperedResponseMacAndAcceptsValidMac() {
+        val sessionKey = ByteArray(32) { (0xA0 + it).toByte() }
+        val nonce = "server_nonce_1234567890"
+        val path = "/api/v1/mobile/approvals"
+        val respBody = """{"approvals":[]}"""
+        val respBodyBytes = respBody.toByteArray(StandardCharsets.UTF_8)
+        val respSha = SovereignLanChannelValidator.computeApprovalPayloadSha256("", "").let {
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(respBodyBytes)
+                .joinToString("") { b -> "%02x".format(b) }
+        }
+        val validMac = SovereignLanChannelValidator.computeTranscriptMacHex(
+            sessionKey = sessionKey,
+            method = "GET",
+            pathWithQuery = path,
+            nonce = nonce,
+            bodySha256 = respSha
+        )
+
+        // 1. Missing MAC header -> rejected fail-closed
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+                endpointUrl = "http://192.168.1.25:8080$path",
+                method = "GET",
+                requestNonce = nonce,
+                sessionKey = sessionKey,
+                policyController = unlockedController(),
+                connectionFactory = { url ->
+                    FakeHttpURLConnection(url, 200, ByteArrayInputStream(respBodyBytes), emptyMap())
+                }
+            )
+        }
+
+        // 2. Tampered MAC header -> rejected fail-closed
+        assertThrows(SecurityException::class.java) {
+            SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+                endpointUrl = "http://192.168.1.25:8080$path",
+                method = "GET",
+                requestNonce = nonce,
+                sessionKey = sessionKey,
+                policyController = unlockedController(),
+                connectionFactory = { url ->
+                    FakeHttpURLConnection(
+                        url = url,
+                        statusCode = 200,
+                        responseStream = ByteArrayInputStream(respBodyBytes),
+                        responseHeaders = mapOf(SovereignLanChannelValidator.HEADER_TRANSCRIPT_MAC to "0".repeat(64))
+                    )
+                }
+            )
+        }
+
+        // 3. Valid mutual transcript MAC -> verified 200 response
+        val verified = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+            endpointUrl = "http://192.168.1.25:8080$path",
+            method = "GET",
+            requestNonce = nonce,
+            sessionKey = sessionKey,
+            policyController = unlockedController(),
+            connectionFactory = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    statusCode = 200,
+                    responseStream = ByteArrayInputStream(respBodyBytes),
+                    responseHeaders = mapOf(SovereignLanChannelValidator.HEADER_TRANSCRIPT_MAC to validMac)
+                )
+            }
+        )
+        assertEquals(200, verified.statusCode)
+        assertEquals(validMac, verified.transcriptMacHex)
+        assertEquals("192.168.1.25", verified.pinnedIpLiteral)
+    }
+
+    @Test
+    fun p0_4_parseAndVerifyRemoteApprovalsRejectsTamperedDiffHashShortNonceAndSmuggledPreviewFlag() {
+        val diff = "@@ -1 +1 @@\n-foo\n+bar"
+        val goodSha = SovereignLanChannelValidator.computeApprovalPayloadSha256("file_edit", diff)
+
+        val validJson = """
+            {"approvals":[{
+              "approval_id":"appr_1",
+              "tool_name":"file_edit",
+              "risk_label":"[writes workspace]",
+              "summary":"Safe edit",
+              "diff_or_preview":"@@ -1 +1 @@\n-foo\n+bar",
+              "payload_sha256":"$goodSha",
+              "server_nonce":"nonce_abcdefgh12345678"
+            }]}
+        """.trimIndent()
+        val parsed = SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(validJson)
+        assertEquals(1, parsed.size)
+        assertFalse(parsed.first().isLocalPreview)
+
+        // Tampered diff with stale SHA-256 -> rejected fail-closed
+        val tamperedJson = validJson.replace("+bar", "+malicious_command")
+        assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(tamperedJson)
+        }
+
+        // Smuggled is_local_preview=true from remote peer -> rejected fail-closed
+        val smuggledPreviewJson = org.json.JSONArray().put(
+            org.json.JSONObject()
+                .put("approval_id", "appr_2")
+                .put("tool_name", "file_edit")
+                .put("diff_or_preview", diff)
+                .put("payload_sha256", goodSha)
+                .put("server_nonce", "nonce_abcdefgh12345678")
+                .put("is_local_preview", true)
+        ).toString()
+        val smuggledErr = assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(smuggledPreviewJson)
+        }
+        assertTrue(smuggledErr.message.orEmpty().contains("isLocalPreview"))
+
+        // Malformed JSON from hostile peer -> wrapped in SecurityException fail-closed
+        assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson("[{broken_json")
+        }
+    }
+
+    // =========================================================================
+    // 5. P1 #5: Urgent Cancellation, Lifecycle Signals & Off-Main-Thread Guard
+    // =========================================================================
+
+    @Test
+    fun p1_5_urgentJniWrappersAreFailSafeAndOffMainThreadOrchestratorRunsOnBackgroundWorker() = runBlocking {
+        assertFalse(SelfwareCoreJni.cancelActiveOperation(0L))
+        assertFalse(
+            SelfwareCoreJni.notifyLifecycleUrgent(
+                handle = 0L,
+                event = MobileLifecycleEvent.MEMORY_WARNING,
+                thermalLevel = MobileThermalLevel.SERIOUS
+            )
+        )
+
+        val callerThread = Thread.currentThread().name
+        val workerThreadName = SelfwareOffMainThreadOrchestrator.executeOffMainThread(Dispatchers.IO) {
+            assertFalse(SelfwareOffMainThreadOrchestrator.isOnAndroidMainThread())
+            Thread.currentThread().name
+        }
+        assertTrue(workerThreadName.isNotEmpty())
+        assertTrue(callerThread.isNotEmpty())
+    }
+
+    // =========================================================================
+    // 6. P1 #7: Serialized StrongBox Key Provisioning & Explicit KeyProvenance
+    // =========================================================================
+
+    @Test
+    fun p1_7_concurrentMultiThreadProvisioningSerializesViaLockFileAndGeneratesSingleAtomicKey() {
+        val lockDir = Files.createTempDirectory("sw_p1_7_keystore").toFile()
+        try {
+            val generateCount = AtomicInteger(0)
+            val threads = 16
+            val startGate = CountDownLatch(1)
+            val pool = Executors.newFixedThreadPool(threads)
+
+            val tasks = (0 until threads).map {
+                Callable {
+                    startGate.await(3, TimeUnit.SECONDS)
+                    StrongBoxKeystoreManager.serializedCheckOrProvisionKeyBlob(
+                        lockDir = lockDir,
+                        blobFilename = "selfware_vault_key_v1.gcm",
+                        unwrapExisting = { storedBytes ->
+                            StrongBoxKeystoreManager.KeyProvisionResult(
+                                key32 = storedBytes.copyOf(32),
+                                strongBoxBacked = true,
+                                provenance = KeyProvenance.HARDWARE_STRONGBOX
+                            )
+                        },
+                        wrapFresh = { freshKey32 ->
+                            generateCount.incrementAndGet()
+                            Thread.sleep(15L)
+                            freshKey32.copyOf() to KeyProvenance.HARDWARE_STRONGBOX
+                        }
+                    )
+                }
+            }
+
+            val futures = tasks.map { pool.submit(it) }
+            startGate.countDown()
+            val results = futures.map { it.get(10, TimeUnit.SECONDS) }
+            pool.shutdownNow()
+
+            assertEquals("Serialized lock must ensure key generation runs exactly once", 1, generateCount.get())
+            assertTrue(File(lockDir, StrongBoxKeystoreManager.PROVISION_LOCK_FILENAME).exists())
+            val firstKey = results.first().key32
+            assertEquals(32, firstKey.size)
+            results.forEach { res ->
+                assertArrayEquals(firstKey, res.key32)
+                assertEquals(KeyProvenance.HARDWARE_STRONGBOX, res.provenance)
+                assertTrue(res.strongBoxBacked)
+            }
+        } finally {
+            lockDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p1_7_classifyKeyProvenanceRecordsHardwareStrongBoxTeeLegacyMigratedAndSoftwareHonestly() {
+        assertEquals(
+            KeyProvenance.HARDWARE_STRONGBOX,
+            StrongBoxKeystoreManager.classifyKeyProvenance(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_STRONGBOX,
+                insideSecureHardware = true
+            )
+        )
+        assertEquals(
+            KeyProvenance.HARDWARE_TEE,
+            StrongBoxKeystoreManager.classifyKeyProvenance(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                insideSecureHardware = true
+            )
+        )
+        assertEquals(
+            KeyProvenance.LEGACY_MIGRATED,
+            StrongBoxKeystoreManager.classifyKeyProvenance(
+                sdkInt = Build.VERSION_CODES.R,
+                securityLevel = null,
+                insideSecureHardware = true,
+                isLegacyMigrated = true
+            )
+        )
+        assertEquals(
+            KeyProvenance.SOFTWARE_FALLBACK,
+            StrongBoxKeystoreManager.classifyKeyProvenance(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                insideSecureHardware = false
+            )
+        )
+        assertEquals(
+            KeyProvenance.SOFTWARE_FALLBACK,
+            StrongBoxKeystoreManager.classifyKeyProvenance(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = null,
+                insideSecureHardware = null,
+                isLegacyMigrated = false
+            )
+        )
+    }
+
+    // =========================================================================
+    // 7. P1 #8: Fail-Closed StrictPrivacySnapshotParser & Renderer Fencing
+    // =========================================================================
+
+    @Test
+    fun p1_8_strictPrivacySnapshotParserBlocksMissingPrivacyModeCloudBytesOrAirGapLockedFailClosed() {
+        val missingMode = """{"cloud_bytes_sent":0,"air_gap_locked":true}"""
+        val missingCloudBytes = """{"privacy_mode":0,"air_gap_locked":true}"""
+        val missingAirGapLocked = """{"privacy_mode":0,"cloud_bytes_sent":0}"""
+        val stringTypedCloudBytes = """{"privacy_mode":0,"cloud_bytes_sent":"0","air_gap_locked":true}"""
+        val stringTypedAirGap = """{"privacy_mode":0,"cloud_bytes_sent":0,"air_gap_locked":"true"}"""
+        val negativeCloudBytes = """{"privacy_mode":0,"cloud_bytes_sent":-5,"air_gap_locked":true}"""
+        val inconsistentLockMode = """{"privacy_mode":"allow_private_lan_pairing","cloud_bytes_sent":0,"air_gap_locked":true}"""
+
+        val invalidPayloads = listOf(
+            null,
+            "",
+            "{malformed",
+            missingMode,
+            missingCloudBytes,
+            missingAirGapLocked,
+            stringTypedCloudBytes,
+            stringTypedAirGap,
+            negativeCloudBytes,
+            inconsistentLockMode
+        )
+
+        for (payload in invalidPayloads) {
+            val state = StrictPrivacySnapshotParser.parseFailClosed(payload)
+            assertTrue(
+                "Payload must fail closed as UnknownBlocked: $payload -> $state",
+                state is PrivacyDecodeState.UnknownBlocked
+            )
+            assertEquals("TELEMETRY INVALID · BLOCKED", state.badgeLabel)
+            assertFalse(state.isVerifiedFailClosed)
+        }
+    }
+
+    @Test
+    fun p1_8_strictPrivacySnapshotParserVerifiesValidPayloadAndBadgeResolversReflectBlockedAndOsTx() {
+        val validJson = """
+            {
+              "ok": true,
+              "ledger": {
+                "privacy_mode": 0,
+                "air_gap_locked": true,
+                "cloud_bytes_sent": 0,
+                "lan_bytes_sent": 0,
+                "vault_encrypted": true,
+                "kv_precision": "rotated_q4_0",
+                "kv_cache_bytes": 1048576,
+                "kv_compression_ratio": 3.56,
+                "active_models": []
+              }
+            }
+        """.trimIndent()
+
+        val decoded = StrictPrivacySnapshotParser.parseFailClosed(validJson)
+        assertTrue(decoded is PrivacyDecodeState.Verified)
+        val verifiedLedger = (decoded as PrivacyDecodeState.Verified).ledger
+        assertEquals(PrivacyMode.SOVEREIGN_DEVICE_ONLY, verifiedLedger.privacyMode)
+        assertTrue(verifiedLedger.airGapLocked)
+        assertEquals(0L, verifiedLedger.cloudBytesSent)
+
+        // When OS UID TX bytes == 0 -> AIR-GAP VERIFIED
+        val cleanBadge = resolvePrivacyLedgerBadge(
+            ledger = verifiedLedger,
+            airGapHardLock = true,
+            sovereignLanPairingEnabled = false,
+            uidTxBytes = 0L,
+            ledgerMeasured = true,
+            decodeState = decoded
+        )
+        assertEquals("AIR-GAP VERIFIED", cleanBadge.label)
+        assertEquals(HonestStatusLevel.VERIFIED, cleanBadge.level)
+
+        // When OS UID TX bytes > 0 during Air-Gap -> OS EGRESS OBSERVED (BLOCKED)
+        val osLeakBadge = resolvePrivacyLedgerBadge(
+            ledger = verifiedLedger,
+            airGapHardLock = true,
+            sovereignLanPairingEnabled = false,
+            uidTxBytes = 512L,
+            ledgerMeasured = true,
+            decodeState = decoded
+        )
+        assertEquals("OS EGRESS OBSERVED", osLeakBadge.label)
+        assertEquals(HonestStatusLevel.BLOCKED, osLeakBadge.level)
+
+        // When decodeState is UnknownBlocked -> TELEMETRY INVALID · BLOCKED (even if fallback ledger had 0L)
+        val fallbackZeroLedger = PrivacyLedger(
+            privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            airGapLocked = true,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            kvPrecision = KvPrecision.ROTATED_Q4_0,
+            kvCacheBytes = 0L,
+            kvCompressionRatio = 3.56,
+            vaultEncrypted = true,
+            activeModels = emptyList()
+        )
+        val brokenState = StrictPrivacySnapshotParser.parseFailClosed("""{"privacy_mode":0}""")
+        val blockedBadge = resolvePrivacyLedgerBadge(
+            ledger = fallbackZeroLedger,
+            airGapHardLock = true,
+            sovereignLanPairingEnabled = false,
+            uidTxBytes = 0L,
+            ledgerMeasured = true,
+            decodeState = brokenState
+        )
+        assertEquals("TELEMETRY INVALID · BLOCKED", blockedBadge.label)
+        assertEquals(HonestStatusLevel.BLOCKED, blockedBadge.level)
+
+        val heroBlocked = resolveHeroAirGapBadge(
+            airGapHardLock = true,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            uidTxBytes = 0L,
+            ledgerMeasured = true,
+            decodeState = brokenState
+        )
+        assertEquals("TELEMETRY INVALID · BLOCKED", heroBlocked.label)
+        assertEquals(HonestStatusLevel.BLOCKED, heroBlocked.level)
+    }
+
+    @Test
+    fun p1_8_substrateDispatchFenceDropsStaleGenerationWrongAppIdAndWrongVersionCompletions() {
+        val fence = SubstrateDispatchFenceController(initialAppId = "migraine_tracker", initialVersion = 3L)
+
+        val op1 = fence.beginFencedOperation(stateKey = "pain", previousStateValue = "2")
+        val op2 = fence.beginFencedOperation(stateKey = "pain", previousStateValue = "4")
+        assertTrue(op2.opGeneration > op1.opGeneration)
+
+        // op1 was superseded by op2 -> must be dropped!
+        assertFalse(fence.tryCommitCompletion(op1, RenderedAppState(appId = "migraine_tracker", version = 3)))
+        assertEquals(1, fence.droppedStaleCompletionCount)
+
+        // Wrong appId in result -> dropped!
+        assertFalse(fence.tryCommitCompletion(op2, RenderedAppState(appId = "other_app", version = 3)))
+        assertEquals(2, fence.droppedStaleCompletionCount)
+
+        // Fresh op3 on active app/version commits cleanly
+        val op3 = fence.beginFencedOperation(stateKey = "pain", previousStateValue = "4")
+        assertTrue(fence.tryCommitCompletion(op3, RenderedAppState(appId = "migraine_tracker", version = 3)))
+
+        // Duplicate replay of op3 -> dropped!
+        assertFalse(fence.tryCommitCompletion(op3, RenderedAppState(appId = "migraine_tracker", version = 3)))
+
+        // Context switch to new app/version fences out in-flight token from previous version
+        val opBeforeUpgrade = fence.beginFencedOperation(stateKey = "pain", previousStateValue = "5")
+        fence.updateActiveContext(appId = "migraine_tracker", version = 4L)
+        assertFalse(fence.shouldAcceptCompletion(opBeforeUpgrade))
+        assertFalse(fence.tryCommitCompletion(opBeforeUpgrade, RenderedAppState(appId = "migraine_tracker", version = 4)))
+    }
+
+    @Test
+    fun p1_8_substrateDispatchFenceRollsBackOptimisticWidgetStateWithoutClobberingNewerKeyEdits() {
+        val fence = SubstrateDispatchFenceController(initialAppId = "habit_coach", initialVersion = 2L)
+        val liveWidgetState = mutableMapOf("notifications_enabled" to "false", "intensity" to "3")
+        val checklistOverrides = mutableMapOf("item_1" to false)
+
+        // 1. Optimistically flip toggle true -> dispatch fails -> rolls back to "false"
+        val toggleToken = fence.beginFencedOperation(
+            stateKey = "notifications_enabled",
+            previousStateValue = "false"
+        )
+        liveWidgetState["notifications_enabled"] = "true"
+        val toggleRolledBack = fence.rollbackOnDispatchFailure(
+            token = toggleToken,
+            onRestoreStateValue = { k, restored -> liveWidgetState[k] = restored.orEmpty() }
+        )
+        assertTrue(toggleRolledBack)
+        assertEquals("false", liveWidgetState["notifications_enabled"])
+        assertEquals(1, fence.rollbackCount)
+
+        // 2. Optimistic checklist toggle -> dispatch fails -> rolls back checklist override
+        val checkToken = fence.beginFencedOperation(
+            checklistItemId = "item_1",
+            previousChecked = false,
+            hadPreviousChecklistOverride = true
+        )
+        checklistOverrides["item_1"] = true
+        val checkRolledBack = fence.rollbackOnDispatchFailure(
+            token = checkToken,
+            onRestoreChecklistOverride = { id, prev, _ -> checklistOverrides[id] = prev ?: false }
+        )
+        assertTrue(checkRolledBack)
+        assertEquals(false, checklistOverrides["item_1"])
+        assertEquals(2, fence.rollbackCount)
+
+        // 3. If a newer op already edited "intensity" to "9", a late failure of older op must NOT clobber "9"
+        val olderSliderOp = fence.beginFencedOperation(stateKey = "intensity", previousStateValue = "3")
+        liveWidgetState["intensity"] = "6"
+        val newerSliderOp = fence.beginFencedOperation(stateKey = "intensity", previousStateValue = "6")
+        liveWidgetState["intensity"] = "9"
+
+        val olderRolledBack = fence.rollbackOnDispatchFailure(
+            token = olderSliderOp,
+            onRestoreStateValue = { k, restored -> liveWidgetState[k] = restored.orEmpty() }
+        )
+        assertFalse("Stale op failure must not overwrite newer user edit on same key", olderRolledBack)
+        assertEquals("9", liveWidgetState["intensity"])
+        assertTrue(fence.tryCommitCompletion(newerSliderOp, RenderedAppState(appId = "habit_coach", version = 2)))
+    }
+
+    // =========================================================================
+    // Test Helpers & Fakes
+    // =========================================================================
+
+    private fun unlockedController(): AirGapTransferPolicyController =
+        AirGapTransferPolicyController(initialHardLocked = false, initialDownloadWindowUnlocked = true)
+
+    private fun makeValidLiveApproval(approvalId: String): MobilePendingApproval {
+        val tool = "file_edit"
+        val diff = "@@ -10,2 +10,2 @@\n-val timeout = 0\n+val timeout = 5000"
+        return MobilePendingApproval(
+            approvalId = approvalId,
+            toolName = tool,
+            riskLabel = "[writes workspace]",
+            summary = "Update timeout constant",
+            diffOrPreview = diff,
+            payloadSha256 = SovereignLanChannelValidator.computeApprovalPayloadSha256(tool, diff),
+            serverNonce = "srv_nonce_${approvalId}_9876543210",
+            isLocalPreview = false
+        )
+    }
+
+    private fun generateTestEcKeyPair(): KeyPair {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        return kpg.generateKeyPair()
+    }
+
+    private fun signTestAssertion(
+        keyPair: KeyPair,
+        approval: MobilePendingApproval,
+        decision: String,
+        provenance: KeyProvenance
+    ): HardwareApprovalAssertion {
+        val challenge = StrongBoxKeystoreManager.canonicalApprovalChallengeBytes(
+            approvalId = approval.approvalId,
+            decision = decision,
+            nonce = approval.serverNonce,
+            payloadSha256 = approval.payloadSha256
+        )
+        val signer = Signature.getInstance(StrongBoxKeystoreManager.ECDSA_SHA256_ALGORITHM)
+        signer.initSign(keyPair.private)
+        signer.update(challenge)
+        val sig = signer.sign()
+        return HardwareApprovalAssertion(
+            signatureBase64 = Base64.getEncoder().encodeToString(sig),
+            publicKeyBase64 = Base64.getEncoder().encodeToString(keyPair.public.encoded),
+            nonce = approval.serverNonce,
+            payloadSha256 = approval.payloadSha256,
+            provenance = provenance,
+            approvalId = approval.approvalId,
+            decision = decision
+        )
+    }
+
+    private class FakeHttpURLConnection(
+        url: URL,
+        private val statusCode: Int,
+        private val responseStream: InputStream = ByteArrayInputStream(ByteArray(0)),
+        private val responseHeaders: Map<String, String> = emptyMap(),
+        private val onDisconnect: () -> Unit = {}
+    ) : HttpURLConnection(url) {
+        private val requestProps = mutableMapOf<String, String>()
+        private val outBuffer = ByteArrayOutputStream()
+        var onConnectHook: (() -> Unit)? = null
+
+        override fun connect() {
+            connected = true
+            onConnectHook?.invoke()
+        }
+
+        override fun disconnect() {
+            connected = false
+            onDisconnect()
+        }
+
+        override fun usingProxy(): Boolean = false
+
+        override fun setRequestProperty(key: String?, value: String?) {
+            if (key != null && value != null) {
+                requestProps[key] = value
+            }
+        }
+
+        override fun getRequestProperty(key: String?): String? =
+            if (key != null) requestProps[key] else null
+
+        override fun getOutputStream(): OutputStream {
+            connect()
+            return outBuffer
+        }
+
+        override fun getResponseCode(): Int {
+            connect()
+            return statusCode
+        }
+
+        override fun getInputStream(): InputStream {
+            connect()
+            return responseStream
+        }
+
+        override fun getErrorStream(): InputStream = responseStream
+
+        override fun getHeaderField(name: String?): String? {
+            if (name == null) return null
+            return responseHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+        }
+    }
+}

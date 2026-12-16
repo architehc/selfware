@@ -25,6 +25,9 @@ typedef struct {
     JNIEnv *env;
     jobject callback_obj;
     jmethodID on_token_method;
+    jthrowable pending_exception;
+    bool cancelled_by_callback;
+    bool jni_exception_occurred;
 } JniTokenContext;
 
 static size_t decode_utf8_step(const unsigned char *p, uint32_t *out_cp) {
@@ -86,7 +89,8 @@ static size_t decode_utf8_step(const unsigned char *p, uint32_t *out_cp) {
 
 /*
  * Convert standard UTF-8 (including 4-byte supplementary emojis) to a JNI jstring
- * via UTF-16 NewString so Android ART CheckJNI never rejects 4-byte UTF-8 sequences.
+ * strictly via UTF-16 NewString so Android ART CheckJNI never encounters Modified-UTF-8
+ * incompatibilities or rejects 4-byte UTF-8 sequences.
  */
 static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
     if (utf8 == NULL) {
@@ -94,7 +98,6 @@ static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
     }
 
     const unsigned char *p = (const unsigned char *)utf8;
-    int all_ascii = 1;
     size_t utf16_len = 0u;
 
     while (*p != '\0') {
@@ -102,15 +105,10 @@ static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
             ++utf16_len;
             ++p;
         } else {
-            all_ascii = 0;
             uint32_t cp = 0u;
             p += decode_utf8_step(p, &cp);
             utf16_len += (cp >= 0x10000u) ? 2u : 1u;
         }
-    }
-
-    if (all_ascii) {
-        return (*env)->NewStringUTF(env, utf8);
     }
 
     if (utf16_len > (size_t)INT32_MAX) {
@@ -150,10 +148,13 @@ static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
 }
 
 /*
- * Decode a Java jstring (UTF-16) to a heap-allocated NUL-terminated standard UTF-8 string
- * (converting surrogate pairs into 4-byte UTF-8 instead of JNI's CESU-8 Modified UTF-8).
+ * Decode a Java jstring (UTF-16 via GetStringChars + GetStringLength) to a heap-allocated
+ * NUL-terminated standard UTF-8 string:
+ * - Surrogate pairs (0xD800..0xDBFF + 0xDC00..0xDFFF) -> 4-byte UTF-8 (U+10000..U+10FFFF).
+ * - Lone surrogates -> U+FFFD (0xEF 0xBF 0xBD), never invalid UTF-8.
+ * - Embedded U+0000 -> 0x20 (' ') without Modified-UTF-8 0xC0 0x80 corruption or early NUL cut.
  */
-static char *jstring_dup_utf8(JNIEnv *env, jstring jstr) {
+static char *jstring_to_utf8_alloc(JNIEnv *env, jstring jstr) {
     if (jstr == NULL) {
         return NULL;
     }
@@ -184,6 +185,11 @@ static char *jstring_dup_utf8(JNIEnv *env, jstring jstr) {
         } else {
             utf8_len += 3u;
         }
+    }
+
+    if (utf8_len > (SIZE_MAX - 1u)) {
+        (*env)->ReleaseStringChars(env, jstr, u16);
+        return NULL;
     }
 
     char *out = (char *)malloc(utf8_len + 1u);
@@ -234,6 +240,10 @@ static char *jstring_dup_utf8(JNIEnv *env, jstring jstr) {
     return out;
 }
 
+static inline char *jstring_dup_utf8(JNIEnv *env, jstring jstr) {
+    return jstring_to_utf8_alloc(env, jstr);
+}
+
 static void zeroize_and_free_cstr(char *buf) {
     if (buf == NULL) {
         return;
@@ -245,38 +255,66 @@ static void zeroize_and_free_cstr(char *buf) {
     free(buf);
 }
 
-static void jni_token_trampoline(const char *token_utf8, void *user_data) {
-    if (token_utf8 == NULL || user_data == NULL) {
-        return;
+static bool jni_token_trampoline_v2(const char *token_utf8, void *user_data) {
+    if (user_data == NULL) {
+        return false;
     }
     JniTokenContext *ctx = (JniTokenContext *)user_data;
-    if (ctx->env == NULL || ctx->callback_obj == NULL || ctx->on_token_method == NULL) {
-        return;
+    if (ctx->cancelled_by_callback || ctx->jni_exception_occurred) {
+        return false;
+    }
+    if (token_utf8 == NULL || ctx->env == NULL || ctx->callback_obj == NULL || ctx->on_token_method == NULL) {
+        return true;
     }
     if ((*ctx->env)->ExceptionCheck(ctx->env)) {
-        return;
+        ctx->jni_exception_occurred = true;
+        ctx->pending_exception = (*ctx->env)->ExceptionOccurred(ctx->env);
+        (*ctx->env)->ExceptionClear(ctx->env);
+        return false;
     }
     jstring jtoken = new_jstring_from_utf8(ctx->env, token_utf8);
     if (jtoken == NULL) {
-        return;
+        if ((*ctx->env)->ExceptionCheck(ctx->env)) {
+            ctx->jni_exception_occurred = true;
+            ctx->pending_exception = (*ctx->env)->ExceptionOccurred(ctx->env);
+            (*ctx->env)->ExceptionClear(ctx->env);
+        }
+        return false;
     }
-    (void)(*ctx->env)->CallBooleanMethod(ctx->env, ctx->callback_obj, ctx->on_token_method, jtoken);
-    (*ctx->env)->DeleteLocalRef(ctx->env, jtoken);
+    jboolean keep_going = (*ctx->env)->CallBooleanMethod(
+        ctx->env,
+        ctx->callback_obj,
+        ctx->on_token_method,
+        jtoken
+    );
     if ((*ctx->env)->ExceptionCheck(ctx->env)) {
-        return;
+        ctx->jni_exception_occurred = true;
+        ctx->pending_exception = (*ctx->env)->ExceptionOccurred(ctx->env);
+        (*ctx->env)->ExceptionClear(ctx->env);
+        (*ctx->env)->DeleteLocalRef(ctx->env, jtoken);
+        return false;
     }
+    (*ctx->env)->DeleteLocalRef(ctx->env, jtoken);
+    if (keep_going == JNI_FALSE) {
+        ctx->cancelled_by_callback = true;
+        return false;
+    }
+    return true;
 }
 
-static void init_token_context(
+static void init_token_context_v2(
     JNIEnv *env,
     jobject callback,
     JniTokenContext *ctx,
-    SwMobileTokenCallback *out_fn,
+    SwMobileTokenCallbackV2 *out_fn,
     void **out_user_data
 ) {
     ctx->env = NULL;
     ctx->callback_obj = NULL;
     ctx->on_token_method = NULL;
+    ctx->pending_exception = NULL;
+    ctx->cancelled_by_callback = false;
+    ctx->jni_exception_occurred = false;
     *out_fn = NULL;
     *out_user_data = NULL;
 
@@ -286,6 +324,8 @@ static void init_token_context(
     jclass cb_cls = (*env)->GetObjectClass(env, callback);
     if (cb_cls == NULL) {
         if ((*env)->ExceptionCheck(env)) {
+            ctx->jni_exception_occurred = true;
+            ctx->pending_exception = (*env)->ExceptionOccurred(env);
             (*env)->ExceptionClear(env);
         }
         return;
@@ -294,6 +334,8 @@ static void init_token_context(
     (*env)->DeleteLocalRef(env, cb_cls);
     if (mid == NULL) {
         if ((*env)->ExceptionCheck(env)) {
+            ctx->jni_exception_occurred = true;
+            ctx->pending_exception = (*env)->ExceptionOccurred(env);
             (*env)->ExceptionClear(env);
         }
         return;
@@ -301,7 +343,7 @@ static void init_token_context(
     ctx->env = env;
     ctx->callback_obj = callback;
     ctx->on_token_method = mid;
-    *out_fn = jni_token_trampoline;
+    *out_fn = jni_token_trampoline_v2;
     *out_user_data = ctx;
 }
 
@@ -316,6 +358,21 @@ static jstring take_rust_json_to_jstring(JNIEnv *env, char *raw) {
     jstring result = new_jstring_from_utf8(env, raw);
     sw_mobile_free_string(raw);
     return result;
+}
+
+static jstring finalize_token_call_result(JNIEnv *env, JniTokenContext *ctx, char *raw) {
+    if (ctx != NULL && ctx->jni_exception_occurred) {
+        if (raw != NULL) {
+            sw_mobile_free_string(raw);
+        }
+        if (ctx->pending_exception != NULL) {
+            (*env)->Throw(env, ctx->pending_exception);
+            (*env)->DeleteLocalRef(env, ctx->pending_exception);
+            ctx->pending_exception = NULL;
+        }
+        return NULL;
+    }
+    return take_rust_json_to_jstring(env, raw);
 }
 
 static SwMobileHandle *handle_from_jlong(jlong raw_handle) {
@@ -442,11 +499,17 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp(
     }
 
     JniTokenContext token_ctx;
-    SwMobileTokenCallback cb_fn = NULL;
+    SwMobileTokenCallbackV2 cb_fn = NULL;
     void *cb_user_data = NULL;
-    init_token_context(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+    init_token_context_v2(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+    if (token_ctx.jni_exception_occurred) {
+        zeroize_and_free_cstr(neural_c);
+        zeroize_and_free_cstr(target_c);
+        zeroize_and_free_cstr(prompt_c);
+        return finalize_token_call_result(env, &token_ctx, NULL);
+    }
 
-    char *raw = sw_mobile_build_or_edit_micro_app(
+    char *raw = sw_mobile_build_or_edit_micro_app_v2(
         handle_from_jlong(handle),
         prompt_c,
         target_c,
@@ -459,7 +522,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp(
     zeroize_and_free_cstr(target_c);
     zeroize_and_free_cstr(prompt_c);
 
-    return take_rust_json_to_jstring(env, raw);
+    return finalize_token_call_result(env, &token_ctx, raw);
 }
 
 JNIEXPORT jstring JNICALL
@@ -548,6 +611,37 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent(
     return (jint)sw_mobile_on_lifecycle_event(handle_from_jlong(handle), (uint32_t)event_code);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeCancelActive(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    return sw_mobile_cancel_active(handle_from_jlong(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeNotifyLifecycleUrgent(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jint lifecycle_code,
+    jint thermal_code
+) {
+    (void)env;
+    (void)thiz;
+    if (lifecycle_code < 0 || thermal_code < 0) {
+        return JNI_FALSE;
+    }
+    uint8_t lc = lifecycle_code > 3 ? 3u : (uint8_t)lifecycle_code;
+    uint8_t tc = thermal_code > 3 ? 3u : (uint8_t)thermal_code;
+    return sw_mobile_notify_lifecycle_urgent(handle_from_jlong(handle), lc, tc)
+        ? JNI_TRUE
+        : JNI_FALSE;
+}
+
 JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLoadModels(
     JNIEnv *env,
@@ -595,11 +689,16 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand(
     }
 
     JniTokenContext token_ctx;
-    SwMobileTokenCallback cb_fn = NULL;
+    SwMobileTokenCallbackV2 cb_fn = NULL;
     void *cb_user_data = NULL;
-    init_token_context(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+    init_token_context_v2(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+    if (token_ctx.jni_exception_occurred) {
+        zeroize_and_free_cstr(active_app_id_c);
+        zeroize_and_free_cstr(transcript_c);
+        return finalize_token_call_result(env, &token_ctx, NULL);
+    }
 
-    char *raw = sw_mobile_voice_command(
+    char *raw = sw_mobile_voice_command_v2(
         handle_from_jlong(handle),
         transcript_c,
         active_app_id_c,
@@ -609,7 +708,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand(
 
     zeroize_and_free_cstr(active_app_id_c);
     zeroize_and_free_cstr(transcript_c);
-    return take_rust_json_to_jstring(env, raw);
+    return finalize_token_call_result(env, &token_ctx, raw);
 }
 
 JNIEXPORT jstring JNICALL
@@ -628,21 +727,63 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandWithCont
     if (transcript_utf8 == NULL) {
         return NULL;
     }
-    char *transcript_c = jstring_dup_utf8(env, transcript_utf8);
+    char *transcript_c = jstring_to_utf8_alloc(env, transcript_utf8);
     if (transcript_c == NULL) {
         return NULL;
     }
-    char *active_app_id_c = active_app_id_utf8 != NULL ? jstring_dup_utf8(env, active_app_id_utf8) : NULL;
-    char *active_ws_id_c = active_ws_id_utf8 != NULL ? jstring_dup_utf8(env, active_ws_id_utf8) : NULL;
-    char *ux_c = ux_context_json_utf8 != NULL ? jstring_dup_utf8(env, ux_context_json_utf8) : NULL;
-    char *vis_c = vision_digest_json_utf8 != NULL ? jstring_dup_utf8(env, vision_digest_json_utf8) : NULL;
+    char *active_app_id_c = NULL;
+    if (active_app_id_utf8 != NULL) {
+        active_app_id_c = jstring_to_utf8_alloc(env, active_app_id_utf8);
+        if (active_app_id_c == NULL) {
+            zeroize_and_free_cstr(transcript_c);
+            return NULL;
+        }
+    }
+    char *active_ws_id_c = NULL;
+    if (active_ws_id_utf8 != NULL) {
+        active_ws_id_c = jstring_to_utf8_alloc(env, active_ws_id_utf8);
+        if (active_ws_id_c == NULL) {
+            zeroize_and_free_cstr(active_app_id_c);
+            zeroize_and_free_cstr(transcript_c);
+            return NULL;
+        }
+    }
+    char *ux_c = NULL;
+    if (ux_context_json_utf8 != NULL) {
+        ux_c = jstring_to_utf8_alloc(env, ux_context_json_utf8);
+        if (ux_c == NULL) {
+            zeroize_and_free_cstr(active_ws_id_c);
+            zeroize_and_free_cstr(active_app_id_c);
+            zeroize_and_free_cstr(transcript_c);
+            return NULL;
+        }
+    }
+    char *vis_c = NULL;
+    if (vision_digest_json_utf8 != NULL) {
+        vis_c = jstring_to_utf8_alloc(env, vision_digest_json_utf8);
+        if (vis_c == NULL) {
+            zeroize_and_free_cstr(ux_c);
+            zeroize_and_free_cstr(active_ws_id_c);
+            zeroize_and_free_cstr(active_app_id_c);
+            zeroize_and_free_cstr(transcript_c);
+            return NULL;
+        }
+    }
 
     JniTokenContext token_ctx;
-    SwMobileTokenCallback cb_fn = NULL;
+    SwMobileTokenCallbackV2 cb_fn = NULL;
     void *cb_user_data = NULL;
-    init_token_context(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+    init_token_context_v2(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+    if (token_ctx.jni_exception_occurred) {
+        zeroize_and_free_cstr(vis_c);
+        zeroize_and_free_cstr(ux_c);
+        zeroize_and_free_cstr(active_ws_id_c);
+        zeroize_and_free_cstr(active_app_id_c);
+        zeroize_and_free_cstr(transcript_c);
+        return finalize_token_call_result(env, &token_ctx, NULL);
+    }
 
-    char *raw = sw_mobile_voice_command_with_context(
+    char *raw = sw_mobile_voice_command_with_context_v2(
         handle_from_jlong(handle),
         transcript_c,
         active_app_id_c,
@@ -658,7 +799,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandWithCont
     zeroize_and_free_cstr(active_ws_id_c);
     zeroize_and_free_cstr(active_app_id_c);
     zeroize_and_free_cstr(transcript_c);
-    return take_rust_json_to_jstring(env, raw);
+    return finalize_token_call_result(env, &token_ctx, raw);
 }
 
 JNIEXPORT jstring JNICALL
@@ -1627,7 +1768,12 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDetectClarificationJ
     }
     char *locale_c = NULL;
     if (locale_currency_utf8 != NULL) {
-        locale_c = jstring_dup_utf8(env, locale_currency_utf8);
+        locale_c = jstring_to_utf8_alloc(env, locale_currency_utf8);
+        if (locale_c == NULL) {
+            zeroize_and_free_cstr(inst_c);
+            zeroize_and_free_cstr(app_c);
+            return NULL;
+        }
     }
     char *raw = sw_mobile_detect_clarification_json(inst_c, app_c, locale_c);
     zeroize_and_free_cstr(inst_c);
@@ -1677,11 +1823,20 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeComputeAmbientCurveJ
     }
     char *subj_c = NULL;
     if (subject_utf8 != NULL) {
-        subj_c = jstring_dup_utf8(env, subject_utf8);
+        subj_c = jstring_to_utf8_alloc(env, subject_utf8);
+        if (subj_c == NULL) {
+            zeroize_and_free_cstr(vals_c);
+            return NULL;
+        }
     }
     char *win_c = NULL;
     if (window_label_utf8 != NULL) {
-        win_c = jstring_dup_utf8(env, window_label_utf8);
+        win_c = jstring_to_utf8_alloc(env, window_label_utf8);
+        if (win_c == NULL) {
+            zeroize_and_free_cstr(subj_c);
+            zeroize_and_free_cstr(vals_c);
+            return NULL;
+        }
     }
     char *raw = sw_mobile_compute_ambient_curve_json(vals_c, subj_c, win_c);
     zeroize_and_free_cstr(vals_c);
@@ -1895,7 +2050,11 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqSignChallengeJson(
     }
     char *ctx_c = NULL;
     if (context_utf8 != NULL) {
-        ctx_c = jstring_dup_utf8(env, context_utf8);
+        ctx_c = jstring_to_utf8_alloc(env, context_utf8);
+        if (ctx_c == NULL) {
+            zeroize_and_free_cstr(msg_c);
+            return NULL;
+        }
     }
     char *raw = sw_mobile_pq_sign_challenge_json(handle_from_jlong(handle), msg_c, ctx_c);
     zeroize_and_free_cstr(msg_c);
@@ -1924,7 +2083,13 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqVerifySignatureJso
     }
     char *ctx_c = NULL;
     if (context_utf8 != NULL) {
-        ctx_c = jstring_dup_utf8(env, context_utf8);
+        ctx_c = jstring_to_utf8_alloc(env, context_utf8);
+        if (ctx_c == NULL) {
+            zeroize_and_free_cstr(vk_c);
+            zeroize_and_free_cstr(msg_c);
+            zeroize_and_free_cstr(sig_c);
+            return NULL;
+        }
     }
     char *raw = sw_mobile_pq_verify_signature_json(vk_c, msg_c, ctx_c, sig_c);
     zeroize_and_free_cstr(vk_c);
@@ -1949,7 +2114,11 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqSealBackupJson(
     }
     char *aad_c = NULL;
     if (aad_label_utf8 != NULL) {
-        aad_c = jstring_dup_utf8(env, aad_label_utf8);
+        aad_c = jstring_to_utf8_alloc(env, aad_label_utf8);
+        if (aad_c == NULL) {
+            zeroize_and_free_cstr(plain_c);
+            return NULL;
+        }
     }
     char *raw = sw_mobile_pq_seal_backup_json(handle_from_jlong(handle), plain_c, aad_c);
     zeroize_and_free_cstr(plain_c);
@@ -1997,11 +2166,18 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildCapabilityPromp
 ) {
     (void)clazz;
     char *map_c = device_service_map_json_or_null != NULL
-        ? jstring_dup_utf8(env, device_service_map_json_or_null)
+        ? jstring_to_utf8_alloc(env, device_service_map_json_or_null)
         : NULL;
+    if (device_service_map_json_or_null != NULL && map_c == NULL) {
+        return NULL;
+    }
     char *app_c = app_id_or_null != NULL
-        ? jstring_dup_utf8(env, app_id_or_null)
+        ? jstring_to_utf8_alloc(env, app_id_or_null)
         : NULL;
+    if (app_id_or_null != NULL && app_c == NULL) {
+        zeroize_and_free_cstr(map_c);
+        return NULL;
+    }
     char *raw = sw_mobile_build_capability_prompt_json(
         handle_from_jlong(handle),
         map_c,
@@ -2131,7 +2307,10 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBenchmarkLiveInferen
     jint num_tokens
 ) {
     (void)clazz;
-    char *kv_c = kv_precision_utf8 ? jstring_dup_utf8(env, kv_precision_utf8) : NULL;
+    char *kv_c = kv_precision_utf8 != NULL ? jstring_to_utf8_alloc(env, kv_precision_utf8) : NULL;
+    if (kv_precision_utf8 != NULL && kv_c == NULL) {
+        return NULL;
+    }
     uint32_t toks = num_tokens > 0 ? (uint32_t)num_tokens : 512u;
     char *raw = sw_mobile_benchmark_live_inference_json(
         handle_from_jlong(handle),
@@ -2153,8 +2332,11 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunVerifiedDevicePro
 ) {
     (void)clazz;
     char *sensor_c = host_sensor_json_or_null != NULL
-        ? jstring_dup_utf8(env, host_sensor_json_or_null)
+        ? jstring_to_utf8_alloc(env, host_sensor_json_or_null)
         : NULL;
+    if (host_sensor_json_or_null != NULL && sensor_c == NULL) {
+        return NULL;
+    }
     char *raw = sw_mobile_run_verified_device_probe_json(
         handle_from_jlong(handle),
         sensor_c
@@ -2297,9 +2479,21 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeConfirmBiometricInte
     jstring proof_json_utf8
 ) {
     (void)clazz;
-    char *nonce_c = jstring_dup_utf8(env, nonce_utf8);
-    char *opt_c = selected_option_utf8 != NULL ? jstring_dup_utf8(env, selected_option_utf8) : NULL;
-    char *proof_c = jstring_dup_utf8(env, proof_json_utf8);
+    char *nonce_c = nonce_utf8 != NULL ? jstring_to_utf8_alloc(env, nonce_utf8) : NULL;
+    if (nonce_utf8 != NULL && nonce_c == NULL) {
+        return NULL;
+    }
+    char *opt_c = selected_option_utf8 != NULL ? jstring_to_utf8_alloc(env, selected_option_utf8) : NULL;
+    if (selected_option_utf8 != NULL && opt_c == NULL) {
+        zeroize_and_free_cstr(nonce_c);
+        return NULL;
+    }
+    char *proof_c = proof_json_utf8 != NULL ? jstring_to_utf8_alloc(env, proof_json_utf8) : NULL;
+    if (proof_json_utf8 != NULL && proof_c == NULL) {
+        zeroize_and_free_cstr(opt_c);
+        zeroize_and_free_cstr(nonce_c);
+        return NULL;
+    }
     char *raw = sw_mobile_confirm_biometric_intent_json(
         handle_from_jlong(handle),
         nonce_c,
@@ -2400,7 +2594,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
         }
     }
     if (!lib) {
-        return (*env)->NewStringUTF(
+        return new_jstring_from_utf8(
             env,
             "{\"ok\":true,\"available\":false,\"passed\":false,\"reason\":\"no OpenCL library loaded\"}"
         );
@@ -2460,7 +2654,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
         snprintf(out, sizeof(out),
                  "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"missing OpenCL 1.2 entry points\"}",
                  loaded_lib);
-        return (*env)->NewStringUTF(env, out);
+        return new_jstring_from_utf8(env, out);
     }
 
     cl_platform_id plat = NULL;
@@ -2469,7 +2663,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
         snprintf(out, sizeof(out),
                  "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL platforms\"}",
                  loaded_lib);
-        return (*env)->NewStringUTF(env, out);
+        return new_jstring_from_utf8(env, out);
     }
 
     char plat_name[128] = "unknown";
@@ -2486,7 +2680,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
             snprintf(out, sizeof(out),
                      "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL devices\"}",
                      loaded_lib);
-            return (*env)->NewStringUTF(env, out);
+            return new_jstring_from_utf8(env, out);
         }
     }
 
@@ -2579,7 +2773,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
         out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
     }
     snprintf(out + pos, sizeof(out) - pos, "\"}");
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 
 JNIEXPORT void JNICALL
@@ -2930,7 +3124,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         (long long)nnapi_feature_level, opencl_platforms
     );
 
-    jstring res = (*env)->NewStringUTF(env, out);
+    jstring res = new_jstring_from_utf8(env, out);
     free(out);
     return res;
 }

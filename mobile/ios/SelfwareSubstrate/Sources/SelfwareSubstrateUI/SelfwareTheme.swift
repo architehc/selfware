@@ -7,15 +7,16 @@ import UIKit
 import AppKit
 #endif
 
-/// Architectural Light + Dark ("Less Phi") adaptive palette shared across the iOS & macOS Substrate UI.
+/// Architectural Light + Dark ("Less Phi") adaptive palette and Pass A semantic OLED dark tokens
+/// shared across the iOS, iPadOS, and macOS Substrate UI.
 ///
-/// - Surfaces: Crisp Paper (`#F8F9FA` / `#FFFFFF`) in light mode; Studio Carbon (`#0A0C0F` / `#111418` / `#161B22`) in dark mode.
+/// - Adaptive Light/Dark Surfaces: Crisp Paper (`#F8F9FA` / `#FFFFFF`) in light mode; Studio Carbon (`#0A0C0F` / `#111418` / `#161B22`) in dark mode.
+/// - Pass A OLED Elevation Ladder: `#0D1117` canvas -> `#161B22` surface -> `#1C232D` elevated, `#8B98A8` muted text (`>= 4.8:1` WCAG AA).
 /// - Chrome accent: Cool Steel-Cobalt (`#3B82F6` light / `#60A5FA` dark).
-/// - Semantic verified receipts: Emerald (`#059669` light-text / `#10B981` light-ring / `#34D399` dark).
-/// - Semantic error/skeptical: Muted Rose (`#E11D48` light / `#FB7185` dark).
-/// - Warm fox fur tones remain strictly scoped to `PhiMascotView`.
+/// - Semantic Control-Plane states: `stateRunning #58A6FF`, `stateApproval #E5A93B`, `stateVerified #3FB950`, `stateGuardrail #F85149`.
+/// - Warm fox fur tones remain strictly scoped to `PhiMascotView` and explicit amber accents.
 public enum SelfwarePalette {
-    // MARK: - Canonical Light & Dark Hex Tokens
+    // MARK: - Canonical Light & Dark Hex Tokens (Backward-Compatible Architectural Contract)
 
     public static let lightCanvasHex = HexColor(red: 0.973, green: 0.976, blue: 0.980, hex: "#F8F9FA")
     public static let darkCanvasHex = HexColor(red: 0.039, green: 0.047, blue: 0.059, hex: "#0A0C0F")
@@ -47,6 +48,33 @@ public enum SelfwarePalette {
     public static let darkStatusPartialHex = HexColor(red: 0.984, green: 0.749, blue: 0.141, hex: "#FBBF24")
     public static let lightTextMutedHex = HexColor(red: 0.278, green: 0.333, blue: 0.412, hex: "#475569")
     public static let darkTextMutedHex = HexColor(red: 0.580, green: 0.639, blue: 0.722, hex: "#94A3B8")
+
+    // MARK: - Pass A Semantic OLED Dark Elevation & State Hex Tokens
+
+    /// Pass A elevated obsidian OLED dark surfaces (`#0D1117` -> `#161B22` -> `#1C232D`, never `#000000`).
+    public static let oledCanvasHex = HexColor(red: 0.051, green: 0.067, blue: 0.090, hex: "#0D1117")
+    public static let oledSurfaceHex = HexColor(red: 0.086, green: 0.106, blue: 0.133, hex: "#161B22")
+    public static let oledElevatedHex = HexColor(red: 0.110, green: 0.137, blue: 0.176, hex: "#1C232D")
+    public static let oledHairlineHex = HexColor(red: 0.176, green: 0.212, blue: 0.259, hex: "#2D3642")
+
+    /// Pass A high-contrast OLED text ladder (`>= 4.8:1` WCAG AA across canvas, surface, and elevated cards).
+    public static let oledTextPrimaryHex = HexColor(red: 0.941, green: 0.965, blue: 0.988, hex: "#F0F6FC")
+    public static let oledTextSecondaryHex = HexColor(red: 0.651, green: 0.710, blue: 0.776, hex: "#A6B5C6")
+    public static let oledTextMutedHex = HexColor(red: 0.545, green: 0.596, blue: 0.659, hex: "#8B98A8")
+
+    /// Pass A semantic control-plane state hex tokens.
+    public static let stateRunningHex = HexColor(red: 0.345, green: 0.651, blue: 1.000, hex: "#58A6FF")
+    public static let stateApprovalHex = HexColor(red: 0.898, green: 0.663, blue: 0.231, hex: "#E5A93B")
+    public static let stateVerifiedHex = HexColor(red: 0.247, green: 0.725, blue: 0.314, hex: "#3FB950")
+    public static let stateGuardrailHex = HexColor(red: 0.973, green: 0.318, blue: 0.286, hex: "#F85149")
+
+    public static let oledCanvas = oledCanvasHex.swiftUIColor
+    public static let oledSurface = oledSurfaceHex.swiftUIColor
+    public static let oledElevated = oledElevatedHex.swiftUIColor
+    public static let oledHairline = oledHairlineHex.swiftUIColor
+    public static let oledTextPrimary = oledTextPrimaryHex.swiftUIColor
+    public static let oledTextSecondary = oledTextSecondaryHex.swiftUIColor
+    public static let oledTextMuted = oledTextMutedHex.swiftUIColor
 
     // MARK: - Adaptive Dynamic Colors
 
@@ -112,14 +140,67 @@ public enum SelfwarePalette {
     )
     public static let statusInfo = chromeAccent
 
+    /// Control-plane semantic state tokens (`#58A6FF`, `#E5A93B`, `#3FB950`, `#F85149`).
+    public static let stateRunning = stateRunningHex.swiftUIColor
+    public static let stateApproval = stateApprovalHex.swiftUIColor
+    public static let stateVerified = stateVerifiedHex.swiftUIColor
+    public static let stateGuardrail = stateGuardrailHex.swiftUIColor
+
     /// Dark ink (`#0F172A`) for high-contrast text on bright accent fills.
     public static let inkOnLightFill = Color(red: 0.059, green: 0.090, blue: 0.165)
 
-    /// Deprecated warm-amber tokens kept only for source compatibility; UI chrome uses `chromeAccent`.
-    @available(*, deprecated, renamed: "chromeAccent")
-    public static let phiAmber = Color(red: 0.878, green: 0.478, blue: 0.141)
-    @available(*, deprecated, renamed: "chromeAccent")
-    public static let phiGold = Color(red: 0.961, green: 0.620, blue: 0.043)
+    /// Brand warm-amber accents used by mascot & control-plane highlights.
+    public static let phiAmber = Color(red: 0.910, green: 0.514, blue: 0.165)
+    public static let phiGold = Color(red: 0.961, green: 0.690, blue: 0.153)
+
+    // MARK: - WCAG 2.1 Relative Luminance & Contrast Helper (Pass A)
+
+    /// Relative luminance & WCAG 2.1 contrast helper for automated accessibility verification.
+    public struct Rgb: Equatable, Sendable {
+        public let r: Double
+        public let g: Double
+        public let b: Double
+
+        public init(_ r: Double, _ g: Double, _ b: Double) {
+            self.r = r
+            self.g = g
+            self.b = b
+        }
+
+        public init(hexColor: HexColor) {
+            self.r = hexColor.red
+            self.g = hexColor.green
+            self.b = hexColor.blue
+        }
+
+        public var relativeLuminance: Double {
+            func linear(_ c: Double) -> Double {
+                c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+
+        public func contrastRatio(against other: Rgb) -> Double {
+            let l1 = max(relativeLuminance, other.relativeLuminance)
+            let l2 = min(relativeLuminance, other.relativeLuminance)
+            return (l1 + 0.05) / (l2 + 0.05)
+        }
+    }
+
+    public static let canvasRgb = Rgb(0.051, 0.067, 0.090)        // #0D1117
+    public static let panelRgb = Rgb(0.086, 0.106, 0.133)         // #161B22
+    public static let panelAltRgb = Rgb(0.110, 0.137, blueComponent: 0.176)
+    public static let textPrimaryRgb = Rgb(0.941, 0.965, 0.988)   // #F0F6FC
+    public static let textSecondaryRgb = Rgb(0.651, 0.710, 0.776) // #A6B5C6
+    public static let textMutedRgb = Rgb(0.545, 0.596, 0.659)     // #8B98A8 (>= 4.8:1 on #1C232D)
+    public static let statusVerifiedRgb = Rgb(0.247, 0.725, 0.314)// #3FB950
+    public static let statusPartialRgb = Rgb(0.898, 0.663, 0.231) // #E5A93B
+    public static let statusBlockedRgb = Rgb(0.973, 0.318, 0.286) // #F85149
+    public static let statusInfoRgb = Rgb(0.345, 0.651, 1.000)    // #58A6FF
+    public static let stateRunningRgb = statusInfoRgb
+    public static let stateApprovalRgb = statusPartialRgb
+    public static let stateVerifiedRgb = statusVerifiedRgb
+    public static let stateGuardrailRgb = statusBlockedRgb
 
     /// Builds a trait-reactive dynamic SwiftUI `Color` across iOS (`UIColor`) and macOS (`NSColor`).
     public static func adaptive(light: HexColor, dark: HexColor) -> Color {
@@ -141,6 +222,273 @@ public enum SelfwarePalette {
         #else
         return dark.swiftUIColor
         #endif
+    }
+}
+
+private extension SelfwarePalette.Rgb {
+    init(_ r: Double, _ g: Double, blueComponent b: Double) {
+        self.init(r, g, b)
+    }
+}
+
+/// Ergonomic spacing, HIG `44x44 pt` touch-target minimums, and concise `180–240 ms` transition bounds.
+public enum SelfwareMetrics {
+    /// Apple HIG minimum touch target (`44x44 pt`).
+    public static let minTouchTarget: CGFloat = 44
+    public static let screenPadding: CGFloat = 16
+    public static let cardPadding: CGFloat = 16
+    public static let sectionSpacing: CGFloat = 16
+    public static let elementSpacing: CGFloat = 10
+    public static let cardCornerRadius: CGFloat = 14
+    public static let chipCornerRadius: CGFloat = 10
+
+    /// Purposeful motion bounds (`180–240 ms`).
+    public static let fastTransitionSeconds: Double = 0.18
+    public static let standardTransitionSeconds: Double = 0.24
+
+    /// Dual-font minimum point floors (`body >= 16pt`, `monospace >= 13pt`).
+    public static let minBodyPointSize: CGFloat = 16
+    public static let minMonoPointSize: CGFloat = 13
+}
+
+/// Dual-font Dynamic Type hierarchy: SF Pro (`>= 16pt` body) for reasoning/navigation,
+/// crisp tabular monospace (`>= 13pt`) for telemetry, SHA-256 digests, and unified diffs.
+public enum SelfwareTypography {
+    public static let screenTitle: Font = .title2.weight(.bold)
+    public static let cardTitle: Font = .headline.weight(.semibold)
+    /// Body text defaults to Apple Dynamic Type `.body` (`17pt` base >= `16pt` floor, scales cleanly).
+    public static let body: Font = .body
+    /// Secondary body text defaults to `.callout` (`16pt` base >= `16pt` floor).
+    public static let bodySecondary: Font = .callout
+    /// Section label uses `.footnote` (`13pt` base >= `13pt` floor) crisp tabular monospace.
+    public static let sectionLabel: Font = .footnote.monospaced().weight(.semibold).monospacedDigit()
+    public static let monoCode: Font = .system(.footnote, design: .monospaced).monospacedDigit()
+    public static let monoBadge: Font = .system(.footnote, design: .monospaced).weight(.semibold).monospacedDigit()
+    public static let monoMetric: Font = .title2.monospaced().weight(.bold).monospacedDigit()
+}
+
+/// Centralized `< 100 ms` tactile response and attention-only haptic milestone cues.
+public enum SelfwareHaptics {
+    /// Light immediate tactile feedback for interactive taps.
+    @MainActor
+    public static func tap() {
+        #if canImport(UIKit) && !os(macOS)
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred(intensity: 0.7)
+        #endif
+    }
+
+    /// Subtle selection tick when switching apps, tabs, or execution modes.
+    @MainActor
+    public static func selection() {
+        #if canImport(UIKit) && !os(macOS)
+        let generator = UISelectionFeedbackGenerator()
+        generator.selectionChanged()
+        #endif
+    }
+
+    /// Distinct milestone cue when a run or approval reaches a verified / Bloom / completed state.
+    @MainActor
+    public static func milestoneVerified() {
+        #if canImport(UIKit) && !os(macOS)
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
+        #endif
+    }
+
+    /// Distinct milestone cue when human approval or attention is required.
+    @MainActor
+    public static func milestoneApproval() {
+        #if canImport(UIKit) && !os(macOS)
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.warning)
+        #endif
+    }
+
+    /// Distinct milestone cue on guardrail trip, signing block, failure, or unexpected egress.
+    @MainActor
+    public static func milestoneGuardrail() {
+        #if canImport(UIKit) && !os(macOS)
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.error)
+        #endif
+    }
+}
+
+/// Deterministic layout geometry descriptor for regular cards vs wide-iPad centered hero cards (`Finding A`).
+public struct SelfwareHeroCardLayoutGeometry: Equatable, Sendable {
+    public enum CardHorizontalAlignment: String, Equatable, Sendable {
+        case leading
+        case center
+    }
+
+    public let canvasWidth: CGFloat
+    public let contentWidth: CGFloat
+    public let contentOriginX: CGFloat
+    public let contentCenterX: CGFloat
+    public let horizontalAlignment: CardHorizontalAlignment
+
+    /// Computes horizontal placement of a banner's inner content (`PhiMascotView` + title + subtitle)
+    /// across any canvas width (e.g., `390pt` iPhone vs `992pt` 13" iPad Air/Pro).
+    public static func resolve(
+        canvasWidth: CGFloat,
+        intrinsicContentWidth: CGFloat = 340,
+        horizontalPadding: CGFloat = SelfwareMetrics.screenPadding + SelfwareMetrics.cardPadding,
+        isHeroCard: Bool
+    ) -> SelfwareHeroCardLayoutGeometry {
+        let safeCanvas = max(canvasWidth, 1)
+        let maxInnerSpan = max(safeCanvas - horizontalPadding * 2, 1)
+        let clampedContent = min(max(intrinsicContentWidth, 1), maxInnerSpan)
+        if isHeroCard {
+            let originX = (safeCanvas - clampedContent) * 0.5
+            return SelfwareHeroCardLayoutGeometry(
+                canvasWidth: safeCanvas,
+                contentWidth: clampedContent,
+                contentOriginX: originX,
+                contentCenterX: originX + clampedContent * 0.5,
+                horizontalAlignment: .center
+            )
+        } else {
+            let originX = min(horizontalPadding, safeCanvas)
+            return SelfwareHeroCardLayoutGeometry(
+                canvasWidth: safeCanvas,
+                contentWidth: clampedContent,
+                contentOriginX: originX,
+                contentCenterX: originX + clampedContent * 0.5,
+                horizontalAlignment: .leading
+            )
+        }
+    }
+}
+
+/// Idiom- and size-class-aware modal sheet presentation policy (`Real-iPad Visual Fix Finding B`).
+/// On iPad (`.pad` or `.horizontalSizeClass == .regular`), sheets use `.large` detent and `.presentationSizing(.page)`
+/// on iOS 18+ so diffs and pairing forms expand to readable page width instead of a cramped 3.5-line form modal,
+/// while iPhone keeps thumb-friendly `[.medium, .large]` bottom sheets.
+public enum SelfwareSheetPresentationPolicy {
+    public enum DetentKind: String, Equatable, Sendable {
+        case medium
+        case large
+    }
+
+    public struct Resolution: Equatable, Sendable {
+        public let isTabletPresentation: Bool
+        public let detents: [DetentKind]
+        public let usesPagePresentationSizing: Bool
+    }
+
+    public static var currentDeviceIsPad: Bool {
+        #if canImport(UIKit) && !os(macOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
+
+    public static func resolve(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        isPadIdiom: Bool = Self.currentDeviceIsPad
+    ) -> Resolution {
+        let isTablet = isPadIdiom || horizontalSizeClass == .regular
+        if isTablet {
+            return Resolution(
+                isTabletPresentation: true,
+                detents: [.large],
+                usesPagePresentationSizing: true
+            )
+        } else {
+            return Resolution(
+                isTabletPresentation: false,
+                detents: [.medium, .large],
+                usesPagePresentationSizing: false
+            )
+        }
+    }
+}
+
+public extension View {
+    /// Guarantees Apple HIG `44x44 pt` minimum hit target without shrinking larger views.
+    func higTouchTarget() -> some View {
+        frame(minWidth: SelfwareMetrics.minTouchTarget, minHeight: SelfwareMetrics.minTouchTarget)
+            .contentShape(Rectangle())
+    }
+
+    /// Shared elevated card chrome with crisp hairline border, generous inner padding,
+    /// and configurable alignment (default `.leading` for regular cards, `.center` for hero cards).
+    func selfwareCard(
+        background: Color = SelfwarePalette.panel,
+        borderColor: Color = SelfwarePalette.hairline,
+        lineWidth: CGFloat = 1,
+        padding: CGFloat = SelfwareMetrics.cardPadding,
+        alignment: Alignment = .leading
+    ) -> some View {
+        self.padding(padding)
+            .frame(maxWidth: .infinity, alignment: alignment)
+            .background(background)
+            .overlay(
+                RoundedRectangle(cornerRadius: SelfwareMetrics.cardCornerRadius)
+                    .strokeBorder(borderColor, lineWidth: lineWidth)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: SelfwareMetrics.cardCornerRadius))
+    }
+
+    /// Real-iPad Visual Fix `Finding A`: Centers hero banners (`PhiMascotView` + `"Speak to become any app."` + subtitle)
+    /// cleanly across wide `992pt` 13" iPad Air/Pro canvases instead of sticking to the left third.
+    func selfwareHeroCard(
+        background: Color = SelfwarePalette.panel,
+        borderColor: Color = SelfwarePalette.hairline,
+        lineWidth: CGFloat = 1,
+        padding: CGFloat = SelfwareMetrics.cardPadding
+    ) -> some View {
+        self.multilineTextAlignment(.center)
+            .selfwareCard(
+                background: background,
+                borderColor: borderColor,
+                lineWidth: lineWidth,
+                padding: padding,
+                alignment: .center
+            )
+    }
+
+    /// Purposeful `180–240 ms` transition that respects OS Reduce Motion with a calm crossfade.
+    func selfwareTransition<V: Equatable>(value: V, calmMode: Bool) -> some View {
+        animation(
+            calmMode
+                ? .easeInOut(duration: SelfwareMetrics.fastTransitionSeconds)
+                : .easeOut(duration: SelfwareMetrics.standardTransitionSeconds),
+            value: value
+        )
+    }
+
+    /// Real-iPad Visual Fix `Finding B`: Configures modal sheets with `[.large]` + `.presentationSizing(.page)`
+    /// on iPad (`.regular` / `.pad`) and thumb-friendly `[.medium, .large]` bottom sheets on iPhone.
+    @ViewBuilder
+    func selfwareResponsiveSheetPresentation(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        isPadIdiom: Bool = SelfwareSheetPresentationPolicy.currentDeviceIsPad
+    ) -> some View {
+        let policy = SelfwareSheetPresentationPolicy.resolve(
+            horizontalSizeClass: horizontalSizeClass,
+            isPadIdiom: isPadIdiom
+        )
+        if policy.isTabletPresentation {
+            #if os(iOS)
+            if #available(iOS 18.0, *) {
+                self.presentationDetents([.large])
+                    .presentationSizing(.page)
+                    .presentationDragIndicator(.visible)
+            } else {
+                self.presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
+            #else
+            self.presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            #endif
+        } else {
+            self.presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 }
 
@@ -179,7 +527,6 @@ public extension Color {
     }
 
     /// Safe `#RRGGBB` parser falling back to Selfware Amber (`#E07A24`) on invalid input.
-    @available(*, deprecated, renamed: "fromHexOrCobalt")
     static func fromHexOrAmber(_ hex: String?) -> Color {
         HexColor.parse(hex).swiftUIColor
     }
@@ -311,7 +658,7 @@ public enum SelfwareBiDi {
 
 /// Honest verification badge following Selfware's zero-optimistic-green policy.
 public struct HonestStatusBadge: View {
-    public enum Level {
+    public enum Level: Sendable, Equatable {
         case verified
         case partial
         case blocked

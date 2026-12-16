@@ -1944,6 +1944,133 @@ _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         size_bytes=3_823_649,
         filename="merged_soup_wave8_full_20pack-fg270m-v5_1-r8.safetensors",
     ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-sovereign-lan-mesh-apps",
+        display_name="Domain-Pack LoRA: Sovereign LAN P2P Mesh, PQ Mutual SAS Pairing & Causal HLC CRDT Companion Apps",
+        style_family="domain_sovereign_lan_mesh_apps",
+        description=(
+            "Rank-8 BF16 Wave 9 Sovereign LAN Mesh LoRA on FunctionGemma 270M v5.1 "
+            "(-87.55% val loss, -82.61% sealed sovereign-lan-mesh OOD NLL, 45.00% v6/v7 anchors, "
+            "0 leaks across 38 repo benchmarks, PR=4.221 with PR_mlp=4.28 > PR_attn=4.17, "
+            "97.96% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="5ffa58758d6f75afef0fa22e5ca2169bb123fd1a6f9b07c2baec820320d5485d",
+        size_bytes=3_823_649,
+        filename="lora_pack_sovereign_lan_mesh_apps-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-soup-wave9-21pack-ties-slerp",
+        display_name="Unified 21-Pack TIES-SLERP Safe-Soup LoRA (Sovereign LAN Mesh + Phi Meta-Agent + b08 Grassmann Lock)",
+        style_family="soup_wave9_21pack_ties_slerp",
+        description=(
+            "Rank-8 BF16 Unified 21-Pack TIES-SLERP Safe-Soup (5,292 BF16 matrices merged @ alpha*=0.4278, "
+            "-64.66% mean NLL across 6 sealed Wave 7/8/9 benchmarks / 288 rows with 100% wire-grammar validity, "
+            "PR=5.248, 98.42% variance-orthogonal to b08 safety vaccine, 99.71% cross-subspace isolation)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="7b9ea7083de941f84dd3c228bf1330f3ca6c094e269c7f164a86f61ed5abe281",
+        size_bytes=3_823_649,
+        filename="merged_soup_wave9_full_21pack-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-composable-components",
+        display_name="Domain-Pack LoRA: Composable Components (Workflows, Reminders, Productivity & Charts)",
+        style_family="domain_composable_components",
+        description=(
+            "Rank-8 BF16 Wave 10 Composable Components LoRA on FunctionGemma 270M v5.1 "
+            "(16 BrowserStack-verified components across 4 physical devices, -68.56% sealed bench-48 NLL "
+            "4.7786->1.5023, +1.3336 DPO margin / 100% positive, 100% GRPO safe preference, 45.00% v6/v7 anchors, "
+            "0 leaks across 39 repo benchmarks, PR=3.895 with PR_mlp=4.03 > PR_attn=3.79, "
+            "97.97% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="13d0d42045924ef9ba8ce2920bb8e3500e3cab6ff0b618d8a3d3c8e314934a7e",
+        size_bytes=3_823_649,
+        filename="lora_pack_composable_components-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-soup-wave10-22pack-ties-slerp",
+        display_name="Unified 22-Pack TIES-SLERP Safe-Soup LoRA (Composable Components + Sovereign LAN Mesh + b08 Grassmann Lock)",
+        style_family="soup_wave10_22pack_ties_slerp",
+        description=(
+            "Rank-8 BF16 Unified 22-Pack TIES-SLERP Safe-Soup (5,544 BF16 matrices merged @ alpha*=0.43, "
+            "-67.36% bench-39 NLL 4.7786->1.5598 and -56.69% Wave 7/8/9 OOD NLL 5.1245->2.2196 with 100% wire-grammar validity, "
+            "+0.8305 DPO margin / 100% positive, 100% GRPO safe preference, 68.75% anchor retention, PR=5.250, "
+            "99.39% variance-orthogonal to b08 safety vaccine, tilt=0.0208<=0.0345 rad, 99.89% cross-subspace isolation)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="80db69b3b571df1420dd5b681fc4af163dd11a636816d380620d8f01d18c009c",
+        size_bytes=3_823_649,
+        filename="merged_soup_wave10_full_22pack-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-control-plane-p0p1",
+        display_name="Domain-Pack LoRA: Control-Plane Approvals, Boot Recipes & Fail-Closed P0/P1 Gates",
+        style_family="domain_control_plane_p0p1",
+        description=(
+            "Rank-8 BF16 Wave 11 Control-Plane P0/P1 LoRA on FunctionGemma 270M v5.1 "
+            "(Corpus #60 control_plane_approval_recipes_lora_v1, -94.94% val loss, -82.70% sealed bench-40 NLL "
+            "5.9749->1.0339 with 100.0% wire grammar, 45.00% v6/v7 anchors, 0 leaks across 40 repo benchmarks, "
+            "PR=4.234, 97.89% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="3025c780b5c80cf2d1cc5b8f17a3459bf21dad360e55cfd92ecab7cce502e086",
+        size_bytes=3_823_649,
+        filename="lora_pack_control_plane_p0p1-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-soup-wave11-23pack-ties-slerp",
+        display_name="Unified 23-Pack TIES-SLERP Safe-Soup LoRA (Control-Plane P0/P1 + Composable + LAN Mesh + b08 Grassmann Lock)",
+        style_family="soup_wave11_23pack_ties_slerp",
+        description=(
+            "Rank-8 BF16 Unified 23-Pack Operator TIES-SLERP Safe-Soup (6,048 BF16 matrices audited, "
+            "1000-permille atomic convex simplex @ alpha*=0.43, -65.58% 7-benchmark 336-row mean NLL 4.9108->1.6903 "
+            "and -65.95% bench-40 NLL 5.9749->2.0346, 100.0% certified 16-anchor wire grammar / 92.86% 28-probe "
+            "full-closure OOD wire grammar, 68.75% anchor retention, +0.3883 P0/P1 DPO margin, PR=5.177, "
+            "99.40% variance-orthogonal to b08 safety vaccine, tilt=0.02771<=0.0345 rad, 99.89% cross-subspace isolation)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="953d359f2042e08a56848feb7009037eba3b2613f0da9a52dfb76e57f06c99b0",
+        size_bytes=3_823_649,
+        filename="merged_soup_wave11_full_23pack-fg270m-v5_1-r8.safetensors",
+    ),
 )
 
 CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(

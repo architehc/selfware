@@ -1,12 +1,37 @@
 package design.selfware.substrate.bridge
 
 import android.content.Context
+import android.os.Looper
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.withLock
 
 /**
@@ -587,9 +612,134 @@ object SelfwareCoreJni {
         actionIdUtf8: String?
     ): String?
 
+    /** Maps to `sw_mobile_cancel_active(SwMobileHandle* handle)` (`P1 #5` lock-free cancellation). */
+    @JvmStatic
+    external fun nativeCancelActive(handle: Long): Boolean
+
+    /**
+     * Maps to `sw_mobile_notify_lifecycle_urgent(SwMobileHandle* handle, uint8_t lifecycle_code, uint8_t thermal_code)`
+     * (`P1 #5` lock-free urgent lifecycle/thermal signal).
+     */
+    @JvmStatic
+    external fun nativeNotifyLifecycleUrgent(
+        handle: Long,
+        lifecycleCode: Int,
+        thermalCode: Int
+    ): Boolean
+
     /** Maps to `sw_mobile_destroy(SwMobileHandle* handle)`. */
     @JvmStatic
     external fun nativeDestroy(handle: Long)
+
+    /** Safe lock-free Kotlin wrapper cancelling any active native operation on [handle] (`P1 #5`). */
+    fun cancelActiveOperation(handle: Long): Boolean {
+        if (!isLoaded || handle == 0L) return false
+        return try {
+            nativeCancelActive(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Alias matching `SelfwareCoreJni.cancelActive(handle)` (`P0 #2` / `P1 #5`). */
+    fun cancelActive(handle: Long): Boolean = cancelActiveOperation(handle)
+
+    /**
+     * Safe lock-free Kotlin wrapper signalling urgent lifecycle / thermal pressure directly to the
+     * Rust handle without acquiring the client mutex (`P1 #5`).
+     */
+    fun notifyLifecycleUrgent(
+        handle: Long,
+        lifecycleCode: Int,
+        thermalCode: Int
+    ): Boolean {
+        if (!isLoaded || handle == 0L) return false
+        val clampedLifecycle = lifecycleCode.coerceIn(0, 3)
+        val clampedThermal = thermalCode.coerceIn(0, 3)
+        return try {
+            nativeNotifyLifecycleUrgent(handle, clampedLifecycle, clampedThermal)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun notifyLifecycleUrgent(
+        handle: Long,
+        event: MobileLifecycleEvent,
+        thermalLevel: MobileThermalLevel
+    ): Boolean = notifyLifecycleUrgent(
+        handle = handle,
+        lifecycleCode = event.wireValue.toInt().coerceIn(0, 3),
+        thermalCode = thermalLevel.wireValue.toInt().coerceIn(0, 3)
+    )
+
+    /**
+     * Parses and validates a `selfware://mesh/pair?...` URI against RFC 6238 TOTP, SHA-256 public-key
+     * fingerprint, and [SovereignLanChannelValidator] syntactic + DNS-resolved IP pinning (`P0 #4`).
+     */
+    fun meshParsePairingUri(
+        uri: String,
+        unixMs: Long = 0L,
+        dnsResolver: (String) -> Array<InetAddress> = SovereignLanChannelValidator.defaultDnsResolver
+    ): MeshParsedPairingUri {
+        val trimmed = uri.trim()
+        val prefix = "selfware://mesh/pair?"
+        require(trimmed.startsWith(prefix) && !trimmed.contains('#')) {
+            "URI must start with $prefix and contain no fragments"
+        }
+        val params = mutableMapOf<String, String>()
+        for (pair in trimmed.removePrefix(prefix).split('&')) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            require(idx > 0) { "Malformed pairing URI query parameter" }
+            val k = pair.substring(0, idx)
+            require(!params.containsKey(k)) { "Duplicate pairing URI query parameter '$k'" }
+            params[k] = pair.substring(idx + 1)
+        }
+        require(params["v"] == "1") { "Unsupported mesh pairing URI version" }
+        val rawEp = params["ep"] ?: params["endpoint"] ?: error("Missing 'ep'")
+        val ep = URLDecoder.decode(rawEp, StandardCharsets.UTF_8.name()).trimEnd('/')
+
+        val pinned = SovereignLanChannelValidator.resolveAndPinEndpoint(ep, dnsResolver)
+
+        val pkHex = (params["pk"] ?: error("Missing 'pk'")).lowercase(Locale.US)
+        val secHex = params["sec"] ?: error("Missing 'sec'")
+        val fpHex = (params["fp"] ?: error("Missing 'fp'")).lowercase(Locale.US)
+        val pkBytes = SovereignLanChannelValidator.decodeHexExact(pkHex, 32)
+        val secBytes = SovereignLanChannelValidator.decodeHex(secHex)
+        require(secBytes.size in 16..64 && secBytes.any { it.toInt() != 0 }) { "Invalid pairing secret" }
+        val fullFp = SovereignLanChannelValidator.sha256Hex(pkBytes)
+        require(fpHex.length in 16..64 && fullFp.startsWith(fpHex)) {
+            "Public key SHA-256 fingerprint mismatch"
+        }
+
+        val effectiveMs = if (unixMs > 0L) unixMs else System.currentTimeMillis()
+        val counter = (effectiveMs / 1000L) / 30L
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secBytes, "HmacSHA256"))
+        val digest = mac.doFinal(ByteBuffer.allocate(8).putLong(counter).array())
+        val offset = digest[31].toInt() and 0x0f
+        val binary = ((digest[offset].toInt() and 0x7f) shl 24) or
+            ((digest[offset + 1].toInt() and 0xff) shl 16) or
+            ((digest[offset + 2].toInt() and 0xff) shl 8) or
+            (digest[offset + 3].toInt() and 0xff)
+        val totp = String.format(Locale.US, "%06d", binary % 1_000_000)
+
+        return MeshParsedPairingUri(
+            version = 1,
+            endpoint = ep,
+            desktopPublicKeyHex = pkHex,
+            fingerprint = fpHex,
+            fingerprintVerified = true,
+            privacyTier = if (pinned.isLoopback) "sovereign_loopback" else "private_lan_compute",
+            totpCode = totp,
+            timestampMs = effectiveMs
+        )
+    }
 
     /** Safe JNI-or-fallback helper listing all 3 persona profiles without requiring an active handle. */
     fun listPersonasOrFallback(): List<PersonaProfile> {
@@ -645,6 +795,10 @@ class SelfwareSubstrateClient(
 
     private val lock = ReentrantLock()
     private var handle: Long = 0L
+
+    @Volatile
+    private var urgentRawHandle: Long = 0L
+
     private var activePersonaFallback: PersonaId = SelfwarePersonaFallback.DEFAULT_PERSONA
     private var modelsLoadedAttempted: Boolean = false
     private var lastLoadedModelsDir: File = modelsDir
@@ -654,6 +808,12 @@ class SelfwareSubstrateClient(
         private set
 
     var strongBoxBacked: Boolean
+        private set
+
+    var keyProvenance: StrongBoxKeystoreManager.KeyProvenance
+        private set
+
+    var keystoreSecurityLevel: StrongBoxKeystoreManager.KeystoreSecurityLevel
         private set
 
     init {
@@ -666,6 +826,8 @@ class SelfwareSubstrateClient(
 
         val provisioned = keystoreManager.loadOrCreateVaultKey32()
         strongBoxBacked = provisioned.strongBoxBacked
+        keyProvenance = provisioned.provenance
+        keystoreSecurityLevel = provisioned.securityLevel
         try {
             require(provisioned.key32.size == StrongBoxKeystoreManager.VAULT_KEY_BYTES) {
                 "Vault key must be 32 bytes."
@@ -676,6 +838,8 @@ class SelfwareSubstrateClient(
                 privacyMode = privacyMode.wireValue
             )
             check(handle != 0L) { "sw_mobile_init returned null handle (0)." }
+            urgentRawHandle = handle
+            AirGapTransferPolicyController.global.registerNativeHandle(handle)
         } finally {
             // Immediately scrub transient key bytes from JVM heap.
             provisioned.zeroize()
@@ -824,12 +988,84 @@ class SelfwareSubstrateClient(
         SelfwareJsonParser.parsePrivacyLedger(json)
     }
 
+    /** Fail-closed privacy ledger snapshot decode (`P1 #8`): missing mandatory fields yield `UnknownBlocked`. */
+    fun privacyLedgerFailClosed(): PrivacyDecodeState = withHandle { h ->
+        val json = SelfwareCoreJni.nativePrivacyLedgerJson(h)
+        StrictPrivacySnapshotParser.parseFailClosed(json)
+    }
+
+    /** Lock-free cancellation of an active long-running native operation (`P1 #5`). */
+    fun cancelActiveOperation(): Boolean {
+        val h = urgentRawHandle
+        return if (h != 0L) SelfwareCoreJni.cancelActiveOperation(h) else false
+    }
+
+    /** Lock-free urgent lifecycle / thermal pressure notification bypassing the client mutex (`P1 #5`). */
+    fun notifyLifecycleUrgent(
+        event: MobileLifecycleEvent,
+        thermalLevel: MobileThermalLevel
+    ): Boolean {
+        val h = urgentRawHandle
+        return if (h != 0L) SelfwareCoreJni.notifyLifecycleUrgent(h, event, thermalLevel) else false
+    }
+
     fun onLifecycleEvent(event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {
-        lock.withLock {
-            if (handle != 0L) {
-                SelfwareCoreJni.nativeOnLifecycleEvent(handle, event.wireValue.toInt())
+        notifyLifecycleUrgent(event, thermalLevel)
+        if (lock.tryLock()) {
+            try {
+                if (handle != 0L) {
+                    SelfwareCoreJni.nativeOnLifecycleEvent(handle, event.wireValue.toInt())
+                }
+            } finally {
+                lock.unlock()
             }
         }
+    }
+
+    // --- P1 #5: Off-Main-Thread Suspend Orchestration Helpers ---
+
+    suspend fun <T> runOffMainThread(
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        block: () -> T
+    ): T = SelfwareOffMainThreadOrchestrator.executeOffMainThread(ioDispatcher, block)
+
+    suspend fun loadModelsAsync(
+        modelsDir: File = this.modelsDir,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): LoadedModelsReport = runOffMainThread(ioDispatcher) {
+        loadModels(modelsDir)
+    }
+
+    suspend fun voiceCommandAsync(
+        transcript: String,
+        activeAppId: String? = null,
+        onToken: ((String) -> Boolean)? = null,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): VoiceCommandResult = runOffMainThread(ioDispatcher) {
+        voiceCommand(transcript = transcript, activeAppId = activeAppId, onToken = onToken)
+    }
+
+    suspend fun dispatchActionAsync(
+        appId: String,
+        actionId: String,
+        inputs: Map<String, Any?> = emptyMap(),
+        searchQuery: String? = null,
+        activeTab: String? = null,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): ActionDispatchResult = runOffMainThread(ioDispatcher) {
+        dispatchAction(
+            appId = appId,
+            actionId = actionId,
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        )
+    }
+
+    suspend fun privacyLedgerFailClosedAsync(
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): PrivacyDecodeState = runOffMainThread(ioDispatcher) {
+        privacyLedgerFailClosed()
     }
 
     /** Probes live Android hardware capabilities and synchronizes them into Rust policy state. */
@@ -1123,11 +1359,18 @@ class SelfwareSubstrateClient(
                 privacyMode = privacyMode.wireValue
             )
             check(nextHandle != 0L) { "sw_mobile_init returned null handle (0)." }
-            if (handle != 0L) {
-                SelfwareCoreJni.nativeDestroy(handle)
+            val previousHandle = handle
+            if (previousHandle != 0L) {
+                AirGapTransferPolicyController.global.unregisterNativeHandle(previousHandle)
+                urgentRawHandle = 0L
+                SelfwareCoreJni.nativeDestroy(previousHandle)
             }
             handle = nextHandle
+            urgentRawHandle = nextHandle
+            AirGapTransferPolicyController.global.registerNativeHandle(nextHandle)
             strongBoxBacked = provisioned.strongBoxBacked
+            keyProvenance = provisioned.provenance
+            keystoreSecurityLevel = provisioned.securityLevel
             vaultWipedPendingReinit = false
             if (SelfwareCoreJni.isLoaded) {
                 runCatching {
@@ -1841,8 +2084,14 @@ class SelfwareSubstrateClient(
     }
 
     override fun close() {
+        val hToCancel = urgentRawHandle
+        if (hToCancel != 0L) {
+            SelfwareCoreJni.cancelActiveOperation(hToCancel)
+        }
         lock.withLock {
             if (handle != 0L) {
+                AirGapTransferPolicyController.global.unregisterNativeHandle(handle)
+                urgentRawHandle = 0L
                 SelfwareCoreJni.nativeDestroy(handle)
                 handle = 0L
             }
@@ -1879,5 +2128,938 @@ class SelfwareSubstrateClient(
     private inline fun <T> withHandle(block: (Long) -> T): T = lock.withLock {
         check(handle != 0L) { "SelfwareSubstrateClient handle is already closed." }
         block(handle)
+    }
+}
+
+// MARK: - P1 #5: Off-Main-Thread Execution Guard & Orchestrator
+
+/**
+ * Guarantees heavy JNI / disk / network bridge operations execute strictly off the Android
+ * UI thread (`Dispatchers.IO` by default) so the main looper never stalls or ANRs (`P1 #5`).
+ */
+object SelfwareOffMainThreadOrchestrator {
+
+    fun isOnAndroidMainThread(): Boolean = runCatching {
+        val mainLooper = Looper.getMainLooper() ?: return@runCatching false
+        Looper.myLooper() === mainLooper
+    }.getOrDefault(false)
+
+    fun assertNotOnMainThread(operationName: String = "JNI bridge call") {
+        if (isOnAndroidMainThread()) {
+            throw IllegalStateException("$operationName must not execute on the Android main UI thread.")
+        }
+    }
+
+    suspend fun <T> executeOffMainThread(
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        block: () -> T
+    ): T = withContext(dispatcher) {
+        assertNotOnMainThread()
+        block()
+    }
+}
+
+// MARK: - P0 #2: Authoritative AirGapTransferPolicyController & Active Transfer Quiescence
+
+/**
+ * Verifiable quiescence receipt returned by [AirGapTransferPolicyController.engageHardLockAndAwaitQuiescence].
+ */
+data class AirGapQuiescenceReceipt(
+    val locked: Boolean,
+    val cancelledCount: Int,
+    val activeRemaining: Int,
+    val quiesced: Boolean,
+    val policyEpoch: Long = 0L,
+    val nativeCoreCancelled: Boolean = false
+)
+
+/**
+ * Tracked active HTTP / LAN / GGUF download transfer subject to immediate disconnection and
+ * coroutine job cancellation when Air-Gap Hard Lock engages (`P0 #2`).
+ */
+class CancellableTransfer internal constructor(
+    val id: String,
+    val purpose: String,
+    val url: String,
+    val policyEpoch: Long,
+    @Volatile internal var job: Job? = null,
+    @Volatile internal var connection: HttpURLConnection? = null,
+    private val disconnectFn: () -> Unit = {}
+) {
+    private val cancelledFlag = AtomicBoolean(false)
+    private val activeWorkers = AtomicInteger(0)
+
+    val isCancelled: Boolean
+        get() = cancelledFlag.get()
+
+    internal val isWorkerExecuting: Boolean
+        get() = activeWorkers.get() > 0 || (job?.let { !it.isCompleted } == true)
+
+    internal fun enterWorker() {
+        activeWorkers.incrementAndGet()
+        if (cancelledFlag.get()) {
+            cancelNow()
+        }
+    }
+
+    internal fun exitWorker() {
+        activeWorkers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+    }
+
+    fun cancelNow(): Boolean {
+        val firstCancel = cancelledFlag.compareAndSet(false, true)
+        runCatching { disconnectFn() }
+        runCatching { connection?.disconnect() }
+        runCatching { job?.cancel(CancellationException("Aborted by Air-Gap Hard Lock")) }
+        return firstCancel
+    }
+}
+
+/**
+ * Scoped handle returned by [AirGapTransferPolicyController.beginTransfer].
+ * Callers MUST close the handle in a `finally` / `.use { ... }` block and check
+ * [ensurePermittedOrThrow] across streaming chunks.
+ */
+class TransferHandle internal constructor(
+    val id: String,
+    val purpose: String,
+    val url: String,
+    val policyEpoch: Long,
+    private val transfer: CancellableTransfer,
+    private val controller: AirGapTransferPolicyController
+) : Closeable {
+
+    val isCancelled: Boolean
+        get() = transfer.isCancelled || !controller.isTransferEpochValid(policyEpoch)
+
+    fun attachConnection(conn: HttpURLConnection) {
+        transfer.connection = conn
+        if (isCancelled) {
+            runCatching { conn.disconnect() }
+            throw SecurityException("Transfer '$purpose' aborted by Air-Gap Hard Lock.")
+        }
+    }
+
+    fun attachJob(job: Job) {
+        transfer.job = job
+        if (isCancelled) {
+            job.cancel(CancellationException("Aborted by Air-Gap Hard Lock"))
+            throw SecurityException("Transfer '$purpose' aborted by Air-Gap Hard Lock.")
+        }
+    }
+
+    fun ensurePermittedOrThrow() {
+        if (isCancelled) {
+            transfer.cancelNow()
+            throw SecurityException("Transfer '$purpose' aborted by Air-Gap Hard Lock.")
+        }
+    }
+
+    inline fun <T> executeTransfer(block: (TransferHandle) -> T): T {
+        enterBlockingSection()
+        return try {
+            ensurePermittedOrThrow()
+            block(this)
+        } finally {
+            exitBlockingSectionAndClose()
+        }
+    }
+
+    @PublishedApi
+    internal fun enterBlockingSection() {
+        transfer.enterWorker()
+    }
+
+    @PublishedApi
+    internal fun exitBlockingSectionAndClose() {
+        transfer.exitWorker()
+        close()
+    }
+
+    override fun close() {
+        controller.completeTransfer(id)
+    }
+}
+
+/**
+ * Process-authoritative Air-Gap transfer gate and active-transfer quiescence controller (`P0 #2`).
+ *
+ * - Defaults fail-closed (`hardLocked = true`, `downloadWindowUnlocked = false`).
+ * - Rejects `beginTransfer(...)` immediately whenever `hardLocked.get() || !downloadWindowUnlocked.get()`.
+ * - `engageHardLockAndAwaitQuiescence(timeoutMs)` atomically flips `hardLocked = true` and
+ *   `downloadWindowUnlocked = false`, bumps `policyEpoch`, disconnects/cancels every in-flight
+ *   `HttpURLConnection` and coroutine `Job`, signals `SelfwareCoreJni.cancelActive(handle)`,
+ *   and awaits `activeCount == 0` up to `timeoutMs`.
+ */
+class AirGapTransferPolicyController(
+    initialHardLocked: Boolean = true,
+    initialDownloadWindowUnlocked: Boolean = !initialHardLocked,
+    private val nativeCancelHook: ((Long) -> Boolean)? = null
+) {
+    val hardLocked: AtomicBoolean = AtomicBoolean(initialHardLocked)
+    val downloadWindowUnlocked: AtomicBoolean =
+        AtomicBoolean(!initialHardLocked && initialDownloadWindowUnlocked)
+    val policyEpoch: AtomicLong = AtomicLong(1L)
+
+    private val activeTransfers = ConcurrentHashMap<String, CancellableTransfer>()
+    private val registeredNativeHandles = ConcurrentHashMap.newKeySet<Long>()
+    private val quiescenceMutex = ReentrantLock()
+    private val quiescenceCondition = quiescenceMutex.newCondition()
+
+    val isHardLocked: Boolean
+        get() = hardLocked.get()
+
+    val isDownloadWindowUnlocked: Boolean
+        get() = !hardLocked.get() && downloadWindowUnlocked.get()
+
+    val activeCount: Int
+        get() = activeTransfers.size
+
+    fun registerNativeHandle(handle: Long) {
+        if (handle != 0L) {
+            registeredNativeHandles.add(handle)
+        }
+    }
+
+    fun unregisterNativeHandle(handle: Long) {
+        if (handle != 0L) {
+            registeredNativeHandles.remove(handle)
+        }
+    }
+
+    internal fun isTransferEpochValid(expectedEpoch: Long): Boolean =
+        !hardLocked.get() && downloadWindowUnlocked.get() && policyEpoch.get() == expectedEpoch
+
+    /**
+     * Explicitly unlocks or locks the outbound transfer window.
+     * Engaging `hardLock = true` always delegates to [engageHardLockAndAwaitQuiescence].
+     */
+    fun setAirGapMode(
+        hardLock: Boolean,
+        allowDownloadsOrLan: Boolean = !hardLock,
+        quiesceTimeoutMs: Long = 2_500L
+    ): AirGapQuiescenceReceipt? {
+        if (hardLock) {
+            return engageHardLockAndAwaitQuiescence(timeoutMs = quiesceTimeoutMs)
+        }
+        policyEpoch.incrementAndGet()
+        hardLocked.set(false)
+        downloadWindowUnlocked.set(allowDownloadsOrLan)
+        return null
+    }
+
+    /** Opens an explicit user-authorized download / private LAN window (`hardLocked = false`). */
+    fun unlockDownloadWindow(): Long {
+        val epoch = policyEpoch.incrementAndGet()
+        hardLocked.set(false)
+        downloadWindowUnlocked.set(true)
+        return epoch
+    }
+
+    /**
+     * Registers a new outbound transfer if and only if `!hardLocked && downloadWindowUnlocked`.
+     * Returns `null` immediately when Air-Gap Hard Lock is active (`P0 #2`).
+     */
+    fun beginTransfer(
+        purpose: String,
+        url: String,
+        job: Job? = null,
+        connection: HttpURLConnection? = null,
+        disconnectFn: () -> Unit = {}
+    ): TransferHandle? {
+        if (hardLocked.get() || !downloadWindowUnlocked.get()) {
+            return null
+        }
+        val epochAtStart = policyEpoch.get()
+        val id = "${purpose.ifBlank { "transfer" }}-${UUID.randomUUID()}"
+        val entry = CancellableTransfer(
+            id = id,
+            purpose = purpose,
+            url = url,
+            policyEpoch = epochAtStart,
+            job = job,
+            connection = connection,
+            disconnectFn = disconnectFn
+        )
+        activeTransfers[id] = entry
+
+        // Double-check policy after registration so a concurrent engageHardLockAndAwaitQuiescence
+        // call can never allow a racing transfer to slip past un-aborted.
+        if (hardLocked.get() || !downloadWindowUnlocked.get() || policyEpoch.get() != epochAtStart) {
+            activeTransfers.remove(id)
+            entry.cancelNow()
+            signalIfEmpty()
+            return null
+        }
+        return TransferHandle(
+            id = id,
+            purpose = purpose,
+            url = url,
+            policyEpoch = epochAtStart,
+            transfer = entry,
+            controller = this
+        )
+    }
+
+    /** Fail-closed variant throwing [SecurityException] when transfer initiation is blocked. */
+    fun beginTransferOrThrow(
+        purpose: String,
+        url: String,
+        job: Job? = null,
+        connection: HttpURLConnection? = null,
+        disconnectFn: () -> Unit = {}
+    ): TransferHandle = beginTransfer(
+        purpose = purpose,
+        url = url,
+        job = job,
+        connection = connection,
+        disconnectFn = disconnectFn
+    ) ?: throw SecurityException(
+        "Outbound transfer '$purpose' blocked by Air-Gap Hard Lock (hardLocked=${hardLocked.get()}, windowUnlocked=${downloadWindowUnlocked.get()})."
+    )
+
+    internal fun completeTransfer(id: String) {
+        val removed = activeTransfers.remove(id)
+        if (removed != null) {
+            signalIfEmpty()
+        }
+    }
+
+    private fun signalIfEmpty() {
+        if (activeTransfers.isEmpty()) {
+            quiescenceMutex.withLock {
+                quiescenceCondition.signalAll()
+            }
+        }
+    }
+
+    /**
+     * Atomically engages Air-Gap Hard Lock, disconnects/cancels EVERY active HTTP / coroutine
+     * transfer, signals native Rust cancellation, and awaits quiescence (`activeCount == 0`) (`P0 #2`).
+     */
+    fun engageHardLockAndAwaitQuiescence(
+        timeoutMs: Long = 2_500L,
+        nativeHandle: Long = 0L
+    ): AirGapQuiescenceReceipt {
+        val nextEpoch = policyEpoch.incrementAndGet()
+        downloadWindowUnlocked.set(false)
+        hardLocked.set(true)
+
+        var cancelledCount = 0
+        val snapshot = activeTransfers.entries.toList()
+        for ((id, transfer) in snapshot) {
+            if (transfer.cancelNow()) {
+                cancelledCount += 1
+            }
+            if (!transfer.isWorkerExecuting) {
+                activeTransfers.remove(id, transfer)
+            }
+        }
+
+        var nativeCancelled = false
+        val handlesToCancel = buildSet {
+            if (nativeHandle != 0L) add(nativeHandle)
+            addAll(registeredNativeHandles)
+        }
+        for (h in handlesToCancel) {
+            val hookResult = nativeCancelHook?.invoke(h) ?: false
+            val jniResult = SelfwareCoreJni.cancelActive(h)
+            if (hookResult || jniResult) {
+                nativeCancelled = true
+            }
+        }
+
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        quiescenceMutex.withLock {
+            while (activeTransfers.isNotEmpty()) {
+                // Reap any entries whose attached coroutine job has completed without explicit close().
+                for ((id, transfer) in activeTransfers.entries.toList()) {
+                    transfer.cancelNow()
+                    if (!transfer.isWorkerExecuting) {
+                        activeTransfers.remove(id, transfer)
+                    }
+                }
+                if (activeTransfers.isEmpty()) break
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) break
+                val waitSliceNs = minOf(remainingNs, TimeUnit.MILLISECONDS.toNanos(25L))
+                runCatching { quiescenceCondition.awaitNanos(waitSliceNs) }
+            }
+        }
+
+        val remaining = activeTransfers.size
+        return AirGapQuiescenceReceipt(
+            locked = hardLocked.get() && !downloadWindowUnlocked.get(),
+            cancelledCount = cancelledCount,
+            activeRemaining = remaining,
+            quiesced = remaining == 0,
+            policyEpoch = nextEpoch,
+            nativeCoreCancelled = nativeCancelled
+        )
+    }
+
+    companion object {
+        /** Shared process-wide Air-Gap transfer policy controller. */
+        val global = AirGapTransferPolicyController(
+            initialHardLocked = true,
+            initialDownloadWindowUnlocked = false
+        )
+    }
+}
+
+// MARK: - P0 #4: Authenticated, Zero-Redirect, Resolved-IP Pinned Sovereign LAN Control Channel
+
+/**
+ * Verified, DNS-resolved, literal-IP-pinned LAN endpoint guaranteed to connect without a second
+ * DNS lookup (eliminating DNS rebinding TOCTOU) and with redirects strictly disabled (`P0 #4`).
+ */
+data class PinnedLanEndpoint(
+    val originalUrl: String,
+    val scheme: String,
+    val originalHost: String,
+    val effectivePort: Int,
+    val pathWithQuery: String,
+    val pinnedAddress: InetAddress,
+    val pinnedIpLiteral: String,
+    val pinnedUrl: String,
+    val hostHeader: String,
+    val allResolvedAddresses: List<InetAddress>,
+    val isLoopback: Boolean
+)
+
+/**
+ * Mutual-MAC verified HTTP response from a paired Sovereign LAN desktop node (`P0 #4`).
+ */
+data class VerifiedLanHttpResponse(
+    val statusCode: Int,
+    val bodyUtf8: String,
+    val bodySha256: String,
+    val transcriptMacHex: String,
+    val pinnedIpLiteral: String
+) {
+    val is2xx: Boolean
+        get() = statusCode in 200..299
+}
+
+/**
+ * Sovereign LAN Control Channel Validator & Pinned Authenticated Transport (`P0 #4`):
+ * 1. Syntactic check (`http`/`https` only, `userInfo == null`, no `..`/leading `.`, no dotted-host spoofing like `10.1.2.3.attacker.com`).
+ * 2. DNS Resolved-IP Verification (`InetAddress.getAllByName`): `addrs.isNotEmpty()` AND **EVERY** resolved IPv4/IPv6 record is strictly Loopback (`127/8`, `::1`), RFC-1918 (`10/8`, `172.16/12`, `192.168/16`), IPv6 ULA/Link-Local (`fc00::/7`, `fe80::/10`), or Tailscale CGNAT (`100.64/10` excluding `100.100.100.200`). Dual-record rebinding (`[192.168.1.5, 8.8.8.8]`) and cloud IMDS (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) are hard-blocked before opening any socket.
+ * 3. Socket pinned directly to verified literal IP with `Host` header preserved and `instanceFollowRedirects = false` (any `3xx` rejected fail-closed).
+ * 4. Mutual `X-Selfware-Transcript-MAC` (`HmacSHA256` over `method + "\n" + path + "\n" + nonce + "\n" + bodySha256`) and approval `payloadSha256` verification.
+ */
+object SovereignLanChannelValidator {
+
+    const val HEADER_TRANSCRIPT_MAC: String = "X-Selfware-Transcript-MAC"
+    const val HEADER_REQUEST_NONCE: String = "X-Selfware-Request-Nonce"
+    const val HEADER_PAYLOAD_SHA256: String = "X-Selfware-Payload-SHA256"
+
+    private val ALLOWED_DOMAIN_SUFFIXES = listOf(".local", ".lan", ".ts.net")
+    private val DNS_LABEL_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+    private val EMBEDDED_IPV4_PREFIX_REGEX = Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+\\..+$")
+
+    val defaultDnsResolver: (String) -> Array<InetAddress> = { host ->
+        InetAddress.getAllByName(host)
+    }
+
+    /**
+     * Syntactic validation of a candidate LAN endpoint URL (does not touch network).
+     * Throws [SecurityException] on any non-LAN syntax, embedded credentials, path/host traversal,
+     * or dotted-host spoofing (`10.1.2.3.attacker.com`).
+     */
+    fun validateSyntactic(rawUrl: String): URI {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.code < 0x20 }) {
+            throw SecurityException("LAN endpoint URL is blank or contains control/whitespace characters.")
+        }
+        val uri = try {
+            URI(trimmed)
+        } catch (err: Exception) {
+            throw SecurityException("Malformed LAN endpoint URI: ${err.message}", err)
+        }
+        val scheme = uri.scheme?.lowercase(Locale.US)
+            ?: throw SecurityException("LAN endpoint missing scheme.")
+        if (scheme != "http" && scheme != "https") {
+            throw SecurityException("LAN endpoint scheme '$scheme' forbidden; only http/https allowed.")
+        }
+        if (uri.userInfo != null || uri.rawUserInfo != null || (uri.rawAuthority?.contains('@') == true)) {
+            throw SecurityException("LAN endpoint must not contain userInfo credentials.")
+        }
+        if (uri.rawFragment != null) {
+            throw SecurityException("LAN endpoint must not contain URI fragments.")
+        }
+        val rawHost = uri.host?.trim()
+            ?: throw SecurityException("LAN endpoint missing valid host.")
+        if (uri.port == 0 || uri.port < -1 || uri.port > 65535) {
+            throw SecurityException("LAN endpoint has invalid port: ${uri.port}")
+        }
+        val rawPath = uri.rawPath.orEmpty()
+        if (rawPath.split('/').any { it == ".." }) {
+            throw SecurityException("LAN endpoint path must not contain '..' traversal segments.")
+        }
+
+        val isBracketedIpv6 = rawHost.startsWith("[") && rawHost.endsWith("]")
+        val cleanHost = rawHost.removeSurrounding("[", "]").lowercase(Locale.US)
+        if (cleanHost.isEmpty() || cleanHost.startsWith(".") || cleanHost.endsWith(".") || cleanHost.contains("..")) {
+            throw SecurityException("LAN endpoint host '$rawHost' failed dot-boundary validation.")
+        }
+
+        if (isBracketedIpv6) {
+            if (!cleanHost.contains(':') || cleanHost.contains('%')) {
+                throw SecurityException("Invalid or zone-scoped IPv6 literal '$rawHost'.")
+            }
+            val parsedIpv6 = try {
+                InetAddress.getByName(rawHost)
+            } catch (err: Exception) {
+                throw SecurityException("Malformed IPv6 literal '$rawHost'.", err)
+            }
+            if (!isPermittedSovereignAddress(parsedIpv6)) {
+                throw SecurityException("IPv6 literal '$rawHost' is outside sovereign loopback/ULA/link-local boundary.")
+            }
+            return uri
+        }
+
+        if (cleanHost == "localhost") {
+            return uri
+        }
+
+        // Check strict 4-octet decimal IPv4 literal (no octal leading zeros, no 5+ labels).
+        val ipv4Octets = parseStrictDecimalIpv4Octets(cleanHost)
+        if (ipv4Octets != null) {
+            if (!isPermittedIpv4Octets(ipv4Octets[0], ipv4Octets[1], ipv4Octets[2], ipv4Octets[3])) {
+                throw SecurityException("IPv4 address '$cleanHost' is outside sovereign loopback/RFC-1918/Tailscale boundary.")
+            }
+            return uri
+        }
+
+        // Reject dotted-IP spoofing such as 10.1.2.3.attacker.com or 10.1.2.3.evil.local
+        // as well as single-integer / hex numeric IP encodings (e.g. 2130706433, 0x7f000001).
+        if (EMBEDDED_IPV4_PREFIX_REGEX.matches(cleanHost) || cleanHost.all { it.isDigit() || it == '.' }) {
+            throw SecurityException("Blocked dotted-IP spoofing or non-canonical numeric host '$cleanHost'.")
+        }
+
+        val matchedSuffix = ALLOWED_DOMAIN_SUFFIXES.firstOrNull { cleanHost.endsWith(it) }
+            ?: throw SecurityException("Host '$cleanHost' is not a permitted sovereign LAN (.local/.lan/.ts.net) or private IP host.")
+
+        val prefixPart = cleanHost.removeSuffix(matchedSuffix)
+        if (prefixPart.isEmpty()) {
+            throw SecurityException("Host '$cleanHost' missing hostname label before '$matchedSuffix'.")
+        }
+        val labels = cleanHost.split('.')
+        if (labels.any { !DNS_LABEL_REGEX.matches(it) }) {
+            throw SecurityException("Host '$cleanHost' contains invalid DNS label.")
+        }
+
+        return uri
+    }
+
+    /**
+     * Performs both syntactic validation AND DNS resolution (`InetAddress.getAllByName`),
+     * verifying `addrs.isNotEmpty()` and that **EVERY** resolved IPv4/IPv6 record lies strictly
+     * inside the sovereign LAN boundary, then returns a literal-IP-pinned [PinnedLanEndpoint] (`P0 #4`).
+     */
+    fun resolveAndPinEndpoint(
+        rawUrl: String,
+        dnsResolver: (String) -> Array<InetAddress> = defaultDnsResolver
+    ): PinnedLanEndpoint {
+        val uri = validateSyntactic(rawUrl)
+        val scheme = uri.scheme.lowercase(Locale.US)
+        val rawHost = uri.host.trim()
+        val isBracketedIpv6 = rawHost.startsWith("[") && rawHost.endsWith("]")
+        val lookupHost = rawHost.removeSurrounding("[", "]")
+
+        val resolvedArray = try {
+            if (isBracketedIpv6) {
+                arrayOf(InetAddress.getByName(rawHost))
+            } else {
+                val strictV4 = parseStrictDecimalIpv4Octets(lookupHost)
+                if (strictV4 != null) {
+                    arrayOf(
+                        InetAddress.getByAddress(
+                            lookupHost,
+                            byteArrayOf(
+                                strictV4[0].toByte(),
+                                strictV4[1].toByte(),
+                                strictV4[2].toByte(),
+                                strictV4[3].toByte()
+                            )
+                        )
+                    )
+                } else {
+                    dnsResolver(lookupHost)
+                }
+            }
+        } catch (err: SecurityException) {
+            throw err
+        } catch (err: Exception) {
+            throw SecurityException("DNS resolution failed for LAN host '$lookupHost': ${err.message}", err)
+        }
+
+        if (resolvedArray.isEmpty()) {
+            throw SecurityException("DNS resolution returned zero addresses for LAN host '$lookupHost'.")
+        }
+
+        for (addr in resolvedArray) {
+            if (!isPermittedSovereignAddress(addr)) {
+                throw SecurityException(
+                    "DNS rebinding / non-private IP blocked for '$lookupHost': resolved address '${addr.hostAddress}' is outside sovereign LAN boundary."
+                )
+            }
+        }
+
+        val primary = resolvedArray.first()
+        val pinnedLiteral = formatPinnedIpLiteral(primary)
+        val effectivePort = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+        val rawPath = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
+        val pathWithQuery = if (uri.rawQuery != null) "$rawPath?${uri.rawQuery}" else rawPath
+        val pinnedUrl = "$scheme://$pinnedLiteral:$effectivePort$pathWithQuery"
+        val hostForHeader = if (isBracketedIpv6) rawHost else lookupHost.lowercase(Locale.US)
+        val hostHeader = if (uri.port > 0) "$hostForHeader:${uri.port}" else hostForHeader
+        val allLoopback = resolvedArray.all { isLoopbackAddress(it) }
+
+        return PinnedLanEndpoint(
+            originalUrl = rawUrl.trim(),
+            scheme = scheme,
+            originalHost = lookupHost.lowercase(Locale.US),
+            effectivePort = effectivePort,
+            pathWithQuery = pathWithQuery,
+            pinnedAddress = primary,
+            pinnedIpLiteral = pinnedLiteral,
+            pinnedUrl = pinnedUrl,
+            hostHeader = hostHeader,
+            allResolvedAddresses = resolvedArray.toList(),
+            isLoopback = allLoopback
+        )
+    }
+
+    /** Boolean predicate performing full syntactic + DNS resolved-IP validation (`P0 #4`). */
+    fun isValidSovereignLanEndpoint(
+        rawUrl: String,
+        dnsResolver: (String) -> Array<InetAddress> = defaultDnsResolver
+    ): Boolean = runCatching {
+        resolveAndPinEndpoint(rawUrl, dnsResolver)
+    }.isSuccess
+
+    /** Checks whether a single [InetAddress] (`Inet4Address` or `Inet6Address`) is strictly sovereign private/loopback. */
+    fun isPermittedSovereignAddress(addr: InetAddress): Boolean {
+        val bytes = addr.address ?: return false
+        return when (addr) {
+            is Inet4Address -> {
+                if (bytes.size != 4) return false
+                isPermittedIpv4Octets(
+                    bytes[0].toInt() and 0xFF,
+                    bytes[1].toInt() and 0xFF,
+                    bytes[2].toInt() and 0xFF,
+                    bytes[3].toInt() and 0xFF
+                )
+            }
+            is Inet6Address -> {
+                if (bytes.size != 16) return false
+                isPermittedIpv6Bytes(bytes)
+            }
+            else -> false
+        }
+    }
+
+    internal fun isLoopbackAddress(addr: InetAddress): Boolean {
+        val b = addr.address ?: return false
+        return when (b.size) {
+            4 -> (b[0].toInt() and 0xFF) == 127
+            16 -> (0 until 15).all { b[it].toInt() == 0 } && (b[15].toInt() and 0xFF) == 1
+            else -> false
+        }
+    }
+
+    internal fun parseStrictDecimalIpv4Octets(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in 0 until 4) {
+            val seg = parts[i]
+            if (seg.isEmpty() || seg.length > 3 || !seg.all { it in '0'..'9' }) return null
+            // Reject leading zero on multi-digit segments (prevents octal IP confusion like 0177.0.0.1).
+            if (seg.length > 1 && seg[0] == '0') return null
+            val v = seg.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            out[i] = v
+        }
+        return out
+    }
+
+    internal fun isPermittedIpv4Octets(b0: Int, b1: Int, b2: Int, b3: Int): Boolean {
+        if (b0 !in 0..255 || b1 !in 0..255 || b2 !in 0..255 || b3 !in 0..255) return false
+        // Loopback 127.0.0.0/8
+        if (b0 == 127) return true
+        // RFC-1918 10.0.0.0/8
+        if (b0 == 10) return true
+        // RFC-1918 172.16.0.0/12
+        if (b0 == 172 && b1 in 16..31) return true
+        // RFC-1918 192.168.0.0/16
+        if (b0 == 192 && b1 == 168) return true
+        // Tailscale CGNAT 100.64.0.0/10 EXCLUDING cloud IMDS 100.100.100.200
+        if (b0 == 100 && b1 in 64..127) {
+            if (b1 == 100 && b2 == 100 && b3 == 200) return false
+            return true
+        }
+        // Explicitly blocks 169.254.0.0/16 (including AWS/GCP/Azure IMDS 169.254.169.254), 0.0.0.0/8, multicast, and all public WAN.
+        return false
+    }
+
+    internal fun isPermittedIpv6Bytes(bytes: ByteArray): Boolean {
+        if (bytes.size != 16) return false
+        val u = IntArray(16) { bytes[it].toInt() and 0xFF }
+
+        // Unspecified ::
+        if (u.all { it == 0 }) return false
+
+        // Loopback ::1
+        if ((0 until 15).all { u[it] == 0 } && u[15] == 1) return true
+
+        // IPv4-mapped ::ffff:a.b.c.d
+        if ((0 until 10).all { u[it] == 0 } && u[10] == 0xFF && u[11] == 0xFF) {
+            return isPermittedIpv4Octets(u[12], u[13], u[14], u[15])
+        }
+
+        // Deprecated IPv4-compatible ::a.b.c.d
+        if ((0 until 12).all { u[it] == 0 }) {
+            return isPermittedIpv4Octets(u[12], u[13], u[14], u[15])
+        }
+
+        // Explicitly block AWS EC2 IPv6 IMDS fd00:ec2::254 (fd00:0ec2:0000:0000:0000:0000:0000:0254)
+        if (u[0] == 0xFD && u[1] == 0x00 && u[2] == 0x0E && u[3] == 0xC2 &&
+            (4 until 14).all { u[it] == 0 } && u[14] == 0x02 && u[15] == 0x54
+        ) {
+            return false
+        }
+
+        // IPv6 Unique Local Address (ULA) fc00::/7
+        if ((u[0] and 0xFE) == 0xFC) return true
+
+        // IPv6 Link-Local fe80::/10
+        if (u[0] == 0xFE && (u[1] and 0xC0) == 0x80) return true
+
+        return false
+    }
+
+    private fun formatPinnedIpLiteral(addr: InetAddress): String = when (addr) {
+        is Inet4Address -> {
+            val b = addr.address
+            "${b[0].toInt() and 0xFF}.${b[1].toInt() and 0xFF}.${b[2].toInt() and 0xFF}.${b[3].toInt() and 0xFF}"
+        }
+        is Inet6Address -> {
+            val stripped = (addr.hostAddress ?: "::1").substringBefore('%')
+            "[$stripped]"
+        }
+        else -> throw SecurityException("Unsupported InetAddress family.")
+    }
+
+    /**
+     * Computes canonical lowercase hex `HmacSHA256` transcript MAC over
+     * `METHOD + "\n" + pathWithQuery + "\n" + nonce + "\n" + bodySha256` (`P0 #4`).
+     */
+    fun computeTranscriptMacHex(
+        sessionKey: ByteArray,
+        method: String,
+        pathWithQuery: String,
+        nonce: String,
+        bodySha256: String
+    ): String {
+        require(sessionKey.size >= 16 && sessionKey.any { it.toInt() != 0 }) {
+            "LAN session key must be at least 16 non-zero bytes."
+        }
+        val cleanNonce = nonce.trim()
+        require(cleanNonce.length >= StrongBoxKeystoreManager.MIN_APPROVAL_NONCE_LEN && cleanNonce.none { it.isWhitespace() }) {
+            "Transcript nonce must be at least ${StrongBoxKeystoreManager.MIN_APPROVAL_NONCE_LEN} non-whitespace characters."
+        }
+        val cleanSha = bodySha256.trim().lowercase(Locale.US)
+        require(cleanSha.length == 64 && cleanSha.all { it in '0'..'9' || it in 'a'..'f' }) {
+            "Transcript bodySha256 must be 64 lowercase hex chars."
+        }
+        val normalizedPath = pathWithQuery.ifBlank { "/" }
+        val canonical = "${method.trim().uppercase(Locale.US)}\n$normalizedPath\n$cleanNonce\n$cleanSha"
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(sessionKey, "HmacSHA256"))
+        val digest = mac.doFinal(canonical.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
+    }
+
+    /** Constant-time verification of `X-Selfware-Transcript-MAC` against response bytes (`P0 #4`). */
+    fun verifyTranscriptMac(
+        sessionKey: ByteArray,
+        method: String,
+        pathWithQuery: String,
+        nonce: String,
+        bodyBytes: ByteArray,
+        receivedMacHex: String?
+    ): Boolean {
+        if (receivedMacHex.isNullOrBlank()) return false
+        val cleanedMac = receivedMacHex.trim().lowercase(Locale.US)
+        if (cleanedMac.length != 64) return false
+        return try {
+            val actualMacBytes = decodeHexExact(cleanedMac, 32)
+            val bodySha = sha256Hex(bodyBytes)
+            val expectedHex = computeTranscriptMacHex(
+                sessionKey = sessionKey,
+                method = method,
+                pathWithQuery = pathWithQuery,
+                nonce = nonce,
+                bodySha256 = bodySha
+            )
+            val expectedMacBytes = decodeHexExact(expectedHex, 32)
+            MessageDigest.isEqual(expectedMacBytes, actualMacBytes)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Canonical SHA-256 hex over `toolName + "\n" + diffOrPreview` (`P0 #3` / `P0 #4`). */
+    fun computeApprovalPayloadSha256(toolName: String, diffOrPreview: String): String =
+        sha256Hex("$toolName\n$diffOrPreview".toByteArray(StandardCharsets.UTF_8))
+
+    /** Constant-time verification that `claimedSha256 == sha256Hex(toolName + "\n" + diffOrPreview)`. */
+    fun verifyApprovalPayloadSha256(
+        toolName: String,
+        diffOrPreview: String,
+        claimedSha256: String?
+    ): Boolean {
+        if (claimedSha256.isNullOrBlank()) return false
+        val clean = claimedSha256.trim().lowercase(Locale.US)
+        if (clean.length != 64) return false
+        return try {
+            val actual = decodeHexExact(clean, 32)
+            val expected = decodeHexExact(computeApprovalPayloadSha256(toolName, diffOrPreview), 32)
+            MessageDigest.isEqual(expected, actual)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Executes an authenticated, zero-redirect, literal-IP-pinned LAN HTTP request governed by
+     * [AirGapTransferPolicyController] and verifies the mutual `X-Selfware-Transcript-MAC` response (`P0 #2` + `P0 #4`).
+     */
+    fun executeAuthenticatedLanRequest(
+        endpointUrl: String,
+        method: String,
+        requestNonce: String,
+        sessionKey: ByteArray,
+        requestBodyUtf8: String? = null,
+        policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+        dnsResolver: (String) -> Array<InetAddress> = defaultDnsResolver,
+        connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection },
+        connectTimeoutMs: Int = 5_000,
+        readTimeoutMs: Int = 10_000
+    ): VerifiedLanHttpResponse {
+        val cleanMethod = method.trim().uppercase(Locale.US)
+        val cleanNonce = requestNonce.trim()
+        if (cleanNonce.length < StrongBoxKeystoreManager.MIN_APPROVAL_NONCE_LEN || cleanNonce.any { it.isWhitespace() }) {
+            throw SecurityException("LAN request nonce must be at least ${StrongBoxKeystoreManager.MIN_APPROVAL_NONCE_LEN} non-whitespace chars.")
+        }
+
+        // Gate 1: Air-Gap policy check BEFORE resolving or opening any socket.
+        val handle = policyController.beginTransferOrThrow(
+            purpose = "lan_control:$cleanMethod",
+            url = endpointUrl
+        )
+
+        return handle.executeTransfer { tx ->
+            // Gate 2: Syntactic + DNS resolved-IP verification (every record private/loopback).
+            val pinned = resolveAndPinEndpoint(endpointUrl, dnsResolver)
+            tx.ensurePermittedOrThrow()
+
+            // Gate 3: Connect strictly to pinned literal IP URL with redirects disabled.
+            val conn = connectionFactory(URL(pinned.pinnedUrl))
+            tx.attachConnection(conn)
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.requestMethod = cleanMethod
+            conn.setRequestProperty("Host", pinned.hostHeader)
+            conn.setRequestProperty(HEADER_REQUEST_NONCE, cleanNonce)
+            conn.setRequestProperty("Accept", "application/json")
+
+            val reqBytes = requestBodyUtf8?.toByteArray(StandardCharsets.UTF_8) ?: ByteArray(0)
+            val reqSha256 = sha256Hex(reqBytes)
+            val outboundMac = computeTranscriptMacHex(
+                sessionKey = sessionKey,
+                method = cleanMethod,
+                pathWithQuery = pinned.pathWithQuery,
+                nonce = cleanNonce,
+                bodySha256 = reqSha256
+            )
+            conn.setRequestProperty(HEADER_PAYLOAD_SHA256, reqSha256)
+            conn.setRequestProperty(HEADER_TRANSCRIPT_MAC, outboundMac)
+
+            try {
+                if (requestBodyUtf8 != null) {
+                    conn.doOutput = true
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    conn.outputStream.use { out ->
+                        tx.ensurePermittedOrThrow()
+                        out.write(reqBytes)
+                        out.flush()
+                    }
+                }
+
+                tx.ensurePermittedOrThrow()
+                val code = conn.responseCode
+
+                // Fail-closed on ANY 3xx redirect status or Location header redirect attempt.
+                if (code in 300..399 || !conn.getHeaderField("Location").isNullOrBlank()) {
+                    throw SecurityException("HTTP redirect ($code) blocked fail-closed on sovereign LAN control channel.")
+                }
+
+                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                val respBytes = stream?.use { input ->
+                    tx.ensurePermittedOrThrow()
+                    input.readBytes()
+                } ?: ByteArray(0)
+
+                val respMac = conn.getHeaderField(HEADER_TRANSCRIPT_MAC)
+                if (!verifyTranscriptMac(
+                        sessionKey = sessionKey,
+                        method = cleanMethod,
+                        pathWithQuery = pinned.pathWithQuery,
+                        nonce = cleanNonce,
+                        bodyBytes = respBytes,
+                        receivedMacHex = respMac
+                    )
+                ) {
+                    throw SecurityException("Mutual response X-Selfware-Transcript-MAC verification failed (HTTP $code).")
+                }
+
+                VerifiedLanHttpResponse(
+                    statusCode = code,
+                    bodyUtf8 = String(respBytes, StandardCharsets.UTF_8),
+                    bodySha256 = sha256Hex(respBytes),
+                    transcriptMacHex = respMac!!.trim().lowercase(Locale.US),
+                    pinnedIpLiteral = pinned.pinnedIpLiteral
+                )
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }
+    }
+
+    internal fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
+    }
+
+    internal fun decodeHex(raw: String): ByteArray {
+        val s = raw.trim()
+        require(s.isNotEmpty() && s.length % 2 == 0) { "Hex string must be non-empty with even length." }
+        return ByteArray(s.length / 2) { i ->
+            val hi = Character.digit(s[i * 2], 16)
+            val lo = Character.digit(s[i * 2 + 1], 16)
+            require(hi >= 0 && lo >= 0) { "Invalid hex character." }
+            ((hi shl 4) or lo).toByte()
+        }
+    }
+
+    internal fun decodeHexExact(raw: String, expectedBytes: Int): ByteArray {
+        val bytes = decodeHex(raw)
+        require(bytes.size == expectedBytes) { "Expected $expectedBytes bytes, got ${bytes.size}" }
+        return bytes
     }
 }

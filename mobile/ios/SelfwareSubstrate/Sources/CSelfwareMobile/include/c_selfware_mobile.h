@@ -31,6 +31,18 @@ extern "C" {
 #define SW_MOBILE_EVENT_MEMORY_WARNING 2u
 #define SW_MOBILE_EVENT_THERMAL_CHANGE 3u
 
+/** Urgent lock-free lifecycle state codes for `sw_mobile_notify_lifecycle_urgent`. */
+#define SW_MOBILE_URGENT_LIFECYCLE_ACTIVE 0u
+#define SW_MOBILE_URGENT_LIFECYCLE_INACTIVE 1u
+#define SW_MOBILE_URGENT_LIFECYCLE_BACKGROUND 2u
+#define SW_MOBILE_URGENT_LIFECYCLE_TERMINATING 3u
+
+/** Urgent lock-free thermal posture codes for `sw_mobile_notify_lifecycle_urgent`. */
+#define SW_MOBILE_URGENT_THERMAL_NOMINAL 0u
+#define SW_MOBILE_URGENT_THERMAL_FAIR 1u
+#define SW_MOBILE_URGENT_THERMAL_SERIOUS 2u
+#define SW_MOBILE_URGENT_THERMAL_CRITICAL 3u
+
 /** Opaque handle to a thread-safe Selfware Mobile runtime instance. */
 typedef struct SwMobileHandle SwMobileHandle;
 
@@ -41,6 +53,18 @@ typedef struct SwMobileHandle SwMobileHandle;
  * @param user_data  Opaque caller context pointer passed to the synthesis call.
  */
 typedef void (*SwMobileTokenCallback)(const char *token_utf8, void *user_data);
+
+/**
+ * Optional streaming token callback v2 supporting synchronous caller-driven cancellation.
+ *
+ * Return `true` to continue streaming or `false` to abort generation immediately
+ * without committing partial mutations to the encrypted vault.
+ *
+ * @param token_utf8 Temporary NUL-terminated UTF-8 chunk (valid only during the callback).
+ * @param user_data  Opaque caller context pointer passed to the synthesis call.
+ * @return `true` to continue, `false` to cancel immediately.
+ */
+typedef bool (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);
 
 /**
  * Initialize a Selfware Mobile runtime instance and open its AES-256-GCM vault.
@@ -111,6 +135,26 @@ char *sw_mobile_voice_command(
 );
 
 /**
+ * Execute a complete on-device voice command turn with caller-cancellable streaming
+ * callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately without
+ * committing partial vault state) and lock-free atomic cancellation observance.
+ *
+ * @param handle              Active runtime handle.
+ * @param transcript_utf8     NUL-terminated UTF-8 voice transcript.
+ * @param active_app_id_utf8  Optional currently active Micro-App ID (may be NULL or "").
+ * @param on_token_v2         Optional cancellable streaming callback (may be NULL).
+ * @param user_data           Opaque context forwarded to `on_token_v2` (may be NULL).
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_voice_command_v2(
+    SwMobileHandle *handle,
+    const char *transcript_utf8,
+    const char *active_app_id_utf8,
+    SwMobileTokenCallbackV2 on_token_v2,
+    void *user_data
+);
+
+/**
  * Execute the full on-device Voice Morph loop with optional active workspace ID,
  * live SwiftUI / Jetpack Compose UX state (`UxContextSnapshot` JSON -> `ux=...`),
  * and strictly local on-device Vision / OCR digest (`VisionContextDigest` JSON ->
@@ -134,6 +178,24 @@ char *sw_mobile_voice_command_with_context(
     const char *ux_context_json_utf8,
     const char *vision_digest_json_utf8,
     SwMobileTokenCallback on_token,
+    void *user_data
+);
+
+/**
+ * Execute the full context-grounded Voice Morph loop with caller-cancellable streaming
+ * callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately without
+ * committing partial vault state) and lock-free atomic cancellation observance.
+ *
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_voice_command_with_context_v2(
+    SwMobileHandle *handle,
+    const char *transcript_utf8,
+    const char *active_app_id_utf8,
+    const char *active_ws_id_utf8,
+    const char *ux_context_json_utf8,
+    const char *vision_digest_json_utf8,
+    SwMobileTokenCallbackV2 on_token_v2,
     void *user_data
 );
 
@@ -173,6 +235,22 @@ char *sw_mobile_build_or_edit_micro_app(
     const char *target_app_id_utf8,
     const char *neural_bundle_json_utf8,
     SwMobileTokenCallback on_token,
+    void *user_data
+);
+
+/**
+ * Synthesize a new declarative Micro-App or edit an existing one with caller-cancellable
+ * streaming token callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately
+ * without committing partial vault state) and lock-free atomic cancellation observance.
+ *
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_build_or_edit_micro_app_v2(
+    SwMobileHandle *handle,
+    const char *prompt_utf8,
+    const char *target_app_id_utf8,
+    const char *neural_bundle_json_utf8,
+    SwMobileTokenCallbackV2 on_token_v2,
     void *user_data
 );
 
@@ -225,6 +303,30 @@ char *sw_mobile_privacy_ledger_json(SwMobileHandle *handle);
 int32_t sw_mobile_on_lifecycle_event(
     SwMobileHandle *handle,
     uint32_t event_code
+);
+
+/**
+ * Lock-free atomic cancellation of any active streaming synthesis or voice command on `handle`.
+ *
+ * Never blocks on the runtime state mutex (`< 1 ms` even under heavy background work).
+ *
+ * @return `true` if `handle` is non-null and live, or `false` otherwise.
+ */
+bool sw_mobile_cancel_active(SwMobileHandle *handle);
+
+/**
+ * Lock-free urgent OS lifecycle and thermal notification (`< 1 ms`).
+ *
+ * - `lifecycle_code`: `0 = active`, `1 = inactive`, `2 = background`, `3 = terminating`
+ *   (codes `>= 2` also trigger atomic cancellation of in-flight synthesis/voice turns).
+ * - `thermal_code`: `0 = nominal`, `1 = fair`, `2 = serious`, `3 = critical`.
+ *
+ * @return `true` if `handle` is non-null and live, or `false` otherwise.
+ */
+bool sw_mobile_notify_lifecycle_urgent(
+    SwMobileHandle *handle,
+    uint8_t lifecycle_code,
+    uint8_t thermal_code
 );
 
 /**

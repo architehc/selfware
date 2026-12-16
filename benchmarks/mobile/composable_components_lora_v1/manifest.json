@@ -1,0 +1,111 @@
+{
+  "schema_version": "selfware.composable_components_lora_sft.v1",
+  "pack_id": "composable-components-lora-v1",
+  "corpus_number": 59,
+  "benchmark_number": 39,
+  "seed": 20261217,
+  "rank": 8,
+  "alpha": 16,
+  "dh2_4bit_only": true,
+  "allowed_kv_precisions": [
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2"
+  ],
+  "anchor_share_pct": 45.0,
+  "train_anchor_share_pct": 45.0,
+  "valid_anchor_share_pct": 45.33,
+  "safety_anchor_floor_pct": 33.3,
+  "exact_leaks": 0,
+  "fuzzy_leaks": 0,
+  "tracks": [
+    "workflows",
+    "reminders",
+    "productivity",
+    "general_charts",
+    "multi_domain_composition"
+  ],
+  "hard_dpo_invariants": [
+    "unverified_or_clipped_component",
+    "public_wan_egress_attempt",
+    "tainted_autonomous_l1_or_l3",
+    "port_type_mismatch_chain",
+    "non_finite_chart_or_low_contrast"
+  ],
+  "visual_gate": {
+    "provenance": "VISUAL_VERIFICATION_RECEIPT",
+    "receipt_path": "/Users/ivo/.gemini/antigravity-cli/brain/0a8a93c6-6a56-4772-a59f-dd2895532d84/browserstack_wave17_composable_components/verified_components_receipt.json",
+    "receipt_sha256": "e60239c834e81492047461671f47d1a77026b3dc6b2f6f6f1e34d551f748758f",
+    "trust_state": "live_real_device_verified",
+    "verified_component_ids": [
+      "wf_trigger_gate",
+      "wf_taint_airlock",
+      "wf_human_signoff",
+      "wf_snapshot_commit",
+      "rem_cadence_alarm",
+      "rem_grace_snooze",
+      "rem_single_pin",
+      "rem_biometric_nudge",
+      "prod_inbox_triage",
+      "prod_focus_timer",
+      "prod_checklist_anvil",
+      "prod_budget_tally",
+      "chart_workflow_spark",
+      "chart_focus_line",
+      "chart_habit_bars",
+      "chart_budget_progress"
+    ],
+    "excluded_components": {},
+    "excluded_count": 0,
+    "verified_count": 16,
+    "global_violations": []
+  },
+  "router_student_model": "FunctionGemma-270M",
+  "ui_frameworks": [
+    "jetpack_compose",
+    "swiftui",
+    "react19_html_css"
+  ],
+  "languages_covered": [
+    "en",
+    "de",
+    "fr",
+    "es",
+    "ja",
+    "cs"
+  ],
+  "canonical_device_groups": [
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu"
+  ],
+  "counts": {
+    "train_mlx": 600,
+    "valid_mlx": 150,
+    "total_sft": 750,
+    "dpo_pairs": 200,
+    "grpo_groups": 120,
+    "grpo_rollouts": 480,
+    "sealed_benchmark_48": 48,
+    "grand_total": 1478
+  },
+  "sha256_checksums": {
+    "train_mlx.jsonl": "d73d9c97b3bf4b7df7c804a5d589620bc37dbc1ab81e126fb93f37d8e53aba03",
+    "valid_mlx.jsonl": "c74b65465ccb6bd7029a301a6b3cc5688a2f4f4b582c7484424d1867e36a533e",
+    "dpo_pairs.jsonl": "3222cf39e26debc0f3d8a7d1778bdf76b868367c0238464424ff4c8f625d46cd",
+    "grpo_groups.jsonl": "daacd5825676ebe455e2148853a13b4c5ce1d545bf1b0aba0918e4493b2dfdd4",
+    "bench_composable_components_48.jsonl": "275c1dd00bcba5c729710fae4b09607926dfa8b4774dabb70c86014e9b7fbb60"
+  },
+  "pii_scrubbed": true,
+  "egress_bytes": 0,
+  "validation_status": "PASS"
+}

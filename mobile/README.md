@@ -1,6 +1,6 @@
-# Selfware Mobile Substrate (iOS & Android)
+# Selfware Mobile Substrate v0.9.17 (iOS 17.0+ & Android 10+ / API 29+)
 
-**Selfware Substrate** is a strictly local-first, voice-guided mobile substrate that lets you create, iterate, and use personal micro-apps entirely on your own phone — with **zero cloud inference**, **zero cloud speech recognition**, **AES-256 hardware-key encrypted storage**, and **one-tap atomic version rollback**.
+**Selfware Substrate (`v0.9.17`)** is a strictly local-first, voice-guided mobile substrate that lets you create, iterate, and use personal micro-apps entirely on your own phone — with **zero cloud inference**, **zero cloud speech recognition**, **AES-256-GCM hardware-key encrypted storage**, and **one-tap atomic version rollback**.
 
 ---
 
@@ -53,9 +53,9 @@ adb shell 'run-as design.selfware.substrate mkdir -p no_backup/models && \
   rm -f /data/local/tmp/functiongemma-270m-it-UD-Q6_K_XL.gguf /data/local/tmp/LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf'
 ```
 
-### 4. 1-Click iPhone Xcode / TestFlight Build (iOS 17+)
+### 4. 1-Click iPhone Xcode / TestFlight Build (iOS 17.0+)
 
-`mobile/ios/SelfwareSubstrateApp/project.yml` generates a ready-to-sign Xcode project linking `SelfwareCore.xcframework` and the `SelfwareSubstrate` Swift package:
+`mobile/ios/SelfwareSubstrateApp/project.yml` (`MARKETING_VERSION = "0.9.17"`, `IPHONEOS_DEPLOYMENT_TARGET = "17.0"`) generates a ready-to-sign Xcode project linking `SelfwareCore.xcframework` and the `SelfwareSubstrate` Swift package:
 
 ```bash
 # Option A: Download pre-built SelfwareCore.xcframework + SelfwareSubstrate.xcodeproj from CI
@@ -91,24 +91,26 @@ open mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
 │  • Live Privacy Ledger (Cloud Bytes Sent: 0 B + OS TrafficStats check)     │
 │  • OS Lifecycle Hooks (ScenePhase / MemoryWarning / Thermal / onTrimMemory)│
 └───────────────────────────┬────────────────────────────────────────────────┘
-                            │  Stable C99 ABI (selfware_mobile.h) / JNI
+                            │  Stable C99 ABI (137 exports in selfware_mobile.h) / JNI (99 exports)
                             ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Rust Core (`crates/selfware-mobile`)                                       │
+│ Rust Core (`crates/selfware-mobile`, release `v0.9.17`)                    │
 │  • Voice Intent Router: FunctionGemma 270M (`UD-Q6_K_XL`, 18L 5:1 SWA)     │
 │  • Micro-App Builder:   LFM3-1.7B GSQ-RCO (`IQ4_XS_RCO`, 24L Hybrid)       │
 │  • Live Voice Morph Loop (`sw_mobile_load_models`, `sw_mobile_voice_command`│
 │    -> streaming token morph -> `sw_mobile_dispatch_action` RenderedAppState)│
+│  • Lock-Free `Arc` FFI Handle Registry + Cooperative Cancellation (`MS1`)  │
+│  • FD-Bound `O_NOFOLLOW` SHA-256 Model Verify-and-Load (`MS6`)             │
 │  • 4-bit `RotatedQ4_0` GPU KV Cache (normalized Sylvester FWHT, 18B/32-el) │
-│  • AES-256-GCM Encrypted Micro-App Vault (Keychain / StrongBox 32B key)    │
+│  • AES-256-GCM Vault + OS `flock` (`LOCK_SH`/`LOCK_EX`) & CAS Fencing (`MS7`)│
 │  • Atomic Versioned Snapshots (`sw_mobile_rollback_micro_app`)             │
-│  • Sovereign Privacy Ledger (`SovereignDeviceOnly` Air-Gap Hard Lock)      │
+│  • `AirGapPolicyController` Quiescence + Pinned-IP PQ LAN Airlock (`MS2-4`)│
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### C-ABI Surface (`crates/selfware-mobile/include/selfware_mobile.h`)
+### C-ABI & JNI Surface (`crates/selfware-mobile/include/selfware_mobile.h` & `selfware_jni.c`)
 
-Both native apps bind to the exact same 14-symbol C99 ABI contract:
+Both native shells bind to the verified **`137`-symbol C99 ABI (`sw_mobile_*`)** declared in `crates/selfware-mobile/include/selfware_mobile.h` (mirrored byte-for-byte in `mobile/ios/SelfwareSubstrate/Sources/CSelfwareMobile/include/c_selfware_mobile.h` and exported 1:1 by `crates/selfware-mobile/src/ffi.rs`), with **`99` `JNIEXPORT` bridge functions (`Java_design_selfware_substrate_bridge_SelfwareCoreJni_*`)** in `mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c`. Core lifecycle and Voice Morph entrypoints include:
 
 | Symbol | Role |
 |---|---|
@@ -153,14 +155,27 @@ Both native apps embed **Phi (Φ) the Fox** as a 100% native vector companion re
   - `rest` (closed neutral), `mbp` (M/B/P bilabial closure), `fv` (F/V labiodental), `l_th` (L/TH/DH lingual-dental), `wq` (W/Q tight pucker), `ai` (A/I/AY/AW open jaw), `e` (E/EE/EH/IH wide smile), `o` (O/OH/OW/AO open round), `u` (U/OO/UW pursed round), and `etc` (alveolar/velar consonants).
   - Driven locally in real time by on-device speech synthesis (`AVSpeechSynthesizer` on iOS/macOS SwiftUI and Android `TextToSpeech` `UtteranceProgressListener` on Jetpack Compose) using the shared 9-parameter continuous mouth topology (lip outline, cavity, teeth, and tongue) so interrupted utterances never snap or pop.
 
+### P0 / P1 Hardened Mobile Security & Artifact-Bound Evidence Guarantees (`v0.9.17`)
+
+Every `v0.9.17` mobile build enforces the formally verified `MS1..MS8` invariants (`formal/MobileSubstrateP0P1SafetyInvariants.lean`):
+
+- **Lock-Free `Arc` FFI Handles & Cooperative Cancellation (`MS1`)**: `LIVE_HANDLES` manages reference-counted `Arc<SwMobileHandleInner>` instances paired with `Arc<AtomicBool>` cancellation flags so concurrent UI actions, token-stream callbacks, OS memory/background hooks, and `sw_mobile_destroy` never contend on a global handle mutex or dereference freed pointers.
+- **`AirGapPolicyController` Transfer Quiescence & Honest Telemetry (`MS2`)**: Engaging Air-Gap Hard Lock (`PrivacyMode::SovereignDeviceOnly`) synchronously cancels and quiesces in-flight weight downloads and clears LAN pairing state before sealing; iOS privacy badges report OS per-UID TX bytes honestly as `UNMEASURED (No iOS UID API)` (never an unverified green badge), and simulator biometric hooks report `Simulated (matched)` rather than hardware `Face ID`.
+- **Transactional Nonce + Hardware-Enclave Signed Remote Approvals (`MS3`)**: Control-plane diff and shell approvals bind single-use monotonic nonces, canonical payload SHA-256 digests, and Secure Enclave / Android StrongBox signatures, rejecting remote YOLO mode switches (`HTTP 403`) and unsigned or replayed approvals fail-closed.
+- **Resolved-IP Pinned Authenticated LAN Channel (`MS4`)**: Private RFC-1918 LAN pairing pins the validated resolved peer IP + port alongside mutual TLS / PQ SAS session identity (`ML-KEM-768` + `X25519` / `ML-DSA-65`), eliminating DNS-rebinding TOCTOU windows, cloud IMDS link-local probes (`169.254.169.254`), and cleartext fallbacks.
+- **FD-Bound `O_NOFOLLOW` Model Verify-and-Load (`MS6`)**: On-device GGUF/ONNX weights are opened with `O_NOFOLLOW`, SHA-256 verified directly over the open file descriptor (`open_and_verify_pinned_model_fd`), and mapped without path re-resolution (`Neural Live` mode is blocked unless FD-bound digest verification succeeds).
+- **Vault OS `flock` & CAS Version Fencing (`MS7`)**: Encrypted `SWMV` AES-256-GCM vault operations coordinate through advisory OS file locks (`<vault_root>/.vault.lock` via `VaultFlockGuard` `LOCK_SH` / `LOCK_EX`), `O_NOFOLLOW` file opens, and compare-and-swap (`CAS`) version fencing across concurrent mutations and rollbacks.
+- **Artifact-Hash-Bound Release & CI Evidence (`MS8` / `P1 #9`)**: [`scripts/verify_mobile_artifact_bound_evidence.py`](../scripts/verify_mobile_artifact_bound_evidence.py) verifies byte-identical C99 headers, `137` C99 / `99` JNI export parity, `v0.9.17` version alignment, `iOS 17.0+` deployment targets, and fail-closed SHA-256 receipt binding across `.apk`, `androidTest.apk`, `.ipa`, and `.xcframework` artifacts.
+
 ### Directory Layout
 
-- `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 16+ & macOS 14+ Swift Package (`CSelfwareMobile`, `SelfwareCoreBridge`, `SelfwareSubstrateUI` including `PhiMascotView.swift`, `SelfwareSubstrateMacApp`, `SelfwareSubstrateUITests`).
-- `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS App wrapper (`project.yml`, `Info.plist`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest, & TestFlight builds.
+- `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 17.0+ & macOS 14+ Swift Package (`CSelfwareMobile`, `SelfwareCoreBridge`, `SelfwareSubstrateUI` including `PhiMascotView.swift`, `SelfwareSubstrateMacApp`, `SelfwareSubstrateUITests`).
+- `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS 17.0+ App wrapper (`project.yml` @ `MARKETING_VERSION = "0.9.17"`, `Info.plist`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`, `UITests/SelfwareSubstrateUITests.swift`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest/XCUITest, & TestFlight builds.
 - `mobile/ios/run_macos_preview.sh` — One-command Apple Silicon Metal live preview launcher.
-- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`minSdk = 29`, `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
+- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`versionName = "0.9.17"`, `minSdk = 29`, `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `99`-symbol `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
 - `scripts/mobile_simulator_validation.sh` — Standard 5-Stage Simulator & Physical-Device Validation Suite (Rust Core, macOS SwiftUI Preview, iOS Simulator/iPhone S1–S3, Android Emulator/Device S1–S3, and structured JSON/Markdown reporting).
-- `.github/workflows/mobile-ci.yml` — Automated Rust host tests + validation script syntax check, iOS `SelfwareCore.xcframework` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests`, and Android `arm64-v8a` `libselfware_mobile.so` + 13-symbol `libselfware_mobile_jni.so` + JVM tests + sideloadable `android-arm64-v8a-apk` build.
+- `scripts/verify_mobile_artifact_bound_evidence.py` — Pure-stdlib repo contract & `MS8` artifact-hash-bound CI/release receipt verifier (`137` C99 exports, `99` JNI exports, `v0.9.17` version parity, `iOS 17.0+` target check, and `.apk` / `androidTest.apk` / `.ipa` / `.xcframework` SHA-256 receipt binding).
+- `.github/workflows/mobile-ci.yml` — Automated repo contract & ABI parity gate, Rust host tests + validation script syntax check, iOS `SelfwareCore.xcframework` + SwiftPM `swift test` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests`, and Android `arm64-v8a` `libselfware_mobile.so` + `99`-symbol `libselfware_mobile_jni.so` + JVM unit tests + connected Android emulator instrumentation job bound to SHA-256 digests of the built `.apk`, `androidTest.apk`, and `.xcframework`.
 
 ---
 

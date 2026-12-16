@@ -3,14 +3,19 @@ package design.selfware.substrate.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -26,7 +31,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
-import androidx.core.view.WindowCompat
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,13 +39,19 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import design.selfware.substrate.bridge.HexColor
 import design.selfware.substrate.bridge.MascotExpressionState
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 /**
- * Architectural Light + Dark ("Less Phi") color palette:
+ * Architectural Light + Dark + Pass A Semantic OLED Dark color palettes:
  * - Light: Crisp Paper (`#F8F9FA` / `#FFFFFF`) + Cool Steel-Cobalt (`#2563EB`) + Emerald (`#059669`) + Muted Rose (`#E11D48`)
  * - Dark: Studio Carbon (`#0A0C0F` / `#111418`, `#1F242C` hairline) + Cool Steel-Cobalt (`#60A5FA`) + Emerald (`#34D399`) + Muted Rose (`#FB7185`)
+ * - PassAOledDark / OledDark: Pass A Elevated Obsidian Ladder (`#0D1117` Canvas -> `#161B22` Surface -> `#1C232D` SurfaceElevated,
+ *   `#8B98A8` TextMuted >= 4.8:1 WCAG AA, semantic state tokens `#58A6FF` / `#E5A93B` / `#3FB950` / `#F85149`).
  */
 @Immutable
 data class SelfwarePalette(
@@ -61,6 +72,14 @@ data class SelfwarePalette(
     val statusNeutral: Color = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B),
     val statusRose: Color = statusBlocked
 ) {
+    /** Pass A alias for `panel` (`#161B22` in `OledDark`). */
+    val surface: Color
+        get() = panel
+
+    /** Pass A alias for `panelAlt` (`#1C232D` in `OledDark`). */
+    val surfaceElevated: Color
+        get() = panelAlt
+
     companion object {
         val Light = SelfwarePalette(
             canvas = Color(0xFFF8F9FA),
@@ -99,6 +118,33 @@ data class SelfwarePalette(
             statusNeutral = Color(0xFF94A3B8),
             statusRose = Color(0xFFFB7185)
         )
+
+        /**
+         * Pass A semantic OLED-friendly elevated dark surface ladder (`#0D1117 -> #161B22 -> #1C232D`)
+         * with `>= 4.8:1` WCAG AA muted text (`#8B98A8` clears `5.39:1` on `#1C232D`) and honest
+         * control-plane state tokens (`StateRunning #58A6FF`, `StateApproval #E5A93B`,
+         * `StateVerified #3FB950`, `StateGuardrail #F85149`).
+         */
+        val OledDark = SelfwarePalette(
+            canvas = Color(0xFF0D1117),
+            panel = Color(0xFF161B22),
+            panelAlt = Color(0xFF1C232D),
+            hairline = Color(0xFF2D3642),
+            textPrimary = Color(0xFFF0F6FC),
+            textSecondary = Color(0xFFA6B5C6),
+            textMuted = Color(0xFF8B98A8),
+            accent = Color(0xFFE8832A),
+            accentAlt = Color(0xFF58A6FF),
+            statusVerified = Color(0xFF3FB950),
+            statusPartial = Color(0xFFE5A93B),
+            statusBlocked = Color(0xFFF85149),
+            statusInfo = Color(0xFF58A6FF),
+            isDark = true,
+            statusNeutral = Color(0xFF94A3B8),
+            statusRose = Color(0xFFF85149)
+        )
+
+        val PassAOledDark: SelfwarePalette = OledDark
     }
 }
 
@@ -186,7 +232,11 @@ fun parseHexColorOrAccent(
 /** Legacy `#RRGGBB` parser preserving Amber fallback for non-UI tests if referenced. */
 fun parseHexColorOrAmber(hex: String?): Color = Color(HexColor.parseArgb(hex))
 
-/** CompositionLocal-backed Architectural Light + Dark token facade. */
+/**
+ * CompositionLocal-backed Architectural Light + Dark token facade, extended with Pass A
+ * semantic OLED dark tokens (`#0D1117` -> `#161B22` -> `#1C232D`, `#8B98A8` TextMuted >= 4.8:1 AA,
+ * `StateRunning`, `StateApproval`, `StateVerified`, `StateGuardrail`).
+ */
 object SelfwareColors {
     val Canvas: Color
         @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.canvas
@@ -224,7 +274,184 @@ object SelfwareColors {
 
     val IsDark: Boolean
         @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.isDark
+
+    // Pass A elevated OLED dark surface ladder & high-contrast text constants
+    val OledCanvas: Color = Color(0xFF0D1117)
+    val Surface: Color = Color(0xFF161B22)
+    val SurfaceElevated: Color = Color(0xFF1C232D)
+    val OledHairline: Color = Color(0xFF2D3642)
+    val OledTextPrimary: Color = Color(0xFFF0F6FC)
+    val OledTextSecondary: Color = Color(0xFFA6B5C6)
+    val OledTextMuted: Color = Color(0xFF8B98A8)
+
+    // Brand accents
+    val PhiAmber: Color = Color(0xFFE8832A)
+    val PhiGold: Color = Color(0xFFF5B027)
+
+    // Pass A semantic control-plane state tokens
+    val StateRunning: Color = Color(0xFF58A6FF)
+    val StateApproval: Color = Color(0xFFE5A93B)
+    val StateVerified: Color = Color(0xFF3FB950)
+    val StateGuardrail: Color = Color(0xFFF85149)
+
+    /** Computes WCAG 2.1 contrast ratio between two sRGB colors for automated accessibility tests. */
+    fun contrastRatio(fg: Color, bg: Color): Double {
+        fun linear(c: Float): Double {
+            val d = c.toDouble()
+            return if (d <= 0.03928) d / 12.92 else ((d + 0.055) / 1.055).pow(2.4)
+        }
+        fun relLuminance(color: Color): Double =
+            0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
+
+        val effectiveFg = if (fg.alpha < 0.999f) compositeColorOver(fg, bg) else fg
+        val l1 = max(relLuminance(effectiveFg), relLuminance(bg))
+        val l2 = min(relLuminance(effectiveFg), relLuminance(bg))
+        return (l1 + 0.05) / (l2 + 0.05)
+    }
 }
+
+/** Ergonomic Material 3 spacing, `48x48 dp` touch targets, and `150–300 ms` motion bounds (Pass A). */
+object SelfwareMetrics {
+    val MinTouchTarget: Dp = 48.dp
+    val ScreenPadding: Dp = 16.dp
+    val CardPadding: Dp = 16.dp
+    val SectionSpacing: Dp = 16.dp
+    val ElementSpacing: Dp = 10.dp
+    val CardRadius: Dp = 14.dp
+    val ChipRadius: Dp = 10.dp
+
+    const val FastTransitionMs: Int = 180
+    const val StandardTransitionMs: Int = 240
+
+    const val MinBodySp: Float = 16f
+    const val MinMonoSp: Float = 13f
+}
+
+/**
+ * Dual-font Material 3 typography (Pass A):
+ * - Clean sans-serif (`>= 16.sp` body)
+ * - Crisp monospace (`>= 13.sp`, `fontFeatureSettings = "\"liga\" 0, \"calt\" 0, \"tnum\" 1"`).
+ */
+object SelfwareTypography {
+    const val MONO_FONT_FEATURE_SETTINGS: String = "\"liga\" 0, \"calt\" 0, \"tnum\" 1"
+
+    val MonoCode = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        fontFeatureSettings = MONO_FONT_FEATURE_SETTINGS
+    )
+
+    val MonoBadge = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+        lineHeight = 16.sp,
+        fontFeatureSettings = MONO_FONT_FEATURE_SETTINGS
+    )
+
+    val SectionLabel = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.6.sp,
+        fontFeatureSettings = MONO_FONT_FEATURE_SETTINGS
+    )
+
+    val MonoMetric = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        fontFeatureSettings = MONO_FONT_FEATURE_SETTINGS
+    )
+
+    val Material3Typography = Typography(
+        headlineSmall = TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            fontSize = 22.sp,
+            lineHeight = 28.sp
+        ),
+        titleMedium = TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 17.sp,
+            lineHeight = 22.sp
+        ),
+        bodyLarge = TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Normal,
+            fontSize = 16.sp,
+            lineHeight = 23.sp
+        ),
+        bodyMedium = TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Normal,
+            fontSize = 16.sp,
+            lineHeight = 22.sp
+        ),
+        bodySmall = TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Normal,
+            fontSize = 14.sp,
+            lineHeight = 20.sp
+        ),
+        labelLarge = TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 15.sp,
+            lineHeight = 20.sp
+        ),
+        labelMedium = TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp,
+            lineHeight = 16.sp,
+            fontFeatureSettings = MONO_FONT_FEATURE_SETTINGS
+        )
+    )
+}
+
+/** Immediate `< 100 ms` Android tactile feedback and attention-only milestone haptics (Pass A). */
+object SelfwareHaptics {
+    const val MAX_FEEDBACK_LATENCY_MS: Int = 100
+
+    fun tap(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    fun selection(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    fun milestoneVerified(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.CONTEXT_CLICK
+        }
+        view.performHapticFeedback(code)
+    }
+
+    fun milestoneApproval(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+    }
+
+    fun milestoneGuardrail(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.REJECT
+        } else {
+            HapticFeedbackConstants.LONG_PRESS
+        }
+        view.performHapticFeedback(code)
+    }
+}
+
+/** Guarantees Material 3 minimum `48x48 dp` touch target (Pass A). */
+fun Modifier.m3TouchTarget(): Modifier =
+    defaultMinSize(minWidth = SelfwareMetrics.MinTouchTarget, minHeight = SelfwareMetrics.MinTouchTarget)
 
 /**
  * Resolves the Floating Phi Orb ring border color across the 6 expression states using
@@ -330,6 +557,7 @@ fun HonestStatusBadge(
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
+        style = SelfwareTypography.MonoBadge.copy(fontSize = 11.sp, lineHeight = 14.sp),
         maxLines = maxLines,
         softWrap = true,
         overflow = TextOverflow.Ellipsis,
@@ -338,6 +566,33 @@ fun HonestStatusBadge(
             .border(BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)), RoundedCornerShape(6.dp))
             .padding(horizontal = 8.dp, vertical = 4.dp)
     )
+}
+
+/** Wraps [content] in the Pass A semantic OLED Dark surface ladder (`#0D1117 -> #161B22 -> #1C232D`). */
+@Composable
+fun ProvidePassAOledDarkPalette(
+    content: @Composable () -> Unit
+) {
+    CompositionLocalProvider(LocalSelfwarePalette provides SelfwarePalette.OledDark) {
+        MaterialTheme(
+            colorScheme = darkColorScheme(
+                primary = SelfwarePalette.OledDark.accent,
+                onPrimary = contrastContentColor(SelfwarePalette.OledDark.accent),
+                secondary = SelfwarePalette.OledDark.accentAlt,
+                onSecondary = contrastContentColor(SelfwarePalette.OledDark.accentAlt),
+                background = SelfwarePalette.OledDark.canvas,
+                onBackground = SelfwarePalette.OledDark.textPrimary,
+                surface = SelfwarePalette.OledDark.panel,
+                onSurface = SelfwarePalette.OledDark.textPrimary,
+                surfaceVariant = SelfwarePalette.OledDark.panelAlt,
+                onSurfaceVariant = SelfwarePalette.OledDark.textSecondary,
+                outline = SelfwarePalette.OledDark.hairline,
+                error = SelfwarePalette.OledDark.statusBlocked
+            ),
+            typography = SelfwareTypography.Material3Typography,
+            content = content
+        )
+    }
 }
 
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {
@@ -369,16 +624,22 @@ fun SyncSystemBarAppearance(isDarkSurface: Boolean) {
 fun SelfwareSubstrateTheme(
     accentHex: String? = null,
     darkTheme: Boolean = isSystemInDarkTheme(),
+    usePassAOledDark: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val basePalette = if (darkTheme) SelfwarePalette.Dark else SelfwarePalette.Light
+    val basePalette = when {
+        usePassAOledDark -> SelfwarePalette.OledDark
+        darkTheme -> SelfwarePalette.Dark
+        else -> SelfwarePalette.Light
+    }
     val accentColor = Color(HexColor.parseArgb(accentHex, basePalette.accent.toArgb().toLong()))
     val effectivePalette = basePalette.copy(accent = accentColor)
     val onAccent = contrastContentColor(accentColor)
+    val isDarkEffective = darkTheme || usePassAOledDark
 
-    SyncSystemBarAppearance(isDarkSurface = darkTheme)
+    SyncSystemBarAppearance(isDarkSurface = isDarkEffective)
 
-    val colorScheme = if (darkTheme) {
+    val colorScheme = if (isDarkEffective) {
         darkColorScheme(
             primary = accentColor,
             onPrimary = onAccent,
@@ -413,6 +674,7 @@ fun SelfwareSubstrateTheme(
     CompositionLocalProvider(LocalSelfwarePalette provides effectivePalette) {
         MaterialTheme(
             colorScheme = colorScheme,
+            typography = SelfwareTypography.Material3Typography,
             content = content
         )
     }

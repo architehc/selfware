@@ -60,6 +60,228 @@ public typealias SubstrateActionDispatcher = (
     _ activeTab: String?
 ) -> Void
 
+/// Triple-fenced async widget action completion token (`P1 #8`).
+/// Prevents stale generations, cross-app completions, or duplicate base-version replays
+/// from overwriting active Micro-App widget state.
+public struct WidgetActionFenceToken: Equatable, Hashable, Sendable, Codable {
+    public let opGeneration: UInt64
+    public let appId: String
+    public let expectedVersion: UInt64
+
+    public init(opGeneration: UInt64, appId: String, expectedVersion: UInt64) {
+        self.opGeneration = opGeneration
+        self.appId = appId
+        self.expectedVersion = expectedVersion
+    }
+}
+
+/// Captured pre-mutation widget state snapshot enabling deterministic rollback when an async
+/// `sw_mobile_dispatch_action` call fails or trips an SWL guardrail (`P1 #8`).
+public struct OptimisticWidgetStateSnapshot: Equatable, Sendable {
+    public let fence: WidgetActionFenceToken
+    public let actionId: String
+    public let previousAppState: [String: String]
+    public let previousSearchQueries: [String: String]
+    public let previousActiveTabOverrides: [String: String]
+    public let previousCheckedOverrides: [String: Bool]
+
+    public init(
+        fence: WidgetActionFenceToken,
+        actionId: String,
+        previousAppState: [String: String],
+        previousSearchQueries: [String: String] = [:],
+        previousActiveTabOverrides: [String: String] = [:],
+        previousCheckedOverrides: [String: Bool] = [:]
+    ) {
+        self.fence = fence
+        self.actionId = actionId
+        self.previousAppState = previousAppState
+        self.previousSearchQueries = previousSearchQueries
+        self.previousActiveTabOverrides = previousActiveTabOverrides
+        self.previousCheckedOverrides = previousCheckedOverrides
+    }
+}
+
+/// Fenced async widget action coordinator enforcing `(opGeneration, appId, expectedVersion)` completion
+/// fencing and optimistic widget state snapshot & rollback on failure (`P1 #8`).
+@MainActor
+public final class FencedWidgetActionCoordinator: ObservableObject {
+    @Published public private(set) var currentGeneration: UInt64 = 0
+    @Published public private(set) var activeAppId: String
+    @Published public private(set) var activeVersion: UInt64
+    @Published public private(set) var lastRollbackReason: String? = nil
+
+    private var snapshotsByGeneration: [UInt64: OptimisticWidgetStateSnapshot] = [:]
+
+    public init(appId: String = "", version: UInt64 = 1) {
+        self.activeAppId = appId
+        self.activeVersion = version
+    }
+
+    public var pendingSnapshotCount: Int {
+        snapshotsByGeneration.count
+    }
+
+    /// Synchronizes the coordinator when the user switches apps or morphs to a new bundle version,
+    /// invalidating in-flight completions from prior apps/versions.
+    public func syncActiveBundle(appId: String, version: UInt64) {
+        if activeAppId != appId || activeVersion != version {
+            currentGeneration &+= 1
+            activeAppId = appId
+            activeVersion = version
+            snapshotsByGeneration.removeAll()
+        }
+    }
+
+    /// Captures a pre-mutation widget state snapshot, applies `optimisticPatch`, advances `currentGeneration`,
+    /// and issues a `WidgetActionFenceToken` bound to `(opGeneration, activeAppId, activeVersion)`.
+    public func beginOptimisticAction(
+        actionId: String,
+        appState: inout [String: String],
+        optimisticPatch: [String: String] = [:],
+        searchQueries: [String: String] = [:],
+        activeTabOverrides: [String: String] = [:],
+        checkedOverrides: [String: Bool] = [:]
+    ) -> WidgetActionFenceToken {
+        currentGeneration &+= 1
+        let fence = WidgetActionFenceToken(
+            opGeneration: currentGeneration,
+            appId: activeAppId,
+            expectedVersion: activeVersion
+        )
+        snapshotsByGeneration[fence.opGeneration] = OptimisticWidgetStateSnapshot(
+            fence: fence,
+            actionId: actionId,
+            previousAppState: appState,
+            previousSearchQueries: searchQueries,
+            previousActiveTabOverrides: activeTabOverrides,
+            previousCheckedOverrides: checkedOverrides
+        )
+        for (k, v) in optimisticPatch {
+            appState[k] = v
+        }
+        return fence
+    }
+
+    /// Returns `true` strictly when all three fence fields `(opGeneration, appId, expectedVersion)` match active state.
+    public func isFenceCurrent(_ fence: WidgetActionFenceToken) -> Bool {
+        fence.opGeneration == currentGeneration
+            && fence.appId == activeAppId
+            && fence.expectedVersion == activeVersion
+    }
+
+    /// Commits an async widget action completion iff `isFenceCurrent(fence)` holds.
+    /// Stale `opGeneration`, cross-app `appId`, or stale `expectedVersion` completions are dropped fail-closed.
+    @discardableResult
+    public func commitAsyncCompletion(
+        fence: WidgetActionFenceToken,
+        committedState: [String: String]? = nil,
+        nextVersion: UInt64? = nil,
+        appState: inout [String: String]
+    ) -> Bool {
+        guard isFenceCurrent(fence) else {
+            return false
+        }
+        snapshotsByGeneration.removeValue(forKey: fence.opGeneration)
+        if let committedState {
+            appState = committedState
+        }
+        activeVersion = nextVersion ?? (activeVersion &+ 1)
+        lastRollbackReason = nil
+        return true
+    }
+
+    /// Rolls back optimistic widget state from the pre-mutation snapshot when an async action fails.
+    /// Refuses to clobber state if the user has already switched apps or issued a newer generation.
+    @discardableResult
+    public func rollbackFailedAction(
+        fence: WidgetActionFenceToken,
+        reason: String,
+        appState: inout [String: String],
+        searchQueries: inout [String: String],
+        activeTabOverrides: inout [String: String],
+        checkedOverrides: inout [String: Bool]
+    ) -> Bool {
+        guard let snapshot = snapshotsByGeneration.removeValue(forKey: fence.opGeneration) else {
+            return false
+        }
+        guard isFenceCurrent(fence) else {
+            return false
+        }
+        appState = snapshot.previousAppState
+        searchQueries = snapshot.previousSearchQueries
+        activeTabOverrides = snapshot.previousActiveTabOverrides
+        checkedOverrides = snapshot.previousCheckedOverrides
+        lastRollbackReason = reason
+        SelfwareHaptics.milestoneGuardrail()
+        return true
+    }
+
+    /// Convenience overload rolling back `appState` alone when auxiliary bindings are unused.
+    @discardableResult
+    public func rollbackFailedAction(
+        fence: WidgetActionFenceToken,
+        reason: String,
+        appState: inout [String: String]
+    ) -> Bool {
+        var sq: [String: String] = [:]
+        var tabs: [String: String] = [:]
+        var checks: [String: Bool] = [:]
+        return rollbackFailedAction(
+            fence: fence,
+            reason: reason,
+            appState: &appState,
+            searchQueries: &sq,
+            activeTabOverrides: &tabs,
+            checkedOverrides: &checks
+        )
+    }
+
+    /// Executes an async widget action under `(opGeneration, appId, expectedVersion)` fencing,
+    /// committing on verified completion or atomically rolling back `appState` on error.
+    @discardableResult
+    public func executeFencedAsyncAction(
+        actionId: String,
+        optimisticPatch: [String: String] = [:],
+        appState: Binding<[String: String]>,
+        operation: @escaping (WidgetActionFenceToken) async throws -> (committedState: [String: String]?, nextVersion: UInt64?)
+    ) async -> Bool {
+        var current = appState.wrappedValue
+        let fence = beginOptimisticAction(
+            actionId: actionId,
+            appState: &current,
+            optimisticPatch: optimisticPatch
+        )
+        appState.wrappedValue = current
+
+        do {
+            let outcome = try await operation(fence)
+            var postState = appState.wrappedValue
+            let committed = commitAsyncCompletion(
+                fence: fence,
+                committedState: outcome.committedState,
+                nextVersion: outcome.nextVersion,
+                appState: &postState
+            )
+            if committed {
+                appState.wrappedValue = postState
+            }
+            return committed
+        } catch {
+            var postState = appState.wrappedValue
+            let rolledBack = rollbackFailedAction(
+                fence: fence,
+                reason: error.localizedDescription,
+                appState: &postState
+            )
+            if rolledBack {
+                appState.wrappedValue = postState
+            }
+            return false
+        }
+    }
+}
+
 /// Progressive "Liquid Substrate" spring-bloom entrance modifier (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
 /// `offsetY 10pt -> 0`, staggered with delay strictly capped `<= 280 ms`).
 /// Automatically disabled when Reduce Motion or thermal throttling is active.
@@ -244,10 +466,12 @@ public struct SubstrateRendererView: View {
     public let onVoicePrompt: (String) -> Void
     public let onRollback: (String) -> Void
     public let onCustomize: (() -> Void)?
+    public let fencedCoordinator: FencedWidgetActionCoordinator?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchQueries: [String: String] = [:]
     @State private var activeTabOverrides: [String: String] = [:]
+    @StateObject private var internalFenceCoordinator = FencedWidgetActionCoordinator()
 
     public init(
         bundle: MicroAppBundle,
@@ -257,6 +481,7 @@ public struct SubstrateRendererView: View {
         thermalThrottled: Bool = false,
         viewportOverride: ViewportMetrics? = nil,
         appState: Binding<[String: String]>,
+        fencedCoordinator: FencedWidgetActionCoordinator? = nil,
         onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void,
         onRollback: @escaping (String) -> Void,
@@ -269,6 +494,7 @@ public struct SubstrateRendererView: View {
         self.thermalThrottled = thermalThrottled
         self.viewportOverride = viewportOverride
         self._appState = appState
+        self.fencedCoordinator = fencedCoordinator
         self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
         self.onRollback = onRollback
@@ -454,6 +680,20 @@ public struct SubstrateRendererView: View {
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
         .tint(dynamicAccentColor)
+        .onAppear {
+            let activeFence = fencedCoordinator ?? internalFenceCoordinator
+            activeFence.syncActiveBundle(
+                appId: bundle.appId,
+                version: UInt64(max(1, bundle.version))
+            )
+        }
+        .onChangeCompat(of: bundleVersionKey) { _ in
+            let activeFence = fencedCoordinator ?? internalFenceCoordinator
+            activeFence.syncActiveBundle(
+                appId: bundle.appId,
+                version: UInt64(max(1, bundle.version))
+            )
+        }
     }
 
     private var headerBanner: some View {

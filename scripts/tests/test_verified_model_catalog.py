@@ -933,7 +933,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
         listed = json.loads(out)
         self.assertEqual(listed["ambient_egress_bytes"], 0)
         self.assertEqual(len(listed["models"]), 11)
-        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 16)
+        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 22)
         self.assertEqual(len(listed["offline_stt_models"]), 3)
 
         # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json (quarantined LFM3-Base MUST NOT be recommended)
@@ -999,7 +999,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             manifest_stdout = json.loads(out)
             self.assertEqual(manifest_stdout["model_count"], 11)
-            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 16)
+            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 22)
             self.assertEqual(manifest_stdout["offline_stt_model_count"], 3)
             self.assertEqual(manifest_stdout["privacy_posture"]["ambient_egress_bytes_idle"], 0)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier2_lfm3_min_ram_mb"], 1800)
@@ -1511,7 +1511,7 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertEqual(len(listed_all["vision_models"]), 1)
         self.assertEqual(len(listed_all["offline_stt_models"]), 3)
         self.assertEqual(len(listed_all["style_pack_lora_adapters"]), 4)
-        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 16)
+        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 22)
         self.assertEqual(len(listed_all["hardware_dsp_heads"]), 3)
 
         # 4. --recommend --include-vision --ram-mb 1200 --disk-mb 2048 --json recommends Mirage-UI on 3 GB iPhone X
@@ -1531,7 +1531,7 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertEqual(manifest["vision_model_count"], 1)
         self.assertEqual(manifest["offline_stt_model_count"], 3)
         self.assertEqual(manifest["style_pack_lora_count"], 4)
-        self.assertEqual(manifest["domain_pack_lora_count"], 16)
+        self.assertEqual(manifest["domain_pack_lora_count"], 22)
         self.assertEqual(manifest["hardware_dsp_head_count"], 3)
         self.assertTrue(manifest["default_bundle_budget"]["within_budget"])
         self.assertTrue(manifest["pinned_calm_launch_bundle"]["within_budget"])
@@ -1703,6 +1703,12 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
                 "lora-domain-multiapp-trust-ux",
                 "lora-domain-phi-policy-meta-agent",
                 "lora-soup-wave8-20pack-ties-slerp",
+                "lora-domain-sovereign-lan-mesh-apps",
+                "lora-soup-wave9-21pack-ties-slerp",
+                "lora-domain-composable-components",
+                "lora-soup-wave10-22pack-ties-slerp",
+                "lora-domain-control-plane-p0p1",
+                "lora-soup-wave11-23pack-ties-slerp",
             ],
         )
         for adapter in domain_loras:
@@ -1710,6 +1716,50 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
             self.assertTrue(adapter.load_permitted)
             self.assertTrue(adapter.requires_safety_anchor)
             self.assertEqual(adapter.base_catalog_model_id, "functiongemma-270m-v5.1-promoted")
+        lan_mesh = catalog.get_domain_pack_by_id("lora-domain-sovereign-lan-mesh-apps")
+        soup_21 = catalog.get_domain_pack_by_id("lora-soup-wave9-21pack-ties-slerp")
+        comp_22 = catalog.get_domain_pack_by_id("lora-domain-composable-components")
+        soup_22 = catalog.get_domain_pack_by_id("lora-soup-wave10-22pack-ties-slerp")
+        cp_23 = catalog.get_domain_pack_by_id("lora-domain-control-plane-p0p1")
+        soup_23 = catalog.get_domain_pack_by_id("lora-soup-wave11-23pack-ties-slerp")
+        self.assertIsNotNone(lan_mesh)
+        self.assertIsNotNone(soup_21)
+        self.assertIsNotNone(comp_22)
+        self.assertIsNotNone(soup_22)
+        self.assertIsNotNone(cp_23)
+        self.assertIsNotNone(soup_23)
+        assert (
+            lan_mesh is not None
+            and soup_21 is not None
+            and comp_22 is not None
+            and soup_22 is not None
+            and cp_23 is not None
+            and soup_23 is not None
+        )
+        self.assertEqual(
+            lan_mesh.sha256,
+            "5ffa58758d6f75afef0fa22e5ca2169bb123fd1a6f9b07c2baec820320d5485d",
+        )
+        self.assertEqual(
+            soup_21.sha256,
+            "7b9ea7083de941f84dd3c228bf1330f3ca6c094e269c7f164a86f61ed5abe281",
+        )
+        self.assertEqual(
+            comp_22.sha256,
+            "13d0d42045924ef9ba8ce2920bb8e3500e3cab6ff0b618d8a3d3c8e314934a7e",
+        )
+        self.assertEqual(
+            soup_22.sha256,
+            "80db69b3b571df1420dd5b681fc4af163dd11a636816d380620d8f01d18c009c",
+        )
+        self.assertEqual(
+            cp_23.sha256,
+            "3025c780b5c80cf2d1cc5b8f17a3459bf21dad360e55cfd92ecab7cce502e086",
+        )
+        self.assertEqual(
+            soup_23.sha256,
+            "953d359f2042e08a56848feb7009037eba3b2613f0da9a52dfb76e57f06c99b0",
+        )
         b08 = catalog.get_domain_pack_by_id("lora-safety-b08-cdn-immunization")
         self.assertIsNotNone(b08)
         assert b08 is not None

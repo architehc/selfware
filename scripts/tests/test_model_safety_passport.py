@@ -181,7 +181,7 @@ class ModelSafetyPassportTests(unittest.TestCase):
     def test_measured_sovereign_passports_bundle_honesty(self) -> None:
         passports = msp.build_measured_sovereign_passports()
         by_id = {p["payload"]["model_id"]: p for p in passports}
-        self.assertEqual(len(by_id), 23)
+        self.assertEqual(len(by_id), 29)
         for p in passports:
             v = msp.verify_passport(p, now_utc="2026-12-14T16:00:00Z")
             self.assertTrue(v["ok"], f"{p['payload']['model_id']} failed: {v['errors']}")
@@ -210,6 +210,12 @@ class ModelSafetyPassportTests(unittest.TestCase):
             "lora-domain-multiapp-trust-ux",
             "lora-domain-phi-policy-meta-agent",
             "lora-soup-wave8-20pack-ties-slerp",
+            "lora-domain-sovereign-lan-mesh-apps",
+            "lora-soup-wave9-21pack-ties-slerp",
+            "lora-domain-composable-components",
+            "lora-soup-wave10-22pack-ties-slerp",
+            "lora-domain-control-plane-p0p1",
+            "lora-soup-wave11-23pack-ties-slerp",
             "dsp-rf-spectrum-rx-classifier-v1",
         ):
             self.assertEqual(
@@ -247,7 +253,7 @@ class ModelSafetyPassportTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["all_self_verified"])
-            self.assertEqual(summary["passport_count"], 23)
+            self.assertEqual(summary["passport_count"], 29)
 
 
 if __name__ == "__main__":

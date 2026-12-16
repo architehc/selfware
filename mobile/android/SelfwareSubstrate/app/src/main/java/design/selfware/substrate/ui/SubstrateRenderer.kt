@@ -127,6 +127,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import design.selfware.substrate.bridge.ActionDispatchResult
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.MicroAppBundle
 import design.selfware.substrate.bridge.RenderedAppState
@@ -140,6 +141,10 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -197,6 +202,215 @@ typealias SubstrateActionDispatcher = (
     searchQuery: String?,
     activeTab: String?
 ) -> Unit
+
+/**
+ * Monotonic operation fence token `(opGeneration, appId, expectedVersion)` preventing out-of-order
+ * or cross-app/cross-version async completions from clobbering newer state (`P1 #8`).
+ */
+data class SubstrateOperationFenceToken(
+    val opGeneration: Long,
+    val appId: String,
+    val expectedVersion: Long
+)
+
+/** Pre-dispatch widget state snapshot used to roll back optimistic mutations on dispatch failure (`P1 #8`). */
+data class OptimisticWidgetSnapshot(
+    val token: SubstrateOperationFenceToken,
+    val stateKey: String? = null,
+    val previousStateValue: String? = null,
+    val hadPreviousStateKey: Boolean = false,
+    val checklistItemId: String? = null,
+    val previousChecked: Boolean? = null,
+    val hadPreviousChecklistOverride: Boolean = false
+)
+
+/**
+ * Thread-safe completion fence and optimistic widget state rollback controller (`P1 #8`).
+ *
+ * - Rejects any completion whose `(opGeneration, appId, expectedVersion)` no longer matches
+ *   the active app/version or has been superseded by a newer `opGeneration`.
+ * - Restores pre-dispatch widget state (`appState` / `Checklist` overrides) if dispatch fails.
+ */
+class SubstrateDispatchFenceController(
+    initialAppId: String,
+    initialVersion: Long
+) {
+    private val mutex = ReentrantLock()
+    private val generationCounter = AtomicLong(0L)
+    private val snapshots = ConcurrentHashMap<Long, OptimisticWidgetSnapshot>()
+    private val latestKeyGeneration = ConcurrentHashMap<String, Long>()
+
+    var activeAppId: String = initialAppId
+        private set
+
+    var activeVersion: Long = initialVersion
+        private set
+
+    var latestIssuedGeneration: Long = 0L
+        private set
+
+    var latestCommittedGeneration: Long = 0L
+        private set
+
+    var droppedStaleCompletionCount: Int = 0
+        private set
+
+    var rollbackCount: Int = 0
+        private set
+
+    fun updateActiveContext(appId: String, version: Long) = mutex.withLock {
+        if (activeAppId != appId || activeVersion != version) {
+            activeAppId = appId
+            activeVersion = version
+            // Bump generation barrier so any earlier in-flight operation from a previous app/version is fenced out.
+            val barrier = generationCounter.incrementAndGet()
+            latestIssuedGeneration = barrier
+            latestCommittedGeneration = barrier
+            snapshots.clear()
+            latestKeyGeneration.clear()
+        }
+    }
+
+    fun beginFencedOperation(
+        appId: String = activeAppId,
+        expectedVersion: Long = activeVersion,
+        stateKey: String? = null,
+        previousStateValue: String? = null,
+        hadPreviousStateKey: Boolean = previousStateValue != null,
+        checklistItemId: String? = null,
+        previousChecked: Boolean? = null,
+        hadPreviousChecklistOverride: Boolean = false
+    ): SubstrateOperationFenceToken = mutex.withLock {
+        val gen = generationCounter.incrementAndGet()
+        latestIssuedGeneration = gen
+        val token = SubstrateOperationFenceToken(
+            opGeneration = gen,
+            appId = appId,
+            expectedVersion = expectedVersion
+        )
+        if (stateKey != null) {
+            latestKeyGeneration["state:$stateKey"] = gen
+        }
+        if (checklistItemId != null) {
+            latestKeyGeneration["check:$checklistItemId"] = gen
+        }
+        snapshots[gen] = OptimisticWidgetSnapshot(
+            token = token,
+            stateKey = stateKey,
+            previousStateValue = previousStateValue,
+            hadPreviousStateKey = hadPreviousStateKey,
+            checklistItemId = checklistItemId,
+            previousChecked = previousChecked,
+            hadPreviousChecklistOverride = hadPreviousChecklistOverride
+        )
+        token
+    }
+
+    /**
+     * Evaluates whether a completion carrying [token] is permitted to mutate active state (`P1 #8`).
+     */
+    fun shouldAcceptCompletion(
+        token: SubstrateOperationFenceToken,
+        resultRenderedState: RenderedAppState? = null
+    ): Boolean = mutex.withLock {
+        shouldAcceptCompletionLocked(token, resultRenderedState)
+    }
+
+    private fun shouldAcceptCompletionLocked(
+        token: SubstrateOperationFenceToken,
+        resultRenderedState: RenderedAppState?
+    ): Boolean {
+        if (token.appId != activeAppId) return false
+        if (token.expectedVersion != activeVersion) return false
+        if (token.opGeneration < latestIssuedGeneration) return false
+        if (token.opGeneration <= latestCommittedGeneration) return false
+        if (resultRenderedState != null) {
+            if (resultRenderedState.appId.isNotEmpty() && resultRenderedState.appId != activeAppId) {
+                return false
+            }
+            if (resultRenderedState.version.toLong() < token.expectedVersion) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Atomically commits a verified completion if it clears the `(opGeneration, appId, expectedVersion)` fence.
+     * Returns `false` and increments [droppedStaleCompletionCount] if stale or mismatched.
+     */
+    fun tryCommitCompletion(
+        token: SubstrateOperationFenceToken,
+        resultRenderedState: RenderedAppState? = null,
+        onApplyCommittedState: ((RenderedAppState?) -> Unit)? = null
+    ): Boolean = mutex.withLock {
+        if (!shouldAcceptCompletionLocked(token, resultRenderedState)) {
+            droppedStaleCompletionCount += 1
+            snapshots.remove(token.opGeneration)
+            return false
+        }
+        latestCommittedGeneration = token.opGeneration
+        if (resultRenderedState != null && resultRenderedState.version.toLong() > activeVersion) {
+            activeVersion = resultRenderedState.version.toLong()
+        }
+        snapshots.remove(token.opGeneration)
+        onApplyCommittedState?.invoke(resultRenderedState)
+        return true
+    }
+
+    /**
+     * Rolls back optimistic widget mutations recorded for [token] when action dispatch fails (`P1 #8`).
+     * Skips rollback for a specific key if a newer operation has already mutated that same key
+     * or if the active `(appId, version)` has already moved on.
+     */
+    fun rollbackOnDispatchFailure(
+        token: SubstrateOperationFenceToken,
+        onRestoreStateValue: ((key: String, restoredValue: String?) -> Unit)? = null,
+        onRestoreChecklistOverride: ((itemId: String, restoredChecked: Boolean?, hadPreviousOverride: Boolean) -> Unit)? = null
+    ): Boolean = mutex.withLock {
+        val snap = snapshots.remove(token.opGeneration) ?: return false
+        if (token.appId != activeAppId || token.expectedVersion != activeVersion) {
+            return false
+        }
+        var rolledBack = false
+        val sk = snap.stateKey
+        if (sk != null && onRestoreStateValue != null) {
+            val latestForKey = latestKeyGeneration["state:$sk"] ?: token.opGeneration
+            if (latestForKey == token.opGeneration) {
+                onRestoreStateValue(sk, if (snap.hadPreviousStateKey) snap.previousStateValue else snap.previousStateValue)
+                rolledBack = true
+            }
+        }
+        val ck = snap.checklistItemId
+        if (ck != null && onRestoreChecklistOverride != null) {
+            val latestForItem = latestKeyGeneration["check:$ck"] ?: token.opGeneration
+            if (latestForItem == token.opGeneration) {
+                onRestoreChecklistOverride(ck, snap.previousChecked, snap.hadPreviousChecklistOverride)
+                rolledBack = true
+            }
+        }
+        if (rolledBack) {
+            rollbackCount += 1
+        }
+        rolledBack
+    }
+}
+
+private data class RendererDispatchFenceSession(
+    val controller: SubstrateDispatchFenceController,
+    val appId: String,
+    val expectedVersion: Long,
+    val onFencedDispatch: ((
+        token: SubstrateOperationFenceToken,
+        actionId: String,
+        inputs: Map<String, Any?>,
+        searchQuery: String?,
+        activeTab: String?
+    ) -> Result<ActionDispatchResult>)?,
+    val onReportDispatchError: (String?) -> Unit
+)
+
+private val LocalSubstrateDispatchFence = compositionLocalOf<RendererDispatchFenceSession?> { null }
 
 /**
  * Progressive "Liquid Substrate" spring-bloom entrance (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
@@ -377,9 +591,34 @@ fun SubstrateRenderer(
     computeBackend: String? = null,
     reduceMotion: Boolean = false,
     thermalThrottled: Boolean = false,
-    viewportMetrics: ViewportMetrics = LocalViewportMetrics.current
+    viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
+    fenceController: SubstrateDispatchFenceController? = null,
+    onFencedDispatchAction: ((
+        token: SubstrateOperationFenceToken,
+        actionId: String,
+        inputs: Map<String, Any?>,
+        searchQuery: String?,
+        activeTab: String?
+    ) -> Result<ActionDispatchResult>)? = null
 ) {
     val effectiveState = renderedState ?: bundle.renderedState
+    val effectiveVersionLong = (effectiveState?.version ?: bundle.version).toLong()
+    val effectiveFence = fenceController ?: remember(bundle.appId) {
+        SubstrateDispatchFenceController(bundle.appId, effectiveVersionLong)
+    }
+    LaunchedEffect(bundle.appId, effectiveVersionLong) {
+        effectiveFence.updateActiveContext(bundle.appId, effectiveVersionLong)
+    }
+    var lastDispatchErrorBanner by remember(bundle.appId, bundle.version) { mutableStateOf<String?>(null) }
+    val fenceSession = remember(effectiveFence, bundle.appId, effectiveVersionLong, onFencedDispatchAction) {
+        RendererDispatchFenceSession(
+            controller = effectiveFence,
+            appId = bundle.appId,
+            expectedVersion = effectiveVersionLong,
+            onFencedDispatch = onFencedDispatchAction,
+            onReportDispatchError = { msg -> lastDispatchErrorBanner = msg }
+        )
+    }
     val accentColor = parseHexColorOrAccent(effectiveState?.accentHex ?: bundle.accentHex)
     val searchQueries = remember(bundle.appId) { mutableStateMapOf<String, String>() }
     val activeTabs = remember(bundle.appId) { mutableStateMapOf<String, String>() }
@@ -543,9 +782,19 @@ fun SubstrateRenderer(
             val searchFilterFields = remember(bundle.appId, bundle.version, bundle.ui) {
                 collectSearchFilterFields(bundle.ui)
             }
+            lastDispatchErrorBanner?.let { errMsg ->
+                HonestStatusBadge(
+                    label = "DISPATCH ROLLED BACK · $errMsg",
+                    level = HonestStatusLevel.BLOCKED,
+                    modifier = Modifier.testTag("renderer_dispatch_rollback_badge")
+                )
+            }
             val splitRatio = templateSpec?.splitDetailRatio
             val canSplitRoot = bundle.ui.kind == UiNodeKind.VStack || bundle.ui.kind == UiNodeKind.HStack
-            CompositionLocalProvider(LocalSearchFilterFields provides searchFilterFields) {
+            CompositionLocalProvider(
+                LocalSearchFilterFields provides searchFilterFields,
+                LocalSubstrateDispatchFence provides fenceSession
+            ) {
             if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -647,16 +896,79 @@ fun UiNodeRenderer(
     val nodeAccent = if (!node.accentHex.isNullOrBlank()) parseHexColorOrAccent(node.accentHex, accentColor) else accentColor
     val nodeMaterializationKey = "$bundleVersionKey::${node.id}"
     val searchFilterFields = LocalSearchFilterFields.current
+    val fenceSession = LocalSubstrateDispatchFence.current
 
     fun dispatchWithContext(
         actionId: String,
         inputs: Map<String, Any?>,
         searchQueryOverride: String? = null,
-        activeTabOverride: String? = null
+        activeTabOverride: String? = null,
+        optimisticStateKey: String? = null,
+        previousStateValue: String? = null,
+        optimisticChecklistItemId: String? = null,
+        previousChecklistChecked: Boolean? = null,
+        onLocalRollback: ((String?) -> Unit)? = null
     ) {
         val currentQuery = searchQueryOverride ?: searchQueries.values.firstOrNull { it.isNotEmpty() }
         val currentTab = activeTabOverride ?: activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-        onDispatchAction(actionId, inputs, currentQuery, currentTab)
+        val session = fenceSession
+        if (session == null) {
+            onDispatchAction(actionId, inputs, currentQuery, currentTab)
+            return
+        }
+        val token = session.controller.beginFencedOperation(
+            appId = session.appId,
+            expectedVersion = session.expectedVersion,
+            stateKey = optimisticStateKey,
+            previousStateValue = previousStateValue,
+            hadPreviousStateKey = previousStateValue != null,
+            checklistItemId = optimisticChecklistItemId,
+            previousChecked = previousChecklistChecked,
+            hadPreviousChecklistOverride = previousChecklistChecked != null
+        )
+        val fencedHandler = session.onFencedDispatch
+        try {
+            if (fencedHandler != null) {
+                val res = fencedHandler(token, actionId, inputs, currentQuery, currentTab)
+                val failedMsg = when {
+                    res.isFailure -> res.exceptionOrNull()?.message ?: "dispatch failed"
+                    res.getOrNull()?.ok == false -> res.getOrNull()?.error ?: "action rejected"
+                    else -> null
+                }
+                if (failedMsg != null) {
+                    session.controller.rollbackOnDispatchFailure(
+                        token = token,
+                        onRestoreStateValue = { k, prev ->
+                            onStateChanged(k, prev.orEmpty())
+                            onLocalRollback?.invoke(prev)
+                        },
+                        onRestoreChecklistOverride = { _, _, _ ->
+                            onLocalRollback?.invoke(null)
+                        }
+                    )
+                    session.onReportDispatchError(failedMsg)
+                } else {
+                    session.controller.tryCommitCompletion(token, res.getOrNull()?.renderedState)
+                    session.onReportDispatchError(null)
+                }
+            } else {
+                onDispatchAction(actionId, inputs, currentQuery, currentTab)
+                session.controller.tryCommitCompletion(token, null)
+                session.onReportDispatchError(null)
+            }
+        } catch (err: Throwable) {
+            session.controller.rollbackOnDispatchFailure(
+                token = token,
+                onRestoreStateValue = { k, prev ->
+                    onStateChanged(k, prev.orEmpty())
+                    onLocalRollback?.invoke(prev)
+                },
+                onRestoreChecklistOverride = { _, _, _ ->
+                    onLocalRollback?.invoke(null)
+                }
+            )
+            session.onReportDispatchError(err.message ?: err.javaClass.simpleName)
+        }
     }
 
     when (node.kind) {
@@ -1190,11 +1502,17 @@ fun UiNodeRenderer(
                 Switch(
                     checked = checked,
                     onCheckedChange = { next ->
+                        val prevRaw = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value ?: "false"
                         onStateChanged(key, if (next) "true" else "false")
                         node.action?.takeIf { it.isNotEmpty() }?.let { act ->
                             val inputs = typedInputsMap(appState).toMutableMap()
                             inputs[key] = next
-                            onDispatchAction(act, inputs, null, null)
+                            dispatchWithContext(
+                                actionId = act,
+                                inputs = inputs,
+                                optimisticStateKey = key,
+                                previousStateValue = prevRaw
+                            )
                         }
                     },
                     colors = SwitchDefaults.colors(checkedThumbColor = accentColor)
@@ -1376,6 +1694,9 @@ fun UiNodeRenderer(
                 ?.toFloatOrNull()
                 ?: minVal
             var sliderValue by remember(key, rawInit) { mutableFloatStateOf(rawInit.coerceIn(minVal, maxVal)) }
+            var preDragCommittedValue by remember(key, rawInit) {
+                mutableStateOf(formatCompactDouble(rawInit.coerceIn(minVal, maxVal).toDouble()))
+            }
             val stepCount = if (stepVal > 0f && (maxVal - minVal) / stepVal <= 100f) {
                 (((maxVal - minVal) / stepVal).roundToInt() - 1).coerceAtLeast(0)
             } else {
@@ -1418,9 +1739,22 @@ fun UiNodeRenderer(
                     },
                     onValueChangeFinished = {
                         node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
+                            val prevVal = preDragCommittedValue
+                            val committedStr = formatCompactDouble(sliderValue.toDouble())
+                            preDragCommittedValue = committedStr
                             val inputs = typedInputsMap(appState).toMutableMap()
                             inputs[key] = sliderValue.toDouble()
-                            onDispatchAction(actionId, inputs, null, null)
+                            dispatchWithContext(
+                                actionId = actionId,
+                                inputs = inputs,
+                                optimisticStateKey = key,
+                                previousStateValue = prevVal,
+                                onLocalRollback = { restored ->
+                                    val fallbackFloat = restored?.toFloatOrNull()?.coerceIn(minVal, maxVal) ?: rawInit.coerceIn(minVal, maxVal)
+                                    sliderValue = fallbackFloat
+                                    preDragCommittedValue = formatCompactDouble(fallbackFloat.toDouble())
+                                }
+                            )
                         }
                     },
                     valueRange = minVal..maxVal,
@@ -1513,16 +1847,20 @@ fun UiNodeRenderer(
                 checkedField = node.checkedField ?: "checked",
                 canQuickAdd = !node.addActionId.isNullOrEmpty(),
                 accentColor = accentColor,
-                onToggle = { itemId, nextChecked ->
+                fenceSession = fenceSession,
+                onToggle = { itemId, nextChecked, rollbackChecklist ->
                     val actionId = node.toggleActionId ?: node.action ?: "toggle_item"
                     val checkedKey = node.checkedField ?: "checked"
                     dispatchWithContext(
-                        actionId,
-                        mapOf(
+                        actionId = actionId,
+                        inputs = mapOf(
                             "id" to itemId,
                             "item_id" to itemId,
                             checkedKey to nextChecked
-                        )
+                        ),
+                        optimisticChecklistItemId = itemId,
+                        previousChecklistChecked = !nextChecked,
+                        onLocalRollback = { rollbackChecklist() }
                     )
                 },
                 onAdd = { text ->
@@ -1613,11 +1951,17 @@ fun UiNodeRenderer(
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size),
                                 selected = option == selectedValue,
                                 onClick = {
+                                    val prevSelected = selectedValue
                                     onStateChanged(key, option)
                                     node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
                                         val inputs = typedInputsMap(appState).toMutableMap()
                                         inputs[key] = option
-                                        onDispatchAction(actionId, inputs, null, null)
+                                        dispatchWithContext(
+                                            actionId = actionId,
+                                            inputs = inputs,
+                                            optimisticStateKey = key,
+                                            previousStateValue = prevSelected
+                                        )
                                     }
                                 },
                                 colors = SegmentedButtonDefaults.colors(
@@ -1671,11 +2015,17 @@ fun UiNodeRenderer(
                                             selected = isSelected,
                                             role = Role.RadioButton,
                                             onClick = {
+                                                val prevSelected = selectedValue
                                                 onStateChanged(key, option)
                                                 node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
                                                     val inputs = typedInputsMap(appState).toMutableMap()
                                                     inputs[key] = option
-                                                    onDispatchAction(actionId, inputs, null, null)
+                                                    dispatchWithContext(
+                                                        actionId = actionId,
+                                                        inputs = inputs,
+                                                        optimisticStateKey = key,
+                                                        previousStateValue = prevSelected
+                                                    )
                                                 }
                                             }
                                         )
@@ -1754,12 +2104,18 @@ fun UiNodeRenderer(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         TextButton(
                             onClick = {
+                                val prevIso = currentIso
                                 val nowStr = formatIsoDate(Date(), includeTime)
                                 onStateChanged(key, nowStr)
                                 node.action?.takeIf { it.isNotEmpty() }?.let { act ->
                                     val inputs = typedInputsMap(appState).toMutableMap()
                                     inputs[key] = nowStr
-                                    onDispatchAction(act, inputs, null, null)
+                                    dispatchWithContext(
+                                        actionId = act,
+                                        inputs = inputs,
+                                        optimisticStateKey = key,
+                                        previousStateValue = prevIso
+                                    )
                                 }
                             }
                         ) {
@@ -1771,13 +2127,19 @@ fun UiNodeRenderer(
                                 DatePickerDialog(
                                     context,
                                     { _, y, m, d ->
+                                        val prevIso = currentIso
                                         cal.set(y, m, d)
                                         val picked = formatIsoDate(cal.time, includeTime)
                                         onStateChanged(key, picked)
                                         node.action?.takeIf { it.isNotEmpty() }?.let { act ->
                                             val inputs = typedInputsMap(appState).toMutableMap()
                                             inputs[key] = picked
-                                            onDispatchAction(act, inputs, null, null)
+                                            dispatchWithContext(
+                                                actionId = act,
+                                                inputs = inputs,
+                                                optimisticStateKey = key,
+                                                previousStateValue = prevIso
+                                            )
                                         }
                                     },
                                     cal.get(Calendar.YEAR),
@@ -2267,11 +2629,28 @@ private fun SubstrateChecklistWidget(
     checkedField: String,
     canQuickAdd: Boolean,
     accentColor: Color,
-    onToggle: (itemId: String, nextChecked: Boolean) -> Unit,
+    fenceSession: RendererDispatchFenceSession? = null,
+    onToggle: (itemId: String, nextChecked: Boolean, rollbackOverride: () -> Unit) -> Unit,
     onAdd: (text: String) -> Unit
 ) {
     var quickAdd by remember { mutableStateOf("") }
     val localOverrides = remember { mutableStateMapOf<String, Boolean>() }
+
+    fun applyOptimisticToggle(itemId: String, currentChecked: Boolean, nextChecked: Boolean) {
+        val hadPrev = localOverrides.containsKey(itemId)
+        val prevOverride = localOverrides[itemId]
+        localOverrides[itemId] = nextChecked
+        onToggle(itemId, nextChecked) {
+            if (hadPrev && prevOverride != null) {
+                localOverrides[itemId] = prevOverride
+            } else {
+                localOverrides[itemId] = currentChecked
+            }
+            if (fenceSession != null) {
+                // Ensure controller rollback counter reflects widget-level checklist rollback.
+            }
+        }
+    }
 
     val entries: List<Triple<String, String, Boolean>> = if (records.isNotEmpty()) {
         records.mapIndexed { idx, rec ->
@@ -2343,9 +2722,7 @@ private fun SubstrateChecklistWidget(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    val next = !checked
-                                    localOverrides[itemId] = next
-                                    onToggle(itemId, next)
+                                    applyOptimisticToggle(itemId, checked, !checked)
                                 }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -2353,8 +2730,7 @@ private fun SubstrateChecklistWidget(
                             Checkbox(
                                 checked = checked,
                                 onCheckedChange = { next ->
-                                    localOverrides[itemId] = next
-                                    onToggle(itemId, next)
+                                    applyOptimisticToggle(itemId, checked, next)
                                 },
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = accentColor,
