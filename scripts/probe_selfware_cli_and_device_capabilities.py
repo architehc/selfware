@@ -577,11 +577,20 @@ def probe_mobile_substrate(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[str, Any
     """Live-probe all 32 mobile tools, 11 SubstrateApiMatrix APIs, PermissionGuide, PinnedModelArtifacts, KvPrecision/DH2, SwlTrigger/LocalTriggerCondition, and 15 DeviceSpecificFeatures."""
     mob_src = repo_root / "crates" / "selfware-mobile" / "src"
 
-    # 1. voice_router.rs — MobileToolName (8) + SubstrateToolName (19) + 5 symbiotic v4.6 = 32
+    # 1. voice_router.rs — MobileToolName (8 core + 12 cross-device shared) + SubstrateToolName (19) + 5 symbiotic v4.6 = 32 canonical mobile
     vr_text = (mob_src / "voice_router.rs").read_text(encoding="utf-8")
     core_enum_body = _find_rust_type_block(vr_text, "enum", "MobileToolName") or ""
     sub_enum_body = _find_rust_type_block(vr_text, "enum", "SubstrateToolName") or ""
+    cross_device_variants: set[str] = set()
+    xdev_m = re.search(
+        r"pub\s+const\s+fn\s+is_cross_device_shared\([^)]*\)\s*->\s*bool\s*\{",
+        vr_text,
+    )
+    if xdev_m:
+        xdev_body, _ = _extract_balanced_block(vr_text, xdev_m.end() - 1)
+        cross_device_variants.update(re.findall(r"Self::([A-Za-z0-9_]+)", xdev_body))
 
+    all_mobile_enum_variants = _parse_rust_enum_variants(core_enum_body)
     core_tools = [
         {
             "tool": _pascal_to_snake(v["variant"]),
@@ -590,7 +599,19 @@ def probe_mobile_substrate(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[str, Any
             "backing_module": "crates/selfware-mobile/src/voice_router.rs",
             "description": v["description"],
         }
-        for v in _parse_rust_enum_variants(core_enum_body)
+        for v in all_mobile_enum_variants
+        if v["variant"] not in cross_device_variants
+    ]
+    cross_device_shared_tools = [
+        {
+            "tool": _pascal_to_snake(v["variant"]),
+            "rust_variant": v["variant"],
+            "origin": "voice_router::MobileToolName::cross_device_shared",
+            "backing_module": "crates/selfware-mobile/src/voice_router.rs",
+            "description": v["description"],
+        }
+        for v in all_mobile_enum_variants
+        if v["variant"] in cross_device_variants
     ]
     substrate_tools = [
         {
@@ -762,10 +783,12 @@ def probe_mobile_substrate(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[str, Any
         "tools_surface": {
             "total_canonical_tools": len(all_32_tools),
             "rust_mobile_tool_names_count": len(core_tools),
+            "rust_cross_device_shared_tools_count": len(cross_device_shared_tools),
             "rust_substrate_tool_names_count": len(substrate_tools),
             "symbiotic_module_tools_count": len(symbiotic_tools),
             "tool_names": [t["tool"] for t in all_32_tools],
             "tools": all_32_tools,
+            "cross_device_shared_tools": cross_device_shared_tools,
         },
         "substrate_api_matrix": {
             "count": len(substrate_apis),
