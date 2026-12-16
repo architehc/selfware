@@ -294,4 +294,218 @@ fn unfocused_workspace_graph_propagates_partial_index_and_parses_nested_impls_an
     assert!(json_val["note"]
         .as_str()
         .is_some_and(|n| n.starts_with("partial workspace graph:")));
+
+    // S5-9: A focused render whose focus matches NO nodes in an already-partial
+    // graph must STILL emit the truncation note across all 4 text formats and JSON.
+    let mut miss_opts = WorkspaceGraphOptions::new(dir.path());
+    miss_opts.focus = Some("NoSuchSymbolAnywhere".to_string());
+    for (fmt, note_prefix) in [
+        (
+            OutputFormat::Ascii,
+            "Note: partial workspace graph (truncated=true):",
+        ),
+        (
+            OutputFormat::Dot,
+            "// Note: partial workspace graph (truncated=true):",
+        ),
+        (
+            OutputFormat::Mermaid,
+            "%% Note: partial workspace graph (truncated=true):",
+        ),
+        (
+            OutputFormat::PlantUml,
+            "' Note: partial workspace graph (truncated=true):",
+        ),
+    ] {
+        let rendered = render_workspace_graph(&miss_opts, fmt).expect("focus miss render");
+        assert!(
+            rendered.contains("no matching nodes found") && rendered.contains(note_prefix),
+            "focus miss on truncated graph must preserve truncation note for {fmt:?}:\n{rendered}"
+        );
+    }
+    let miss_json_str =
+        render_workspace_graph(&miss_opts, OutputFormat::Json).expect("focus miss json");
+    let miss_json: serde_json::Value =
+        serde_json::from_str(&miss_json_str).expect("valid focus miss json");
+    assert_eq!(miss_json["focus_matched"], false);
+    assert_eq!(miss_json["truncated"], true);
+    assert!(miss_json["note"]
+        .as_str()
+        .is_some_and(|n| n.contains("truncated=true")));
+}
+
+#[test]
+fn graph_renderer_all_five_formats_surface_truncation_omitted_nodes_and_partial_cycles() {
+    // 7-node complete directed graph K_7 has 2,365 elementary cycles, exceeding
+    // CodeGraph::DEFAULT_MAX_CYCLES (1,000) while keeping graph.truncated = false.
+    let mut clique = CodeGraph::new("capped_cycles");
+    let ids: Vec<String> = (0..7)
+        .map(|i| clique.add_node(GraphNode::new(&format!("n{i}"), NodeType::Function)))
+        .collect();
+    for (i, src) in ids.iter().enumerate() {
+        for (j, dst) in ids.iter().enumerate() {
+            if i != j {
+                clique.add_edge(GraphEdge::new(src, dst, EdgeType::Calls));
+            }
+        }
+    }
+
+    let summary = summarize_graph(&clique);
+    assert!(!summary.truncated);
+    assert_eq!(summary.omitted_nodes, 0);
+    assert!(summary.cycles_partial);
+    assert_eq!(summary.cycle_count, CodeGraph::DEFAULT_MAX_CYCLES);
+
+    let renderer = GraphRenderer::new();
+    for fmt in [
+        OutputFormat::Ascii,
+        OutputFormat::Mermaid,
+        OutputFormat::Dot,
+        OutputFormat::PlantUml,
+    ] {
+        let out = renderer.render(&clique, fmt);
+        assert!(
+            out.contains("truncated=false")
+                && out.contains("omitted_nodes=0")
+                && out.contains("cycles_partial=true")
+                && out.contains(">=1000 (partial, cap reached)"),
+            "missing completeness or partial-cycle fields for {fmt:?}:\n{out}"
+        );
+    }
+
+    let json_out = renderer.render(&clique, OutputFormat::Json);
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid renderer json");
+    assert_eq!(parsed["truncated"], false);
+    assert_eq!(parsed["omitted_nodes"], 0);
+    assert_eq!(parsed["cycles_partial"], true);
+    assert_eq!(parsed["cycle_count"], 1000);
+    assert_eq!(parsed["cycles_display"], ">=1000 (partial, cap reached)");
+
+    // Also verify non-zero truncated + omitted_nodes across all 5 writers.
+    clique.truncated = true;
+    clique.omitted_nodes = 9;
+    for fmt in [
+        OutputFormat::Ascii,
+        OutputFormat::Mermaid,
+        OutputFormat::Dot,
+        OutputFormat::PlantUml,
+    ] {
+        let out = renderer.render(&clique, fmt);
+        assert!(
+            out.contains("truncated=true") && out.contains("omitted_nodes=9"),
+            "missing truncated/omitted_nodes for {fmt:?}:\n{out}"
+        );
+    }
+    let json_trunc: serde_json::Value =
+        serde_json::from_str(&renderer.render(&clique, OutputFormat::Json)).unwrap();
+    assert_eq!(json_trunc["truncated"], true);
+    assert_eq!(json_trunc["omitted_nodes"], 9);
+    assert_eq!(json_trunc["cycles_partial"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_and_symlink_entries_mark_workspace_graph_truncated_without_lossy_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = sample_workspace();
+    let bad_rel = dir
+        .path()
+        .join("src")
+        .join(OsStr::from_bytes(b"bad_\xff.rs"));
+    assert!(
+        strict_relative_utf8(&bad_rel, dir.path()).is_none(),
+        "non-UTF-8 path must never decode lossily"
+    );
+
+    let outside = tempdir().expect("outside");
+    fs::write(
+        outside.path().join("sym_target.rs"),
+        "pub fn symlink_hidden() {}\n",
+    )
+    .expect("sym target");
+    std::os::unix::fs::symlink(
+        outside.path().join("sym_target.rs"),
+        dir.path().join("src/sym_target.rs"),
+    )
+    .expect("symlink");
+
+    let graph = build_workspace_graph(&WorkspaceGraphOptions::new(dir.path())).expect("graph");
+    assert!(
+        graph.truncated,
+        "skipped symlink in workspace must mark CodeGraph truncated"
+    );
+    assert!(graph.omitted_nodes >= 1);
+    assert!(graph
+        .nodes
+        .values()
+        .all(|n| !n.qualified_name.contains('\u{fffd}')
+            && n.file_path
+                .as_deref()
+                .is_none_or(|p| !p.contains('\u{fffd}'))));
+}
+
+#[test]
+fn non_rust_and_polyglot_workspaces_mark_graph_truncated_while_pure_rust_stays_complete() {
+    // 1. Pure-Rust workspace with Cargo.toml and README.md stays complete (`truncated == false`).
+    let pure_dir = sample_workspace();
+    fs::write(pure_dir.path().join("README.md"), "# Sample\n").expect("readme");
+    let pure_graph =
+        build_workspace_graph(&WorkspaceGraphOptions::new(pure_dir.path())).expect("pure graph");
+    assert!(!pure_graph.truncated);
+    assert_eq!(pure_graph.omitted_nodes, 0);
+
+    // 2. Python/TypeScript-only workspace sets `truncated = true` and `omitted_nodes = 2`.
+    let non_rust = tempdir().expect("non_rust tempdir");
+    fs::write(non_rust.path().join("app.py"), "def main():\n    pass\n").expect("py");
+    fs::write(
+        non_rust.path().join("index.ts"),
+        "export function start(): void {}\n",
+    )
+    .expect("ts");
+    let non_rust_opts = WorkspaceGraphOptions::new(non_rust.path());
+    let non_rust_graph = build_workspace_graph(&non_rust_opts).expect("non_rust graph");
+    assert!(non_rust_graph.truncated);
+    assert_eq!(non_rust_graph.omitted_nodes, 2);
+    let non_rust_summary = summarize_graph(&non_rust_graph);
+    assert!(non_rust_summary.truncated);
+    assert_eq!(non_rust_summary.omitted_nodes, 2);
+
+    let non_rust_ascii =
+        render_workspace_graph(&non_rust_opts, OutputFormat::Ascii).expect("non_rust ascii");
+    assert!(
+        non_rust_ascii.starts_with("Note: partial workspace graph:")
+            && non_rust_ascii.contains("omitted 2"),
+        "{non_rust_ascii}"
+    );
+    let non_rust_json_str =
+        render_workspace_graph(&non_rust_opts, OutputFormat::Json).expect("non_rust json");
+    let non_rust_json: serde_json::Value =
+        serde_json::from_str(&non_rust_json_str).expect("valid json");
+    assert_eq!(non_rust_json["truncated"], true);
+    assert_eq!(non_rust_json["omitted_nodes"], 2);
+
+    // 3. Polyglot Rust + Python + TypeScript workspace sets `truncated = true` and `omitted_nodes = 2`.
+    let poly_dir = sample_workspace();
+    fs::write(
+        poly_dir.path().join("helper.py"),
+        "def helper():\n    pass\n",
+    )
+    .expect("py");
+    fs::write(
+        poly_dir.path().join("web.ts"),
+        "export const VERSION = '1.0';\n",
+    )
+    .expect("ts");
+    let poly_opts = WorkspaceGraphOptions::new(poly_dir.path());
+    let poly_graph = build_workspace_graph(&poly_opts).expect("poly graph");
+    assert!(poly_graph.truncated);
+    assert_eq!(poly_graph.omitted_nodes, 2);
+    let poly_ascii = render_workspace_graph(&poly_opts, OutputFormat::Ascii).expect("poly ascii");
+    assert!(
+        poly_ascii.starts_with("Note: partial workspace graph:")
+            && poly_ascii.contains("omitted 2"),
+        "{poly_ascii}"
+    );
 }

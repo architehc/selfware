@@ -10,18 +10,17 @@ use crate::config::SafetyConfig;
 use crate::tools::file::{resolve_safety_config, validate_tool_path};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-#[cfg(unix)]
-use tokio::io::AsyncBufReadExt;
 #[cfg(not(unix))]
 use tokio::io::AsyncRead;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -50,15 +49,15 @@ const MIN_COMMAND_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_COMMAND_LENGTH: usize = 10_000;
 
 /// Regex for stripping ANSI escape codes from output.
-static ANSI_RE: Lazy<Regex> = Lazy::new(|| {
+static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07|\x1b\[.*?[@-~]")
         .expect("ANSI regex pattern is valid")
 });
 
 /// Global session store.
 type SharedPtySession = Arc<Mutex<PtySession>>;
-static SESSIONS: Lazy<Arc<RwLock<HashMap<String, SharedPtySession>>>> =
-    Lazy::new(|| Arc::new(RwLock::new(HashMap::new())));
+static SESSIONS: LazyLock<Arc<RwLock<HashMap<String, SharedPtySession>>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(HashMap::new())));
 
 /// A persistent interactive shell session backed by a child process with
 /// piped stdin, stdout, and stderr.
@@ -113,12 +112,25 @@ pub struct PtySession {
     last_output: CapturedReadSnapshot,
 }
 
+fn ensure_host_pty_allowed_in_current_sandbox_mode() -> Result<()> {
+    if crate::tools::shell_exec::is_container_sandbox_enabled() {
+        bail!(
+            "pty_shell is disabled while container sandbox mode is active \
+             (--sandbox, /sandbox on, or SELFWARE_SANDBOX=1) because persistent \
+             PTY sessions execute on the host; use shell_exec to run commands \
+             inside the isolated container sandbox"
+        );
+    }
+    Ok(())
+}
+
 impl PtySession {
     /// Spawn a new shell session.
     ///
     /// `shell` defaults to a validated `$SHELL` or `/bin/bash` on Unix, `cmd`
     /// on Windows. An unsafe `$SHELL` value is ignored rather than spawned.
     pub async fn new(shell: Option<&str>, safety_config: SafetyConfig) -> Result<Self> {
+        ensure_host_pty_allowed_in_current_sandbox_mode()?;
         let env_shell = std::env::var("SHELL").ok();
         let shell_path = select_shell_argument(
             shell,
@@ -318,6 +330,7 @@ impl PtySession {
     /// retains process/cwd identity without retaining attacker-controlled
     /// variables, functions, aliases, traps or PATH changes across calls.
     pub async fn send_command(&mut self, cmd: &str, timeout_secs: u64) -> Result<CommandOutput> {
+        ensure_host_pty_allowed_in_current_sandbox_mode()?;
         #[cfg(unix)]
         {
             return self.send_command_unix(cmd, timeout_secs).await;
@@ -1025,6 +1038,7 @@ impl PtySession {
     /// Signal the session's process tree without waiting: SIGTERM, or
     /// SIGKILL with `force`. Only while the shell is unreaped, so the group
     /// id cannot have been reused.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn signal_tree(&mut self, force: bool) {
         if !self.is_alive() {
             return;
@@ -1829,6 +1843,7 @@ impl PtyShellTool {
         sessions_store: &RwLock<HashMap<String, SharedPtySession>>,
         registry: &crate::resources::ResourceRegistry,
     ) -> Result<Value> {
+        ensure_host_pty_allowed_in_current_sandbox_mode()?;
         if sessions_store.read().await.len() >= MAX_SESSIONS {
             bail!(
                 "Maximum number of concurrent sessions ({}) reached. \
@@ -1901,6 +1916,7 @@ impl PtyShellTool {
     }
 
     async fn handle_send(&self, args: PtyArgs) -> Result<Value> {
+        ensure_host_pty_allowed_in_current_sandbox_mode()?;
         let session_id = args
             .session_id
             .as_deref()
@@ -2153,5 +2169,51 @@ mod persist_failure_tests {
             failing_registry.unreleased().is_empty(),
             "failed persist must leave no registry entry behind"
         );
+    }
+
+    #[tokio::test]
+    async fn container_sandbox_mode_blocks_pty_shell_start_and_send_even_for_existing_session() {
+        let mut pre_sandbox_session =
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                PtySession::new(Some("/bin/sh"), SafetyConfig::default()),
+            )
+            .await
+            .expect("host pty session allowed when sandbox is disabled");
+
+        let start_err = match crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+            true,
+            PtySession::new(Some("/bin/sh"), SafetyConfig::default()),
+        )
+        .await
+        {
+            Ok(mut unexpected) => {
+                unexpected.close().await;
+                panic!("PtySession::new must fail when container sandbox mode is active");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            start_err
+                .to_string()
+                .contains("pty_shell is disabled while container sandbox mode is active"),
+            "unexpected start error: {start_err}"
+        );
+
+        let send_err = crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+            true,
+            pre_sandbox_session.send_command("echo should_not_run", 5),
+        )
+        .await
+        .err()
+        .expect("PtySession::send_command must fail when container sandbox mode is active");
+        assert!(
+            send_err
+                .to_string()
+                .contains("pty_shell is disabled while container sandbox mode is active"),
+            "unexpected send error: {send_err}"
+        );
+
+        pre_sandbox_session.close().await;
     }
 }

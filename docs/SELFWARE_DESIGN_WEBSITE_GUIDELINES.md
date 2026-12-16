@@ -1,7 +1,8 @@
 # `selfware.design` Redesign Guidelines — From AI Slop to Evidence-Backed Systems Engineering
 
 **Status:** Canonical Redesign Specification for `https://selfware.design`  
-**Target Release:** `selfware v0.9.15` · `selfware-mobile v0.10.0-alpha.1`  
+**Canonical Brand Logo:** [`assets/logo/selfware-seal.png`](../assets/logo/selfware-seal.png) (transparent RGBA wax seal), [`assets/logo/favicon-64.png`](../assets/logo/favicon-64.png) (64x64 favicon PNG), [`assets/logo/favicon.ico`](../assets/logo/favicon.ico)  
+**Target Release:** `selfware v0.9.18` · `selfware-mobile v0.10.0-alpha.1`  
 **Governing Principles:** [`AGENTS.md`](../AGENTS.md) Rule 1 (Stop-the-line), Rule 3 (Honest status over optimistic success), Rule 4 (Measured, not estimated), Rule 5 (Sweep the bug class)
 
 ---

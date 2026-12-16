@@ -151,10 +151,11 @@ pub use k_quants::{
 pub use k_quants::{verify_sme2_hardware_parity, Sme2HardwareSelftest};
 pub use kv_cache::{
     checkpoint_bytes, measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision,
-    resolve_auto_kv_plan, resolve_compressed_auto_kv_plan_with_provenance, AutoKvSelection,
-    GatedDeltaNetState, KvCache, KvCacheBudgetPlan, KvCacheStats, KvLayerSpec, KvPage, KvPrecision,
-    KvPrefixCheckpoint, LayerCacheKind, PagedKvLayer, ShortConvState, BYTES_GSQ_Q4,
-    BYTES_GSQ_Q4_SALIENT, DEFAULT_KV_PAGE_TOKENS, QK_GSQ_Q4,
+    resolve_auto_kv_plan, resolve_compressed_auto_kv_plan_with_provenance,
+    resolve_explicit_kv_context_with_provenance, AutoKvSelection, GatedDeltaNetState, KvCache,
+    KvCacheBudgetPlan, KvCacheStats, KvLayerSpec, KvPage, KvPrecision, KvPrefixCheckpoint,
+    LayerCacheKind, PagedKvLayer, ShortConvState, BYTES_GSQ_Q4, BYTES_GSQ_Q4_SALIENT,
+    DEFAULT_KV_PAGE_TOKENS, QK_GSQ_Q4,
 };
 pub use moe_residency::{
     ExpertKey, MoeResidencyPlanner, ResidencyMove, ResidencyTelemetry, ResidencyTier,
@@ -252,6 +253,10 @@ pub struct EngineStatusReport {
     pub kind: EngineKind,
     pub neural_inference: bool,
     pub backend: AcceleratorBackend,
+    #[serde(default)]
+    pub backend_measured: bool,
+    #[serde(default)]
+    pub live_backend: Option<AcceleratorBackend>,
     pub endpoint: Option<String>,
     pub model_id: Option<String>,
     pub detail: String,

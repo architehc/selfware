@@ -8,9 +8,8 @@
 //! serializes them on one lock and restores the original cwd on drop.
 #![cfg(test)]
 
-use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex};
 
 // A SINGLE lock serializes every test that touches process-global state — the
 // current directory AND the codemap budget atomics. These are entangled: the
@@ -19,18 +18,53 @@ use std::sync::OnceLock;
 // the completion gate resolves `current_project_root()` from the cwd. Using one
 // lock (rather than separate cwd/budget locks) ensures a cwd test, a budget test,
 // and an execute-loop test can never run concurrently and corrupt each other.
-// ReentrantMutex allows tests to nest guards (e.g. KillswitchTestGuard and EnvGuard)
-// on the same thread without deadlocking.
-static STATE_LOCK: OnceLock<ReentrantMutex<()>> = OnceLock::new();
+// A reentrant state lock allows tests to nest guards (e.g. KillswitchTestGuard
+// and EnvGuard) on the same thread without deadlocking.
+struct StateLockInner {
+    owner: Option<std::thread::ThreadId>,
+    depth: usize,
+}
 
-pub(crate) fn state_lock() -> ReentrantMutexGuard<'static, ()> {
-    STATE_LOCK.get_or_init(|| ReentrantMutex::new(())).lock()
+static STATE_LOCK: (Mutex<StateLockInner>, Condvar) = (
+    Mutex::new(StateLockInner {
+        owner: None,
+        depth: 0,
+    }),
+    Condvar::new(),
+);
+
+pub(crate) struct StateLockGuard {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+pub(crate) fn state_lock() -> StateLockGuard {
+    let me = std::thread::current().id();
+    let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+    while inner.owner.is_some_and(|owner| owner != me) {
+        inner = STATE_LOCK.1.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+    inner.owner = Some(me);
+    inner.depth += 1;
+    StateLockGuard {
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.depth -= 1;
+        if inner.depth == 0 {
+            inner.owner = None;
+            STATE_LOCK.1.notify_one();
+        }
+    }
 }
 
 /// RAII guard that serializes cwd-sensitive tests and restores the original
 /// working directory when dropped (including on panic).
 pub(crate) struct CwdGuard {
-    _lock: ReentrantMutexGuard<'static, ()>,
+    _lock: StateLockGuard,
     saved: PathBuf,
 }
 
@@ -70,7 +104,7 @@ impl Drop for CwdGuard {
 /// a large known default on acquire and on drop, so guarded tests see a
 /// deterministic starting point.
 pub(crate) struct BudgetGuard {
-    _lock: ReentrantMutexGuard<'static, ()>,
+    _lock: StateLockGuard,
 }
 
 impl BudgetGuard {
@@ -96,7 +130,7 @@ impl Drop for BudgetGuard {
 /// drop. `CwdGuard` alone left the budget inherited — the cause of flaky
 /// `continue_execution`/`run_task` failures under parallel test execution.
 pub(crate) struct ExecGuard {
-    _lock: ReentrantMutexGuard<'static, ()>,
+    _lock: StateLockGuard,
     saved: PathBuf,
 }
 
@@ -126,7 +160,7 @@ impl Drop for ExecGuard {
 /// and restores each captured variable to its prior value on drop (including
 /// on panic).
 pub(crate) struct EnvGuard {
-    _lock: ReentrantMutexGuard<'static, ()>,
+    _lock: StateLockGuard,
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
     clear_selfware_on_drop: bool,
 }

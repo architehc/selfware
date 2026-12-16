@@ -74,6 +74,7 @@ pub const OPAQUE_MUTATION_TOOLS: &[&str] = &[
     "computer_keyboard",
     "page_control",
     "subagent",
+    "schedule_run_due",
 ];
 
 /// Tools that run arbitrary commands, which may or may not be verification and

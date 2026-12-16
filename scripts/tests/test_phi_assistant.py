@@ -9,13 +9,17 @@ Verifies:
 - HTTP server responsiveness and MIME type handling
 """
 
+import importlib.util
 import os
+import sys
+import tempfile
 import unittest
 import threading
 import time
 import urllib.request
 import http.server
 import socketserver
+from pathlib import Path
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PHI_DIR = os.path.join(ROOT_DIR, "src", "evolve", "web", "phi")
@@ -36,6 +40,8 @@ class PhiAssistantTests(unittest.TestCase):
             "phi_agent.js",
             os.path.join("assets", "fox_phi_portrait.jpg"),
             os.path.join("assets", "fox_phi_banner.jpg"),
+            os.path.join("assets", "selfware-seal.png"),
+            os.path.join("assets", "favicon-64.png"),
         ]
         for rel_path in required_files:
             abs_path = os.path.join(PHI_DIR, rel_path)
@@ -104,6 +110,57 @@ class PhiAssistantTests(unittest.TestCase):
                 self.assertIn("javascript", resp.headers.get("Content-Type", "").lower())
         finally:
             httpd.shutdown()
+
+    def test_tmux_game_arena_profile_distinguishes_not_found_from_poisoned_loads(self):
+        game_path = os.path.join(ROOT_DIR, "scripts", "phi_tmux_game.py")
+        spec = importlib.util.spec_from_file_location("phi_tmux_game", game_path)
+        game = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = game
+        spec.loader.exec_module(game)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+
+            # 1. Genuine missing file (`not lexists`) returns clean default (`load_error is None`) and saves cleanly.
+            clean = game.load_arena_profile(ws)
+            self.assertIsNone(clean.get("load_error"))
+            clean["xp"] = 120
+            self.assertTrue(game.save_arena_profile(ws, clean))
+            reloaded = game.load_arena_profile(ws)
+            self.assertIsNone(reloaded.get("load_error"))
+            self.assertEqual(reloaded["xp"], 120)
+
+            # 2. Corrupt JSON poisons load and blocks `save_arena_profile` from overwriting the corrupt file.
+            prof_path = ws / ".selfware" / "phi" / "arena_profile.json"
+            prof_path.write_text("{corrupt-json", encoding="utf-8")
+            poisoned = game.load_arena_profile(ws)
+            self.assertIsNotNone(poisoned.get("load_error"))
+            self.assertIn("corrupt", poisoned["load_error"])
+            self.assertFalse(game.save_arena_profile(ws, poisoned))
+            self.assertFalse(game.save_arena_profile(ws, game.default_arena_profile()))
+            self.assertEqual(prof_path.read_text(encoding="utf-8"), "{corrupt-json")
+
+            # Removing the corrupt file clears the latch and allows saving again.
+            prof_path.unlink()
+            recovered = game.load_arena_profile(ws)
+            self.assertIsNone(recovered.get("load_error"))
+            self.assertTrue(game.save_arena_profile(ws, recovered))
+
+            # 3. Broken/dangling symlink MUST NOT look like FileNotFoundError (`load_error` must be set).
+            prof_path.unlink()
+            os.symlink(ws / "nonexistent_target.json", prof_path)
+            dangling = game.load_arena_profile(ws)
+            self.assertEqual(dangling.get("load_error"), "symlink_arena_profile")
+            self.assertFalse(game.save_arena_profile(ws, dangling))
+            self.assertTrue(os.path.islink(prof_path))
+
+            # 4. Dangling symlink on `.selfware` itself is also distinguished from FileNotFoundError.
+            ws2 = ws / "sub_ws"
+            ws2.mkdir()
+            os.symlink(ws / "missing_selfware_dir", ws2 / ".selfware")
+            dangling_dir = game.load_arena_profile(ws2)
+            self.assertEqual(dangling_dir.get("load_error"), "symlink_.selfware")
+            self.assertFalse(game.save_arena_profile(ws2, dangling_dir))
 
 if __name__ == "__main__":
     unittest.main()

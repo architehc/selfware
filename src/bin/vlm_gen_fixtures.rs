@@ -2,28 +2,37 @@
 //!
 //! Usage: cargo run --features vlm-bench --bin vlm_gen_fixtures
 
-use selfware::vlm_bench::fixtures::{ensure_fixture_dir, text_to_png};
+use selfware::vlm_bench::fixtures::{ensure_fixture_dir, text_to_png, write_fixture_png};
 use std::path::Path;
 
-fn main() {
-    let base = Path::new("vlm_fixtures");
-
+fn run(base: &Path) -> std::io::Result<()> {
     println!("Generating VLM benchmark fixtures...\n");
 
-    gen_l1(base);
-    gen_l2(base);
-    gen_l3(base);
-    gen_l4(base);
-    gen_l5(base);
-    gen_mega(base);
+    gen_l1(base)?;
+    gen_l2(base)?;
+    gen_l3(base)?;
+    gen_l4(base)?;
+    gen_l5(base)?;
+    gen_mega(base)?;
 
     println!("\nDone! All fixtures generated.");
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run(Path::new("vlm_fixtures")) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error generating VLM fixtures: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 // ── L1: TUI State (Easy) — 4 PNGs ──────────────────────────────────────────
 
-fn gen_l1(base: &Path) {
-    let dir = ensure_fixture_dir(base, "l1_tui_state").expect("create l1 dir");
+fn gen_l1(base: &Path) -> std::io::Result<()> {
+    let dir = ensure_fixture_dir(base, "l1_tui_state")?;
 
     // dashboard_normal.png
     let text = r#"
@@ -48,7 +57,7 @@ fn gen_l1(base: &Path) {
 │  Press q to quit | h for help | Tab to switch panels | j/k to scroll         │
 └──────────────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "dashboard_normal.png", text);
+    write_png(&dir, "dashboard_normal.png", text)?;
 
     // dashboard_error.png
     let text = r#"
@@ -73,7 +82,7 @@ fn gen_l1(base: &Path) {
 │  ⚠ ERROR: LLM endpoint unreachable — check network | Press r to retry       │
 └──────────────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "dashboard_error.png", text);
+    write_png(&dir, "dashboard_error.png", text)?;
 
     // help_panel.png
     let text = r#"
@@ -102,7 +111,7 @@ fn gen_l1(base: &Path) {
 │  Press q or Esc to close help                                                │
 └──────────────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "help_panel.png", text);
+    write_png(&dir, "help_panel.png", text)?;
 
     // loading_state.png
     let text = r#"
@@ -129,15 +138,16 @@ fn gen_l1(base: &Path) {
 │  ◐ Starting up... please wait                                                │
 └──────────────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "loading_state.png", text);
+    write_png(&dir, "loading_state.png", text)?;
 
     println!("  L1 TUI State:     4 PNGs generated");
+    Ok(())
 }
 
 // ── L2: Diagnostics (Medium) — 3 PNGs ──────────────────────────────────────
 
-fn gen_l2(base: &Path) {
-    let dir = ensure_fixture_dir(base, "l2_diagnostics").expect("create l2 dir");
+fn gen_l2(base: &Path) -> std::io::Result<()> {
+    let dir = ensure_fixture_dir(base, "l2_diagnostics")?;
 
     // lifetime_error.png
     let text = r#"
@@ -159,7 +169,7 @@ error: aborting due to 1 previous error
 
 For more information about this error, try `rustc --explain E0106`.
 "#;
-    write_png(&dir, "lifetime_error.png", text);
+    write_png(&dir, "lifetime_error.png", text)?;
 
     // type_mismatch.png
     let text = r#"
@@ -183,7 +193,7 @@ error: aborting due to 1 previous error
 
 For more information about this error, try `rustc --explain E0308`.
 "#;
-    write_png(&dir, "type_mismatch.png", text);
+    write_png(&dir, "type_mismatch.png", text)?;
 
     // trait_bound.png
     let text = r#"
@@ -209,15 +219,16 @@ error: aborting due to 1 previous error
 
 For more information about this error, try `rustc --explain E0277`.
 "#;
-    write_png(&dir, "trait_bound.png", text);
+    write_png(&dir, "trait_bound.png", text)?;
 
     println!("  L2 Diagnostics:   3 PNGs generated");
+    Ok(())
 }
 
 // ── L3: Architecture (Hard) — 3 PNGs ───────────────────────────────────────
 
-fn gen_l3(base: &Path) {
-    let dir = ensure_fixture_dir(base, "l3_architecture").expect("create l3 dir");
+fn gen_l3(base: &Path) -> std::io::Result<()> {
+    let dir = ensure_fixture_dir(base, "l3_architecture")?;
 
     // evolution_diagram.png
     let text = r#"
@@ -245,7 +256,7 @@ fn gen_l3(base: &Path) {
     │                                                                      │
     └──────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "evolution_diagram.png", text);
+    write_png(&dir, "evolution_diagram.png", text)?;
 
     // agent_pipeline.png
     let text = r#"
@@ -276,7 +287,7 @@ fn gen_l3(base: &Path) {
     │                                                                       │
     └───────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "agent_pipeline.png", text);
+    write_png(&dir, "agent_pipeline.png", text)?;
 
     // safety_layers.png
     let text = r#"
@@ -308,15 +319,16 @@ fn gen_l3(base: &Path) {
     │                                                                      │
     └──────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "safety_layers.png", text);
+    write_png(&dir, "safety_layers.png", text)?;
 
     println!("  L3 Architecture:  3 PNGs generated");
+    Ok(())
 }
 
 // ── L4: Profiling (VeryHard) — 3 PNGs ──────────────────────────────────────
 
-fn gen_l4(base: &Path) {
-    let dir = ensure_fixture_dir(base, "l4_profiling").expect("create l4 dir");
+fn gen_l4(base: &Path) -> std::io::Result<()> {
+    let dir = ensure_fixture_dir(base, "l4_profiling")?;
 
     // simple_flamegraph.png
     let text = r#"
@@ -342,7 +354,7 @@ fn gen_l4(base: &Path) {
   Total samples: 10,432    Duration: 10.0s    Threads: 4
   Hottest function: hnsw::search_layer (18% of total CPU)
 "#;
-    write_png(&dir, "simple_flamegraph.png", text);
+    write_png(&dir, "simple_flamegraph.png", text)?;
 
     // multithread_profile.png
     let text = r#"
@@ -368,7 +380,7 @@ fn gen_l4(base: &Path) {
   Busiest thread: Thread 0 (main) at 45%
   Hottest function: agent::run_loop
 "#;
-    write_png(&dir, "multithread_profile.png", text);
+    write_png(&dir, "multithread_profile.png", text)?;
 
     // memory_profile.png
     let text = r#"
@@ -397,15 +409,16 @@ fn gen_l4(base: &Path) {
   - Stream tokenizer output instead of full materialization
   - Cap context buffer at 64MB with LRU eviction
 "#;
-    write_png(&dir, "memory_profile.png", text);
+    write_png(&dir, "memory_profile.png", text)?;
 
     println!("  L4 Profiling:     3 PNGs generated");
+    Ok(())
 }
 
 // ── L5: Layout (Extreme) — 3 PNGs ──────────────────────────────────────────
 
-fn gen_l5(base: &Path) {
-    let dir = ensure_fixture_dir(base, "l5_layout").expect("create l5 dir");
+fn gen_l5(base: &Path) -> std::io::Result<()> {
+    let dir = ensure_fixture_dir(base, "l5_layout")?;
 
     // simple_split.png
     let text = r#"
@@ -431,7 +444,7 @@ fn gen_l5(base: &Path) {
     │                        Constraint::Percentage(70)])                │
     └────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "simple_split.png", text);
+    write_png(&dir, "simple_split.png", text)?;
 
     // dashboard_grid.png
     let text = r#"
@@ -457,7 +470,7 @@ fn gen_l5(base: &Path) {
     │   Inner: Horizontal [Percentage(25), Percentage(75)]              │
     └────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "dashboard_grid.png", text);
+    write_png(&dir, "dashboard_grid.png", text)?;
 
     // complex_nested.png
     let text = r#"
@@ -485,15 +498,16 @@ fn gen_l5(base: &Path) {
     │   └──────────────────────┘                                       │
     └────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "complex_nested.png", text);
+    write_png(&dir, "complex_nested.png", text)?;
 
     println!("  L5 Layout:        3 PNGs generated");
+    Ok(())
 }
 
 // ── Mega: Visual Evolution — 3 PNGs ─────────────────────────────────────────
 
-fn gen_mega(base: &Path) {
-    let dir = ensure_fixture_dir(base, "mega_evolution").expect("create mega dir");
+fn gen_mega(base: &Path) -> std::io::Result<()> {
+    let dir = ensure_fixture_dir(base, "mega_evolution")?;
 
     // iteration_01.png — basic first iteration
     let text = r#"
@@ -521,7 +535,7 @@ fn gen_mega(base: &Path) {
 │  q: quit | h: help                                                           │
 └──────────────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "iteration_01.png", text);
+    write_png(&dir, "iteration_01.png", text)?;
 
     // progression_pair.png — before/after side by side
     let text = r#"
@@ -547,7 +561,7 @@ fn gen_mega(base: &Path) {
   Improvements: layout hierarchy, widget density, status visibility, color use
   Trajectory: IMPROVING
 "#;
-    write_png(&dir, "progression_pair.png", text);
+    write_png(&dir, "progression_pair.png", text)?;
 
     // iteration_03.png — improved third iteration
     let text = r#"
@@ -579,18 +593,16 @@ fn gen_mega(base: &Path) {
 │  q: quit  h: help  Tab: switch  /: search  1-4: panels  Ctrl+S: save        │
 └──────────────────────────────────────────────────────────────────────────────┘
 "#;
-    write_png(&dir, "iteration_03.png", text);
+    write_png(&dir, "iteration_03.png", text)?;
 
     println!("  Mega Evolution:   3 PNGs generated");
+    Ok(())
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-fn write_png(dir: &Path, filename: &str, text: &str) {
+fn write_png(dir: &Path, filename: &str, text: &str) -> std::io::Result<()> {
     // 8x16 pixels per character gives ~640x400 for 80x25 grid
     let png_data = text_to_png(text, 8, 16);
-    let path = dir.join(filename);
-    std::fs::write(&path, &png_data).unwrap_or_else(|e| {
-        panic!("Failed to write {}: {}", path.display(), e);
-    });
+    write_fixture_png(dir, filename, &png_data).map(|_| ())
 }

@@ -97,9 +97,16 @@ textarea:focus-visible,
 
 .product-mark {
     display: inline-flex;
-    align-items: baseline;
-    gap: 7px;
+    align-items: center;
+    gap: 8px;
     white-space: nowrap;
+}
+
+.product-seal {
+    width: 28px;
+    height: 28px;
+    object-fit: contain;
+    flex-shrink: 0;
 }
 
 .product-name {

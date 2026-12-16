@@ -76,6 +76,45 @@ fn graph_built_at(root: &Path) -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+fn merge_scan_omissions(
+    index: &GraphIndex,
+    truncated: &mut bool,
+    dropped: &mut Map<String, Value>,
+) {
+    let omissions = crate::evolve::graph::graph_scan_omissions(&index.graph);
+    if !omissions.has_omissions() {
+        return;
+    }
+    *truncated = true;
+    if omissions.walk_errors > 0 {
+        dropped.insert("walk_errors".into(), json!(omissions.walk_errors));
+    }
+    if omissions.unsafe_or_hardlink_skipped > 0 {
+        dropped.insert(
+            "unsafe_or_hardlink_skipped".into(),
+            json!(omissions.unsafe_or_hardlink_skipped),
+        );
+    }
+    if omissions.unreadable_files > 0 {
+        dropped.insert("unreadable_files".into(), json!(omissions.unreadable_files));
+    }
+    if omissions.invalid_utf8_files > 0 {
+        dropped.insert(
+            "invalid_utf8_files".into(),
+            json!(omissions.invalid_utf8_files),
+        );
+    }
+    if omissions.private_root_refused {
+        dropped.insert("private_root_refused".into(), json!(true));
+    }
+    if omissions.git_probe_failed {
+        dropped.insert("git_probe_failed".into(), json!(true));
+    }
+    if omissions.gitignore_bypassed_for_ignored_root {
+        dropped.insert("gitignore_bypassed_for_ignored_root".into(), json!(true));
+    }
+}
+
 /// Wrap a tool payload in the honesty envelope. `measured_tokens` covers the
 /// serialized payload section (the envelope itself is a small constant);
 /// `budget` of `None` means the output is self-bounding and reports the
@@ -85,17 +124,29 @@ fn respond(
     root: &Path,
     payload: Map<String, Value>,
     budget: Option<usize>,
-    truncated: bool,
+    mut truncated: bool,
     dropped: Value,
 ) -> Value {
+    let mut dropped_map = match dropped {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    merge_scan_omissions(index, &mut truncated, &mut dropped_map);
+    let gpath = graph_path(root);
+    let graph_path_value = match gpath.to_str() {
+        Some(valid) => json!(valid),
+        None => {
+            truncated = true;
+            dropped_map.insert("invalid_utf8_graph_path".into(), json!(true));
+            Value::Null
+        }
+    };
+    let dropped = Value::Object(dropped_map);
     let payload = Value::Object(payload);
     let measured = crate::token_count::estimate_content_tokens(&payload.to_string());
     let mut out = Map::new();
     out.insert("graph_revision".into(), json!(index.revision));
-    out.insert(
-        "graph_path".into(),
-        json!(graph_path(root).display().to_string()),
-    );
+    out.insert("graph_path".into(), graph_path_value);
     out.insert("graph_built_at".into(), json!(graph_built_at(root)));
     out.insert("measured_tokens".into(), json!(measured));
     out.insert("budget_tokens".into(), json!(budget.unwrap_or(measured)));
@@ -230,6 +281,10 @@ fn pack_summary_sections(
     budget: usize,
     render: impl Fn(&str, &[Value], &[Value], usize) -> String,
 ) -> PackedSummary {
+    let mut truncated = false;
+    let mut dropped = Map::new();
+    merge_scan_omissions(index, &mut truncated, &mut dropped);
+
     let outline = taxonomy_outline(&index.graph);
     let (hotspot_nodes, code_hotspots_total) = index.hotspots_with_total(
         Metric::Tokens,
@@ -297,8 +352,7 @@ fn pack_summary_sections(
     }
     let dropped_hotspots = code_hotspots_total.saturating_sub(kept_hotspots.len());
     let dropped_clusters = cluster_rows_total.saturating_sub(kept_clusters.len());
-    let truncated = budget_exhausted || dropped_hotspots > 0 || dropped_clusters > 0;
-    let mut dropped = Map::new();
+    truncated = truncated || budget_exhausted || dropped_hotspots > 0 || dropped_clusters > 0;
     if dropped_hotspots > 0 {
         dropped.insert("hotspots".into(), json!(dropped_hotspots));
     }
@@ -1455,7 +1509,12 @@ fn symbol_tests_for(
             &content,
             crate::tools::introspect::parser::Language::Rust,
         );
-        for (index, masked_line) in masked.lines().enumerate() {
+        let (attr_masked, has_unclosed_attr) =
+            crate::tools::introspect::parser::mask_rust_attributes_preserving_layout(&masked);
+        if has_unclosed_attr {
+            unparsed_fn_lines = unparsed_fn_lines.saturating_add(1);
+        }
+        for (index, masked_line) in attr_masked.lines().enumerate() {
             if let Some(ident) =
                 crate::tools::introspect::parser::extract_rust_fn_decl_name(masked_line)
             {
@@ -1759,3 +1818,157 @@ impl Tool for DupsTool {
 #[cfg(test)]
 #[path = "../../tests/unit/tools/graph/graph_test.rs"]
 mod graph_test;
+
+#[cfg(test)]
+mod symbol_tests_multiline_attr_tests {
+    use super::*;
+
+    fn dummy_symbol_node(id: &str) -> Node {
+        Node::code(id, "src/widget.rs")
+    }
+
+    #[test]
+    fn symbol_tests_for_handles_multiline_attributes_without_false_truncation_or_dropped_fns() {
+        let dir = tempfile::tempdir().unwrap();
+        let test_rel = "tests/widget_test.rs".to_string();
+        let full_test_path = dir.path().join(&test_rel);
+        std::fs::create_dir_all(full_test_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &full_test_path,
+            "#[cfg(any(\n    unix,\n    windows\n))]\n#[test]\nfn test_widget_multiline() {}\n\n#[cfg(any(\n    unix,\n    windows\n))] fn test_widget_closing_line() {}\n",
+        )
+        .unwrap();
+
+        let sym = dummy_symbol_node("selfware::widget::widget");
+        let (matches, unreadable, unparsed) =
+            symbol_tests_for(dir.path(), &sym, std::slice::from_ref(&test_rel));
+        assert_eq!(unreadable, 0);
+        assert_eq!(
+            unparsed, 0,
+            "valid multi-line attribute must not trigger unparsed_test_fn_lines"
+        );
+        let names_and_lines: Vec<(&str, u64)> = matches
+            .iter()
+            .map(|v| (v["fn"].as_str().unwrap(), v["line"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            names_and_lines,
+            vec![
+                ("test_widget_multiline", 6),
+                ("test_widget_closing_line", 11),
+            ]
+        );
+
+        // Genuinely unclosed multi-line attribute still marks unparsed_fn_lines > 0.
+        let broken_rel = "tests/broken_widget_test.rs".to_string();
+        std::fs::write(
+            dir.path().join(&broken_rel),
+            "#[cfg(any(\n    unix\nfn test_widget_broken() {}\n",
+        )
+        .unwrap();
+        let (_, _, broken_unparsed) = symbol_tests_for(dir.path(), &sym, &[broken_rel]);
+        assert!(
+            broken_unparsed > 0,
+            "unclosed attribute must still increment unparsed_fn_lines"
+        );
+    }
+}
+
+#[cfg(test)]
+mod slice5_scan_omissions_tests {
+    use super::*;
+    use crate::evolve::{GraphBuilder, OntologyStore};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graph_tools_report_truncated_and_dropped_for_skipped_sources_before_budget_packing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/alpha.rs"),
+            "//! Alpha module.\npub fn alpha_entry() {}\n",
+        )
+        .unwrap();
+
+        // 1. Hard-linked source file -> unsafe_or_hardlink_skipped
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.rs");
+        std::fs::write(&outside_file, "pub fn linked_secret() {}\n").unwrap();
+        std::fs::hard_link(&outside_file, root.join("src/linked.rs")).unwrap();
+
+        // 2. Invalid-UTF-8 source file -> invalid_utf8_files
+        std::fs::write(root.join("src/corrupt.rs"), [b'/', b'/', b' ', 0xFF, b'\n']).unwrap();
+
+        // 3. Unreadable source file -> unreadable_files
+        let locked = root.join("src/locked.rs");
+        std::fs::write(&locked, "pub fn hidden() {}\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let perms_enforced = std::fs::read(&locked).is_err();
+
+        let graph = GraphBuilder::new(root.join("src")).scan_src().unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            crate::evolve::validate_graph(&graph).valid,
+            "persisted scan omissions node must keep graph structurally valid"
+        );
+        OntologyStore::new(root.join(".selfware/evolve-graph.yaml"))
+            .save(&graph)
+            .unwrap();
+
+        let summary = GraphSummaryTool::new(root.to_path_buf())
+            .execute(json!({"budget": 10000}))
+            .await
+            .unwrap();
+        assert_eq!(summary["truncated"], true, "{summary}");
+        assert_eq!(summary["dropped"]["unsafe_or_hardlink_skipped"], 1);
+        assert_eq!(summary["dropped"]["invalid_utf8_files"], 1);
+        if perms_enforced {
+            assert_eq!(summary["dropped"]["unreadable_files"], 1);
+        }
+
+        let pack = ContextPackTool::new(root.to_path_buf())
+            .execute(json!({"task_keywords": "alpha", "token_budget": 10000}))
+            .await
+            .unwrap();
+        assert_eq!(pack["truncated"], true, "{pack}");
+        assert_eq!(pack["dropped"]["unsafe_or_hardlink_skipped"], 1);
+        assert_eq!(pack["dropped"]["invalid_utf8_files"], 1);
+
+        let note = graph_summary_note(root).expect("L0 summary note");
+        assert!(
+            note.contains("unsafe_or_hardlink_skipped"),
+            "L0 summary note must mention scan omissions: {note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_root_evolve_graph_reports_private_root_refused_in_summary() {
+        let outer = tempfile::tempdir().unwrap();
+        let private_root = outer.path().join(".claude/worktree_proj");
+        std::fs::create_dir_all(private_root.join("src")).unwrap();
+        std::fs::write(private_root.join("src/lib.rs"), "pub fn secret() {}\n").unwrap();
+
+        let graph = GraphBuilder::new(private_root.join("src"))
+            .scan_src()
+            .unwrap();
+        assert!(crate::evolve::validate_graph(&graph).valid);
+        let save_dir = tempfile::tempdir().unwrap();
+        OntologyStore::new(save_dir.path().join(".selfware/evolve-graph.yaml"))
+            .save(&graph)
+            .unwrap();
+
+        let summary = GraphSummaryTool::new(save_dir.path().to_path_buf())
+            .execute(json!({"budget": 10000}))
+            .await
+            .unwrap();
+        assert_eq!(summary["truncated"], true, "{summary}");
+        assert_eq!(
+            summary["dropped"]["private_root_refused"], true,
+            "{summary}"
+        );
+    }
+}

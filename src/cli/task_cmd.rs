@@ -37,11 +37,18 @@ pub(crate) struct Recorded {
 }
 
 /// Resolve `query` (id or unique prefix) to the task's last record.
+///
+/// When `log` is backed by a file (`log.path().is_some()`), fails closed on
+/// any unreadable generation or unparseable JSONL line before attempting to
+/// resolve `query`, so corrupt logs never falsely report `"No task matching …"`.
 pub(crate) fn resolve(
     records: &[TransitionRecord],
     query: &str,
     log: &EventLog,
 ) -> Result<Recorded, String> {
+    if log.path().is_some() {
+        log.read_all_strict()?;
+    }
     let id = match resolve_task_id(records, query) {
         Ok(id) => id,
         Err(ResolveError::NotFound) => {
@@ -231,3 +238,79 @@ pub(crate) fn above_cut_line(text: &str) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/cli/task_cmd_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod corrupt_log_tests {
+    use super::*;
+    use crate::lifecycle::Entity;
+
+    #[test]
+    fn control_edit_and_fork_fail_closed_on_all_unparseable_and_mixed_corrupt_logs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. All-unparseable log: resume/pause/cancel/edit must report the corrupt log
+        // instead of claiming "No task matching `t-1` is recorded".
+        let all_corrupt = dir.path().join("all_corrupt.jsonl");
+        std::fs::write(&all_corrupt, "{unparseable-1}\n{unparseable-2}\n").unwrap();
+        let bad_log = EventLog::at(&all_corrupt);
+        let (parsed, _) = bad_log.read_all();
+        assert!(parsed.is_empty());
+
+        for verb in [ControlVerb::Resume, ControlVerb::Pause, ControlVerb::Cancel] {
+            let err = control_output(&parsed, &bad_log, "t-1", verb, &|_| false).unwrap_err();
+            assert!(
+                err.contains("Failed to read lifecycle event log")
+                    && err.contains("2 unparseable JSONL line(s)")
+                    && !err.contains("No task matching"),
+                "{err}"
+            );
+        }
+        let edit_err = plan_edit(&parsed, &bad_log, "t-1", &|_| None, &|_| false).unwrap_err();
+        assert!(
+            edit_err.contains("Failed to read lifecycle event log")
+                && !edit_err.contains("No task matching"),
+            "{edit_err}"
+        );
+        let fork_err = fork_parent(&parsed, &bad_log, "t-1").unwrap_err();
+        assert!(
+            fork_err.contains("Failed to read lifecycle event log")
+                && !fork_err.contains("No task matching"),
+            "{fork_err}"
+        );
+
+        // 2. Mixed valid + corrupt lines: even when `t-1` parsed as `interrupted` earlier,
+        // a later corrupt transition must fail closed rather than acting on stale state.
+        let mixed = dir.path().join("mixed.jsonl");
+        let mixed_log = EventLog::at(&mixed);
+        mixed_log.append(
+            &TransitionRecord::now(
+                Entity::Task,
+                "t-1",
+                Some("executing"),
+                "interrupted",
+                None,
+                "c",
+            ),
+            false,
+        );
+        let mut raw = std::fs::read_to_string(&mixed).unwrap();
+        raw.push_str("{corrupt-later-line\n");
+        std::fs::write(&mixed, raw).unwrap();
+        let (mixed_records, _) = mixed_log.read_all();
+        assert_eq!(mixed_records.len(), 1);
+
+        let resume_err = control_output(
+            &mixed_records,
+            &mixed_log,
+            "t-1",
+            ControlVerb::Resume,
+            &|_| false,
+        )
+        .unwrap_err();
+        assert!(
+            resume_err.contains("Failed to read lifecycle event log")
+                && resume_err.contains("1 unparseable JSONL line(s)"),
+            "{resume_err}"
+        );
+    }
+}

@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use super::graph::{
-    repository_relative_path_supported, repository_source_inventory, RepositoryFileClass,
+    repository_relative_path_supported, repository_source_inventory_with_omissions,
+    GraphScanOmissions, RepositoryFileClass,
 };
 
 /// Expected hash used when creating a document that must not already exist.
@@ -35,6 +36,14 @@ pub struct FileInfo {
     pub is_symlink: bool,
     pub size: usize,
     pub classification: FileClass,
+}
+
+/// Complete file listing together with discovery omission metadata.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IdeFileListing {
+    pub files: Vec<FileInfo>,
+    pub omissions: GraphScanOmissions,
+    pub truncated: bool,
 }
 
 /// Immutable document state used for optimistic concurrency checks.
@@ -86,6 +95,7 @@ struct ResolvedPath<'a> {
 pub struct IdeEngine {
     project_root: PathBuf,
     allowed_roots: Vec<AllowedRoot>,
+    last_listing_omissions: std::sync::Mutex<GraphScanOmissions>,
 }
 
 impl IdeEngine {
@@ -122,6 +132,7 @@ impl IdeEngine {
                 display_prefix,
                 classification,
             }],
+            last_listing_omissions: std::sync::Mutex::new(GraphScanOmissions::default()),
         }
     }
 
@@ -137,12 +148,15 @@ impl IdeEngine {
         Self {
             project_root,
             allowed_roots,
+            last_listing_omissions: std::sync::Mutex::new(GraphScanOmissions::default()),
         }
     }
 
-    /// Lists entries recursively and deterministically across allowed roots.
-    pub fn list_files(&self) -> Result<Vec<FileInfo>> {
+    /// Lists entries recursively and deterministically across allowed roots,
+    /// retaining `GraphScanOmissions` and `truncated` metadata.
+    pub fn list_files_with_omissions(&self) -> Result<IdeFileListing> {
         let mut files = BTreeMap::new();
+        let mut omissions = GraphScanOmissions::default();
         for root in &self.allowed_roots {
             if !root.path.exists() {
                 continue;
@@ -151,13 +165,16 @@ impl IdeEngine {
             if root.path.is_file() {
                 let metadata = fs::symlink_metadata(&root.path)?;
                 let path = root.display_prefix.to_string_lossy().replace('\\', "/");
-                if !repository_relative_path_supported(&root.display_prefix)
-                    || crate::tools::file::read_to_string_capped(
-                        &root.path,
-                        crate::tools::file::MAX_SOURCE_READ_SIZE,
-                    )
-                    .is_err()
+                if !repository_relative_path_supported(&root.display_prefix) {
+                    continue;
+                }
+                if crate::tools::file::read_to_string_capped(
+                    &root.path,
+                    crate::tools::file::MAX_SOURCE_READ_SIZE,
+                )
+                .is_err()
                 {
+                    omissions.unreadable_files = omissions.unreadable_files.saturating_add(1);
                     continue;
                 }
                 files.insert(
@@ -172,7 +189,9 @@ impl IdeEngine {
                 );
                 continue;
             }
-            for source in repository_source_inventory(&root.path)? {
+            let inventory = repository_source_inventory_with_omissions(&root.path)?;
+            omissions.merge(&inventory.omissions);
+            for source in inventory.files {
                 let relative = source.path.strip_prefix(&root.path)?;
                 let mut directory = PathBuf::new();
                 if let Some(parent) = relative.parent() {
@@ -213,7 +232,33 @@ impl IdeEngine {
                 );
             }
         }
-        Ok(files.into_values().collect())
+        if let Ok(mut guard) = self.last_listing_omissions.lock() {
+            *guard = omissions.clone();
+        }
+        let truncated = omissions.has_omissions();
+        Ok(IdeFileListing {
+            files: files.into_values().collect(),
+            omissions,
+            truncated,
+        })
+    }
+
+    /// Omissions recorded during the most recent `list_files` / `list_files_with_omissions` call.
+    pub fn last_listing_omissions(&self) -> GraphScanOmissions {
+        self.last_listing_omissions
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the most recent `list_files` / `list_files_with_omissions` call had omissions.
+    pub fn last_listing_truncated(&self) -> bool {
+        self.last_listing_omissions().has_omissions()
+    }
+
+    /// Lists entries recursively and deterministically across allowed roots.
+    pub fn list_files(&self) -> Result<Vec<FileInfo>> {
+        Ok(self.list_files_with_omissions()?.files)
     }
 
     /// Reads a document together with the version metadata required for a

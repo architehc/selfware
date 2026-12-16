@@ -7919,6 +7919,59 @@ fn clone_node_with_unique_ids(node: &UiNode, existing: &mut HashSet<String>) -> 
             target_collection: target_collection.clone(),
             filter_fields: filter_fields.clone(),
         },
+        UiNode::SuggestionChips {
+            id,
+            title,
+            source_key,
+            max_chips,
+            action_id,
+        } => UiNode::SuggestionChips {
+            id: make_copy_id(id, existing),
+            title: title.clone(),
+            source_key: source_key.clone(),
+            max_chips: *max_chips,
+            action_id: action_id.clone(),
+        },
+        UiNode::KanbanBoard {
+            id,
+            title,
+            collection,
+            title_field,
+            status_field,
+            columns,
+            move_action_id,
+            add_action_id,
+        } => UiNode::KanbanBoard {
+            id: make_copy_id(id, existing),
+            title: title.clone(),
+            collection: collection.clone(),
+            title_field: title_field.clone(),
+            status_field: status_field.clone(),
+            columns: columns.clone(),
+            move_action_id: move_action_id.clone(),
+            add_action_id: add_action_id.clone(),
+        },
+        UiNode::FlashcardDeck {
+            id,
+            title,
+            collection,
+            front_field,
+            back_field,
+            stability_field,
+            difficulty_field,
+            due_field,
+            review_action_id,
+        } => UiNode::FlashcardDeck {
+            id: make_copy_id(id, existing),
+            title: title.clone(),
+            collection: collection.clone(),
+            front_field: front_field.clone(),
+            back_field: back_field.clone(),
+            stability_field: stability_field.clone(),
+            difficulty_field: difficulty_field.clone(),
+            due_field: due_field.clone(),
+            review_action_id: review_action_id.clone(),
+        },
     }
 }
 
@@ -7950,6 +8003,9 @@ fn node_matches_type(node: &UiNode, kind: &str) -> bool {
         UiNode::SegmentedControl { .. } => k == "segmentedcontrol" || k == "filter",
         UiNode::DatePicker { .. } => k == "datepicker",
         UiNode::SearchBar { .. } => k == "searchbar" || k == "search",
+        UiNode::SuggestionChips { .. } => k == "suggestionchips" || k == "chips",
+        UiNode::KanbanBoard { .. } => k == "kanbanboard" || k == "kanban",
+        UiNode::FlashcardDeck { .. } => k == "flashcarddeck" || k == "flashcards",
     };
     if self_match {
         return true;
@@ -8171,7 +8227,12 @@ fn relabel_node_title(node: &mut UiNode, new_label: &str) -> bool {
             *placeholder = new_label.to_string();
             true
         }
-        UiNode::List { title, .. } | UiNode::Table { title, .. } | UiNode::Form { title, .. } => {
+        UiNode::List { title, .. }
+        | UiNode::Table { title, .. }
+        | UiNode::Form { title, .. }
+        | UiNode::SuggestionChips { title, .. }
+        | UiNode::KanbanBoard { title, .. }
+        | UiNode::FlashcardDeck { title, .. } => {
             *title = Some(new_label.to_string());
             true
         }
@@ -9966,6 +10027,9 @@ impl ProjectorEnv {
                 (self.text_height(label, avail_width, 13.0) + self.min_touch).max(self.min_touch)
             }
             UiNode::SearchBar { .. } => self.min_touch.max(48.0),
+            UiNode::SuggestionChips { .. } => self.min_touch.max(44.0),
+            UiNode::KanbanBoard { .. } => 180.0f32.max(self.min_touch * 3.0),
+            UiNode::FlashcardDeck { .. } => 160.0f32.max(self.min_touch * 3.0),
             UiNode::TabGroup { tabs, .. } => {
                 let active_h = tabs
                     .first()

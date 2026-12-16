@@ -6,11 +6,11 @@
 //! - Forces root `{` opening (no markdown fences or leading prose).
 //! - Tracks container depth, string escapes, UTF-8 continuations, numbers, literals,
 //!   and forces EOG immediately once the root `{...}` object closes.
-//! - Constrains `"type"` values inside `ui_tree` (25 `UiNode` variants),
+//! - Constrains `"type"` values inside `ui_tree` (27 prompt-surface / 28 canonical `UiNode` variants),
 //!   root `layout_template` (6 [`crate::layout::AppLayoutTemplate`] presets),
 //!   `swl_workflow.actions` (10 `SwlAction` variants), `swl_workflow.triggers`
 //!   (3 `SwlTrigger` variants), and `swl_workflow.guardrails[*].check`
-//!   (6 `GuardrailCheck` variants), plus `SummaryOp`, `ExportFormat`, and `#RRGGBB`
+//!   (7 `GuardrailCheck` variants), plus `SummaryOp`, `ExportFormat`, and `#RRGGBB`
 //!   for `accent_hex`.
 //! - Blocks control characters and forbidden App Store 2.5.2 / Air-Gap security
 //!   tokens (`<script`, `javascript:`, `http://`, `https://`, shell injections,
@@ -45,8 +45,38 @@ use crate::voice_router::MOBILE_KV_PRECISION;
 /// GGUF `TOKEN_TYPE_CONTROL` discriminant matching `src/engine/gguf_loader.rs`.
 const TOKEN_TYPE_CONTROL: i32 = 3;
 
-/// All 25 allowed native 120 Hz [`crate::micro_app::UiNode`] enum discriminants.
-pub const ALLOWED_UI_NODE_TYPES: &[&str; 25] = CANONICAL_UI_NODE_TYPES;
+/// All 27 prompt-surface native 120 Hz [`crate::micro_app::UiNode`] enum discriminants
+/// (synced 1:1 with `src/cli/mobile_cmd.rs::DECLARATIVE_UI_WIDGETS`; responsive `"Grid"` is
+/// additionally accepted via [`crate::micro_app::CANONICAL_UI_NODE_TYPES`]).
+pub const ALLOWED_UI_NODE_TYPES: &[&str; 27] = &[
+    "VStack",
+    "HStack",
+    "Card",
+    "Text",
+    "Markdown",
+    "Metric",
+    "LineChart",
+    "List",
+    "Table",
+    "Form",
+    "TextInput",
+    "Toggle",
+    "Button",
+    "Timer",
+    "VoicePromptButton",
+    "TabGroup",
+    "Slider",
+    "ProgressBar",
+    "BarChart",
+    "Checklist",
+    "NumberInput",
+    "SegmentedControl",
+    "DatePicker",
+    "SearchBar",
+    "SuggestionChips",
+    "KanbanBoard",
+    "FlashcardDeck",
+];
 
 /// All 10 allowed local-only [`crate::micro_app::SwlAction`] enum discriminants.
 pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 10] = CANONICAL_SWL_ACTION_TYPES;
@@ -54,8 +84,8 @@ pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 10] = CANONICAL_SWL_ACTION_TYPES;
 /// All 3 allowed [`crate::micro_app::SwlTrigger`] enum discriminants.
 pub const ALLOWED_SWL_TRIGGER_TYPES: &[&str; 3] = CANONICAL_SWL_TRIGGER_TYPES;
 
-/// All 6 allowed [`crate::micro_app::GuardrailCheck`] enum discriminants.
-pub const ALLOWED_GUARDRAIL_CHECK_TYPES: &[&str; 6] = CANONICAL_GUARDRAIL_CHECK_TYPES;
+/// All 7 allowed [`crate::micro_app::GuardrailCheck`] enum discriminants.
+pub const ALLOWED_GUARDRAIL_CHECK_TYPES: &[&str; 7] = CANONICAL_GUARDRAIL_CHECK_TYPES;
 
 /// All 7 allowed string [`crate::micro_app::SummaryOp`] variants (object variant
 /// `{"percent_of_goal":{"goal":N}}` is also permitted via `{`).
@@ -368,7 +398,7 @@ impl EnumKind {
     #[inline]
     fn variants(self) -> &'static [&'static str] {
         match self {
-            Self::UiNode => ALLOWED_UI_NODE_TYPES,
+            Self::UiNode => CANONICAL_UI_NODE_TYPES,
             Self::SwlAction => ALLOWED_SWL_ACTION_TYPES,
             Self::SwlTrigger => ALLOWED_SWL_TRIGGER_TYPES,
             Self::GuardrailCheck => ALLOWED_GUARDRAIL_CHECK_TYPES,
@@ -3253,6 +3283,112 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                 obj.insert("filter_fields".to_string(), json!(["note"]));
             }
         }
+        "SuggestionChips" => {
+            promote_alias_string(obj, "source_key", &["key", "value_key"]);
+            ensure_benign_identifier(obj, "source_key", "proactive_chips");
+            let max_chips = obj
+                .get("max_chips")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .clamp(1, 6);
+            obj.insert("max_chips".to_string(), Value::from(max_chips));
+            if let Some(aid) = obj
+                .get("action_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                if aid.trim().is_empty() {
+                    obj.remove("action_id");
+                } else {
+                    ctx.referenced_actions.push(ActionRef {
+                        id: aid,
+                        kind: ActionRefKind::Generic,
+                        collection: ctx.default_collection.to_string(),
+                        checked_field: None,
+                    });
+                }
+            }
+        }
+        "KanbanBoard" => {
+            promote_alias_string(obj, "collection", &["collection_key", "series_key"]);
+            ensure_benign_identifier(obj, "collection", ctx.default_collection);
+            ensure_benign_identifier(obj, "title_field", "title");
+            ensure_benign_identifier(obj, "status_field", "status");
+            let cols: Vec<String> = obj
+                .get("columns")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .take(8)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let final_cols = if cols.is_empty() {
+                vec![
+                    "To Do".to_string(),
+                    "In Progress".to_string(),
+                    "Done".to_string(),
+                ]
+            } else {
+                cols
+            };
+            obj.insert(
+                "columns".to_string(),
+                Value::Array(final_cols.into_iter().map(Value::String).collect()),
+            );
+            let col_name = obj
+                .get("collection")
+                .and_then(Value::as_str)
+                .unwrap_or(ctx.default_collection)
+                .to_string();
+            for key in ["move_action_id", "add_action_id"] {
+                if let Some(aid) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                    if aid.trim().is_empty() {
+                        obj.remove(key);
+                    } else {
+                        ctx.referenced_actions.push(ActionRef {
+                            id: aid,
+                            kind: ActionRefKind::Generic,
+                            collection: col_name.clone(),
+                            checked_field: None,
+                        });
+                    }
+                }
+            }
+        }
+        "FlashcardDeck" => {
+            promote_alias_string(obj, "collection", &["collection_key", "series_key"]);
+            ensure_benign_identifier(obj, "collection", ctx.default_collection);
+            ensure_benign_identifier(obj, "front_field", "front");
+            ensure_benign_identifier(obj, "back_field", "back");
+            ensure_benign_identifier(obj, "stability_field", "stability_days");
+            ensure_benign_identifier(obj, "difficulty_field", "difficulty");
+            ensure_benign_identifier(obj, "due_field", "due_day");
+            let col_name = obj
+                .get("collection")
+                .and_then(Value::as_str)
+                .unwrap_or(ctx.default_collection)
+                .to_string();
+            if let Some(aid) = obj
+                .get("review_action_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                if aid.trim().is_empty() {
+                    obj.remove("review_action_id");
+                } else {
+                    ctx.referenced_actions.push(ActionRef {
+                        id: aid,
+                        kind: ActionRefKind::Generic,
+                        collection: col_name,
+                        checked_field: None,
+                    });
+                }
+            }
+        }
         _ => {}
     }
 
@@ -5603,14 +5739,13 @@ fn try_deterministic_fg_repair(
                     notes.push(format!(
                         "call[{call_index}]: moved surface_material '{value}' from color_tune to surface_material"
                     ));
-                } else if let Some(canon) = canonicalize_color_tune_alias(value) {
+                } else {
+                    let canon = canonicalize_color_tune_alias(value)?;
                     call.arguments
                         .insert("color_tune".to_string(), Value::String(canon.to_string()));
                     notes.push(format!(
                         "call[{call_index}]: canonicalized color_tune alias '{value}' -> '{canon}'"
                     ));
-                } else {
-                    return None;
                 }
             }
             // Unambiguous repair 1b: surface_material misplaced in `palette`, or exact palette alias/case typo.
@@ -5628,14 +5763,13 @@ fn try_deterministic_fg_repair(
                     notes.push(format!(
                         "call[{call_index}]: moved surface_material '{value}' from palette to surface_material"
                     ));
-                } else if let Some(canon) = canonicalize_palette_alias(value) {
+                } else {
+                    let canon = canonicalize_palette_alias(value)?;
                     call.arguments
                         .insert("palette".to_string(), Value::String(canon.to_string()));
                     notes.push(format!(
                         "call[{call_index}]: canonicalized palette alias '{value}' -> '{canon}'"
                     ));
-                } else {
-                    return None;
                 }
             }
             // Unambiguous repair 1c: palette misplaced in `surface_material`, or exact surface_material alias.
@@ -5653,7 +5787,8 @@ fn try_deterministic_fg_repair(
                     notes.push(format!(
                         "call[{call_index}]: moved palette preset '{value}' from surface_material to palette"
                     ));
-                } else if let Some(canon) = canonicalize_surface_material_alias(value) {
+                } else {
+                    let canon = canonicalize_surface_material_alias(value)?;
                     call.arguments.insert(
                         "surface_material".to_string(),
                         Value::String(canon.to_string()),
@@ -5661,8 +5796,6 @@ fn try_deterministic_fg_repair(
                     notes.push(format!(
                         "call[{call_index}]: canonicalized surface_material alias '{value}' -> '{canon}'"
                     ));
-                } else {
-                    return None;
                 }
             }
             // Unambiguous repair 2: radius or surface_material preset misplaced in `density`.

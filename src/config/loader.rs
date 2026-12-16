@@ -752,7 +752,20 @@ impl Config {
     #[cfg(unix)]
     fn check_config_file_permissions(path: &str, strict: bool) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::metadata(path) {
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() {
+                if strict {
+                    bail!(
+                        "Config file '{}' is a symlink (refusing symlinked config in strict mode).",
+                        path
+                    );
+                }
+                config_warning(&format!(
+                    "Config file '{}' is a symlink; consider replacing it with a regular file (mode 0600).",
+                    path
+                ));
+                return Ok(());
+            }
             let mode = metadata.permissions().mode();
             if mode & 0o077 != 0 {
                 let holds_credential = match read_config_file(path) {

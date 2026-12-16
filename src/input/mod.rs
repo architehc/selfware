@@ -145,6 +145,158 @@ impl<H: History> History for ExpandingHistory<H> {
     }
 }
 
+struct EditorTempFileGuard(PathBuf);
+
+impl Drop for EditorTempFileGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.0) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+}
+
+fn prepare_verified_history_file(path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+    std::fs::create_dir_all(parent)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-regular history path: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing multi-link history path {} (nlink={})",
+                            path.display(),
+                            meta.nlink()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            let file = opts.open(path)?;
+            drop(file);
+        }
+        Err(err) => return Err(err),
+    }
+
+    let post_meta = std::fs::symlink_metadata(path)?;
+    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("history path {} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "history path {} must have nlink == 1 (got {})",
+                    path.display(),
+                    post_meta.nlink()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_secure_editor_temp_file(edit_dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(edit_dir)?;
+    std::fs::create_dir_all(edit_dir)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(edit_dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(edit_dir)?;
+        if !dir_file.metadata()?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("editor directory {} is not a directory", edit_dir.display()),
+            ));
+        }
+        dir_file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    let temp_file = edit_dir.join(format!(
+        "selfware_edit_{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(&temp_file)?;
+    drop(file);
+
+    let meta = std::fs::symlink_metadata(&temp_file)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let _ = std::fs::remove_file(&temp_file);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "editor temp path {} is not a regular file",
+                temp_file.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            let _ = std::fs::remove_file(&temp_file);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "editor temp path {} must have nlink == 1 (got {})",
+                    temp_file.display(),
+                    meta.nlink()
+                ),
+            ));
+        }
+    }
+
+    Ok(temp_file)
+}
+
 /// Modern line editor with IDE-like features
 pub struct SelfwareEditor {
     editor: Reedline,
@@ -159,6 +311,9 @@ pub struct SelfwareEditor {
     /// Latest `(buffer, cursor_bytes)` snapshot from `SelfwareHighlighter`
     /// for atomic Backspace/Delete of paste chips.
     buffer_snapshot: Arc<Mutex<Option<(String, usize)>>>,
+    /// Cleans up the exclusively reserved `O_EXCL | O_NOFOLLOW` external-editor
+    /// buffer temp file when the editor is dropped or rebuilt.
+    _editor_temp_guard: Option<EditorTempFileGuard>,
 }
 
 impl SelfwareEditor {
@@ -180,11 +335,17 @@ impl SelfwareEditor {
 
         // Set up history
         let base_history = if let Some(path) = &config.history_path {
-            // Ensure parent directory exists
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+            match prepare_verified_history_file(path) {
+                Ok(()) => FileBackedHistory::with_file(config.max_history, path.clone())?,
+                Err(err) => {
+                    tracing::warn!(
+                        "Refusing unsafe history path '{}': {}; keeping session history in memory",
+                        path.display(),
+                        err
+                    );
+                    FileBackedHistory::new(config.max_history)?
+                }
             }
-            FileBackedHistory::with_file(config.max_history, path.clone())?
         } else {
             FileBackedHistory::new(config.max_history)?
         };
@@ -249,13 +410,6 @@ impl SelfwareEditor {
             .or_else(dirs::home_dir)
             .map(|d| d.join("selfware"))
             .unwrap_or_else(std::env::temp_dir);
-        let _ = std::fs::create_dir_all(&edit_dir);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&edit_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let temp_file = edit_dir.join(format!("selfware_edit_{}.tmp", std::process::id()));
 
         let mut editor = Reedline::create()
             .use_bracketed_paste(true)
@@ -267,8 +421,22 @@ impl SelfwareEditor {
             .with_highlighter(highlighter)
             .with_validator(validator)
             .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
-            .with_edit_mode(edit_mode)
-            .with_buffer_editor(buffer_editor, temp_file);
+            .with_edit_mode(edit_mode);
+
+        let editor_temp_guard = match prepare_secure_editor_temp_file(&edit_dir) {
+            Ok(temp_file) => {
+                editor = editor.with_buffer_editor(buffer_editor, temp_file.clone());
+                Some(EditorTempFileGuard(temp_file))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Refusing unsafe external editor directory '{}': {}; external buffer editor disabled",
+                    edit_dir.display(),
+                    err
+                );
+                None
+            }
+        };
 
         // Add Ctrl+R for history search
         editor = editor.with_history_exclusion_prefix(Some(" ".into()));
@@ -292,6 +460,7 @@ impl SelfwareEditor {
             exact_accept,
             paste_store,
             buffer_snapshot,
+            _editor_temp_guard: editor_temp_guard,
         })
     }
 
@@ -481,6 +650,7 @@ impl SelfwareEditor {
         self.exact_accept = new_editor.exact_accept;
         self.paste_store = new_editor.paste_store;
         self.buffer_snapshot = new_editor.buffer_snapshot;
+        self._editor_temp_guard = new_editor._editor_temp_guard;
         Ok(new_mode)
     }
 }
@@ -539,3 +709,117 @@ pub enum ReadlineResult {
 #[cfg(test)]
 #[path = "../../tests/unit/input/mod_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn history_setup_rejects_symlink_ancestors_and_planted_history_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = tmp.path().join("outside_history.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_HISTORY_SENTINEL\n").unwrap();
+
+        let sym_anc = tmp.path().join("sym_anc");
+        symlink(&outside_dir, &sym_anc).unwrap();
+
+        // 1. Symlinked history ancestor -> refused before create_dir_all.
+        let sym_history = sym_anc.join("sub").join("history.txt");
+        assert!(prepare_verified_history_file(&sym_history).is_err());
+        assert!(!outside_dir.join("sub").exists());
+
+        // Editor falls back to in-memory history without creating outside dirs.
+        let mut editor_anc = SelfwareEditor::new(InputConfig {
+            history_path: Some(sym_history),
+            ..Default::default()
+        })
+        .unwrap();
+        editor_anc
+            .editor
+            .history_mut()
+            .save(HistoryItem::from_command_line("secret command"))
+            .unwrap();
+        let _ = editor_anc.editor.history_mut().sync();
+        assert!(!outside_dir.join("sub").exists());
+
+        // 2. Planted history file symlink -> refused; Reedline never writes to outside_file.
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let planted_history = real_dir.join("history.txt");
+        symlink(&outside_file, &planted_history).unwrap();
+        assert!(prepare_verified_history_file(&planted_history).is_err());
+
+        let mut editor_sym = SelfwareEditor::new(InputConfig {
+            history_path: Some(planted_history),
+            ..Default::default()
+        })
+        .unwrap();
+        editor_sym
+            .editor
+            .history_mut()
+            .save(HistoryItem::from_command_line("do not leak"))
+            .unwrap();
+        let _ = editor_sym.editor.history_mut().sync();
+        assert_eq!(
+            std::fs::read(&outside_file).unwrap(),
+            b"OUTSIDE_HISTORY_SENTINEL\n"
+        );
+
+        // 3. Clean missing history file -> pre-created exclusively with mode 0o600.
+        let clean_history = real_dir.join("clean_history.txt");
+        prepare_verified_history_file(&clean_history).unwrap();
+        let meta = std::fs::symlink_metadata(&clean_history).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn editor_temp_setup_rejects_symlink_ancestors_and_uses_unpredictable_0600_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_edit_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sym_edit = tmp.path().join("sym_edit");
+        symlink(&outside_dir, &sym_edit).unwrap();
+
+        // Direct symlink edit_dir and symlinked ancestor edit_dir must fail closed
+        // without changing outside_dir permissions or creating subdirectories.
+        assert!(prepare_secure_editor_temp_file(&sym_edit).is_err());
+        assert!(prepare_secure_editor_temp_file(&sym_edit.join("sub")).is_err());
+        assert!(!outside_dir.join("sub").exists());
+        assert_eq!(
+            std::fs::metadata(&outside_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // Clean edit_dir -> 0o700 dir + unpredictable UUID 0o600 regular file.
+        let clean_edit_dir = tmp.path().join("clean_edit");
+        let temp_a = prepare_secure_editor_temp_file(&clean_edit_dir).unwrap();
+        let temp_b = prepare_secure_editor_temp_file(&clean_edit_dir).unwrap();
+        assert_ne!(
+            temp_a, temp_b,
+            "editor temp filenames must be unpredictable"
+        );
+
+        let pid_name = format!("selfware_edit_{}.tmp", std::process::id());
+        assert_ne!(
+            temp_a.file_name().and_then(|n| n.to_str()),
+            Some(pid_name.as_str())
+        );
+
+        let dir_meta = std::fs::symlink_metadata(&clean_edit_dir).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+
+        let file_meta = std::fs::symlink_metadata(&temp_a).unwrap();
+        assert!(file_meta.file_type().is_file());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+    }
+}

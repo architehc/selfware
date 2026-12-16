@@ -30,27 +30,30 @@ pub fn is_private_or_internal_ip(ip: &IpAddr) -> bool {
     is_private_or_internal(*ip)
 }
 
+/// Strip `[...]` brackets and any IPv6 zone-ID suffix (`%eth0` / `%25en0`)
+/// and parse as an [`IpAddr`]. Returns `(ip, has_zone_id)`.
+pub(crate) fn parse_host_ip_with_zone(host: &str) -> Option<(IpAddr, bool)> {
+    let bare = host_for_socket_resolution(host.trim());
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some((ip, false));
+    }
+    if bare.contains(':') {
+        if let Some((addr_part, _zone)) = bare.split_once('%') {
+            if let Ok(ip6) = addr_part.parse::<std::net::Ipv6Addr>() {
+                return Some((IpAddr::V6(ip6), true));
+            }
+        }
+    }
+    None
+}
+
 /// Returns `true` when `host` is a known-private hostname (e.g. `localhost`)
 /// or parses to a private/internal IP address.
 pub fn is_private_network_host(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    let bare_host = if host.starts_with('[') && host.ends_with(']') {
-        let inner = &host[1..host.len() - 1];
-        // Basic IPv6 validation: must contain a colon and only valid hex/colon chars
-        if !inner.contains(':')
-            || !inner
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
-            return false;
-        }
-        inner
-    } else {
-        host
-    };
-    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+    if let Some((ip, _has_zone)) = parse_host_ip_with_zone(host) {
         return is_private_or_internal_ip(&ip);
     }
     false
@@ -63,10 +66,11 @@ pub(crate) fn is_trusted_local_network_host(host: &str) -> bool {
     if bare_host == "localhost" || bare_host.ends_with(".localhost") {
         return true;
     }
-    match bare_host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Err(_) => false,
+    match parse_host_ip_with_zone(&bare_host) {
+        Some((_, true)) => false,
+        Some((IpAddr::V4(ip), false)) => ip.is_loopback() || ip.is_unspecified(),
+        Some((IpAddr::V6(ip), false)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
     }
 }
 
@@ -87,6 +91,9 @@ pub struct NetworkPolicy {
 ///
 /// * Only `http` and `https` schemes are accepted (callers that also support
 ///   `file://` should handle that separately before calling this function).
+/// * Cloud metadata endpoints and IPs (`169.254.169.254`, `169.254.170.2`,
+///   `100.100.100.200`, `168.63.129.16`, `fd00:ec2::254`, and IPv6-embedded
+///   equivalents) are blocked unconditionally even when `allow_private` is `true`.
 /// * Localhost / loopback targets are always allowed (via `is_local_endpoint`
 ///   or `is_trusted_local_network_host`).
 /// * Other private/internal IPs are blocked unless `allow_private` is `true`.
@@ -99,17 +106,22 @@ pub fn validate_url_target(url: &url::Url, allow_private: bool) -> Result<Networ
         || url.host_str().is_some_and(is_trusted_local_network_host);
 
     if let Some(host) = url.host_str() {
-        if let Ok(ip) = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-        {
+        if is_cloud_metadata_hostname(host) {
+            anyhow::bail!("Blocked request to cloud metadata endpoint: {}", host);
+        }
+        if let Some((ip, has_zone)) = parse_host_ip_with_zone(host) {
+            if is_cloud_metadata_ip(&ip) {
+                anyhow::bail!("Blocked request to cloud metadata address: {}", host);
+            }
             if is_private_or_internal_ip(&ip) && !(allow_private || allow_localhost) {
                 anyhow::bail!(
                     "Blocked request to private/internal network address: {}. \
                      Set SELFWARE_ALLOW_PRIVATE_NETWORK=1 to allow.",
                     host
                 );
+            }
+            if has_zone {
+                anyhow::bail!("Blocked IPv6 zone-ID literal in URL host: {}", host);
             }
         }
     }
@@ -126,6 +138,52 @@ pub fn validate_url_target(url: &url::Url, allow_private: bool) -> Result<Networ
     })
 }
 
+fn is_cloud_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    matches!(
+        v4.octets(),
+        [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200] | [168, 63, 129, 16]
+    )
+}
+
+fn embedded_ipv4_in_v6(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    match v6.segments() {
+        [0, 0, 0, 0, 0, 0xffff, hi, lo]
+        | [0, 0, 0, 0, 0xffff, 0, hi, lo]
+        | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+        | [0x64, 0xff9b, 1, 0, 0, 0, hi, lo]
+        | [0x2002, hi, lo, ..] => Some(std::net::Ipv4Addr::from(
+            (u32::from(hi) << 16) | u32::from(lo),
+        )),
+        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => Some(
+            std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
+        ),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `ip` is a cloud-provider instance/task metadata service
+/// IP (IPv4, AWS IPv6 IMDS `fd00:ec2::254`, or any IPv6-embedded equivalent).
+pub fn is_cloud_metadata_ip(ip: &IpAddr) -> bool {
+    match *ip {
+        IpAddr::V4(v4) => is_cloud_metadata_ipv4(v4),
+        IpAddr::V6(v6) => {
+            v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || embedded_ipv4_in_v6(v6).is_some_and(is_cloud_metadata_ipv4)
+        }
+    }
+}
+
+fn is_cloud_metadata_hostname(host: &str) -> bool {
+    let clean = normalize_host(host);
+    matches!(
+        clean.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.internal"
+    ) || clean.ends_with(".metadata.google.internal")
+}
+
 /// Return whether an individual resolved address may be used for `host`.
 ///
 /// `allow_localhost` is deliberately narrower than `allow_private`: it only
@@ -138,6 +196,9 @@ pub fn resolved_address_allowed(
     allow_private: bool,
     allow_localhost: bool,
 ) -> bool {
+    if is_cloud_metadata_ip(&ip) || is_cloud_metadata_hostname(host) {
+        return false;
+    }
     if !is_private_or_internal_ip(&ip) {
         return true;
     }

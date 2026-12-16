@@ -40,6 +40,30 @@ pub(super) fn default_learning_data_dir() -> std::path::PathBuf {
     }
 }
 
+/// Load persisted `improvement_engine.json` from `data_dir`, validating every
+/// ancestor with `symlink_metadata` instead of `try_exists` so a symlinked
+/// ancestor (such as `$HOME` or `data_local_dir()`) or dangling leaf symlink
+/// logs a warning and starts fresh rather than silently following the symlink.
+pub(super) fn load_persisted_improvement_engine(
+    data_dir: &std::path::Path,
+) -> SelfImprovementEngine {
+    let improvement_engine_path = data_dir.join("improvement_engine.json");
+    match SelfImprovementEngine::load_optional(&improvement_engine_path) {
+        Ok(Some(engine)) => {
+            info!("Loaded persisted self-improvement engine state");
+            engine
+        }
+        Ok(None) => SelfImprovementEngine::new(),
+        Err(e) => {
+            warn!(
+                "Failed to load improvement engine state: {}, starting fresh",
+                e
+            );
+            SelfImprovementEngine::new()
+        }
+    }
+}
+
 impl Agent {
     pub(super) fn infer_task_type(task: &str) -> &'static str {
         let task_lower = task.to_lowercase();

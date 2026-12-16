@@ -107,19 +107,45 @@ fn context_file_message_indices_for_paths(
         .collect()
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct CollectedContextPaths {
+    pub paths: Vec<std::path::PathBuf>,
+    pub walk_errors: usize,
+    pub spawn_failed: bool,
+}
+
+#[derive(Debug, Default)]
+struct DirectoryWalkResult {
+    entries: Vec<std::path::PathBuf>,
+    cap_omitted_files: usize,
+    depth_omitted_files: usize,
+    walk_errors: usize,
+    count_capped: bool,
+    spawn_failed: bool,
+}
+
 async fn collect_context_paths(
     walk_root: std::path::PathBuf,
     extensions: Vec<String>,
-) -> Vec<std::path::PathBuf> {
-    crate::tools::workspace_root::spawn_blocking(move || {
+) -> CollectedContextPaths {
+    match crate::tools::workspace_root::spawn_blocking(move || {
         let mut out = Vec::new();
-        for entry in walkdir::WalkDir::new(walk_root)
+        let mut walk_errors = 0usize;
+        for entry_res in walkdir::WalkDir::new(walk_root)
             .follow_links(false)
             .into_iter()
             .filter_entry(retain_public_context_entry)
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_file())
         {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(_) => {
+                    walk_errors += 1;
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
             let path = entry.path().to_path_buf();
             let extension = path
                 .extension()
@@ -129,10 +155,24 @@ async fn collect_context_paths(
                 out.push(path);
             }
         }
-        out
+        CollectedContextPaths {
+            paths: out,
+            walk_errors,
+            spawn_failed: false,
+        }
     })
     .await
-    .unwrap_or_default()
+    {
+        Ok(collected) => collected,
+        Err(error) => {
+            tracing::warn!(%error, "Context walk blocking task failed to join");
+            CollectedContextPaths {
+                paths: Vec::new(),
+                walk_errors: 0,
+                spawn_failed: true,
+            }
+        }
+    }
 }
 
 /// Walked context bytes stay on the descriptor checked for `nlink == 1`.
@@ -374,6 +414,14 @@ impl Agent {
 
     /// Load files matching pattern into context
     pub(super) async fn load_files_to_context(&mut self, pattern: &str) -> Result<usize> {
+        let (loaded, _summary) = self.load_files_to_context_with_summary(pattern).await?;
+        Ok(loaded)
+    }
+
+    pub(super) async fn load_files_to_context_with_summary(
+        &mut self,
+        pattern: &str,
+    ) -> Result<(usize, String)> {
         let mut loaded = 0;
         let mut loaded_tokens = 0usize;
         let extensions: Vec<&str> = if pattern == "." || pattern == "*" {
@@ -397,7 +445,7 @@ impl Agent {
         // automatically cross a blocking-task boundary.
         let workspace = ContextWorkspace::capture();
         let extensions_owned = extensions.iter().map(|value| value.to_string()).collect();
-        let paths = collect_context_paths(workspace.walk_root(), extensions_owned).await;
+        let collected = collect_context_paths(workspace.walk_root(), extensions_owned).await;
 
         // Count the payload that is already in the conversation, then admit
         // each file using the shared tokenizer.  File-size fractions are not
@@ -408,7 +456,7 @@ impl Agent {
         let mut skipped_for_budget = 0usize;
         let mut skipped_for_limit = 0usize;
 
-        for path in paths {
+        for path in collected.paths {
             let path_str = path.display().to_string();
             let already_tracked = self.file_tracker.context_files.contains(&path_str);
             if !already_tracked
@@ -472,26 +520,20 @@ impl Agent {
         }
 
         let window = self.memory.context_window();
-        let pct = if window > 0 {
-            current_tokens as f64 / window as f64 * 100.0
-        } else {
-            0.0
-        };
-        let total_k = loaded_tokens as f64 / 1000.0;
-        let window_k = window as f64 / 1000.0;
-        println!();
-        println!(
-            "  {} Loaded {} files, {:.0}k measured tokens ({:.1}% of {:.0}k context; {} skipped for budget, {} for file limit)",
-            "📊".bright_cyan(),
+        let summary_line = format_ctx_load_summary(
             loaded,
-            total_k,
-            pct,
-            window_k,
+            loaded_tokens,
+            current_tokens,
+            window,
             skipped_for_budget,
-            skipped_for_limit
+            skipped_for_limit,
+            collected.walk_errors,
+            collected.spawn_failed,
         );
         println!();
-        Ok(loaded)
+        println!("  {} {}", "📊".bright_cyan(), summary_line);
+        println!();
+        Ok((loaded, summary_line))
     }
 
     /// Reload previously loaded context files
@@ -602,10 +644,10 @@ impl Agent {
     pub(super) async fn source_context_for_copy(&self) -> String {
         let workspace = ContextWorkspace::capture();
         let extensions = vec!["rs".to_string(), "toml".to_string()];
-        let paths = collect_context_paths(workspace.walk_root(), extensions).await;
+        let collected = collect_context_paths(workspace.walk_root(), extensions).await;
         let mut output = String::new();
 
-        for path in paths {
+        for path in collected.paths {
             if let Err(error) = self.validate_context_path(&path) {
                 warn!("Skipping unsafe context file {}: {error}", path.display());
                 continue;
@@ -614,6 +656,15 @@ impl Agent {
                 let raw = format!("{}{}\n", context_file_header(&path), content);
                 output.push_str(&self.sanitize_context_data(&path, &raw));
             }
+        }
+
+        if collected.spawn_failed {
+            output.push_str("\n// [partial source copy: directory listing task failed]\n");
+        } else if collected.walk_errors > 0 {
+            output.push_str(&format!(
+                "\n// [partial source copy: {} walk error(s) omitted unreadable entries]\n",
+                collected.walk_errors
+            ));
         }
 
         output
@@ -643,6 +694,9 @@ impl Agent {
             self.config.safety.allowed_paths == crate::config::default_allowed_paths();
 
         for caps in FILE_REF_RE.captures_iter(input) {
+            if remaining_tokens == 0 {
+                break;
+            }
             let Some(full_match) = caps.get(0).map(|m| m.as_str()) else {
                 continue;
             };
@@ -681,53 +735,74 @@ impl Agent {
                 .unwrap_or(false);
             if is_dir {
                 // Directory reference: include a bounded tree listing (max depth 3,
-                // max 1,000 files), counting any omitted deeper or overflow files so
-                // the block never claims to be the complete tree.
+                // max 1,000 files), counting any omitted deeper or overflow files and
+                // walk/join errors so the block never claims to be the complete tree.
                 let walk_path = path.clone();
-                let (entries, cap_omitted_files, depth_omitted_files, count_capped) =
-                    crate::tools::workspace_root::spawn_blocking(move || {
-                        let mut entries = Vec::new();
-                        let mut cap_omitted_files = 0usize;
-                        let mut depth_omitted_files = 0usize;
-                        let mut visited = 0usize;
-                        let mut count_capped = false;
-                        for entry in walkdir::WalkDir::new(walk_path)
-                            .follow_links(false)
-                            .into_iter()
-                            .filter_entry(retain_public_context_entry)
-                            .filter_map(|e| e.ok())
-                        {
-                            visited += 1;
-                            if visited > 20_000 {
-                                count_capped = true;
-                                break;
-                            }
-                            if !entry.file_type().is_file() {
-                                continue;
-                            }
-                            if entry.depth() > 3 {
-                                depth_omitted_files += 1;
-                                continue;
-                            }
-                            if entries.len() >= 1_000 {
-                                cap_omitted_files += 1;
-                                continue;
-                            }
-                            entries.push(entry.path().to_path_buf());
+                let walk = match crate::tools::workspace_root::spawn_blocking(move || {
+                    let mut entries = Vec::new();
+                    let mut cap_omitted_files = 0usize;
+                    let mut depth_omitted_files = 0usize;
+                    let mut walk_errors = 0usize;
+                    let mut visited = 0usize;
+                    let mut count_capped = false;
+                    for entry_res in walkdir::WalkDir::new(walk_path)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(retain_public_context_entry)
+                    {
+                        visited += 1;
+                        if visited > 20_000 {
+                            count_capped = true;
+                            break;
                         }
-                        (
-                            entries,
-                            cap_omitted_files,
-                            depth_omitted_files,
-                            count_capped,
-                        )
-                    })
-                    .await
-                    .unwrap_or_default();
+                        let entry = match entry_res {
+                            Ok(entry) => entry,
+                            Err(_) => {
+                                walk_errors += 1;
+                                continue;
+                            }
+                        };
+                        if !entry.file_type().is_file() {
+                            continue;
+                        }
+                        if entry.depth() > 3 {
+                            depth_omitted_files += 1;
+                            continue;
+                        }
+                        if entries.len() >= 1_000 {
+                            cap_omitted_files += 1;
+                            continue;
+                        }
+                        entries.push(entry.path().to_path_buf());
+                    }
+                    DirectoryWalkResult {
+                        entries,
+                        cap_omitted_files,
+                        depth_omitted_files,
+                        walk_errors,
+                        count_capped,
+                        spawn_failed: false,
+                    }
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            path = %path.display(),
+                            "Directory listing blocking task failed to join"
+                        );
+                        DirectoryWalkResult {
+                            spawn_failed: true,
+                            ..DirectoryWalkResult::default()
+                        }
+                    }
+                };
                 let mut dir_content =
                     format!("Directory tree for {}:\n", context_path_label(&path));
                 let mut file_count = 0usize;
-                for entry_path in entries {
+                for entry_path in walk.entries {
                     if self.validate_context_path(&entry_path).is_err() {
                         continue;
                     }
@@ -739,45 +814,42 @@ impl Agent {
                 let dir_content = crate::cli::escape_attached_file_body(
                     &self.sanitize_context_data(&path, &dir_content),
                 );
-                let (mut bounded_dir, shown_lines, total_lines, tok_truncated) =
-                    crate::cli::truncate_attachment_to_tokens(&dir_content, remaining_tokens);
-                let plus = if count_capped { "+" } else { "" };
-                let total_omitted = cap_omitted_files.saturating_add(depth_omitted_files);
-                if total_omitted > 0 || count_capped || tok_truncated {
-                    let mut reasons = Vec::new();
-                    if tok_truncated {
-                        reasons.push(format!("shown {shown_lines} of {total_lines} lines"));
-                    }
-                    if depth_omitted_files > 0 || count_capped {
-                        reasons.push(format!(
-                            "max_depth=3 ({depth_omitted_files}{plus} deeper files omitted)"
-                        ));
-                    }
-                    if cap_omitted_files > 0 {
-                        reasons.push(format!(
-                            "1000-file cap ({cap_omitted_files}{plus} files omitted)"
-                        ));
-                    }
-                    bounded_dir.push_str(&format!("\n[truncated: {}]", reasons.join("; ")));
-                }
-                remaining_tokens = remaining_tokens
-                    .saturating_sub(crate::token_count::estimate_content_tokens(&bounded_dir));
-                expanded = expanded.replacen(full_match, &bounded_dir, 1);
-                let label_entry = if total_omitted > 0 || count_capped || tok_truncated {
-                    format!(
-                        "{}/ ({} files shown; {}{} omitted, max_depth=3)",
-                        file_path.trim_end_matches('/'),
-                        file_count,
-                        total_omitted,
-                        plus
+                let Some((bounded_dir, block_tokens, shown_lines, tok_truncated)) =
+                    fit_directory_listing_with_errors_to_tokens(
+                        &dir_content,
+                        walk.cap_omitted_files,
+                        walk.depth_omitted_files,
+                        walk.count_capped,
+                        walk.walk_errors,
+                        walk.spawn_failed,
+                        remaining_tokens,
                     )
-                } else {
-                    format!(
-                        "{}/ ({} files)",
-                        file_path.trim_end_matches('/'),
-                        file_count
-                    )
+                else {
+                    continue;
                 };
+                let total_omitted = walk
+                    .cap_omitted_files
+                    .saturating_add(walk.depth_omitted_files);
+                let shown_files = if tok_truncated {
+                    shown_lines.saturating_sub(1).min(file_count)
+                } else {
+                    file_count
+                };
+                let omitted_for_label =
+                    total_omitted.saturating_add(file_count.saturating_sub(shown_files));
+                remaining_tokens = remaining_tokens.saturating_sub(block_tokens);
+                expanded = expanded.replacen(full_match, &bounded_dir, 1);
+                let label_entry = format_directory_reference_label(
+                    file_path,
+                    file_count,
+                    shown_files,
+                    omitted_for_label,
+                    total_omitted,
+                    walk.count_capped,
+                    tok_truncated,
+                    walk.walk_errors,
+                    walk.spawn_failed,
+                );
                 included_files.push(label_entry);
             } else {
                 let Ok(content) = crate::tools::file::read_to_string_capped_async(
@@ -791,10 +863,6 @@ impl Agent {
                 let byte_len = content.len();
                 let sanitized = self.sanitize_context_data(&path, content.trim());
                 let escaped = crate::cli::escape_attached_file_body(&sanitized);
-                let (kept, shown_lines, total_lines, truncated) =
-                    crate::cli::truncate_attachment_to_tokens(&escaped, remaining_tokens);
-                remaining_tokens = remaining_tokens
-                    .saturating_sub(crate::token_count::estimate_content_tokens(&kept));
                 let safe_attr_path = path
                     .to_string_lossy()
                     .replace('&', "&amp;")
@@ -802,25 +870,18 @@ impl Agent {
                     .replace('<', "&lt;")
                     .replace('>', "&gt;")
                     .replace(['\r', '\n'], " ");
-                let attrs = if truncated {
-                    format!(
-                        " truncated=\"true\" shown_lines=\"{shown_lines}\" total_lines=\"{total_lines}\""
-                    )
-                } else {
-                    format!(" shown_lines=\"{shown_lines}\" total_lines=\"{total_lines}\"")
+                let path_label = context_path_label(&path);
+                let size_label = Self::format_file_size(byte_len);
+                let Some((file_block, block_tokens)) = fit_attached_file_block_to_tokens(
+                    &path_label,
+                    &size_label,
+                    &safe_attr_path,
+                    &escaped,
+                    remaining_tokens,
+                ) else {
+                    continue;
                 };
-                let trunc_footer = if truncated {
-                    format!(
-                        "\n...[truncated: shown {shown_lines} of {total_lines} lines to fit context budget]"
-                    )
-                } else {
-                    String::new()
-                };
-                let file_block = format!(
-                    "\nFile: {} ({})\n<attached-file path=\"{safe_attr_path}\"{attrs}>\n{kept}{trunc_footer}\n</attached-file>\n",
-                    context_path_label(&path),
-                    Self::format_file_size(byte_len),
-                );
+                remaining_tokens = remaining_tokens.saturating_sub(block_tokens);
                 expanded = expanded.replacen(full_match, &file_block, 1);
                 included_files.push(file_path.to_string());
             }
@@ -901,4 +962,282 @@ impl Agent {
 
         Ok(saved)
     }
+}
+
+/// Build and fit the complete `<attached-file ...>` block (including the `File:`
+/// header, XML attributes, body, and truncation footer) so the entire rendered
+/// block measures `<= max_tokens` via `estimate_content_tokens`.
+pub(crate) fn fit_attached_file_block_to_tokens(
+    path_label: &str,
+    size_label: &str,
+    safe_attr_path: &str,
+    escaped_body: &str,
+    max_tokens: usize,
+) -> Option<(String, usize)> {
+    use crate::token_count::estimate_content_tokens;
+
+    if max_tokens == 0 {
+        return None;
+    }
+
+    let lines: Vec<&str> = escaped_body.lines().collect();
+    let total_lines = lines.len();
+
+    let render = |kept: &str, shown_lines: usize, total_lines: usize, truncated: bool| -> String {
+        let attrs = if truncated {
+            format!(
+                " truncated=\"true\" shown_lines=\"{shown_lines}\" total_lines=\"{total_lines}\""
+            )
+        } else {
+            format!(" shown_lines=\"{shown_lines}\" total_lines=\"{total_lines}\"")
+        };
+        let trunc_footer = if truncated {
+            format!(
+                "\n...[truncated: shown {shown_lines} of {total_lines} lines to fit context budget]"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "\nFile: {path_label} ({size_label})\n<attached-file path=\"{safe_attr_path}\"{attrs}>\n{kept}{trunc_footer}\n</attached-file>\n",
+        )
+    };
+
+    let full_block = render(escaped_body, total_lines, total_lines, false);
+    let full_tokens = estimate_content_tokens(&full_block);
+    if full_tokens <= max_tokens {
+        return Some((full_block, full_tokens));
+    }
+
+    let effective_total = total_lines.max(1);
+
+    // Binary-search whole lines `1..=lines.len()` first so line structure stays clean.
+    if !lines.is_empty() {
+        let mut lo = 1usize;
+        let mut hi = lines.len();
+        let mut best_lines = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = render(&lines[..mid].join("\n"), mid, effective_total, true);
+            if estimate_content_tokens(&candidate) <= max_tokens {
+                best_lines = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best_lines > 0 {
+            let block = render(
+                &lines[..best_lines].join("\n"),
+                best_lines,
+                effective_total,
+                true,
+            );
+            let tokens = estimate_content_tokens(&block);
+            return Some((block, tokens));
+        }
+    }
+
+    // Single oversized line: binary-search UTF-8 chars on line 1.
+    let first_line = lines.first().copied().unwrap_or(escaped_body);
+    let chars: Vec<char> = first_line.chars().collect();
+    if !chars.is_empty() {
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best_chars = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let prefix: String = chars[..mid].iter().collect();
+            let candidate = render(&prefix, 1, effective_total, true);
+            if estimate_content_tokens(&candidate) <= max_tokens {
+                best_chars = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best_chars > 0 {
+            let prefix: String = chars[..best_chars].iter().collect();
+            let block = render(&prefix, 1, effective_total, true);
+            let tokens = estimate_content_tokens(&block);
+            return Some((block, tokens));
+        }
+    }
+
+    // Check whether the 0-line truncated wrapper itself fits `max_tokens`.
+    let zero_block = render("", 0, effective_total, true);
+    let zero_tokens = estimate_content_tokens(&zero_block);
+    (zero_tokens <= max_tokens).then_some((zero_block, zero_tokens))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_ctx_load_summary(
+    loaded: usize,
+    loaded_tokens: usize,
+    current_tokens: usize,
+    window: usize,
+    skipped_for_budget: usize,
+    skipped_for_limit: usize,
+    walk_errors: usize,
+    spawn_failed: bool,
+) -> String {
+    let pct = if window > 0 {
+        current_tokens as f64 / window as f64 * 100.0
+    } else {
+        0.0
+    };
+    let total_k = loaded_tokens as f64 / 1000.0;
+    let window_k = window as f64 / 1000.0;
+    if spawn_failed {
+        format!(
+            "Loaded {loaded} files, {total_k:.0}k measured tokens ({pct:.1}% of {window_k:.0}k context; {skipped_for_budget} skipped for budget, {skipped_for_limit} for file limit; listing failed)"
+        )
+    } else if walk_errors > 0 {
+        format!(
+            "Loaded {loaded} files, {total_k:.0}k measured tokens ({pct:.1}% of {window_k:.0}k context; {skipped_for_budget} skipped for budget, {skipped_for_limit} for file limit, {walk_errors} walk error(s))"
+        )
+    } else {
+        format!(
+            "Loaded {loaded} files, {total_k:.0}k measured tokens ({pct:.1}% of {window_k:.0}k context; {skipped_for_budget} skipped for budget, {skipped_for_limit} for file limit)"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_directory_reference_label(
+    file_path: &str,
+    file_count: usize,
+    shown_files: usize,
+    omitted_for_label: usize,
+    total_omitted: usize,
+    count_capped: bool,
+    tok_truncated: bool,
+    walk_errors: usize,
+    spawn_failed: bool,
+) -> String {
+    let trimmed = file_path.trim_end_matches('/');
+    let plus = if count_capped { "+" } else { "" };
+    if spawn_failed {
+        format!("{trimmed}/ ({shown_files} files shown; listing failed)")
+    } else if walk_errors > 0 {
+        if total_omitted > 0 || count_capped || tok_truncated {
+            format!(
+                "{trimmed}/ ({shown_files} files shown; {omitted_for_label}{plus} omitted, {walk_errors} walk error(s), max_depth=3)"
+            )
+        } else {
+            format!("{trimmed}/ ({shown_files} files shown; {walk_errors} walk error(s), incomplete tree)")
+        }
+    } else if total_omitted > 0 || count_capped || tok_truncated {
+        format!(
+            "{trimmed}/ ({shown_files} files shown; {omitted_for_label}{plus} omitted, max_depth=3)"
+        )
+    } else {
+        format!("{trimmed}/ ({file_count} files)")
+    }
+}
+
+/// Build and fit an `@directory/` listing together with any `\n[truncated: ...]`
+/// footer so the combined output measures `<= max_tokens` via `estimate_content_tokens`.
+/// Returns `(rendered_block, measured_tokens, shown_lines, tok_truncated)`, or
+/// `None` when `max_tokens == 0` or even the minimal truncated block cannot fit.
+#[cfg(test)]
+pub(crate) fn fit_directory_listing_to_tokens(
+    escaped_dir: &str,
+    cap_omitted_files: usize,
+    depth_omitted_files: usize,
+    count_capped: bool,
+    max_tokens: usize,
+) -> Option<(String, usize, usize, bool)> {
+    fit_directory_listing_with_errors_to_tokens(
+        escaped_dir,
+        cap_omitted_files,
+        depth_omitted_files,
+        count_capped,
+        0,
+        false,
+        max_tokens,
+    )
+}
+
+pub(crate) fn fit_directory_listing_with_errors_to_tokens(
+    escaped_dir: &str,
+    cap_omitted_files: usize,
+    depth_omitted_files: usize,
+    count_capped: bool,
+    walk_errors: usize,
+    spawn_failed: bool,
+    max_tokens: usize,
+) -> Option<(String, usize, usize, bool)> {
+    use crate::token_count::estimate_content_tokens;
+
+    if max_tokens == 0 {
+        return None;
+    }
+
+    let lines: Vec<&str> = escaped_dir.lines().collect();
+    let total_lines = lines.len();
+    let plus = if count_capped { "+" } else { "" };
+    let total_omitted = cap_omitted_files.saturating_add(depth_omitted_files);
+
+    let render = |kept: &str, shown_lines: usize, tok_truncated: bool| -> String {
+        let mut out = kept.to_string();
+        if total_omitted > 0 || count_capped || tok_truncated || walk_errors > 0 || spawn_failed {
+            let mut reasons = Vec::new();
+            if spawn_failed {
+                reasons.push("listing failed".to_string());
+            }
+            if tok_truncated {
+                reasons.push(format!("shown {shown_lines} of {total_lines} lines"));
+            }
+            if depth_omitted_files > 0 || count_capped {
+                reasons.push(format!(
+                    "max_depth=3 ({depth_omitted_files}{plus} deeper files omitted)"
+                ));
+            }
+            if cap_omitted_files > 0 {
+                reasons.push(format!(
+                    "1000-file cap ({cap_omitted_files}{plus} files omitted)"
+                ));
+            }
+            if walk_errors > 0 {
+                reasons.push(format!("{walk_errors} walk error(s)"));
+            }
+            out.push_str(&format!("\n[truncated: {}]", reasons.join("; ")));
+        }
+        out
+    };
+
+    let full_block = render(escaped_dir, total_lines, false);
+    let full_tokens = estimate_content_tokens(&full_block);
+    if full_tokens <= max_tokens {
+        return Some((full_block, full_tokens, total_lines, false));
+    }
+
+    // Binary-search whole lines `1..lines.len()` (`lines[0]` is the
+    // `"Directory tree for ...:"` header) with the truncation footer included.
+    // Never chop the header mid-line or emit a headerless footer-only block:
+    // when even `header + footer` exceeds `max_tokens`, return `None` so the
+    // caller skips expanding this `@directory/` reference completely (`E2-1`).
+    if lines.len() >= 2 {
+        let mut lo = 1usize;
+        let mut hi = lines.len() - 1;
+        let mut best_lines = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = render(&lines[..mid].join("\n"), mid, true);
+            if estimate_content_tokens(&candidate) <= max_tokens {
+                best_lines = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best_lines > 0 {
+            let block = render(&lines[..best_lines].join("\n"), best_lines, true);
+            let tokens = estimate_content_tokens(&block);
+            return Some((block, tokens, best_lines, true));
+        }
+    }
+
+    None
 }

@@ -25,7 +25,9 @@ let browser = null;
 let context = null;
 let pages = [];
 let currentTabIndex = 0;
+let sessionTaintedReason = null;
 const allowedLocalOrigins = new WeakMap();
+const pendingFileDescriptors = new WeakMap();
 
 const MAX_PAGES = 5;
 const DEFAULT_TIMEOUT = 30000;
@@ -135,11 +137,15 @@ function isWorkspaceFileUrl(url) {
     // pathnames mishandles Windows drive/UNC forms.
     const targetPath = fs.realpathSync(fileURLToPath(parsed));
     const rawTarget = fileURLToPath(parsed);
+    const lstat = fs.lstatSync(rawTarget);
+    if (lstat.isSymbolicLink() || lstat.isDirectory() || !lstat.isFile()) {
+      return false;
+    }
     const stat = fs.statSync(targetPath);
     if (stat.isDirectory() || !stat.isFile()) {
       return false;
     }
-    if (process.platform !== 'win32' && stat.nlink !== 1) {
+    if (stat.nlink !== 1) {
       return false;
     }
     const root = fs.realpathSync(workspaceRoot());
@@ -158,6 +164,9 @@ function isWorkspaceFileUrl(url) {
 }
 
 function currentPage() {
+  if (sessionTaintedReason) {
+    throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+  }
   if (pages.length === 0) throw new Error('No pages open');
   if (currentTabIndex < 0 || currentTabIndex >= pages.length) {
     throw new Error(`Invalid tab index ${currentTabIndex}, have ${pages.length} tabs`);
@@ -333,6 +342,25 @@ async function enforceRequestPolicy(route) {
       await route.abort('blockedbyclient');
       return;
     }
+    if (typeof route.fulfill === 'function') {
+      const desc = (page && isMainFrame && request.isNavigationRequest())
+        ? consumePendingFileDescriptor(page, parsed.href)
+        : null;
+      if (!desc) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: desc.contentType,
+        body: desc.body,
+      });
+      return;
+    }
+    if (!isMainFrame || !request.isNavigationRequest()) {
+      await route.abort('blockedbyclient');
+      return;
+    }
     await route.continue();
     return;
   }
@@ -444,12 +472,161 @@ function applyLocalAuthorization(page, cmd) {
   }
 }
 
-async function resetPageToBlank(page) {
-  if (!page) return;
-  allowedLocalOrigins.delete(page);
-  if (typeof page.goto === 'function') {
-    await page.goto('about:blank').catch(() => {});
+function normalizeFileDescriptorUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  parsed.hash = '';
+  return parsed.href;
+}
+
+function armPendingFileDescriptor(page, cmd, targetUrl) {
+  const parsed = new URL(targetUrl);
+  if (parsed.protocol !== 'file:') {
+    pendingFileDescriptors.delete(page);
+    return false;
   }
+  if (
+    typeof cmd.file_descriptor_body_base64 !== 'string' ||
+    typeof cmd.file_descriptor_mime !== 'string' ||
+    !cmd.file_descriptor_mime ||
+    typeof cmd.file_descriptor_url !== 'string'
+  ) {
+    pendingFileDescriptors.delete(page);
+    throw new Error('Refusing file:// navigation without verified Rust file descriptor');
+  }
+  const expectedUrl = normalizeFileDescriptorUrl(targetUrl);
+  const descriptorUrl = normalizeFileDescriptorUrl(cmd.file_descriptor_url);
+  if (descriptorUrl !== expectedUrl) {
+    pendingFileDescriptors.delete(page);
+    throw new Error(
+      `Refusing file:// navigation: descriptor URL '${descriptorUrl}' does not match '${expectedUrl}'`
+    );
+  }
+  const body = Buffer.from(cmd.file_descriptor_body_base64, 'base64');
+  pendingFileDescriptors.set(page, {
+    url: expectedUrl,
+    contentType: cmd.file_descriptor_mime,
+    body,
+    consumed: false,
+  });
+  return true;
+}
+
+function consumePendingFileDescriptor(page, requestUrl) {
+  if (!page) return null;
+  const entry = pendingFileDescriptors.get(page);
+  if (!entry || entry.consumed) return null;
+  let normalizedReq;
+  try {
+    normalizedReq = normalizeFileDescriptorUrl(requestUrl);
+  } catch (_) {
+    return null;
+  }
+  if (entry.url !== normalizedReq) {
+    return null;
+  }
+  entry.consumed = true;
+  pendingFileDescriptors.delete(page);
+  return entry;
+}
+
+function isBlankPageUrl(rawUrl) {
+  return rawUrl === 'about:blank';
+}
+
+async function replacePoisonedPage(page, causeMessage) {
+  const idx = pages.indexOf(page);
+  let closeErr = null;
+  if (typeof page.close === 'function') {
+    try {
+      await page.close();
+    } catch (err) {
+      closeErr = err;
+    }
+  } else {
+    closeErr = new Error('page.close is unavailable');
+  }
+
+  if (closeErr) {
+    if (idx !== -1) {
+      pages.splice(idx, 1);
+      if (currentTabIndex >= pages.length) {
+        currentTabIndex = Math.max(0, pages.length - 1);
+      }
+    }
+    sessionTaintedReason =
+      `Failed to reset or close disallowed page (${causeMessage}; close failed: ${closeErr.message || closeErr})`;
+    throw new Error(sessionTaintedReason);
+  }
+
+  if (context && typeof context.newPage === 'function') {
+    try {
+      const replacement = await context.newPage();
+      await installWebSocketPolicy(replacement);
+      if (idx !== -1) {
+        pages[idx] = replacement;
+      } else {
+        pages.push(replacement);
+        currentTabIndex = pages.length - 1;
+      }
+      const initialRepUrl = typeof replacement.url === 'function' ? replacement.url() : '';
+      if (!isBlankPageUrl(initialRepUrl)) {
+        await replacement.goto('about:blank');
+      }
+      const verifiedRepUrl = typeof replacement.url === 'function' ? replacement.url() : '';
+      if (!isBlankPageUrl(verifiedRepUrl)) {
+        throw new Error(`replacement page remained at '${verifiedRepUrl}'`);
+      }
+      return replacement;
+    } catch (recreateErr) {
+      if (idx !== -1) {
+        pages.splice(idx, 1);
+        if (currentTabIndex >= pages.length) {
+          currentTabIndex = Math.max(0, pages.length - 1);
+        }
+      }
+      sessionTaintedReason =
+        `Closed disallowed page (${causeMessage}), and opening replacement blank page failed: ${recreateErr.message || recreateErr}`;
+      throw new Error(sessionTaintedReason);
+    }
+  }
+
+  if (idx !== -1) {
+    pages.splice(idx, 1);
+    if (currentTabIndex >= pages.length) {
+      currentTabIndex = Math.max(0, pages.length - 1);
+    }
+  }
+  return null;
+}
+
+async function resetPageToBlank(page) {
+  if (!page) {
+    if (sessionTaintedReason) {
+      throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+    }
+    throw new Error('No active page to reset');
+  }
+  allowedLocalOrigins.delete(page);
+  pendingFileDescriptors.delete(page);
+  let lastErr = null;
+  if (typeof page.goto === 'function') {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await page.goto('about:blank');
+        const afterUrl = typeof page.url === 'function' ? page.url() : '';
+        if (isBlankPageUrl(afterUrl)) {
+          return page;
+        }
+        lastErr = new Error(`page.url() remained '${afterUrl}' after goto('about:blank')`);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  } else {
+    lastErr = new Error('page.goto is unavailable');
+  }
+  const reason = lastErr ? (lastErr.message || String(lastErr)) : 'goto about:blank failed';
+  return replacePoisonedPage(page, reason);
 }
 
 async function isAllowedDocumentUrl(rawUrl, page) {
@@ -473,19 +650,67 @@ async function isAllowedDocumentUrl(rawUrl, page) {
 }
 
 async function assertAllowedPageState(page) {
-  if (!page) throw new Error('No active page');
-  const mainUrl = typeof page.url === 'function' ? page.url() : '';
-  if (!await isAllowedDocumentUrl(mainUrl, page)) {
-    await resetPageToBlank(page);
-    throw new Error(`Blocked page action on disallowed URL: ${mainUrl}`);
+  if (sessionTaintedReason) {
+    throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
   }
+  if (!page) throw new Error('No active page');
+  if (typeof page.url !== 'function') {
+    await resetPageToBlank(page);
+    throw new Error('Blocked page action: page.url() is unavailable');
+  }
+  const mainUrl = page.url();
+  const mainAllowed = await isAllowedDocumentUrl(mainUrl, page);
   const frames = typeof page.frames === 'function' ? page.frames() : [];
+  let disallowedFrameUrl = null;
   for (const frame of frames) {
     const frameUrl = frame && typeof frame.url === 'function' ? frame.url() : '';
-    if (!await isAllowedDocumentUrl(frameUrl, page)) {
-      await resetPageToBlank(page);
-      throw new Error(`Blocked page action on disallowed frame URL: ${frameUrl}`);
+    if (!await isAllowedDocumentUrl(frameUrl, page) && disallowedFrameUrl === null) {
+      disallowedFrameUrl = frameUrl;
     }
+  }
+  if (!mainAllowed || disallowedFrameUrl !== null) {
+    const cleanPage = await resetPageToBlank(page);
+    if (cleanPage && (typeof cleanPage.url !== 'function' || !isBlankPageUrl(cleanPage.url()))) {
+      sessionTaintedReason = `Page remained on '${typeof cleanPage.url === 'function' ? cleanPage.url() : '<unknown>'}' after reset`;
+      throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+    }
+    if (!mainAllowed) {
+      throw new Error(`Blocked page action on disallowed URL: ${mainUrl}`);
+    }
+    throw new Error(`Blocked page action on disallowed frame URL: ${disallowedFrameUrl}`);
+  }
+}
+
+async function runGuardedPageAction(page, fn) {
+  try {
+    const out = await fn();
+    await assertAllowedPageState(page);
+    return out;
+  } catch (err) {
+    if (!sessionTaintedReason && page) {
+      let needsReset = false;
+      try {
+        const curUrl = typeof page.url === 'function' ? page.url() : '';
+        if (!await isAllowedDocumentUrl(curUrl, page)) {
+          needsReset = true;
+        } else {
+          const frames = typeof page.frames === 'function' ? page.frames() : [];
+          for (const frame of frames) {
+            const fUrl = frame && typeof frame.url === 'function' ? frame.url() : '';
+            if (!await isAllowedDocumentUrl(fUrl, page)) {
+              needsReset = true;
+              break;
+            }
+          }
+        }
+      } catch (_) {
+        needsReset = true;
+      }
+      if (needsReset) {
+        await resetPageToBlank(page);
+      }
+    }
+    throw err;
   }
 }
 
@@ -498,14 +723,21 @@ const handlers = {
     await enforceNavRateLimit();
     const page = currentPage();
     applyLocalAuthorization(page, cmd);
+    armPendingFileDescriptor(page, cmd, cmd.url);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    const response = await page.goto(cmd.url, {
-      timeout,
-      waitUntil: cmd.wait_until || 'load',
-    });
-    await assertAllowedPageState(page);
+    let response;
+    try {
+      response = await runGuardedPageAction(page, () =>
+        page.goto(cmd.url, {
+          timeout,
+          waitUntil: cmd.wait_until || 'load',
+        })
+      );
+    } finally {
+      pendingFileDescriptors.delete(page);
+    }
     return {
-      url: page.url(),
+      url: currentPage().url(),
       status: response ? response.status() : null,
       ok: response ? response.ok() : null,
     };
@@ -513,41 +745,47 @@ const handlers = {
 
   async back(_cmd) {
     const page = currentPage();
-    await page.goBack({ timeout: DEFAULT_TIMEOUT });
-    await assertAllowedPageState(page);
-    return { url: page.url() };
+    await runGuardedPageAction(page, () => page.goBack({ timeout: DEFAULT_TIMEOUT }));
+    return { url: currentPage().url() };
   },
 
   async forward(_cmd) {
     const page = currentPage();
-    await page.goForward({ timeout: DEFAULT_TIMEOUT });
-    await assertAllowedPageState(page);
-    return { url: page.url() };
+    await runGuardedPageAction(page, () => page.goForward({ timeout: DEFAULT_TIMEOUT }));
+    return { url: currentPage().url() };
   },
 
   async reload(cmd) {
     const page = currentPage();
+    const curUrl = typeof page.url === 'function' ? page.url() : '';
+    if (curUrl.startsWith('file:')) {
+      armPendingFileDescriptor(page, cmd, curUrl);
+    } else {
+      pendingFileDescriptors.delete(page);
+    }
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.reload({ timeout });
-    await assertAllowedPageState(page);
-    return { url: page.url() };
+    try {
+      await runGuardedPageAction(page, () => page.reload({ timeout }));
+    } finally {
+      pendingFileDescriptors.delete(page);
+    }
+    return { url: currentPage().url() };
   },
 
   async wait_for(cmd) {
     const page = currentPage();
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
     if (cmd.selector) {
-      await page.waitForSelector(cmd.selector, { timeout, state: cmd.state || 'visible' });
-      await assertAllowedPageState(page);
-      return { waited_for: 'selector', selector: cmd.selector, url: page.url() };
+      await runGuardedPageAction(page, () =>
+        page.waitForSelector(cmd.selector, { timeout, state: cmd.state || 'visible' })
+      );
+      return { waited_for: 'selector', selector: cmd.selector, url: currentPage().url() };
     } else if (cmd.url) {
-      await page.waitForURL(cmd.url, { timeout });
-      await assertAllowedPageState(page);
-      return { waited_for: 'url', waited_url: cmd.url, url: page.url() };
+      await runGuardedPageAction(page, () => page.waitForURL(cmd.url, { timeout }));
+      return { waited_for: 'url', waited_url: cmd.url, url: currentPage().url() };
     } else if (cmd.load_state) {
-      await page.waitForLoadState(cmd.load_state, { timeout });
-      await assertAllowedPageState(page);
-      return { waited_for: 'load_state', state: cmd.load_state, url: page.url() };
+      await runGuardedPageAction(page, () => page.waitForLoadState(cmd.load_state, { timeout }));
+      return { waited_for: 'load_state', state: cmd.load_state, url: currentPage().url() };
     } else {
       throw new Error('wait_for requires selector, url, or load_state');
     }
@@ -559,13 +797,14 @@ const handlers = {
     const page = currentPage();
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.click(cmd.selector, {
-      timeout,
-      button: cmd.button || 'left',
-      clickCount: cmd.click_count || 1,
-    });
-    await assertAllowedPageState(page);
-    return { clicked: cmd.selector, url: page.url() };
+    await runGuardedPageAction(page, () =>
+      page.click(cmd.selector, {
+        timeout,
+        button: cmd.button || 'left',
+        clickCount: cmd.click_count || 1,
+      })
+    );
+    return { clicked: cmd.selector, url: currentPage().url() };
   },
 
   async type(cmd) {
@@ -574,8 +813,10 @@ const handlers = {
     const page = currentPage();
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.type(cmd.selector, cmd.text, { timeout, delay: cmd.delay || 0 });
-    return { typed: cmd.text, into: cmd.selector, url: page.url() };
+    await runGuardedPageAction(page, () =>
+      page.type(cmd.selector, cmd.text, { timeout, delay: cmd.delay || 0 })
+    );
+    return { typed: cmd.text, into: cmd.selector, url: currentPage().url() };
   },
 
   async fill(cmd) {
@@ -584,8 +825,8 @@ const handlers = {
     const page = currentPage();
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.fill(cmd.selector, cmd.text, { timeout });
-    return { filled: cmd.selector, with: cmd.text, url: page.url() };
+    await runGuardedPageAction(page, () => page.fill(cmd.selector, cmd.text, { timeout }));
+    return { filled: cmd.selector, with: cmd.text, url: currentPage().url() };
   },
 
   async select(cmd) {
@@ -595,8 +836,10 @@ const handlers = {
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
     const values = cmd.values || [cmd.value];
-    const selected = await page.selectOption(cmd.selector, values, { timeout });
-    return { selected, selector: cmd.selector, url: page.url() };
+    const selected = await runGuardedPageAction(page, () =>
+      page.selectOption(cmd.selector, values, { timeout })
+    );
+    return { selected, selector: cmd.selector, url: currentPage().url() };
   },
 
   async check(cmd) {
@@ -604,8 +847,8 @@ const handlers = {
     const page = currentPage();
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.check(cmd.selector, { timeout });
-    return { checked: cmd.selector, url: page.url() };
+    await runGuardedPageAction(page, () => page.check(cmd.selector, { timeout }));
+    return { checked: cmd.selector, url: currentPage().url() };
   },
 
   async uncheck(cmd) {
@@ -613,8 +856,8 @@ const handlers = {
     const page = currentPage();
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.uncheck(cmd.selector, { timeout });
-    return { unchecked: cmd.selector, url: page.url() };
+    await runGuardedPageAction(page, () => page.uncheck(cmd.selector, { timeout }));
+    return { unchecked: cmd.selector, url: currentPage().url() };
   },
 
   async hover(cmd) {
@@ -622,21 +865,21 @@ const handlers = {
     const page = currentPage();
     await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await page.hover(cmd.selector, { timeout });
-    return { hovered: cmd.selector, url: page.url() };
+    await runGuardedPageAction(page, () => page.hover(cmd.selector, { timeout }));
+    return { hovered: cmd.selector, url: currentPage().url() };
   },
 
   async press(cmd) {
     if (!cmd.key) throw new Error('key is required for press');
     const page = currentPage();
     await assertAllowedPageState(page);
-    if (cmd.selector) {
-      await page.press(cmd.selector, cmd.key, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
-    } else {
-      await page.keyboard.press(cmd.key);
-    }
-    await assertAllowedPageState(page);
-    return { pressed: cmd.key, url: page.url() };
+    await runGuardedPageAction(page, () => {
+      if (cmd.selector) {
+        return page.press(cmd.selector, cmd.key, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
+      }
+      return page.keyboard.press(cmd.key);
+    });
+    return { pressed: cmd.key, url: currentPage().url() };
   },
 
   // -- Content extraction --
@@ -721,16 +964,12 @@ const handlers = {
     const opts = {};
     if (cmd.path) opts.path = cmd.path;
     if (cmd.full_page) opts.fullPage = true;
-    if (cmd.selector) {
-      const buffer = await page.locator(cmd.selector).screenshot(opts);
-      return {
-        path: cmd.path || null,
-        size: buffer.length,
-        base64: cmd.path ? null : buffer.toString('base64'),
-        url: page.url(),
-      };
+    const buffer = cmd.selector
+      ? await page.locator(cmd.selector).screenshot(opts)
+      : await page.screenshot(opts);
+    if (!buffer || buffer.length === 0) {
+      throw new Error('Screenshot capture produced empty 0-byte buffer');
     }
-    const buffer = await page.screenshot(opts);
     return {
       path: cmd.path || null,
       size: buffer.length,
@@ -746,6 +985,9 @@ const handlers = {
     if (cmd.path) opts.path = cmd.path;
     if (cmd.format) opts.format = cmd.format;
     const buffer = await page.pdf(opts);
+    if (!buffer || buffer.length === 0) {
+      throw new Error('PDF capture produced empty 0-byte buffer');
+    }
     return {
       path: cmd.path || null,
       size: buffer.length,
@@ -758,24 +1000,28 @@ const handlers = {
     if (cmd.expression == null) throw new Error('expression is required for evaluate');
     const page = currentPage();
     await assertAllowedPageState(page);
-    const result = await page.evaluate(cmd.expression);
-    await assertAllowedPageState(page);
-    return { result, url: page.url() };
+    const result = await runGuardedPageAction(page, () => page.evaluate(cmd.expression));
+    return { result, url: currentPage().url() };
   },
 
   async evaluate_handle(cmd) {
     if (cmd.expression == null) throw new Error('expression is required for evaluate_handle');
     const page = currentPage();
     await assertAllowedPageState(page);
-    const handle = await page.evaluateHandle(cmd.expression);
-    const json = await handle.jsonValue().catch(() => '<non-serializable>');
-    await handle.dispose();
-    await assertAllowedPageState(page);
-    return { result: json, url: page.url() };
+    const json = await runGuardedPageAction(page, async () => {
+      const handle = await page.evaluateHandle(cmd.expression);
+      const val = await handle.jsonValue().catch(() => '<non-serializable>');
+      await handle.dispose();
+      return val;
+    });
+    return { result: json, url: currentPage().url() };
   },
 
   // -- Multi-tab --
   async new_tab(cmd) {
+    if (sessionTaintedReason) {
+      throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+    }
     if (pages.length >= MAX_PAGES) {
       throw new Error(`Maximum ${MAX_PAGES} tabs reached`);
     }
@@ -784,13 +1030,25 @@ const handlers = {
     pages.push(page);
     currentTabIndex = pages.length - 1;
     if (cmd.url) {
-      validateUrl(cmd.url);
+      try {
+        validateUrl(cmd.url);
+        armPendingFileDescriptor(page, cmd, cmd.url);
+      } catch (err) {
+        pendingFileDescriptors.delete(page);
+        await resetPageToBlank(page);
+        throw err;
+      }
       applyLocalAuthorization(page, cmd);
       await enforceNavRateLimit();
-      await page.goto(cmd.url, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
-      await assertAllowedPageState(page);
+      try {
+        await runGuardedPageAction(page, () =>
+          page.goto(cmd.url, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT })
+        );
+      } finally {
+        pendingFileDescriptors.delete(page);
+      }
     }
-    return { tab_index: currentTabIndex, total_tabs: pages.length, url: page.url() };
+    return { tab_index: currentTabIndex, total_tabs: pages.length, url: currentPage().url() };
   },
 
   async switch_tab(cmd) {
@@ -823,13 +1081,43 @@ const handlers = {
   },
 
   async reset_blank(_cmd) {
-    const page = currentPage();
-    await resetPageToBlank(page);
-    return { url: page.url() };
+    if (sessionTaintedReason) {
+      throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+    }
+    if (pages.length === 0) {
+      if (context && typeof context.newPage === 'function') {
+        const fresh = await context.newPage();
+        await installWebSocketPolicy(fresh);
+        pages = [fresh];
+        currentTabIndex = 0;
+        const freshUrl = typeof fresh.url === 'function' ? fresh.url() : '';
+        if (!isBlankPageUrl(freshUrl)) {
+          await fresh.goto('about:blank');
+        }
+        if (typeof fresh.url !== 'function' || !isBlankPageUrl(fresh.url())) {
+          sessionTaintedReason = 'reset_blank could not create a blank page';
+          throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+        }
+        return { url: fresh.url() };
+      }
+      throw new Error('No pages open to reset');
+    }
+    const targetIdx = Math.min(Math.max(currentTabIndex, 0), pages.length - 1);
+    const page = pages[targetIdx];
+    const clean = await resetPageToBlank(page);
+    const finalUrl = clean
+      ? (typeof clean.url === 'function' ? clean.url() : '')
+      : (pages.length > 0 && typeof currentPage().url === 'function' ? currentPage().url() : 'about:blank');
+    if (!isBlankPageUrl(finalUrl)) {
+      sessionTaintedReason = `reset_blank left page at '${finalUrl}'`;
+      throw new Error(`Playwright session tainted: ${sessionTaintedReason}`);
+    }
+    return { url: finalUrl };
   },
 
   // -- Lifecycle --
   async shutdown(_cmd) {
+    sessionTaintedReason = null;
     if (browser) {
       await browser.close().catch(() => {});
       browser = null;
@@ -914,9 +1202,12 @@ module.exports = {
   enforceRequestPolicy,
   handlers,
   isWorkspaceFileUrl,
+  resetPageToBlank,
   validateUrl,
-  _setTestPages(testPages, activeIdx = 0) {
+  _setTestPages(testPages, activeIdx = 0, testContext = null) {
     pages = testPages;
     currentTabIndex = activeIdx;
+    context = testContext;
+    sessionTaintedReason = null;
   },
 };

@@ -192,6 +192,8 @@ pub(crate) fn report_from_cargo_output(
 
     let errors = diagnostics.iter().filter(|d| d.level == "error").count();
     let warnings = diagnostics.iter().filter(|d| d.level == "warning").count();
+    let redacted_stdout = crate::safety::redact::redact_secrets(&stdout);
+    let redacted_stderr = crate::safety::redact::redact_secrets(&stderr);
 
     AnalysisReport {
         kind,
@@ -203,8 +205,8 @@ pub(crate) fn report_from_cargo_output(
         diagnostics,
         errors,
         warnings,
-        stdout_tail: tail(&stdout, MAX_OUTPUT_BYTES),
-        stderr_tail: tail(&stderr, MAX_OUTPUT_BYTES),
+        stdout_tail: tail(&redacted_stdout, MAX_OUTPUT_BYTES),
+        stderr_tail: tail(&redacted_stderr, MAX_OUTPUT_BYTES),
         evidence_complete: dropped == 0,
     }
 }
@@ -229,7 +231,7 @@ pub(crate) fn parse_diagnostic(message: &Value) -> CompilerDiagnostic {
                 label: span
                     .get("label")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(|s| crate::safety::redact::redact_secrets(s).into_owned()),
                 byte_start: span
                     .get("byte_start")
                     .and_then(Value::as_u64)
@@ -241,7 +243,7 @@ pub(crate) fn parse_diagnostic(message: &Value) -> CompilerDiagnostic {
                 suggested_replacement: span
                     .get("suggested_replacement")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(|s| crate::safety::redact::redact_secrets(s).into_owned()),
                 suggestion_applicability: span
                     .get("suggestion_applicability")
                     .and_then(Value::as_str)
@@ -256,6 +258,11 @@ pub(crate) fn parse_diagnostic(message: &Value) -> CompilerDiagnostic {
         .map(|arr| arr.iter().map(parse_diagnostic).collect())
         .unwrap_or_default();
 
+    let raw_msg = message
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("compiler diagnostic");
+
     CompilerDiagnostic {
         level: message
             .get("level")
@@ -267,15 +274,11 @@ pub(crate) fn parse_diagnostic(message: &Value) -> CompilerDiagnostic {
             .and_then(|code| code.get("code"))
             .and_then(Value::as_str)
             .map(str::to_string),
-        message: message
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("compiler diagnostic")
-            .to_string(),
+        message: crate::safety::redact::redact_secrets(raw_msg).into_owned(),
         rendered: message
             .get("rendered")
             .and_then(Value::as_str)
-            .map(str::to_string),
+            .map(|s| crate::safety::redact::redact_secrets(s).into_owned()),
         spans,
         children,
     }
@@ -290,4 +293,81 @@ fn tail(value: &str, max_bytes: usize) -> String {
         start += 1;
     }
     format!("[output truncated]\n{}", &value[start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_from_cargo_output_redacts_secrets_in_tails_and_diagnostics() {
+        let secret_url = "https://oauth2:ghp_1234567890abcdefghijklmnop@github.com/org/private.git";
+        let secret_key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let stdout_json = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "message": format!(" leaked key {secret_key} "),
+                "rendered": format!("error: credential URL {secret_url}"),
+                "spans": [{
+                    "file_name": "src/lib.rs",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "column_start": 1,
+                    "column_end": 10,
+                    "is_primary": true,
+                    "label": format!("token {secret_key}"),
+                    "suggested_replacement": format!("\"{secret_url}\"")
+                }],
+                "children": []
+            }
+        })
+        .to_string();
+        let stderr = format!("error: failed to fetch `{secret_url}` with `{secret_key}`\n");
+
+        let report = report_from_cargo_output(
+            AnalysisKind::Check,
+            vec!["cargo".into(), "check".into()],
+            false,
+            Some(101),
+            12,
+            stdout_json.as_bytes(),
+            stderr.as_bytes(),
+        );
+
+        assert!(
+            !report.stdout_tail.contains("ghp_1234567890")
+                && !report.stdout_tail.contains("sk-ant-api03"),
+            "stdout_tail leaked secret: {}",
+            report.stdout_tail
+        );
+        assert!(
+            !report.stderr_tail.contains("ghp_1234567890")
+                && !report.stderr_tail.contains("sk-ant-api03"),
+            "stderr_tail leaked secret: {}",
+            report.stderr_tail
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        let diag = &report.diagnostics[0];
+        assert!(!diag.message.contains("sk-ant-api03"), "{}", diag.message);
+        assert!(
+            !diag
+                .rendered
+                .as_deref()
+                .unwrap_or("")
+                .contains("ghp_1234567890"),
+            "{:?}",
+            diag.rendered
+        );
+        assert!(!diag.spans[0]
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("sk-ant-api03"));
+        assert!(!diag.spans[0]
+            .suggested_replacement
+            .as_deref()
+            .unwrap_or("")
+            .contains("ghp_1234567890"));
+    }
 }

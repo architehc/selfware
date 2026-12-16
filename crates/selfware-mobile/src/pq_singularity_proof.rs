@@ -1022,7 +1022,7 @@ impl BlindedSingularityMerkleTree {
         while layers.last().is_some_and(|l| l.len() > 1) {
             let prev = layers.last().expect("checked non-empty");
             let mut next = Vec::with_capacity(prev.len() / 2);
-            for pair in prev.chunks_exact(2) {
+            for pair in prev.as_chunks::<2>().0 {
                 next.push(compute_merkle_internal_hash(&pair[0], &pair[1]));
             }
             layers.push(next);

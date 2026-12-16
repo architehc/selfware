@@ -2,6 +2,7 @@
 
 use crate::config::ResourcesConfig;
 use crate::errors::{ResourceError, SelfwareError};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -24,13 +25,20 @@ pub struct ResourceManager {
 }
 
 /// Current resource usage
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ResourceUsage {
     pub cpu_percent: f32,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
     pub gpu_memory_used_bytes: u64,
     pub gpu_memory_total_bytes: u64,
+    /// `true` ONLY when the GPU probe positively classified the host as having
+    /// no discrete/NVML GPU (e.g. Apple Silicon unified memory covered by host
+    /// RAM, or positively probed 0 discrete GPUs). `false` on `Default` or on
+    /// failed/unrun GPU probes where `gpu_memory_total_bytes == 0`.
+    #[serde(default)]
+    pub gpu_absent: bool,
     pub gpu_utilization: f32,
     pub gpu_temperature: u32,
     pub disk_used_bytes: u64,
@@ -70,10 +78,13 @@ static GLOBAL_RESOURCE_PRESSURE: std::sync::OnceLock<Arc<std::sync::RwLock<Resou
     std::sync::OnceLock::new();
 
 /// Process-wide shared resource pressure handle updated by `ResourceManager::monitor_loop`.
+///
+/// Starts at [`ResourcePressure::Unknown`] (`is_measured() == false`) so subscribers
+/// never observe false calm before `monitor_loop` records a live probe.
 pub fn global_resource_pressure() -> Arc<std::sync::RwLock<ResourcePressure>> {
     Arc::clone(
         GLOBAL_RESOURCE_PRESSURE
-            .get_or_init(|| Arc::new(std::sync::RwLock::new(ResourcePressure::None))),
+            .get_or_init(|| Arc::new(std::sync::RwLock::new(ResourcePressure::Unknown))),
     )
 }
 
@@ -87,7 +98,6 @@ impl ResourceManager {
         let quotas = Arc::new(RwLock::new(AdaptiveQuotas::new(config.quotas.clone())));
         let usage = Arc::new(RwLock::new(ResourceUsage::default()));
         let shared_pressure = global_resource_pressure();
-        *shared_pressure.write().unwrap_or_else(|e| e.into_inner()) = ResourcePressure::None;
 
         Ok(Self {
             config: config.clone(),
@@ -110,13 +120,13 @@ impl ResourceManager {
         const MAINTENANCE_EVERY_TICKS: u64 = 720;
         let mut ticks = 0u64;
 
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
             return;
         }
 
         loop {
             tokio::select! {
-                _ = interval.tick() => {}
+                biased;
                 changed = shutdown.changed() => {
                     // `Err` means EVERY sender was dropped — the normal
                     // process-exit path drops the shutdown handle without
@@ -130,6 +140,7 @@ impl ResourceManager {
                         return;
                     }
                 }
+                _ = interval.tick() => {}
             }
 
             // Update resource usage
@@ -171,16 +182,22 @@ impl ResourceManager {
     async fn update_usage(&self) {
         let mut usage = self.usage.write().await;
 
-        // Get GPU usage (only overwrite GPU metrics when NVML actually measured a device)
+        // Get GPU usage (only overwrite GPU metrics when NVML actually measured a device,
+        // or mark `gpu_absent = true` only when the probe positively confirmed no discrete GPU)
         if self.gpu.has_nvml() {
             if let Ok(gpu_usage) = self.gpu.get_usage().await {
                 if gpu_usage.is_measured() || gpu_usage.temperature > 0 {
                     usage.gpu_memory_used_bytes = gpu_usage.memory_used;
                     usage.gpu_memory_total_bytes = gpu_usage.memory_total;
+                    usage.gpu_absent = false;
                     usage.gpu_utilization = gpu_usage.utilization;
                     usage.gpu_temperature = gpu_usage.temperature;
+                } else {
+                    usage.gpu_absent = self.gpu.is_discrete_gpu_confirmed_absent();
                 }
             }
+        } else {
+            usage.gpu_absent = self.gpu.is_discrete_gpu_confirmed_absent();
         }
 
         // Get memory usage
@@ -235,11 +252,21 @@ impl ResourceManager {
             ResourcePressure::High
         } else if max_ratio.is_some_and(|r| r > self.config.memory.warning_threshold) {
             ResourcePressure::Medium
+        } else if memory_ratio.is_none()
+            || disk_ratio.is_none()
+            || (gpu_memory_ratio.is_none() && !usage.gpu_absent)
+        {
+            ResourcePressure::Unknown
         } else if max_ratio.is_some_and(|r| r > 0.5) {
             ResourcePressure::Low
         } else {
             ResourcePressure::None
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_usage_for_test(&self, usage: ResourceUsage) {
+        *self.usage.write().await = usage;
     }
 
     /// Handle resource pressure

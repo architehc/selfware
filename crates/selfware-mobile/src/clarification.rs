@@ -599,7 +599,10 @@ fn patch_ui_node_units(node: &mut UiNode, new_unit: &str, updated: &mut usize) {
         | UiNode::Checklist { .. }
         | UiNode::SegmentedControl { .. }
         | UiNode::DatePicker { .. }
-        | UiNode::SearchBar { .. } => {}
+        | UiNode::SearchBar { .. }
+        | UiNode::SuggestionChips { .. }
+        | UiNode::KanbanBoard { .. }
+        | UiNode::FlashcardDeck { .. } => {}
     }
 }
 

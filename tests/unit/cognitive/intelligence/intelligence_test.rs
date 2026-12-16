@@ -801,3 +801,389 @@ default fn default_fn_item() {}
     assert_eq!(total, 3);
     assert!(truncated);
 }
+
+#[test]
+fn test_extract_rust_symbols_checked_handles_same_line_attributes_and_unclosed_attr() {
+    let content = r#"
+#[inline] pub fn hot_fn() {}
+#[derive(Debug)] pub struct AttrStruct;
+#[derive(Clone)] pub enum AttrEnum { One }
+#[cfg(unix)] pub unsafe trait AttrTrait {}
+#[cfg(unix)] impl AttrTrait for AttrStruct {}
+#[allow(dead_code)] pub const ATTR_CONST: usize = 7;
+#[allow(dead_code)] pub type AttrAlias = u64;
+#[cfg(test)] pub mod attr_mod {}
+"#;
+    let (symbols, partial) =
+        ProjectIntelligence::extract_rust_symbols_checked(Path::new("attrs.rs"), content);
+    assert!(!partial, "expected partial=false, got symbols={symbols:?}");
+    let names: Vec<(&str, SymbolKind)> = symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.kind.clone()))
+        .collect();
+    for expected in [
+        ("hot_fn", SymbolKind::Function),
+        ("AttrStruct", SymbolKind::Struct),
+        ("AttrEnum", SymbolKind::Enum),
+        ("AttrTrait", SymbolKind::Trait),
+        ("AttrStruct", SymbolKind::Impl),
+        ("ATTR_CONST", SymbolKind::Const),
+        ("AttrAlias", SymbolKind::Type),
+        ("attr_mod", SymbolKind::Module),
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing {expected:?} in {names:?}"
+        );
+    }
+
+    let (_, broken_partial) = ProjectIntelligence::extract_rust_symbols_checked(
+        Path::new("broken.rs"),
+        "#[inline pub fn broken() {}\n",
+    );
+    assert!(broken_partial, "unclosed attribute must mark partial=true");
+}
+
+#[test]
+fn test_search_symbols_with_limit_reports_raw_matches_and_filtered_out() {
+    let temp = TempDir::new().unwrap();
+    let src = temp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("trusted.rs"),
+        "pub fn target_alpha() {}\npub fn target_beta() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("untrusted.rs"),
+        "pub fn target_gamma() {}\npub fn target_delta() {}\npub fn target_epsilon() {}\n",
+    )
+    .unwrap();
+
+    let mut intel = ProjectIntelligence::new(temp.path().to_path_buf());
+    intel.refresh().unwrap();
+
+    let (kept, total_matches, raw_matches, filtered_out, truncated) =
+        intel.search_symbols_with_limit("target_", 10, |sym| !sym.file.ends_with("untrusted.rs"));
+    assert_eq!(kept.len(), 2);
+    assert_eq!(total_matches, 2);
+    assert_eq!(raw_matches, 5);
+    assert_eq!(filtered_out, 3);
+    assert!(
+        truncated,
+        "trust-filtered drops must keep truncated=true even when kept <= limit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_intelligence_marks_symlink_files_symlink_dirs_and_non_utf8_incomplete() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let outside = TempDir::new().unwrap();
+    std::fs::write(
+        outside.path().join("ext.rs"),
+        "pub fn ext_only_symbol() {}\n",
+    )
+    .unwrap();
+
+    // 1. Symlink file inside workspace marks completeness incomplete.
+    let sym_file_ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(sym_file_ws.path().join("src")).unwrap();
+    std::fs::write(sym_file_ws.path().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("ext.rs"),
+        sym_file_ws.path().join("src/sym.rs"),
+    )
+    .unwrap();
+    let mut intel_file = ProjectIntelligence::new(sym_file_ws.path().to_path_buf());
+    intel_file.refresh().unwrap();
+    assert!(intel_file.completeness().is_incomplete());
+    assert_eq!(intel_file.completeness().skipped_files, 1);
+
+    // 2. Unfollowed symlink directory inside workspace marks completeness incomplete.
+    let sym_dir_ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(sym_dir_ws.path().join("src")).unwrap();
+    std::fs::write(sym_dir_ws.path().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), sym_dir_ws.path().join("src/linked_dir")).unwrap();
+    let mut intel_dir = ProjectIntelligence::new(sym_dir_ws.path().to_path_buf());
+    intel_dir.refresh().unwrap();
+    assert!(intel_dir.completeness().is_incomplete());
+    assert_eq!(intel_dir.completeness().skipped_files, 1);
+
+    // 3. Non-UTF-8 file (on filesystems that permit raw non-UTF-8 bytes) is skipped and marks incomplete.
+    let non_utf8_ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(non_utf8_ws.path().join("src")).unwrap();
+    std::fs::write(non_utf8_ws.path().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    let bad_path = non_utf8_ws
+        .path()
+        .join("src")
+        .join(OsStr::from_bytes(b"bad_\xff.rs"));
+    if std::fs::write(&bad_path, "pub fn bad() {}\n").is_ok() {
+        let mut intel_bad = ProjectIntelligence::new(non_utf8_ws.path().to_path_buf());
+        intel_bad.refresh().unwrap();
+        assert!(intel_bad.completeness().is_incomplete());
+        assert_eq!(intel_bad.completeness().skipped_files, 1);
+        let files = intel_bad.files().read().unwrap();
+        assert!(files.get(&bad_path).is_none());
+    }
+}
+
+#[test]
+fn project_intelligence_tracks_non_rust_code_files_as_incomplete_while_pure_rust_stays_complete() {
+    // 1. Pure-Rust workspace with Cargo.toml, README.md, and JSON config stays complete.
+    let pure_rust = TempDir::new().unwrap();
+    std::fs::create_dir_all(pure_rust.path().join("src")).unwrap();
+    std::fs::write(
+        pure_rust.path().join("Cargo.toml"),
+        "[package]\nname = \"pure\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(pure_rust.path().join("README.md"), "# Pure Rust\n").unwrap();
+    std::fs::write(pure_rust.path().join("settings.json"), "{}\n").unwrap();
+    std::fs::write(
+        pure_rust.path().join("src/lib.rs"),
+        "pub fn rust_entry() -> usize { 1 }\n",
+    )
+    .unwrap();
+
+    let mut intel_rust = ProjectIntelligence::new(pure_rust.path().to_path_buf());
+    intel_rust.refresh().unwrap();
+    let rust_comp = intel_rust.completeness();
+    assert_eq!(rust_comp.unsupported_symbol_files, 0);
+    assert!(!rust_comp.is_incomplete(), "{rust_comp:?}");
+    let (hits, _, _, _, rust_trunc) =
+        intel_rust.search_symbols_with_limit("rust_entry", 10, |_| true);
+    assert_eq!(hits.len(), 1);
+    assert!(!rust_trunc);
+
+    // 2. Python/TypeScript-only workspace marks unsupported_symbol_files and truncated search.
+    let non_rust = TempDir::new().unwrap();
+    std::fs::write(
+        non_rust.path().join("app.py"),
+        "def run_app():\n    return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        non_rust.path().join("index.ts"),
+        "export function boot(): number { return 1; }\n",
+    )
+    .unwrap();
+
+    let mut intel_non_rust = ProjectIntelligence::new(non_rust.path().to_path_buf());
+    intel_non_rust.refresh().unwrap();
+    let non_rust_comp = intel_non_rust.completeness();
+    assert_eq!(non_rust_comp.unsupported_symbol_files, 2);
+    assert!(non_rust_comp.is_incomplete());
+    assert_eq!(non_rust_comp.omitted_count(), 2);
+    let (empty_hits, _, _, _, non_rust_trunc) =
+        intel_non_rust.search_symbols_with_limit("run_app", 10, |_| true);
+    assert!(empty_hits.is_empty());
+    assert!(non_rust_trunc);
+
+    // 3. Polyglot Rust + Python + Go workspace marks completeness incomplete and search truncated.
+    let polyglot = TempDir::new().unwrap();
+    std::fs::create_dir_all(polyglot.path().join("src")).unwrap();
+    std::fs::write(
+        polyglot.path().join("Cargo.toml"),
+        "[package]\nname = \"poly\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        polyglot.path().join("src/lib.rs"),
+        "pub fn poly_rust_fn() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        polyglot.path().join("helper.py"),
+        "def py_helper():\n    pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        polyglot.path().join("main.go"),
+        "package main\nfunc main() {}\n",
+    )
+    .unwrap();
+
+    let mut intel_poly = ProjectIntelligence::new(polyglot.path().to_path_buf());
+    intel_poly.refresh().unwrap();
+    let poly_comp = intel_poly.completeness();
+    assert_eq!(poly_comp.unsupported_symbol_files, 2);
+    assert!(poly_comp.is_incomplete());
+    let (poly_hits, _, _, _, poly_hit_trunc) =
+        intel_poly.search_symbols_with_limit("poly_rust_fn", 10, |_| true);
+    assert_eq!(poly_hits.len(), 1);
+    assert!(poly_hit_trunc);
+}
+
+#[test]
+fn test_extract_rust_symbols_checked_semicolon_mods_and_qualified_const_type_static() {
+    let content = r#"
+mod sub;
+pub mod pub_sub;
+pub(crate) mod crate_sub;
+#[cfg(test)] pub mod attr_sub;
+const _: () = ();
+
+pub struct Carrier {
+    pub value: usize,
+}
+
+impl Carrier {
+    default const DEFAULT_CAP: usize = 16;
+    pub default const PUB_DEFAULT_CAP: usize = 32;
+    default type Assoc = u64;
+    pub default type PubAssoc = u32;
+
+    pub fn compute(&self) -> usize {
+        let union = [self.value];
+        let base =
+            const { 4 + 4 };
+        union.len() + base
+    }
+}
+
+default static DEFAULT_GLOBAL: usize = 1;
+pub default static PUB_DEFAULT_GLOBAL: usize = 2;
+
+unsafe extern "C" {
+    unsafe static EXT_UNSAFE: i32;
+    pub unsafe static mut EXT_PUB_UNSAFE_MUT: i32;
+    safe static EXT_SAFE: i32;
+    pub safe static EXT_PUB_SAFE: i32;
+    safe fn ext_safe_fn(x: i32) -> i32;
+}
+"#;
+
+    let (symbols, partial) =
+        ProjectIntelligence::extract_rust_symbols_checked(Path::new("complete.rs"), content);
+    assert!(
+        !partial,
+        "semicolon mods, qualified const/type/static, and standard struct+impl+fn must be complete; got symbols={symbols:?}"
+    );
+
+    let names: Vec<(&str, SymbolKind, Visibility)> = symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.kind.clone(), s.visibility.clone()))
+        .collect();
+    for expected in [
+        ("sub", SymbolKind::Module, Visibility::Private),
+        ("pub_sub", SymbolKind::Module, Visibility::Pub),
+        ("crate_sub", SymbolKind::Module, Visibility::PubCrate),
+        ("attr_sub", SymbolKind::Module, Visibility::Pub),
+        ("_", SymbolKind::Const, Visibility::Private),
+        ("Carrier", SymbolKind::Struct, Visibility::Pub),
+        ("Carrier", SymbolKind::Impl, Visibility::Private),
+        ("DEFAULT_CAP", SymbolKind::Const, Visibility::Private),
+        ("PUB_DEFAULT_CAP", SymbolKind::Const, Visibility::Pub),
+        ("Assoc", SymbolKind::Type, Visibility::Private),
+        ("PubAssoc", SymbolKind::Type, Visibility::Pub),
+        ("compute", SymbolKind::Function, Visibility::Pub),
+        ("DEFAULT_GLOBAL", SymbolKind::Static, Visibility::Private),
+        ("PUB_DEFAULT_GLOBAL", SymbolKind::Static, Visibility::Pub),
+        ("EXT_UNSAFE", SymbolKind::Static, Visibility::Private),
+        ("EXT_PUB_UNSAFE_MUT", SymbolKind::Static, Visibility::Pub),
+        ("EXT_SAFE", SymbolKind::Static, Visibility::Private),
+        ("EXT_PUB_SAFE", SymbolKind::Static, Visibility::Pub),
+        ("ext_safe_fn", SymbolKind::Function, Visibility::Private),
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing {expected:?} in extracted symbols: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn test_extract_rust_symbols_checked_marks_malformed_or_unextracted_items_partial() {
+    let cases = [
+        ("malformed_const_no_name.rs", "pub const;\n"),
+        (
+            "malformed_const_digit.rs",
+            "default const 123: usize = 1;\n",
+        ),
+        ("malformed_const_no_colon.rs", "pub const BAD_CONST = 1;\n"),
+        (
+            "malformed_const_split.rs",
+            "pub const\nSPLIT_CONST: usize = 1;\n",
+        ),
+        (
+            "malformed_const_vis.rs",
+            "pub(crate const BAD_VIS: usize = 1;\n",
+        ),
+        ("malformed_static_no_name.rs", "pub static;\n"),
+        ("malformed_static_mut_only.rs", "pub static mut;\n"),
+        (
+            "malformed_static_no_colon.rs",
+            "unsafe static BAD_STATIC = 0;\n",
+        ),
+        (
+            "malformed_static_vis.rs",
+            "pub(crate static BAD_STATIC: u32 = 0;\n",
+        ),
+        ("malformed_type_no_name.rs", "default type = u32;\n"),
+        ("malformed_type_trailing.rs", "pub type BadType 123;\n"),
+        ("malformed_type_vis.rs", "pub(crate type BadVis = u32;\n"),
+        ("malformed_mod_no_name.rs", "pub mod ;\n"),
+        ("malformed_mod_unterminated.rs", "pub mod missing_delim\n"),
+        (
+            "malformed_mod_unclosed_brace.rs",
+            "pub mod unclosed_mod {\n",
+        ),
+        (
+            "unextracted_union.rs",
+            "pub union RawBits { pub raw: u64 }\n",
+        ),
+    ];
+
+    for (file_name, src) in cases {
+        let (symbols, partial) =
+            ProjectIntelligence::extract_rust_symbols_checked(Path::new(file_name), src);
+        assert!(
+            partial,
+            "case {file_name} ({src:?}) must set partial=true, got partial=false with symbols={symbols:?}"
+        );
+    }
+
+    // End-to-end workspace refresh propagates partial_symbol_files -> completeness().is_incomplete().
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join("src")).unwrap();
+    std::fs::write(
+        ws.path().join("src/broken_item.rs"),
+        "pub fn ok_fn() {}\npub const\nBROKEN_SPLIT: usize = 1;\n",
+    )
+    .unwrap();
+    let mut intel = ProjectIntelligence::new(ws.path().to_path_buf());
+    intel.refresh().unwrap();
+    assert_eq!(intel.completeness().partial_symbol_files, 1);
+    assert!(intel.completeness().is_incomplete());
+}
+
+#[test]
+fn test_extract_rust_symbols_checked_handles_parens_closures_lifetimes_and_missing_semicolons() {
+    let clean_src = "pub fn with_closure_and_static<T: 'static>(v: usize, buf: &[u8; 4]) -> &'static str where T: 'static { let _ = (buf, std::iter::once(v).map(|x| { let y = x + 1; y })); \"ok\" } pub fn second_fn() {}\n";
+    let (clean_syms, clean_partial) =
+        ProjectIntelligence::extract_rust_symbols_checked(Path::new("clean.rs"), clean_src);
+    assert!(
+        !clean_partial,
+        "balanced closure inside parens and 'static bounds must not set partial: {clean_syms:?}"
+    );
+    assert!(clean_syms
+        .iter()
+        .any(|s| s.name == "with_closure_and_static"));
+    assert!(clean_syms.iter().any(|s| s.name == "second_fn"));
+
+    for bad_src in [
+        "pub type MissingSemi = i32 pub fn trailing_fn() {}\n",
+        "pub const MISSING_SEMI_CONST: usize = 1\npub fn next_item() {}\n",
+        "pub static MISSING_SEMI_STATIC: usize = 1\npub fn next_item() {}\n",
+    ] {
+        let (syms, partial) =
+            ProjectIntelligence::extract_rust_symbols_checked(Path::new("bad.rs"), bad_src);
+        assert!(
+            partial,
+            "missing semicolon before trailing declaration must set partial=true on {bad_src:?}, got {syms:?}"
+        );
+    }
+}

@@ -99,11 +99,11 @@ pub fn restore_terminal_state() {
     crate::output::set_tui_active(false);
 }
 
-/// Signal handlers are installed centrally in `main.rs` (`ctrlc` + Unix
+/// Signal handlers are installed centrally in `main.rs` (`tokio::signal::ctrl_c` + Unix
 /// `SIGTERM`/`SIGHUP`), which sets the process-wide shutdown flag and calls
 /// `crate::output::restore_terminal_before_exit()`. This function is retained
 /// as a no-op for API compatibility so TUI initialization never overwrites
-/// the process-wide SIGTERM handler or fails a second `ctrlc::set_handler`.
+/// the process-wide SIGTERM/SIGINT signal handlers.
 pub fn install_signal_handlers() {}
 
 /// The Selfware color palette for TUI
@@ -728,38 +728,112 @@ pub(crate) fn is_clipboard_mirror_only() -> bool {
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
 }
 
+/// Validate parent directory ancestors for symlinks (`symlink_metadata`), create
+/// any missing directories safely, write `bytes` via an `O_NOFOLLOW` exclusive
+/// sibling temp file + atomic replace (refusing any symlink destination), and
+/// verify canonical containment inside `parent` before returning `Ok(())`.
+pub(crate) fn write_tui_file_safely(
+    target: &std::path::Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write through symlink or non-regular destination: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to overwrite multi-linked destination (nlink={}): {}",
+                            meta.nlink(),
+                            target.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    std::fs::create_dir_all(parent)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+    let canonical_parent = std::fs::canonicalize(parent)?;
+
+    crate::session::checkpoint::write_bytes_atomically(target, bytes, unix_mode)?;
+
+    let post_meta = std::fs::symlink_metadata(target)?;
+    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("written target is not a regular file: {}", target.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "written target must be single-link (nlink={}): {}",
+                    post_meta.nlink(),
+                    target.display()
+                ),
+            ));
+        }
+    }
+    let canonical_target = std::fs::canonicalize(target)?;
+    if canonical_target.parent() != Some(canonical_parent.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "written target {} escaped canonical directory {}",
+                target.display(),
+                canonical_parent.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Write a local clipboard mirror at `<cwd>/.selfware/clipboard/last-clipboard.txt`
 /// (refusing symlinks), returning the relative display path if written.
 pub(crate) fn write_clipboard_mirror_file(
     cwd: &std::path::Path,
     text: &str,
 ) -> Option<&'static str> {
-    let sw_dir = cwd.join(".selfware");
-    if let Ok(meta) = std::fs::symlink_metadata(&sw_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
-    } else if std::fs::create_dir_all(&sw_dir).is_err() {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(cwd).ok()?;
+    let target = cwd
+        .join(".selfware")
+        .join("clipboard")
+        .join("last-clipboard.txt");
+    write_tui_file_safely(&target, text.as_bytes(), 0o600).ok()?;
+    let canonical_clip_dir = std::fs::canonicalize(cwd)
+        .ok()?
+        .join(".selfware")
+        .join("clipboard");
+    if std::fs::canonicalize(&target).ok()?.parent() != Some(canonical_clip_dir.as_path()) {
         return None;
     }
-    let clip_dir = sw_dir.join("clipboard");
-    if let Ok(meta) = std::fs::symlink_metadata(&clip_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
-    } else if std::fs::create_dir_all(&clip_dir).is_err() {
-        return None;
-    }
-    let target = clip_dir.join("last-clipboard.txt");
-    if std::fs::symlink_metadata(&target)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return None;
-    }
-    std::fs::write(&target, text)
-        .ok()
-        .map(|()| ".selfware/clipboard/last-clipboard.txt")
+    Some(".selfware/clipboard/last-clipboard.txt")
 }
 
 pub(crate) const CLIPBOARD_INVALID_UTF8_MSG: &str =
@@ -988,6 +1062,107 @@ pub(crate) fn prune_clipboard_pngs(dir: &std::path::Path, max_keep: usize) {
     }
 }
 
+pub(crate) fn capture_clipboard_image_with<F>(
+    cwd: &std::path::Path,
+    dest_filename: &str,
+    capture_into_stage: F,
+) -> Option<std::path::PathBuf>
+where
+    F: FnOnce(&std::path::Path) -> std::io::Result<()>,
+{
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(cwd).ok()?;
+    let dir = cwd.join(".selfware").join("clipboard");
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&dir).ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&dir).ok()?;
+
+    let canonical_cwd = std::fs::canonicalize(cwd).ok()?;
+    let canonical_dir = std::fs::canonicalize(&dir).ok()?;
+    if canonical_dir != canonical_cwd.join(".selfware").join("clipboard") {
+        return None;
+    }
+
+    let rel_path = std::path::PathBuf::from(".selfware")
+        .join("clipboard")
+        .join(dest_filename);
+    let dest = cwd.join(&rel_path);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return None;
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    let stage_dest = dir.join(format!(
+        ".clipboard-stage-{}.png",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if !matches!(
+        std::fs::symlink_metadata(&stage_dest),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return None;
+    }
+
+    if capture_into_stage(&stage_dest).is_err() {
+        let _ = std::fs::remove_file(&stage_dest);
+        return None;
+    }
+
+    let stage_valid = match std::fs::symlink_metadata(&stage_dest) {
+        Ok(meta) => {
+            let ok = !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0;
+            #[cfg(unix)]
+            let ok = {
+                use std::os::unix::fs::MetadataExt;
+                ok && meta.nlink() == 1
+            };
+            ok
+        }
+        Err(_) => false,
+    };
+    if !stage_valid {
+        let _ = std::fs::remove_file(&stage_dest);
+        return None;
+    }
+
+    if crate::session::checkpoint::replace_atomically(&stage_dest, &dest).is_err() {
+        let _ = std::fs::remove_file(&stage_dest);
+        return None;
+    }
+
+    let post_meta = std::fs::symlink_metadata(&dest).ok()?;
+    if post_meta.file_type().is_symlink()
+        || !post_meta.file_type().is_file()
+        || post_meta.len() == 0
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_meta.nlink() != 1 {
+            return None;
+        }
+    }
+    if std::fs::canonicalize(&dest).ok()?.parent() != Some(canonical_dir.as_path()) {
+        return None;
+    }
+
+    prune_clipboard_pngs(&dir, 10);
+    Some(rel_path)
+}
+
 /// Capture a bitmap image from the OS clipboard into `<cwd>/.selfware/clipboard/clipboard-<ts>.png`.
 /// Automatically prunes older clipboard captures (keeping at most 10 files) ONLY after a new
 /// non-empty image file has been created.
@@ -995,100 +1170,97 @@ pub(crate) fn capture_clipboard_image_to_file(cwd: &std::path::Path) -> Option<s
     if is_clipboard_mirror_only() {
         return None;
     }
-    let dir = cwd.join(".selfware").join("clipboard");
-    let _ = std::fs::create_dir_all(&dir);
-
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-    let rel_path = std::path::PathBuf::from(".selfware")
-        .join("clipboard")
-        .join(format!("clipboard-{ts}.png"));
-    let dest = cwd.join(&rel_path);
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let dest_str = dest.to_string_lossy().to_string();
+    let filename = format!("clipboard-{ts}.png");
+    capture_clipboard_image_with(cwd, &filename, |stage_dest| {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let dest_str = stage_dest.to_string_lossy().to_string();
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("pngpaste");
-        crate::safety::process_env::sanitize_std_command_env_preserve(
-            &mut cmd,
-            CLIPBOARD_SESSION_ENV,
-        );
-        let _ = cmd.arg(&dest_str).output();
-        if !dest.exists() || dest.metadata().map(|m| m.len() == 0).unwrap_or(true) {
-            let script = format!(
-                "try\n\
-                 set png_data to (the clipboard as «class PNGf»)\n\
-                 set fp to open for access POSIX file \"{}\" with write permission\n\
-                 set eof fp to 0\n\
-                 write png_data to fp\n\
-                 close access fp\n\
-                 end try",
-                dest_str.replace('\\', "\\\\").replace('"', "\\\"")
-            );
-            let mut osa = std::process::Command::new("osascript");
-            crate::safety::process_env::sanitize_std_command_env_preserve(
-                &mut osa,
-                CLIPBOARD_SESSION_ENV,
-            );
-            let _ = osa.arg("-e").arg(script).output();
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let ps_script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             Add-Type -AssemblyName System.Drawing; \
-             $img = [System.Windows.Forms.Clipboard]::GetImage(); \
-             if ($img -ne $null) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} else {{ exit 1 }}",
-            dest_str.replace('\'', "''")
-        );
-        let mut ps = std::process::Command::new("powershell");
-        crate::safety::process_env::sanitize_std_command_env_preserve(
-            &mut ps,
-            CLIPBOARD_SESSION_ENV,
-        );
-        let _ = ps
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Sta",
-                "-Command",
-                &ps_script,
-            ])
-            .output();
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        for (bin, args) in [
-            ("wl-paste", &["--type", "image/png"][..]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "image/png", "-o"][..],
-            ),
-        ] {
-            let mut cmd = std::process::Command::new(bin);
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("pngpaste");
             crate::safety::process_env::sanitize_std_command_env_preserve(
                 &mut cmd,
                 CLIPBOARD_SESSION_ENV,
             );
-            if let Ok(out) = cmd.args(args).output() {
-                if out.status.success() && !out.stdout.is_empty() {
-                    let _ = std::fs::write(&dest, &out.stdout);
-                    break;
+            let _ = cmd.arg(&dest_str).output();
+            let captured = std::fs::symlink_metadata(stage_dest)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if !captured {
+                let script = format!(
+                    "try\n\
+                     set png_data to (the clipboard as «class PNGf»)\n\
+                     set fp to open for access POSIX file \"{}\" with write permission\n\
+                     set eof fp to 0\n\
+                     write png_data to fp\n\
+                     close access fp\n\
+                     end try",
+                    dest_str.replace('\\', "\\\\").replace('"', "\\\"")
+                );
+                let mut osa = std::process::Command::new("osascript");
+                crate::safety::process_env::sanitize_std_command_env_preserve(
+                    &mut osa,
+                    CLIPBOARD_SESSION_ENV,
+                );
+                let _ = osa.arg("-e").arg(script).output();
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps_script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 Add-Type -AssemblyName System.Drawing; \
+                 $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+                 if ($img -ne $null) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} else {{ exit 1 }}",
+                dest_str.replace('\'', "''")
+            );
+            let mut ps = std::process::Command::new("powershell");
+            crate::safety::process_env::sanitize_std_command_env_preserve(
+                &mut ps,
+                CLIPBOARD_SESSION_ENV,
+            );
+            let _ = ps
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Sta",
+                    "-Command",
+                    &ps_script,
+                ])
+                .output();
+            Ok(())
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            for (bin, args) in [
+                ("wl-paste", &["--type", "image/png"][..]),
+                (
+                    "xclip",
+                    &["-selection", "clipboard", "-t", "image/png", "-o"][..],
+                ),
+            ] {
+                let mut cmd = std::process::Command::new(bin);
+                crate::safety::process_env::sanitize_std_command_env_preserve(
+                    &mut cmd,
+                    CLIPBOARD_SESSION_ENV,
+                );
+                if let Ok(out) = cmd.args(args).output() {
+                    if out.status.success() && !out.stdout.is_empty() {
+                        write_tui_file_safely(stage_dest, &out.stdout, 0o600)?;
+                        return Ok(());
+                    }
                 }
             }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no clipboard image data",
+            ))
         }
-    }
-
-    if dest.exists() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        prune_clipboard_pngs(&dir, 10);
-        Some(rel_path)
-    } else {
-        let _ = std::fs::remove_file(&dest);
-        None
-    }
+    })
 }
 
 /// Format the entire chat transcript as clean Markdown without TUI box-drawing borders.
@@ -1756,7 +1928,10 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
             needs_redraw = true;
         }
         if tasks_pane.is_some() && tasks_refreshed.elapsed() >= Duration::from_secs(1) {
-            refresh_tasks_inputs(&mut tasks_inputs, &task_control, false);
+            let warn = refresh_tasks_inputs(&mut tasks_inputs, &task_control, false);
+            if let Some(pane) = tasks_pane.as_mut() {
+                pane.log_warning = warn;
+            }
             tasks_refreshed = Instant::now();
             needs_redraw = true;
         }
@@ -1982,7 +2157,8 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                 if let Some(pane) = tasks_pane.as_mut() {
                     let view = tasks_view::build_view(&tasks_inputs, &pane.nav);
                     pane.sync_viewport(area, &view);
-                    let synced_view = tasks_view::build_view(&tasks_inputs, &pane.nav);
+                    let mut synced_view = tasks_view::build_view(&tasks_inputs, &pane.nav);
+                    synced_view.log_warning = pane.log_warning.clone();
                     tasks_view::render(
                         frame,
                         area,
@@ -2033,11 +2209,13 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
             continue;
         }
         if let Some(Event::Mouse(mouse)) = next_event {
-            if !show_help
-                && pending_permission.is_none()
-                && tasks_pane.is_none()
-                && phi_arena_pane.is_none()
-            {
+            if should_accept_dashboard_mouse_event(
+                show_help,
+                pending_permission.is_some(),
+                tasks_pane.is_some(),
+                phi_arena_pane.is_some(),
+                &app.state,
+            ) {
                 let term_area = terminal.size().unwrap_or_else(|_| Rect::new(0, 0, 120, 40));
                 if handle_dashboard_mouse_event_with_gen(
                     mouse,
@@ -2059,6 +2237,21 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                 continue;
             }
             needs_redraw = true;
+
+            // Top-level exit confirmation modal (`AppState::Confirming`) takes precedence
+            // over ALL overlays, global shortcuts (`Ctrl+F`, `Ctrl+T`, `?`, ` `, `q`),
+            // pane focus cycling (`Tab`/`BackTab`, `Alt+1..6`), and character typing.
+            if let Some(outcome) = classify_confirming_modal_key(&key, &mut quit_armed_at, &mut app)
+            {
+                if outcome == ConfirmModalOutcome::ConfirmQuit {
+                    cancel_token.store(true, Ordering::Relaxed);
+                    with_dashboard_state(&shared_state, |state| {
+                        state.log(LogLevel::Info, "Shutting down...");
+                    });
+                    break;
+                }
+                continue;
+            }
 
             // A permission modal takes over all key input until answered --
             // it must never fall through to chat input, quit handling, etc.
@@ -2192,9 +2385,11 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
             // Ctrl+T opens / closes the Tasks pane.
             if key.code == KeyCode::Char('t') && key.modifiers == KeyModifiers::CONTROL {
                 if tasks_pane.take().is_none() {
-                    refresh_tasks_inputs(&mut tasks_inputs, &task_control, true);
+                    let warn = refresh_tasks_inputs(&mut tasks_inputs, &task_control, true);
                     tasks_refreshed = Instant::now();
-                    tasks_pane = Some(tasks_view::TasksPane::default());
+                    let mut pane = tasks_view::TasksPane::default();
+                    pane.log_warning = warn;
+                    tasks_pane = Some(pane);
                 }
                 continue;
             }
@@ -2315,7 +2510,6 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                 QuitDecision::None => {}
             }
 
-            // When the Garden View (or GardenHealth) pane has focus (via Ctrl+G, /garden, Tab, or mouse),
             // route navigation and action keys directly to `garden_view` and NEVER let unhandled
             // plain character keys fall through into `app.on_char`.
             if garden_focused
@@ -3467,35 +3661,24 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                             }
                                             Ok(safe_name) => {
                                                 let dir = cwd.join("workflows");
-                                                let _ = std::fs::create_dir_all(&dir);
                                                 let target = dir.join(format!("{safe_name}.swl"));
-                                                let has_symlink = std::fs::symlink_metadata(&dir)
-                                                    .ok()
-                                                    .is_some_and(|m| m.file_type().is_symlink())
-                                                    || std::fs::symlink_metadata(&target)
-                                                        .ok()
-                                                        .is_some_and(|m| {
-                                                            m.file_type().is_symlink()
-                                                        });
-                                                if has_symlink {
-                                                    app.add_system_message(
-                                                        "⚠️ Refusing to write workflow file through a symlink.",
-                                                    );
-                                                } else {
-                                                    let template = format!(
-                                                        "version: \"2.0\"\nname: {safe_name}\ndescription: \"Multi-stage agentic workflow generated from TUI\"\n\nagents:\n  planner:\n    model: default\n    role: \"Scope and plan the task\"\n  builder:\n    model: default\n    role: \"Implement and verify changes\"\n\nworkflows:\n  main:\n    type: sequential\n    steps:\n      - name: plan\n        agent: planner\n        prompt: \"Analyze workspace and produce a concise implementation plan.\"\n      - name: implement\n        agent: builder\n        prompt: \"Execute the plan and verify with tests.\"\n"
-                                                    );
-                                                    match std::fs::write(&target, template) {
-                                                        Ok(()) => {
-                                                            app.add_system_message(&format!(
-                                                                "✨ Scaffolded SWL workflow at `workflows/{safe_name}.swl`. Run with `selfware workflow validate workflows/{safe_name}.swl` or `selfware workflow run workflows/{safe_name}.swl`."
-                                                            ));
-                                                        }
-                                                        Err(e) => {
-                                                            app.add_system_message(&format!(
-                                                                "⚠️ Failed to write workflow file: {e}"
-                                                            ));
-                                                        }
+                                                let template = format!(
+                                                    "version: \"2.0\"\nname: {safe_name}\ndescription: \"Multi-stage agentic workflow generated from TUI\"\n\nagents:\n  planner:\n    model: default\n    role: \"Scope and plan the task\"\n  builder:\n    model: default\n    role: \"Implement and verify changes\"\n\nworkflows:\n  main:\n    type: sequential\n    steps:\n      - name: plan\n        agent: planner\n        prompt: \"Analyze workspace and produce a concise implementation plan.\"\n      - name: implement\n        agent: builder\n        prompt: \"Execute the plan and verify with tests.\"\n"
+                                                );
+                                                match write_tui_file_safely(
+                                                    &target,
+                                                    template.as_bytes(),
+                                                    0o644,
+                                                ) {
+                                                    Ok(()) => {
+                                                        app.add_system_message(&format!(
+                                                            "✨ Scaffolded SWL workflow at `workflows/{safe_name}.swl`. Run with `selfware workflow validate workflows/{safe_name}.swl` or `selfware workflow run workflows/{safe_name}.swl`."
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        app.add_system_message(&format!(
+                                                            "⚠️ Failed to write workflow file: {e}"
+                                                        ));
                                                     }
                                                 }
                                             }
@@ -4375,6 +4558,9 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     if show_help {
                         show_help = false;
                         help_scroll = 0;
+                    } else if matches!(app.state, AppState::Confirming(_)) {
+                        quit_armed_at = None;
+                        app.on_escape();
                     } else if layout_engine.is_zoomed() {
                         layout_engine.toggle_zoom();
                     } else if !chat_focused && app.state != AppState::Palette {
@@ -4620,7 +4806,92 @@ pub(crate) fn on_pane_focus_changed(
     }
 }
 
+/// Outcome of intercepting a key event while `AppState::Confirming` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmModalOutcome {
+    /// Exit confirmed (`Enter`, `y`, `Y` without `CONTROL`/`ALT`, or global `Ctrl+C`).
+    ConfirmQuit,
+    /// Exit confirmation cancelled (`Esc`, `n`, `N` without `CONTROL`/`ALT`).
+    Cancel,
+    /// Unrelated key/shortcut swallowed while the confirmation modal owns keyboard focus.
+    Swallow,
+}
+
+/// Whether dashboard mouse events should be processed in the current modal/overlay state.
+pub(crate) fn should_accept_dashboard_mouse_event(
+    show_help: bool,
+    has_pending_permission: bool,
+    has_tasks_pane: bool,
+    has_phi_arena_modal: bool,
+    app_state: &AppState,
+) -> bool {
+    !show_help
+        && !has_pending_permission
+        && !has_tasks_pane
+        && !has_phi_arena_modal
+        && !matches!(app_state, AppState::Confirming(_))
+}
+
+/// Classify and apply a key event while `AppState::Confirming` is active.
+///
+/// Modal across ALL panes (including `Chat` focus) and regardless of `CONTROL`/`ALT`
+/// modifiers (except `Ctrl+C` immediate quit):
+/// - `Enter`, `'y'`, `'Y'` (with no `CONTROL`/`ALT`), or `Ctrl+C`: `ConfirmModalOutcome::ConfirmQuit`
+/// - `Esc`, `'n'`, `'N'` (with no `CONTROL`/`ALT`): `ConfirmModalOutcome::Cancel`
+/// - Every other key (`?`, `' '`, `'q'`, `Tab`, `BackTab`, `Ctrl+T`, `Ctrl+F`, `Ctrl+G`,
+///   `Ctrl+L`, `Alt+1..6`, character typing): `ConfirmModalOutcome::Swallow`
+pub(crate) fn classify_confirming_modal_key(
+    key: &crossterm::event::KeyEvent,
+    quit_armed_at: &mut Option<Instant>,
+    app: &mut App,
+) -> Option<ConfirmModalOutcome> {
+    if !matches!(app.state, AppState::Confirming(_)) {
+        return None;
+    }
+    if key.kind == crossterm::event::KeyEventKind::Release {
+        return Some(ConfirmModalOutcome::Swallow);
+    }
+    *quit_armed_at = None;
+    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        let _ = app.on_enter();
+        return Some(ConfirmModalOutcome::ConfirmQuit);
+    }
+    let no_ctrl_alt = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Enter | KeyCode::Char('y' | 'Y') if no_ctrl_alt => {
+            let _ = app.on_enter();
+            Some(ConfirmModalOutcome::ConfirmQuit)
+        }
+        KeyCode::Esc | KeyCode::Char('n' | 'N') if no_ctrl_alt => {
+            app.on_escape();
+            Some(ConfirmModalOutcome::Cancel)
+        }
+        _ => Some(ConfirmModalOutcome::Swallow),
+    }
+}
+
+/// Handle modal exit-confirmation keys (`AppState::Confirming`) BEFORE all overlays and pane routing.
+///
+/// Returns:
+/// - `Some(true)` when exit is confirmed (`ConfirmModalOutcome::ConfirmQuit`),
+/// - `Some(false)` when the key cancelled confirmation or was swallowed by the modal
+///   (`ConfirmModalOutcome::Cancel | ConfirmModalOutcome::Swallow`),
+/// - `None` when not in `AppState::Confirming`.
+#[cfg(test)]
+pub(crate) fn handle_confirming_modal_key(
+    key: &crossterm::event::KeyEvent,
+    _chat_focused: bool,
+    quit_armed_at: &mut Option<Instant>,
+    app: &mut App,
+) -> Option<bool> {
+    classify_confirming_modal_key(key, quit_armed_at, app)
+        .map(|outcome| outcome == ConfirmModalOutcome::ConfirmQuit)
+}
+
 /// Inspect a selected Garden file or directory in Chat:
+/// - Refuses to overwrite `app.input` while `AppState::Confirming` is active
 /// - Unzooms and focuses `Chat`
 /// - Reads a bounded preview of the file (up to 16 lines) or directory summary
 /// - Pre-fills `/analyze <path>` in the Chat input buffer so pressing `Enter` runs analysis
@@ -4631,6 +4902,9 @@ pub(crate) fn inspect_garden_item_in_chat(
     app: &mut App,
     layout_engine: &mut LayoutEngine,
 ) {
+    if matches!(app.state, AppState::Confirming(_)) {
+        return;
+    }
     focus_chat_pane(layout_engine);
     let clean_path = if path.is_empty() { "." } else { path };
     app.input = format!("/analyze {clean_path}");
@@ -4765,6 +5039,9 @@ pub(crate) fn apply_garden_action_with_gen(
             layout_engine.toggle_zoom();
         }
         GardenAction::ReturnToChat => {
+            if matches!(app.state, AppState::Confirming(_)) {
+                app.on_escape();
+            }
             focus_chat_pane(layout_engine);
             with_dashboard_state(shared_state, |state| {
                 state.status_message = "Ready".to_string();
@@ -4820,9 +5097,24 @@ pub(crate) fn copy_target_to_clipboard(
         _ => ("full transcript", format_transcript_for_export(app)),
     };
 
-    let export_dir = cwd.join(".selfware").join("exports");
-    let _ = std::fs::create_dir_all(&export_dir);
-    let _ = std::fs::write(export_dir.join("last-clipboard.txt"), &payload);
+    let export_mirror_path = cwd
+        .join(".selfware")
+        .join("exports")
+        .join("last-clipboard.txt");
+    let export_mirror_ok = (|| -> Option<&'static str> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(cwd).ok()?;
+        write_tui_file_safely(&export_mirror_path, payload.as_bytes(), 0o600).ok()?;
+        let expected_parent = std::fs::canonicalize(cwd)
+            .ok()?
+            .join(".selfware")
+            .join("exports");
+        if std::fs::canonicalize(&export_mirror_path).ok()?.parent()
+            != Some(expected_parent.as_path())
+        {
+            return None;
+        }
+        Some(".selfware/exports/last-clipboard.txt")
+    })();
     let clip_mirror = write_clipboard_mirror_file(cwd, &payload);
 
     let line_count = payload.lines().count().max(1);
@@ -4830,8 +5122,12 @@ pub(crate) fn copy_target_to_clipboard(
 
     match write_system_clipboard(&payload) {
         Ok(backend) => {
+            let mirror_suffix = match export_mirror_ok.or(clip_mirror) {
+                Some(path) => format!(" · mirror: `{path}`"),
+                None => " · local mirror skipped (symlink/untrusted path)".to_string(),
+            };
             let msg = format!(
-                "📋 Copied **{label}** to clipboard ({char_count} chars, {line_count} lines via `{backend}` · mirror: `.selfware/exports/last-clipboard.txt`)."
+                "📋 Copied **{label}** to clipboard ({char_count} chars, {line_count} lines via `{backend}`{mirror_suffix})."
             );
             app.add_system_message(&msg);
             with_dashboard_state(shared_state, |state| {
@@ -4846,21 +5142,37 @@ pub(crate) fn copy_target_to_clipboard(
             msg
         }
         Err(err) => {
-            let mirror_label = clip_mirror.unwrap_or(".selfware/exports/last-clipboard.txt");
-            let msg = format!(
-                "⚠️ OS clipboard unavailable ({err}) — saved **{label}** ({char_count} chars, {line_count} lines) to `{mirror_label}` (and `.selfware/exports/last-clipboard.txt`)."
-            );
-            app.add_system_message(&msg);
-            with_dashboard_state(shared_state, |state| {
-                state.status_message = format!("Saved {label} -> {mirror_label}");
-                state.log(
-                    LogLevel::Warning,
-                    &format!(
-                        "OS clipboard unavailable ({err}); mirrored {label} ({char_count} chars) to {mirror_label}"
-                    ),
+            if let Some(mirror_label) = clip_mirror.or(export_mirror_ok) {
+                let extra = if clip_mirror.is_some() && export_mirror_ok.is_some() {
+                    " (and `.selfware/exports/last-clipboard.txt`)"
+                } else {
+                    ""
+                };
+                let msg = format!(
+                    "⚠️ OS clipboard unavailable ({err}) — saved **{label}** ({char_count} chars, {line_count} lines) to `{mirror_label}`{extra}."
                 );
-            });
-            msg
+                app.add_system_message(&msg);
+                with_dashboard_state(shared_state, |state| {
+                    state.status_message = format!("Saved {label} -> {mirror_label}");
+                    state.log(
+                        LogLevel::Warning,
+                        &format!(
+                            "OS clipboard unavailable ({err}); mirrored {label} ({char_count} chars) to {mirror_label}"
+                        ),
+                    );
+                });
+                msg
+            } else {
+                let msg = format!(
+                    "⚠️ Failed to copy **{label}**: OS clipboard unavailable ({err}) and local mirror write was refused (symlink or invalid path)."
+                );
+                app.add_system_message(&msg);
+                with_dashboard_state(shared_state, |state| {
+                    state.status_message = format!("Copy {label} failed");
+                    state.log(LogLevel::Warning, &msg);
+                });
+                msg
+            }
         }
     }
 }
@@ -4881,7 +5193,11 @@ pub(crate) fn dispatch_tui_paste_event(
     app: &mut App,
     shared_state: &SharedDashboardState,
 ) -> bool {
-    if show_help || has_pending_permission || has_phi_arena_modal {
+    if show_help
+        || has_pending_permission
+        || has_phi_arena_modal
+        || matches!(app.state, AppState::Confirming(_))
+    {
         return false;
     }
     if let Some(pane) = tasks_pane {
@@ -5183,8 +5499,6 @@ pub(crate) fn export_session_data(
         }
     };
 
-    let export_dir = cwd.join(".selfware").join("exports");
-    let _ = std::fs::create_dir_all(&export_dir);
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
 
     let default_filename = match kind {
@@ -5207,9 +5521,6 @@ pub(crate) fn export_session_data(
     } else {
         cwd.join(&rel_target)
     };
-    if let Some(parent) = full_target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
 
     let content = match kind {
         "json" => {
@@ -5266,7 +5577,31 @@ pub(crate) fn export_session_data(
         _ => crate::safety::redact::redact_secrets(&format_transcript_for_export(app)).into_owned(),
     };
 
-    match std::fs::write(&full_target, &content) {
+    let write_res = (|| -> std::io::Result<()> {
+        if !rel_target.is_absolute() {
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(cwd)?;
+        }
+        write_tui_file_safely(&full_target, content.as_bytes(), 0o600)?;
+        if custom_path.is_empty() {
+            let expected_export_dir = std::fs::canonicalize(cwd)?
+                .join(".selfware")
+                .join("exports");
+            if std::fs::canonicalize(&full_target)?.parent() != Some(expected_export_dir.as_path())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "export path {} escaped canonical export directory {}",
+                        full_target.display(),
+                        expected_export_dir.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    })();
+
+    match write_res {
         Ok(()) => {
             let display_path = rel_target.to_string_lossy().replace('\\', "/");
             let clip_res = write_system_clipboard(&content);
@@ -5483,6 +5818,10 @@ pub(crate) fn handle_dashboard_mouse_event_with_gen(
 ) -> bool {
     use crossterm::event::{MouseButton, MouseEventKind};
 
+    if matches!(app.state, AppState::Confirming(_)) {
+        return false;
+    }
+
     let target = layout_engine.pane_at(term_area, mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -5657,12 +5996,43 @@ pub(crate) fn handle_dashboard_mouse_event_with_gen(
 /// Reload what the Tasks pane shows: the event log, the resource registry
 /// (read-only listing), the in-process live task and, when `journal`, the
 /// task descriptions from the checkpoint journal (slower; on open only).
+/// Returns an optional warning string when reading or parsing the event log
+/// encountered errors so the Tasks pane surfaces the failure instead of
+/// claiming `" (nothing recorded yet)"`.
 fn refresh_tasks_inputs(
     inputs: &mut tasks_view::TasksInputs,
     control: &crate::lifecycle::control::TaskControl,
     journal: bool,
-) {
-    inputs.records = crate::lifecycle::EventLog::default_location().read_all().0;
+) -> Option<String> {
+    refresh_tasks_inputs_from_log(
+        &crate::lifecycle::EventLog::default_location(),
+        inputs,
+        control,
+        journal,
+    )
+}
+
+pub(crate) fn refresh_tasks_inputs_from_log(
+    log: &crate::lifecycle::EventLog,
+    inputs: &mut tasks_view::TasksInputs,
+    control: &crate::lifecycle::control::TaskControl,
+    journal: bool,
+) -> Option<String> {
+    let (records, skipped, read_errors) = log.read_all_detailed();
+    inputs.records = records;
+    let log_warning = if !read_errors.is_empty() && skipped > 0 {
+        Some(format!(
+            "{}; {} corrupt line(s) skipped",
+            read_errors.join("; "),
+            skipped
+        ))
+    } else if !read_errors.is_empty() {
+        Some(read_errors.join("; "))
+    } else if skipped > 0 {
+        Some(format!("{skipped} corrupt/unparseable record line(s)"))
+    } else {
+        None
+    };
     inputs.resources =
         tasks_view::resource_rows_from_registry(crate::resources::ResourceRegistry::global());
     inputs.live = control.snapshot();
@@ -5699,6 +6069,7 @@ fn refresh_tasks_inputs(
             .map(|t| (t.task_id, t.task_description))
             .collect();
     }
+    log_warning
 }
 
 /// Drain the resources the Tasks pane asked to reap through the teardown
@@ -6348,3 +6719,129 @@ pub(crate) fn parse_step_status(message: &str) -> Option<usize> {
 #[cfg(test)]
 #[path = "../../../tests/unit/ui/tui/mod_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod slice10_tui_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn tui_exports_and_clipboard_captures_reject_symlinked_ancestors_and_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "original-victim").unwrap();
+
+        // 1. Symlinked `.selfware` directory refuses export, copy mirror, and clipboard image capture!
+        let cwd_sym_sw = tmp.path().join("ws_sym_sw");
+        std::fs::create_dir_all(&cwd_sym_sw).unwrap();
+        symlink(&outside, cwd_sym_sw.join(".selfware")).unwrap();
+
+        assert!(write_clipboard_mirror_file(&cwd_sym_sw, "secret").is_none());
+        assert!(!outside.join("clipboard").exists());
+
+        let mut app = App::new("test-model");
+        app.add_assistant_message("assistant reply");
+        let garden = GardenView::new();
+        let shared: SharedDashboardState = Arc::new(Mutex::new(DashboardState::new("test-model")));
+        let export_msg = export_session_data("transcript", &cwd_sym_sw, &mut app, &garden, &shared);
+        assert!(
+            export_msg.contains("Failed to export"),
+            "export through symlinked .selfware must fail: {export_msg}"
+        );
+        assert!(!outside.join("exports").exists());
+
+        let captured = capture_clipboard_image_with(&cwd_sym_sw, "clipboard-test.png", |stage| {
+            std::fs::write(stage, b"\x89PNG\r\n\x1a\nfake")
+        });
+        assert!(
+            captured.is_none(),
+            "clipboard image capture through symlinked .selfware must return None"
+        );
+        assert!(!outside.join("clipboard").exists());
+
+        // 2. Planted symlink at `last-clipboard.txt`, custom export target, or custom export parent is refused!
+        let cwd_real = tmp.path().join("ws_real");
+        std::fs::create_dir_all(cwd_real.join(".selfware/exports")).unwrap();
+        std::fs::create_dir_all(cwd_real.join(".selfware/clipboard")).unwrap();
+        symlink(
+            &victim,
+            cwd_real.join(".selfware/exports/last-clipboard.txt"),
+        )
+        .unwrap();
+        symlink(
+            &victim,
+            cwd_real.join(".selfware/clipboard/last-clipboard.txt"),
+        )
+        .unwrap();
+
+        let copy_msg = copy_target_to_clipboard("last", &cwd_real, &mut app, &garden, &shared);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original-victim");
+        assert!(
+            !copy_msg.contains("saved **last message**"),
+            "must not claim local mirror saved when symlinked targets were refused: {copy_msg}"
+        );
+
+        let sym_custom = cwd_real.join("custom_export.md");
+        symlink(&victim, &sym_custom).unwrap();
+        let custom_msg = export_session_data(
+            "transcript custom_export.md",
+            &cwd_real,
+            &mut app,
+            &garden,
+            &shared,
+        );
+        assert!(
+            custom_msg.contains("Failed to export"),
+            "symlinked custom export target must fail: {custom_msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original-victim");
+
+        symlink(&outside, cwd_real.join("sym_parent")).unwrap();
+        let parent_msg = export_session_data(
+            "transcript sym_parent/sub/out.md",
+            &cwd_real,
+            &mut app,
+            &garden,
+            &shared,
+        );
+        assert!(
+            parent_msg.contains("Failed to export"),
+            "symlinked custom export parent must fail: {parent_msg}"
+        );
+        assert!(!outside.join("sub").exists());
+
+        // 3. Planted symlink at `clipboard-test.png` is refused without overwriting victim!
+        symlink(
+            &victim,
+            cwd_real.join(".selfware/clipboard/clipboard-test.png"),
+        )
+        .unwrap();
+        let captured_sym_dest =
+            capture_clipboard_image_with(&cwd_real, "clipboard-test.png", |stage| {
+                std::fs::write(stage, b"\x89PNG\r\n\x1a\nfake")
+            });
+        assert!(captured_sym_dest.is_none());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original-victim");
+
+        // 4. Real clean workspace succeeds for both export and clipboard image capture.
+        let cwd_clean = tmp.path().join("ws_clean");
+        std::fs::create_dir_all(&cwd_clean).unwrap();
+        let ok_export = export_session_data("transcript", &cwd_clean, &mut app, &garden, &shared);
+        assert!(
+            ok_export.contains("Exported **transcript**"),
+            "clean export must succeed: {ok_export}"
+        );
+        let ok_cap = capture_clipboard_image_with(&cwd_clean, "clipboard-ok.png", |stage| {
+            std::fs::write(stage, b"\x89PNG\r\n\x1a\nfake")
+        });
+        assert_eq!(
+            ok_cap,
+            Some(std::path::PathBuf::from(
+                ".selfware/clipboard/clipboard-ok.png"
+            ))
+        );
+    }
+}

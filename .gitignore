@@ -41,6 +41,7 @@ Thumbs.db
 /benchmark_results/
 /benchmark_results_*/
 /models/
+/data/
 /benchmark_suite_*/
 /parallel_results/
 /parallel_dev_tests/
@@ -161,3 +162,8 @@ mobile/android/SelfwareSubstrate/app/src/main/assets/models/*.onnx
 mobile/android/SelfwareSubstrate/app/src/main/assets/models/*.onnx_data
 mobile/android/SelfwareSubstrate/app/src/main/assets/models/tokenizer.json
 mobile/android/SelfwareSubstrate/app/src/main/assets/models/config.json
+
+# Local recon / pen-test / e2e scratch files (never commit)
+docs/hack.py
+docs/.sw_e2e_scratch_*/
+scripts/*hydra*

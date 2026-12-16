@@ -73,6 +73,52 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn ensure_verified_dir(dir: &Path) -> Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)
+        .with_context(|| format!("validating directory {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)
+        .with_context(|| format!("re-validating directory {}", dir.display()))?;
+    Ok(())
+}
+
+fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+        .with_context(|| format!("validating parent directory for {}", path.display()))?;
+    crate::session::checkpoint::write_bytes_atomically(path, bytes, 0o644)
+        .with_context(|| format!("atomically writing {}", path.display()))?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+        .with_context(|| format!("re-validating parent directory for {}", path.display()))?;
+    Ok(())
+}
+
+fn reject_non_regular_pred_if_present(pred_path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(pred_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "refusing symlink or non-regular pred path: {}",
+                    pred_path.display()
+                );
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", pred_path.display())),
+    }
+}
+
+fn ensure_empty_pred_checked(pred_path: &Path) -> Result<()> {
+    if !reject_non_regular_pred_if_present(pred_path)? {
+        write_file_atomic_checked(pred_path, b"")?;
+    }
+    Ok(())
+}
+
 fn opts_to_snapshot(opts: &SwebenchProOpts) -> SwebenchProOptsSnapshot {
     SwebenchProOptsSnapshot {
         quants: opts.quants.clone(),
@@ -379,8 +425,7 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
         bail!("no valid quants supplied");
     }
 
-    std::fs::create_dir_all(&opts.output)
-        .with_context(|| format!("creating {}", opts.output.display()))?;
+    ensure_verified_dir(&opts.output)?;
 
     eprintln!("loading SWE-bench Pro dataset...");
     let instances = load_instances(
@@ -430,9 +475,9 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
             None,
         )
     };
-    std::fs::write(
+    write_file_atomic_checked(
         &plan_path,
-        serde_json::to_vec_pretty(&json!({
+        &serde_json::to_vec_pretty(&json!({
             "started_at": Utc::now().to_rfc3339(),
             "quants": valid_quants,
             "instance_ids": instances.iter().map(|i| &i.instance_id).collect::<Vec<_>>(),
@@ -622,9 +667,9 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
                     if let Ok(mut plan) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                         if let Some(obj) = plan.as_object_mut() {
                             obj.insert("detected_backend".into(), backend.into());
-                            let _ = std::fs::write(
+                            let _ = write_file_atomic_checked(
                                 &plan_path,
-                                serde_json::to_vec_pretty(&plan).unwrap_or_default(),
+                                &serde_json::to_vec_pretty(&plan).unwrap_or_default(),
                             );
                         }
                     }
@@ -929,13 +974,10 @@ fn record_boot_failure(
     reason: &str,
 ) -> Result<PerRunResult> {
     let trial_dir = trial_dir_for(&opts.output, &spec.label, &inst.instance_id, trial);
-    std::fs::create_dir_all(&trial_dir)
-        .with_context(|| format!("creating {}", trial_dir.display()))?;
+    ensure_verified_dir(&trial_dir)?;
     let pred_path = trial_dir.join(format!("{}.pred", inst.instance_id));
     // Touch an empty pred so downstream tooling expecting the file finds it.
-    if !pred_path.exists() {
-        std::fs::write(&pred_path, "")?;
-    }
+    ensure_empty_pred_checked(&pred_path)?;
     let result = PerRunResult {
         instance_id: inst.instance_id.clone(),
         quant: spec.label.clone(),
@@ -969,9 +1011,9 @@ fn run_one_candidate(
     candidate: u32,
     candidate_dir: &Path,
 ) -> Result<PerRunResult> {
-    std::fs::create_dir_all(candidate_dir)
-        .with_context(|| format!("creating {}", candidate_dir.display()))?;
+    ensure_verified_dir(candidate_dir)?;
     let pred_path = candidate_dir.join(format!("{}.pred", inst.instance_id));
+    let pred_exists = reject_non_regular_pred_if_present(&pred_path)?;
 
     let run_id = if candidate > 0 {
         format!(
@@ -983,7 +1025,7 @@ fn run_one_candidate(
     };
     let mut run_trace = RunTrace::new(run_id, inst.instance_id.clone(), spec.label.clone(), trial);
 
-    if opts.skip_existing && pred_path.exists() {
+    if opts.skip_existing && pred_exists {
         eprintln!(
             "  → {} (trial {} candidate {}): SKIP (pred exists)",
             inst.instance_id, trial, candidate
@@ -1037,9 +1079,7 @@ fn run_one_candidate(
     if let Err(e) = clone_instance(&inst.repo, &inst.base_commit, &workdir) {
         eprintln!("    clone failed: {}", e);
         let pred_path = candidate_dir.join(format!("{}.pred", inst.instance_id));
-        if !pred_path.exists() {
-            std::fs::write(&pred_path, "")?;
-        }
+        ensure_empty_pred_checked(&pred_path)?;
         let result = PerRunResult {
             instance_id: inst.instance_id.clone(),
             quant: spec.label.clone(),
@@ -1102,10 +1142,10 @@ fn run_one_candidate(
         }
     }
 
-    std::fs::write(candidate_dir.join("prompt.txt"), &prompt)?;
-    std::fs::write(
-        candidate_dir.join("instance.json"),
-        serde_json::to_vec_pretty(inst)?,
+    write_file_atomic_checked(&candidate_dir.join("prompt.txt"), prompt.as_bytes())?;
+    write_file_atomic_checked(
+        &candidate_dir.join("instance.json"),
+        &serde_json::to_vec_pretty(inst)?,
     )?;
 
     let log_path = candidate_dir.join("agent.log");
@@ -1134,7 +1174,7 @@ fn run_one_candidate(
         eprintln!("    git diff failed: {}", e);
         String::new()
     });
-    std::fs::write(&pred_path, &patch)?;
+    write_file_atomic_checked(&pred_path, patch.as_bytes())?;
 
     let (patch_lines, patch_bytes) = outcome
         .parsed_result
@@ -1220,9 +1260,9 @@ fn run_one(
     trial: u32,
 ) -> Result<(PerRunResult, Vec<PerRunResult>)> {
     let trial_dir = trial_dir_for(&opts.output, &spec.label, &inst.instance_id, trial);
-    std::fs::create_dir_all(&trial_dir)
-        .with_context(|| format!("creating {}", trial_dir.display()))?;
+    ensure_verified_dir(&trial_dir)?;
     let trial_pred = trial_dir.join(format!("{}.pred", inst.instance_id));
+    let trial_pred_exists = reject_non_regular_pred_if_present(&trial_pred)?;
 
     // Legacy path: single candidate directly in trial_dir.
     if opts.candidates <= 1 {
@@ -1231,7 +1271,7 @@ fn run_one(
     }
 
     // Multi-candidate path.
-    if opts.skip_existing && trial_pred.exists() {
+    if opts.skip_existing && trial_pred_exists {
         eprintln!(
             "  → {} (trial {}): SKIP (pred exists)",
             inst.instance_id, trial
@@ -1290,9 +1330,7 @@ fn run_one(
 
     if candidate_results.is_empty() {
         // All candidates failed — synthesise a failure result for the trial.
-        if !trial_pred.exists() {
-            std::fs::write(&trial_pred, "")?;
-        }
+        ensure_empty_pred_checked(&trial_pred)?;
         let synthetic = PerRunResult {
             instance_id: inst.instance_id.clone(),
             quant: spec.label.clone(),
@@ -1368,8 +1406,16 @@ fn run_one(
         );
     }
 
-    // Promote the frozen selection's patch to trial-level pred.
-    std::fs::copy(&best.pred_path, &trial_pred)?;
+    // Promote the frozen selection's patch to trial-level pred without following symlinks.
+    if !reject_non_regular_pred_if_present(&best.pred_path)? {
+        bail!(
+            "missing selected candidate pred {}",
+            best.pred_path.display()
+        );
+    }
+    let best_patch = std::fs::read(&best.pred_path)
+        .with_context(|| format!("reading {}", best.pred_path.display()))?;
+    write_file_atomic_checked(&trial_pred, &best_patch)?;
 
     let synthetic = PerRunResult {
         instance_id: inst.instance_id.clone(),
@@ -1629,8 +1675,7 @@ fn evaluate_single_pred(
         );
     }
 
-    std::fs::create_dir_all(output_dir)
-        .with_context(|| format!("creating {}", output_dir.display()))?;
+    ensure_verified_dir(output_dir)?;
 
     let eval_script = opts
         .official_eval_script
@@ -1669,7 +1714,7 @@ fn evaluate_single_pred(
             let source = if kept.is_empty() {
                 &raw_sample_path
             } else {
-                std::fs::write(&filtered_path, kept)?;
+                write_file_atomic_checked(&filtered_path, kept.as_bytes())?;
                 &filtered_path
             };
             prepare_official_eval_sample(source, &normalized_path)?
@@ -1690,9 +1735,9 @@ fn evaluate_single_pred(
         prefix: String,
     }
     let patch_path = output_dir.join("patches.json");
-    std::fs::write(
+    write_file_atomic_checked(
         &patch_path,
-        serde_json::to_vec_pretty(&vec![SinglePred {
+        &serde_json::to_vec_pretty(&vec![SinglePred {
             instance_id: inst.instance_id.clone(),
             patch,
             prefix: "candidate".into(),
@@ -2312,8 +2357,7 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
     }
 
     let eval_root = output_root.join("eval");
-    std::fs::create_dir_all(&eval_root)
-        .with_context(|| format!("creating {}", eval_root.display()))?;
+    ensure_verified_dir(&eval_root)?;
     let normalized_raw_sample_path = prepare_official_eval_sample(
         &raw_sample_path,
         &eval_root.join("raw_sample.normalized.jsonl"),
@@ -2326,8 +2370,7 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
     for (quant, quant_runs) in by_quant {
         let safe_quant = safe_path_component(&quant);
         let eval_dir = eval_root.join(&safe_quant).join("trial_best");
-        std::fs::create_dir_all(&eval_dir)
-            .with_context(|| format!("creating {}", eval_dir.display()))?;
+        ensure_verified_dir(&eval_dir)?;
         let patch_path = eval_dir.join("patches.json");
 
         let mut preds = Vec::new();
@@ -2339,7 +2382,7 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
                 prefix: safe_quant.clone(),
             });
         }
-        std::fs::write(&patch_path, serde_json::to_vec_pretty(&preds)?)?;
+        write_file_atomic_checked(&patch_path, &serde_json::to_vec_pretty(&preds)?)?;
         let patch_path = patch_path
             .canonicalize()
             .with_context(|| format!("resolving {}", patch_path.display()))?;
@@ -2384,9 +2427,9 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         } else {
             String::from_utf8_lossy(&output.stderr).trim().to_string()
         };
-        std::fs::write(
-            eval_dir.join("eval_invocation.json"),
-            serde_json::to_vec_pretty(&json!({
+        write_file_atomic_checked(
+            &eval_dir.join("eval_invocation.json"),
+            &serde_json::to_vec_pretty(&json!({
                 "script": &opts.official_eval_script,
                 "resolved_script": &eval_script,
                 "raw_sample_path": &normalized_raw_sample_path,
@@ -2445,9 +2488,9 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
 
     let total_evaluated: usize = summaries.iter().map(|s| s.evaluated).sum();
     let total_resolved: usize = summaries.iter().map(|s| s.resolved).sum();
-    std::fs::write(
-        eval_root.join("official_eval_summary.json"),
-        serde_json::to_vec_pretty(&json!({
+    write_file_atomic_checked(
+        &eval_root.join("official_eval_summary.json"),
+        &serde_json::to_vec_pretty(&json!({
             "generated_at": Utc::now().to_rfc3339(),
             "total_evaluated": total_evaluated,
             "total_resolved": total_resolved,
@@ -2510,11 +2553,10 @@ fn prepare_official_eval_sample(input: &Path, output: &Path) -> Result<PathBuf> 
         normalized.push('\n');
     }
 
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_verified_dir(parent)?;
     }
-    std::fs::write(output, normalized)
+    write_file_atomic_checked(output, normalized.as_bytes())
         .with_context(|| format!("writing normalized raw sample {}", output.display()))?;
     output
         .canonicalize()
@@ -2552,3 +2594,129 @@ fn eval_list_literal(value: &serde_json::Value) -> String {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/swebench_pro/runner/runner_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn sample_instance() -> Instance {
+        Instance {
+            instance_id: "demo-1".into(),
+            repo: "octocat/hello-world".into(),
+            base_commit: "deadbeef".into(),
+            problem_statement: "fix bug".into(),
+            fail_to_pass: serde_json::json!([]),
+            selected_test_files_to_run: serde_json::json!([]),
+            repo_language: Some("python".into()),
+            extra: Default::default(),
+        }
+    }
+
+    fn sample_quant() -> QuantSpec {
+        use super::super::catalog::{BackendProfile, ThinkingPolicy};
+        QuantSpec {
+            label: "q1".into(),
+            gguf: "test.gguf".into(),
+            alias: "q1".into(),
+            mmproj: "mmproj.gguf".into(),
+            name: "Q1".into(),
+            ctx: 65_536,
+            max_parallel: 1,
+            kv_cache_type: "q8_0".into(),
+            tensor_split: None,
+            temperature: 0.7,
+            thinking_policy: ThinkingPolicy::Disable,
+            backend: BackendProfile::LlamaCpp,
+        }
+    }
+
+    fn sample_opts(output: PathBuf) -> SwebenchProOpts {
+        SwebenchProOpts {
+            quants: vec!["q1".into()],
+            instance_ids: vec![],
+            instances: 1,
+            scenario_timeout: Duration::from_secs(1),
+            ctx: 65_536,
+            parallel: 1,
+            concurrency: 1,
+            trials: 1,
+            candidates: 1,
+            output,
+            selfware_bin: PathBuf::from("/usr/bin/true"),
+            skip_existing: false,
+            llama_opts: LlamaServerOpts::default(),
+            endpoint: Some("http://127.0.0.1:8000/v1".into()),
+            instances_jsonl: None,
+            prompt_mode: "official".into(),
+            prompt_profile: "swebench_pro".into(),
+            official_eval: false,
+            official_eval_script: PathBuf::from("eval.py"),
+            official_eval_raw_sample_path: PathBuf::from("sample.jsonl"),
+            official_eval_scripts_dir: PathBuf::from("scripts"),
+            official_eval_dockerhub_username: "local".into(),
+            official_eval_num_workers: 1,
+            official_eval_use_local_docker: true,
+            official_eval_redo: false,
+            official_eval_block_network: false,
+            resume: false,
+            force_rerun: false,
+        }
+    }
+
+    #[test]
+    fn runner_writers_reject_planted_pred_symlinks_and_ancestor_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.pred");
+        std::fs::write(&outside_file, b"OUTSIDE_PRED_SENTINEL").unwrap();
+
+        let sym_anc = tmp.path().join("sym_anc");
+        symlink(&outside_dir, &sym_anc).unwrap();
+
+        let inst = sample_instance();
+        let spec = sample_quant();
+
+        // 1. record_boot_failure under symlinked output ancestor -> fails before create_dir_all.
+        let bad_opts = sample_opts(sym_anc.join("sweep"));
+        assert!(record_boot_failure(&bad_opts, &spec, &inst, 1, "boom").is_err());
+        assert!(!outside_dir.join("sweep").exists());
+
+        // 2. Planted .pred symlink (existing target and dangling target) -> fails closed.
+        let real_out = tmp.path().join("real_out");
+        let trial_dir = trial_dir_for(&real_out, &spec.label, &inst.instance_id, 1);
+        std::fs::create_dir_all(&trial_dir).unwrap();
+        let planted_pred = trial_dir.join("demo-1.pred");
+        symlink(&outside_file, &planted_pred).unwrap();
+        let real_opts = sample_opts(real_out.clone());
+        assert!(record_boot_failure(&real_opts, &spec, &inst, 1, "boom").is_err());
+        assert_eq!(
+            std::fs::read(&outside_file).unwrap(),
+            b"OUTSIDE_PRED_SENTINEL"
+        );
+
+        std::fs::remove_file(&planted_pred).unwrap();
+        let dangling_target = outside_dir.join("dangling_created.pred");
+        symlink(&dangling_target, &planted_pred).unwrap();
+        assert!(record_boot_failure(&real_opts, &spec, &inst, 1, "boom").is_err());
+        assert!(!dangling_target.exists());
+
+        // 3. prepare_official_eval_sample rejects ancestor symlinks and planted file symlinks.
+        let sample_in = tmp.path().join("sample.jsonl");
+        std::fs::write(&sample_in, "{\"instance_id\":\"demo-1\"}\n").unwrap();
+        assert!(
+            prepare_official_eval_sample(&sample_in, &sym_anc.join("eval").join("norm.jsonl"))
+                .is_err()
+        );
+        assert!(!outside_dir.join("eval").exists());
+
+        let planted_norm = tmp.path().join("planted_norm.jsonl");
+        symlink(&outside_file, &planted_norm).unwrap();
+        assert!(prepare_official_eval_sample(&sample_in, &planted_norm).is_err());
+        assert_eq!(
+            std::fs::read(&outside_file).unwrap(),
+            b"OUTSIDE_PRED_SENTINEL"
+        );
+    }
+}

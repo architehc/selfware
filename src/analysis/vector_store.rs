@@ -3,8 +3,8 @@
 //! Semantic vector storage for code search and memory.
 //! Local-first design - no external server required.
 //!
-//! Uses HNSW (Hierarchical Navigable Small World) graphs via `hnsw_rs`
-//! for O(log N) approximate nearest-neighbour search.
+//! Uses exact cosine similarity search over L2-normalized embeddings
+//! with soft-delete tombstones and automatic compaction.
 //!
 //! Features:
 //! - Code chunking strategies (functions, structs, modules)
@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -797,26 +797,20 @@ impl EmbeddingProvider for TfIdfEmbeddingProvider {
     }
 }
 
-/// Default ef_search value for HNSW queries (width of the lowest-level search).
-const HNSW_EF_SEARCH: usize = 50;
-
-/// Vector index backed by HNSW (Hierarchical Navigable Small World) graphs.
+/// In-memory vector index backed by exact cosine similarity over L2-normalized embeddings.
 ///
-/// Uses `hnsw_rs` for O(log N) approximate nearest-neighbour search.
 /// Deletions are handled via a soft-delete set that filters results;
-/// the index is compacted (rebuilt) when the deletion ratio exceeds 30%.
+/// the index is compacted when the deletion ratio exceeds 30%.
 pub struct VectorIndex {
     /// Embeddings (row-major, L2-normalized at insert time).
-    /// Kept for serialization and integrity checks.
+    /// Kept for search, serialization, and integrity checks.
     embeddings: Vec<Vec<f32>>,
     /// Chunk IDs corresponding to each embedding slot.
     chunk_ids: Vec<String>,
     /// Expected embedding dimension.
     dimension: usize,
-    /// HNSW graph.  `None` until the first valid vector is inserted.
-    hnsw: Option<hnsw_rs::hnsw::Hnsw<'static, f32, hnsw_rs::anndists::dist::DistCosine>>,
-    /// Indices that have been logically deleted but still live in the HNSW
-    /// graph.  Filtered out at query time and compacted periodically.
+    /// Indices that have been logically deleted. Filtered out at query time
+    /// and compacted periodically.
     deleted: HashSet<usize>,
 }
 
@@ -827,14 +821,13 @@ impl VectorIndex {
             embeddings: Vec::new(),
             chunk_ids: Vec::new(),
             dimension,
-            hnsw: None,
             deleted: HashSet::new(),
         }
     }
 
     /// Number of live (non-deleted) entries.
     pub fn len(&self) -> usize {
-        self.embeddings.len() - self.deleted.len()
+        self.embeddings.len().saturating_sub(self.deleted.len())
     }
 
     /// Whether the index contains zero live entries.
@@ -859,8 +852,8 @@ impl VectorIndex {
 
     /// Add an embedding to the index.
     ///
-    /// The embedding is L2-normalized at insert time so that the HNSW
-    /// dot-product distance equals cosine distance.
+    /// The embedding is L2-normalized at insert time so that dot-product
+    /// similarity equals cosine similarity.
     pub fn add(&mut self, chunk_id: String, mut embedding: Vec<f32>) -> Result<()> {
         if embedding.len() != self.dimension {
             return Err(anyhow!(
@@ -872,22 +865,6 @@ impl VectorIndex {
 
         Self::l2_normalize(&mut embedding);
 
-        let idx = self.embeddings.len();
-        // Only insert into HNSW if the vector is finite (no NaN/Inf).
-        let is_finite = embedding.iter().all(|v| v.is_finite());
-        if is_finite {
-            let hnsw = self.hnsw.get_or_insert_with(|| {
-                hnsw_rs::hnsw::Hnsw::new(
-                    16,  // max_nb_connection
-                    256, // max_elements hint (will grow automatically)
-                    16,  // max_layer
-                    200, // ef_construction
-                    hnsw_rs::anndists::dist::DistCosine,
-                )
-            });
-            hnsw.insert((&embedding, idx));
-        }
-
         self.embeddings.push(embedding);
         self.chunk_ids.push(chunk_id);
         Ok(())
@@ -896,8 +873,8 @@ impl VectorIndex {
     /// Remove an embedding by chunk ID.
     ///
     /// The entry is soft-deleted (filtered from search results).
-    /// When the fraction of deleted entries exceeds 30 %, the HNSW
-    /// graph is compacted automatically on the next `search()`.
+    /// When the fraction of deleted entries exceeds 30%, the index
+    /// is compacted automatically.
     pub fn remove(&mut self, chunk_id: &str) {
         if let Some(pos) = self
             .chunk_ids
@@ -919,38 +896,48 @@ impl VectorIndex {
     /// Returns `(chunk_id, cosine_similarity)` pairs sorted by
     /// descending similarity.
     pub fn search(&self, query: &[f32], k: usize) -> Vec<(String, f32)> {
-        if query.len() != self.dimension || k == 0 {
+        if query.len() != self.dimension
+            || k == 0
+            || self.is_empty()
+            || !query.iter().all(|v| v.is_finite())
+        {
             return Vec::new();
         }
-
-        let hnsw = match self.hnsw.as_ref() {
-            Some(h) => h,
-            None => return Vec::new(),
-        };
 
         // Normalize the query so dot-product == cosine similarity.
         let mut normed = query.to_vec();
         Self::l2_normalize(&mut normed);
+        if !normed.iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
 
-        // Ask HNSW for extra candidates to compensate for deleted entries.
-        let extra = self.deleted.len().min(k * 2);
-        let ef = HNSW_EF_SEARCH.max(k + extra);
-        let neighbours = hnsw.search(&normed, k + extra, ef);
-
-        let mut results: Vec<(String, f32)> = neighbours
-            .into_iter()
-            .filter(|n| !self.deleted.contains(&n.d_id))
-            .map(|n| {
-                let similarity = 1.0 - n.distance; // DistCosine returns 1-cosine_similarity
-                (self.chunk_ids[n.d_id].clone(), similarity)
+        let mut scored: Vec<(usize, f32)> = self
+            .embeddings
+            .iter()
+            .enumerate()
+            .filter(|(idx, emb)| {
+                !self.deleted.contains(idx)
+                    && emb.len() == self.dimension
+                    && emb.iter().all(|v| v.is_finite())
             })
-            .take(k)
+            .map(|(idx, emb)| {
+                let distance = (1.0 - Self::dot_product(&normed, emb)).clamp(0.0, 2.0);
+                let similarity = 1.0 - distance;
+                (idx, similarity)
+            })
             .collect();
 
-        // HNSW already returns neighbours sorted by distance (ascending),
-        // which maps to similarity descending, but let us be explicit.
-        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        results
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(k);
+
+        scored
+            .into_iter()
+            .filter_map(|(idx, similarity)| {
+                self.chunk_ids
+                    .get(idx)
+                    .map(|chunk_id| (chunk_id.clone(), similarity))
+            })
+            .collect()
     }
 
     /// Clear the entire index.
@@ -958,10 +945,9 @@ impl VectorIndex {
         self.embeddings.clear();
         self.chunk_ids.clear();
         self.deleted.clear();
-        self.hnsw = None;
     }
 
-    /// Compact the index: rebuild the HNSW graph, dropping deleted entries.
+    /// Compact the index, dropping soft-deleted entries.
     ///
     /// Called automatically when the deletion ratio exceeds the threshold,
     /// but can also be invoked manually.
@@ -987,24 +973,6 @@ impl VectorIndex {
         self.embeddings = new_embeddings;
         self.chunk_ids = new_chunk_ids;
         self.deleted.clear();
-
-        // Rebuild the HNSW from scratch.
-        self.hnsw = None;
-        if !self.embeddings.is_empty() {
-            let hnsw = hnsw_rs::hnsw::Hnsw::new(
-                16,
-                self.embeddings.len().max(256),
-                16,
-                200,
-                hnsw_rs::anndists::dist::DistCosine,
-            );
-            for (i, emb) in self.embeddings.iter().enumerate() {
-                if emb.iter().all(|v| v.is_finite()) {
-                    hnsw.insert((emb, i));
-                }
-            }
-            self.hnsw = Some(hnsw);
-        }
     }
 
     // ------------------------------------------------------------------
@@ -1241,35 +1209,34 @@ impl CodeChunker {
 
     /// Chunk Rust code by functions, structs, etc.
     pub fn chunk_rust(&self, content: &str, file_path: &Path) -> Vec<CodeChunk> {
-        static PATTERNS: once_cell::sync::Lazy<Vec<(regex::Regex, ChunkType)>> =
-            once_cell::sync::Lazy::new(|| {
-                [
-                    (
-                        r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+"##,
-                        ChunkType::Function,
-                    ),
-                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+", ChunkType::Struct),
-                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+", ChunkType::Enum),
-                    (
-                        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+",
-                        ChunkType::Trait,
-                    ),
-                    (
-                        r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)",
-                        ChunkType::Impl,
-                    ),
-                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+", ChunkType::Module),
-                    (r"^\s*#\[(?:tokio::)?test", ChunkType::Test),
-                    (
-                        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(?:r#)?\w+\s*:",
-                        ChunkType::Constant,
-                    ),
-                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+", ChunkType::Import),
-                ]
-                .into_iter()
-                .filter_map(|(pat, ct)| regex::Regex::new(pat).ok().map(|re| (re, ct)))
-                .collect()
-            });
+        static PATTERNS: LazyLock<Vec<(regex::Regex, ChunkType)>> = LazyLock::new(|| {
+            [
+                (
+                    r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+"##,
+                    ChunkType::Function,
+                ),
+                (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+", ChunkType::Struct),
+                (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+", ChunkType::Enum),
+                (
+                    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+",
+                    ChunkType::Trait,
+                ),
+                (
+                    r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)",
+                    ChunkType::Impl,
+                ),
+                (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+", ChunkType::Module),
+                (r"^\s*#\[(?:tokio::)?test", ChunkType::Test),
+                (
+                    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(?:r#)?\w+\s*:",
+                    ChunkType::Constant,
+                ),
+                (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+", ChunkType::Import),
+            ]
+            .into_iter()
+            .filter_map(|(pat, ct)| regex::Regex::new(pat).ok().map(|re| (re, ct)))
+            .collect()
+        });
 
         let mut chunks = Vec::new();
         let lines: Vec<&str> = content.lines().collect();
@@ -1411,8 +1378,6 @@ impl CodeChunker {
 
     /// Extract symbol name from Rust code
     fn extract_rust_symbol(&self, content: &str, chunk_type: ChunkType) -> Option<String> {
-        use std::sync::LazyLock;
-
         static SYM_FN_RE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r"\bfn\s+(?:r#)?(\w+)").expect("invalid fn regex"));
         static SYM_STRUCT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -1902,6 +1867,8 @@ const VECTOR_STORE_MANIFEST_FILE: &str = ".vector-store-manifest.json";
 const VECTOR_STORE_COLLECTIONS_FILE: &str = "collections.json";
 const VECTOR_STORE_INDICES_FILE: &str = "indices.bin";
 const VECTOR_STORE_GENERATION_PREFIX: &str = ".vector-store-generation-";
+const PERSISTED_INDICES_MAGIC: &[u8; 4] = b"SWVI";
+const LEGACY_INDEX_MAGIC: &[u8; 4] = b"SWVL";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct VectorStoreManifest {
@@ -1915,17 +1882,318 @@ struct PersistedCollections {
     collections: HashMap<String, VectorCollection>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedVectorIndex {
-    dimension: usize,
-    embeddings: Vec<Vec<f32>>,
-    chunk_ids: Vec<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PersistedVectorIndex {
+    pub(crate) dimension: usize,
+    pub(crate) embeddings: Vec<Vec<f32>>,
+    pub(crate) chunk_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedIndices {
-    version: u32,
-    indices: HashMap<String, PersistedVectorIndex>,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PersistedIndices {
+    pub(crate) version: u32,
+    pub(crate) indices: HashMap<String, PersistedVectorIndex>,
+}
+
+struct BinaryWriter {
+    buf: Vec<u8>,
+}
+
+impl BinaryWriter {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn write_u32(&mut self, val: u32) {
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, val: u64) {
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, val: usize) -> Result<()> {
+        let raw = u64::try_from(val).context("usize exceeds u64 capacity")?;
+        self.write_u64(raw);
+        Ok(())
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<()> {
+        self.write_usize(s.len())?;
+        self.write_bytes(s.as_bytes());
+        Ok(())
+    }
+
+    fn write_f32_slice(&mut self, slice: &[f32]) -> Result<()> {
+        self.write_usize(slice.len())?;
+        self.buf
+            .reserve(slice.len().saturating_mul(std::mem::size_of::<f32>()));
+        for &v in slice {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn write_embeddings(&mut self, embeddings: &[Vec<f32>]) -> Result<()> {
+        self.write_usize(embeddings.len())?;
+        for emb in embeddings {
+            self.write_f32_slice(emb)?;
+        }
+        Ok(())
+    }
+
+    fn write_strings(&mut self, strings: &[String]) -> Result<()> {
+        self.write_usize(strings.len())?;
+        for s in strings {
+            self.write_str(s)?;
+        }
+        Ok(())
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+struct BinaryReader<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> BinaryReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, cursor: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.cursor)
+    }
+
+    fn position(&self) -> usize {
+        self.cursor
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .cursor
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("Binary index cursor overflow"))?;
+        if end > self.bytes.len() {
+            anyhow::bail!(
+                "Unexpected EOF in binary index at offset {} (needed {} bytes, have {})",
+                self.cursor,
+                len,
+                self.remaining()
+            );
+        }
+        let slice = &self.bytes[self.cursor..end];
+        self.cursor = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let slice = self.read_exact(N)?;
+        let mut arr = [0u8; N];
+        arr.copy_from_slice(slice);
+        Ok(arr)
+    }
+
+    fn expect_magic(&mut self, expected: &[u8; 4]) -> Result<()> {
+        let actual = self.read_array::<4>()?;
+        if actual != *expected {
+            anyhow::bail!("Invalid binary index magic header");
+        }
+        Ok(())
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_usize(&mut self) -> Result<usize> {
+        let raw = self.read_u64()?;
+        usize::try_from(raw).context("Binary index length exceeds platform usize")
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let len = self.read_usize()?;
+        let bytes = self.read_exact(len)?;
+        let s = std::str::from_utf8(bytes).context("Invalid UTF-8 string in binary index")?;
+        Ok(s.to_owned())
+    }
+
+    fn read_f32_vec(&mut self) -> Result<Vec<f32>> {
+        let count = self.read_usize()?;
+        let byte_len = count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| anyhow!("Float vector byte length overflow in binary index"))?;
+        let raw = self.read_exact(byte_len)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
+        }
+        Ok(out)
+    }
+
+    fn read_embeddings(&mut self) -> Result<Vec<Vec<f32>>> {
+        let count = self.read_usize()?;
+        let min_bytes = count
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| anyhow!("Embedding vector count overflow in binary index"))?;
+        if min_bytes > self.remaining() {
+            anyhow::bail!(
+                "Truncated embedding table in binary index (count {} exceeds remaining {} bytes)",
+                count,
+                self.remaining()
+            );
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_f32_vec()?);
+        }
+        Ok(out)
+    }
+
+    fn read_strings(&mut self) -> Result<Vec<String>> {
+        let count = self.read_usize()?;
+        let min_bytes = count
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| anyhow!("String table count overflow in binary index"))?;
+        if min_bytes > self.remaining() {
+            anyhow::bail!(
+                "Truncated string table in binary index (count {} exceeds remaining {} bytes)",
+                count,
+                self.remaining()
+            );
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_string()?);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn encode_persisted_indices_bytes(persisted: &PersistedIndices) -> Result<Vec<u8>> {
+    let mut writer = BinaryWriter::with_capacity(64);
+    writer.write_bytes(PERSISTED_INDICES_MAGIC);
+    writer.write_u32(persisted.version);
+    writer.write_usize(persisted.indices.len())?;
+
+    let mut entries: Vec<(&str, &PersistedVectorIndex)> = persisted
+        .indices
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    for (name, index) in entries {
+        writer.write_str(name)?;
+        writer.write_usize(index.dimension)?;
+        writer.write_embeddings(&index.embeddings)?;
+        writer.write_strings(&index.chunk_ids)?;
+    }
+    Ok(writer.into_inner())
+}
+
+fn read_persisted_indices_body(reader: &mut BinaryReader<'_>) -> Result<PersistedIndices> {
+    reader.expect_magic(PERSISTED_INDICES_MAGIC)?;
+    let version = reader.read_u32()?;
+    let map_count = reader.read_usize()?;
+    let min_entry_bytes = std::mem::size_of::<u64>() * 4;
+    let min_bytes = map_count
+        .checked_mul(min_entry_bytes)
+        .ok_or_else(|| anyhow!("Index map count overflow in binary index"))?;
+    if min_bytes > reader.remaining() {
+        anyhow::bail!(
+            "Truncated index map in binary index (count {} exceeds remaining {} bytes)",
+            map_count,
+            reader.remaining()
+        );
+    }
+
+    let mut indices = HashMap::with_capacity(map_count);
+    for _ in 0..map_count {
+        let name = reader.read_string()?;
+        let dimension = reader.read_usize()?;
+        let embeddings = reader.read_embeddings()?;
+        let chunk_ids = reader.read_strings()?;
+        if indices
+            .insert(
+                name.clone(),
+                PersistedVectorIndex {
+                    dimension,
+                    embeddings,
+                    chunk_ids,
+                },
+            )
+            .is_some()
+        {
+            anyhow::bail!("Duplicate collection '{}' in binary index", name);
+        }
+    }
+
+    Ok(PersistedIndices { version, indices })
+}
+
+pub(crate) fn decode_persisted_indices_bytes(bytes: &[u8]) -> Result<PersistedIndices> {
+    let mut reader = BinaryReader::new(bytes);
+    let persisted = read_persisted_indices_body(&mut reader)
+        .context("Failed to parse vector-store index generation")?;
+    if reader.position() != bytes.len() {
+        anyhow::bail!("Vector-store index generation contains trailing data");
+    }
+    Ok(persisted)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_legacy_index_bytes(
+    embeddings: &[Vec<f32>],
+    chunk_ids: &[String],
+) -> Result<Vec<u8>> {
+    let mut writer = BinaryWriter::with_capacity(64);
+    writer.write_bytes(LEGACY_INDEX_MAGIC);
+    writer.write_embeddings(embeddings)?;
+    writer.write_strings(chunk_ids)?;
+    Ok(writer.into_inner())
+}
+
+fn read_legacy_index_body(reader: &mut BinaryReader<'_>) -> Result<(Vec<Vec<f32>>, Vec<String>)> {
+    reader.expect_magic(LEGACY_INDEX_MAGIC)?;
+    let embeddings = reader.read_embeddings()?;
+    let chunk_ids = reader.read_strings()?;
+    Ok((embeddings, chunk_ids))
+}
+
+fn decode_legacy_index_named(
+    bytes: &[u8],
+    context_label: &str,
+    trailing_msg: &str,
+) -> Result<(Vec<Vec<f32>>, Vec<String>)> {
+    let mut reader = BinaryReader::new(bytes);
+    let payload = read_legacy_index_body(&mut reader).with_context(|| context_label.to_owned())?;
+    if reader.position() != bytes.len() {
+        anyhow::bail!("{trailing_msg}");
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_legacy_index_bytes(bytes: &[u8]) -> Result<(Vec<Vec<f32>>, Vec<String>)> {
+    decode_legacy_index_named(
+        bytes,
+        "Failed to parse legacy vector index",
+        "Legacy vector index contains trailing data",
+    )
 }
 
 /// Main vector store
@@ -2100,7 +2368,7 @@ impl VectorStore {
         }
     }
 
-    /// Remove a file from both the persisted collection and its HNSW index.
+    /// Remove a file from both the persisted collection and its vector index.
     pub fn remove_file(&mut self, collection_name: &str, file_path: &Path) -> Result<usize> {
         let chunk_ids = self
             .collections
@@ -2128,7 +2396,28 @@ impl VectorStore {
             "indexed source file",
         )?)
         .with_context(|| format!("Indexed source file is not UTF-8: {}", file_path.display()))?;
-        let chunks = self.chunker.chunk(&content, file_path);
+        self.index_loaded_content(collection_name, file_path, &content)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn index_raw_content_for_test(
+        &mut self,
+        collection_name: &str,
+        file_path: &Path,
+        content: &str,
+    ) -> Result<usize> {
+        self.index_loaded_content(collection_name, file_path, content)
+            .await
+    }
+
+    async fn index_loaded_content(
+        &mut self,
+        collection_name: &str,
+        file_path: &Path,
+        content: &str,
+    ) -> Result<usize> {
+        let chunks = self.chunker.chunk(content, file_path);
         let chunk_count = chunks.len();
 
         // Generate embeddings
@@ -2557,7 +2846,7 @@ impl VectorStore {
             }
         }
 
-        // Build every HNSW index before changing either the provider or the
+        // Build every vector index before changing either the provider or the
         // live maps. A corrupt later collection therefore cannot leave a
         // partially loaded store.
         let mut indices = HashMap::with_capacity(persisted_indices.len());
@@ -2617,12 +2906,7 @@ impl VectorStore {
             &generation_path.join(VECTOR_STORE_INDICES_FILE),
             "vector-store index generation",
         )?;
-        let (persisted_indices, consumed): (PersistedIndices, usize) =
-            bincode::serde::decode_from_slice(&index_bytes, bincode::config::standard())
-                .context("Failed to parse vector-store index generation")?;
-        if consumed != index_bytes.len() {
-            anyhow::bail!("Vector-store index generation contains trailing data");
-        }
+        let persisted_indices = decode_persisted_indices_bytes(&index_bytes)?;
         if persisted_indices.version != VECTOR_STORE_FORMAT_VERSION {
             anyhow::bail!(
                 "Unsupported vector-store index version {}",
@@ -2778,12 +3062,11 @@ impl VectorStore {
             let index_path = storage_path.join(format!("{}.idx", name));
             let data = Self::read_regular_file(&index_path, "legacy vector index")
                 .with_context(|| format!("Missing legacy vector index for '{}'", name))?;
-            let ((embeddings, chunk_ids), consumed): ((Vec<Vec<f32>>, Vec<String>), usize) =
-                bincode::serde::decode_from_slice(&data, bincode::config::standard())
-                    .with_context(|| format!("Failed to parse legacy vector index '{}'", name))?;
-            if consumed != data.len() {
-                anyhow::bail!("Legacy vector index '{}' contains trailing data", name);
-            }
+            let (embeddings, chunk_ids) = decode_legacy_index_named(
+                &data,
+                &format!("Failed to parse legacy vector index '{}'", name),
+                &format!("Legacy vector index '{}' contains trailing data", name),
+            )?;
             let dimension = Self::validate_embedding_values(&embeddings, chunk_ids.len())?
                 .unwrap_or(self.provider.dimension());
             collections.insert(name.clone(), collection);
@@ -2823,7 +3106,7 @@ impl VectorStore {
             version: VECTOR_STORE_FORMAT_VERSION,
             indices: persisted_indices,
         };
-        let index_bytes = bincode::serde::encode_to_vec(&indices, bincode::config::standard())?;
+        let index_bytes = encode_persisted_indices_bytes(&indices)?;
         Self::write_new_file(
             &temporary_generation.join(VECTOR_STORE_INDICES_FILE),
             &index_bytes,

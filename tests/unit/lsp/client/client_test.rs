@@ -1274,7 +1274,6 @@ async fn lsp_unverified_open_trust_truncation_and_multi_server_workspace_symbol_
     std::fs::create_dir_all(rs_file.parent().unwrap()).unwrap();
     std::fs::write(&rs_file, "pub fn rust_sym() {}\n").unwrap();
     std::fs::write(&py_file, "def py_sym():\n    pass\n").unwrap();
-    std::fs::write(&go_file, "package main\n").unwrap();
 
     let rs_uri = LspClient::file_uri(rs_file.to_str().unwrap());
     let py_uri = LspClient::file_uri(py_file.to_str().unwrap());
@@ -1352,20 +1351,17 @@ async fn lsp_unverified_open_trust_truncation_and_multi_server_workspace_symbol_
         "dropping untrusted locations must mark the outcome truncated"
     );
 
-    multi_client
-        .did_open(py_file.to_str().unwrap(), "def py_sym():\n    pass\n")
-        .await
-        .unwrap();
+    // Without manually calling `did_open` on `py_file`, `workspace_symbol` must
+    // discover Python in the workspace, start its server, and merge both results
+    // even though the already-running Rust server returned a hit (`S5-5`).
     let merged_ws = multi_client.workspace_symbol("sym").await.unwrap();
     let names: Vec<&str> = merged_ws.value.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["rust_sym", "py_sym"]);
     assert!(!merged_ws.truncated);
 
-    // Activate a third server that errors on `workspace/symbol`: partial merge must set `truncated`.
-    multi_client
-        .did_open(go_file.to_str().unwrap(), "package main\n")
-        .await
-        .unwrap();
+    // Add a Go file whose configured server errors on `workspace/symbol`:
+    // automatic discovery must query Go and set `truncated = true`.
+    std::fs::write(&go_file, "package main\n").unwrap();
     let partial_ws = multi_client.workspace_symbol("sym").await.unwrap();
     let partial_names: Vec<&str> = partial_ws.value.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(partial_names, vec!["rust_sym", "py_sym"]);
@@ -1374,4 +1370,111 @@ async fn lsp_unverified_open_trust_truncation_and_multi_server_workspace_symbol_
         "partial multi-server workspace/symbol must set truncated when one server fails"
     );
     let _ = multi_client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_progress_or_quiescent_does_not_settle_unacknowledged_uri_until_uri_diagnostics()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let a_rs = dir.path().join("src/a.rs");
+    let b_rs = dir.path().join("src/b.rs");
+    std::fs::create_dir_all(a_rs.parent().unwrap()).unwrap();
+    std::fs::write(&a_rs, "pub fn alpha() {}\n").unwrap();
+    std::fs::write(&b_rs, "pub fn beta() {}\n").unwrap();
+    let a_uri = LspClient::file_uri(a_rs.to_str().unwrap());
+
+    // Mock server emits a completed `$/progress` stream AND `quiescent: true`
+    // during `initialize`, plus `publishDiagnostics` ONLY for `a.rs` when `a.rs`
+    // is opened — never acknowledging `b.rs`.
+    let script = format!(
+        r#"send_msg() {{
+  printf 'Content-Length: %d\r\n\r\n%s' "${{#1}}" "$1"
+}}
+reply() {{
+  send_msg "$(printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}' "$1" "$2")"
+}}
+cr=$(printf '\r')
+len=0
+while IFS= read -r line; do
+  line=${{line%"$cr"}}
+  case "$line" in
+    Content-Length:*) len=${{line#Content-Length: }} ;;
+    "")
+      body=$(dd bs=1 count="$len" 2>/dev/null)
+      req_id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$body" in
+        *'"method":"initialize"'*)
+          reply "$req_id" '{{"capabilities":{{}}}}'
+          send_msg '{{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"boot","value":{{"kind":"begin","title":"Boot"}}}}}}'
+          send_msg '{{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"boot","value":{{"kind":"end"}}}}}}'
+          send_msg '{{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{{"quiescent":true}}}}'
+          ;;
+        *'"method":"textDocument/didOpen"'*)
+          case "$body" in
+            *"{a_uri}"*)
+              send_msg '{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{a_uri}","diagnostics":[]}}}}'
+              ;;
+          esac
+          ;;
+        *'"method":"textDocument/definition"'*) reply "$req_id" 'null' ;;
+        *'"method":"textDocument/references"'*) reply "$req_id" '[]' ;;
+        *'"method":"textDocument/documentSymbol"'*) reply "$req_id" '[]' ;;
+        *'"method":"textDocument/hover"'*) reply "$req_id" 'null' ;;
+        *'"method":"shutdown"'*) reply "$req_id" 'null'; exit 0 ;;
+      esac
+      ;;
+  esac
+done"#
+    );
+
+    let client = LspClient::new(dir.path())
+        .with_indexing_wait(Duration::from_millis(60))
+        .with_server_candidates(
+            Language::Rust,
+            vec![("sh".to_string(), vec!["-c".to_string(), script])],
+        );
+
+    // `a.rs` receives per-URI `publishDiagnostics` after `didOpen`, so empty
+    // definition is genuinely settled (`unverified_open == false`).
+    let a_def = client
+        .goto_definition(a_rs.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(a_def.value.is_empty());
+    assert!(
+        !a_def.unverified_open,
+        "URI with post-open publishDiagnostics must settle: {a_def:?}"
+    );
+
+    // `b.rs` has NO per-URI `publishDiagnostics`: prior workspace progress and
+    // `quiescent: true` must NOT settle `b.rs` (`S5-4`).
+    let b_def = client
+        .goto_definition(b_rs.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(b_def.value.is_empty());
+    assert!(
+        b_def.unverified_open,
+        "workspace progress/quiescent must not settle unacknowledged b.rs: {b_def:?}"
+    );
+
+    client
+        .did_open(b_rs.to_str().unwrap(), "pub fn beta() {}\n")
+        .await
+        .unwrap();
+    let b_refs = client
+        .find_references(b_rs.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(b_refs.unverified_open, "{b_refs:?}");
+    let b_syms = client
+        .document_symbols(b_rs.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(b_syms.unverified_open, "{b_syms:?}");
+    let b_hover = client.hover(b_rs.to_str().unwrap(), 0, 0).await.unwrap();
+    assert!(b_hover.unverified_open, "{b_hover:?}");
+
+    let _ = client.shutdown().await;
 }

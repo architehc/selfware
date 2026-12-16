@@ -10,11 +10,80 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
 };
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
 
 use super::TuiPalette;
+
+/// Zero-allocation syntax registry backed by `crate::output::highlight`.
+#[derive(Debug, Clone, Copy)]
+struct SyntaxSet(&'static [&'static str]);
+
+impl SyntaxSet {
+    const fn load_defaults_newlines() -> Self {
+        Self(crate::output::highlight::SUPPORTED_LANGUAGES)
+    }
+
+    #[cfg(test)]
+    const fn syntaxes(&self) -> &'static [&'static str] {
+        self.0
+    }
+
+    fn highlight_lines(&self, lang: &str, code: &str, theme: &Theme) -> Vec<Vec<Span<'static>>> {
+        let _ = self.0;
+        crate::output::highlight::highlight_code_lines_rgb(lang, code)
+            .into_iter()
+            .map(|spans| {
+                spans
+                    .into_iter()
+                    .map(|(rgb, text)| {
+                        let fg = match rgb {
+                            Some((r, g, b)) => Color::Rgb(r, g, b),
+                            None => theme.default_fg,
+                        };
+                        Span::styled(text, Style::default().fg(fg))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Zero-allocation syntax theme configuration.
+#[derive(Debug, Clone, Copy)]
+struct Theme {
+    default_fg: Color,
+}
+
+impl Theme {
+    const OCEAN_DARK: Self = Self {
+        default_fg: TuiPalette::PARCHMENT,
+    };
+}
+
+#[cfg(test)]
+struct ThemeMap(Theme);
+
+#[cfg(test)]
+impl std::ops::Index<&str> for ThemeMap {
+    type Output = Theme;
+
+    fn index(&self, _name: &str) -> &Self::Output {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+struct ThemeSet {
+    themes: ThemeMap,
+}
+
+#[cfg(test)]
+impl ThemeSet {
+    const fn load_defaults() -> Self {
+        Self {
+            themes: ThemeMap(Theme::OCEAN_DARK),
+        }
+    }
+}
 
 /// Truncate a string at a valid UTF-8 character boundary and append `...` when truncated.
 fn truncate_str(s: &str, max_len: usize) -> String {
@@ -42,7 +111,7 @@ fn heading_level_to_usize(level: HeadingLevel) -> usize {
 
 /// Markdown renderer with streaming support
 pub struct MarkdownRenderer {
-    /// Syntax highlighting set
+    /// Zero-allocation syntax highlighting registry
     syntax_set: SyntaxSet,
     /// Theme for syntax highlighting
     theme: Theme,
@@ -53,10 +122,6 @@ pub struct MarkdownRenderer {
 impl MarkdownRenderer {
     /// Create a new markdown renderer
     pub fn new() -> Self {
-        let syntax_set = SyntaxSet::load_defaults_newlines();
-        let theme_set = ThemeSet::load_defaults();
-        let theme = theme_set.themes["base16-ocean.dark"].clone();
-
         let mut options = Options::empty();
         options.insert(Options::ENABLE_STRIKETHROUGH);
         options.insert(Options::ENABLE_TABLES);
@@ -64,8 +129,8 @@ impl MarkdownRenderer {
         options.insert(Options::ENABLE_TASKLISTS);
 
         Self {
-            syntax_set,
-            theme,
+            syntax_set: SyntaxSet::load_defaults_newlines(),
+            theme: Theme::OCEAN_DARK,
             options,
         }
     }
@@ -86,15 +151,6 @@ impl MarkdownRenderer {
     pub fn render_code_block(&self, lang: &str, code: &str) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
 
-        // Find syntax for language
-        let syntax = self
-            .syntax_set
-            .find_syntax_by_token(lang)
-            .or_else(|| self.syntax_set.find_syntax_by_extension(lang))
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
-
-        let mut highlighter = HighlightLines::new(syntax, &self.theme);
-
         // Add top border
         lines.push(Line::from(vec![
             Span::styled(
@@ -107,19 +163,7 @@ impl MarkdownRenderer {
         ]));
 
         // Highlight each line
-        for line in code.lines() {
-            let ranges = highlighter
-                .highlight_line(line, &self.syntax_set)
-                .unwrap_or_default();
-
-            let spans: Vec<Span> = ranges
-                .iter()
-                .map(|(style, text)| {
-                    let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-                    Span::styled(text.to_string(), Style::default().fg(fg))
-                })
-                .collect();
-
+        for spans in self.syntax_set.highlight_lines(lang, code, &self.theme) {
             let mut line_spans = vec![Span::styled("│ ", Style::default().fg(TuiPalette::STONE))];
             line_spans.extend(spans);
             lines.push(Line::from(line_spans));
@@ -487,15 +531,6 @@ impl<'a> RenderState<'a> {
     }
 
     fn render_code_block(&mut self) {
-        // Find syntax for language
-        let syntax = self
-            .syntax_set
-            .find_syntax_by_token(&self.code_lang)
-            .or_else(|| self.syntax_set.find_syntax_by_extension(&self.code_lang))
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
-
-        let mut highlighter = HighlightLines::new(syntax, self.theme);
-
         // Top border
         self.lines.push(Line::from(vec![
             Span::styled(
@@ -515,19 +550,10 @@ impl<'a> RenderState<'a> {
         ]));
 
         // Highlight each line
-        for line in self.code_content.lines() {
-            let ranges = highlighter
-                .highlight_line(line, self.syntax_set)
-                .unwrap_or_default();
-
-            let spans: Vec<Span> = ranges
-                .iter()
-                .map(|(style, text)| {
-                    let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-                    Span::styled(text.to_string(), Style::default().fg(fg))
-                })
-                .collect();
-
+        for spans in
+            self.syntax_set
+                .highlight_lines(&self.code_lang, &self.code_content, self.theme)
+        {
             let mut line_spans = vec![Span::styled("│ ", Style::default().fg(TuiPalette::STONE))];
             line_spans.extend(spans);
             self.lines.push(Line::from(line_spans));

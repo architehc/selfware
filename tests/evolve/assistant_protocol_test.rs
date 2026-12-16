@@ -42,9 +42,18 @@ const UNGROUNDED_REVIEW: &str = r#"{
 /// whose captured request bodies double as the request count — and the
 /// endpoint base URL.
 async fn spawn_scripted_mock(contents: Vec<String>) -> (MockLlmServer, String) {
+    spawn_scripted_mock_with_usage(contents, 11, 7, 18).await
+}
+
+async fn spawn_scripted_mock_with_usage(
+    contents: Vec<String>,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    total_tokens: u32,
+) -> (MockLlmServer, String) {
     let mut builder = MockLlmServer::builder()
         .with_model("mock-review")
-        .with_usage(11, 7, 18);
+        .with_usage(prompt_tokens, completion_tokens, total_tokens);
     for content in &contents {
         builder = builder.with_response(content.clone());
     }
@@ -187,6 +196,14 @@ async fn fully_ungrounded_review_yields_ungrounded_protocol_error() {
 /// pointing at a scripted mock. Selected-document scope is used throughout:
 /// it requires no graph membership and keeps evidence deterministic.
 async fn review_server(endpoint: &str, content: &str) -> (tempfile::TempDir, EvolveServer) {
+    review_server_with_context_length(endpoint, content, 1_000_000).await
+}
+
+async fn review_server_with_context_length(
+    endpoint: &str,
+    content: &str,
+    context_length: usize,
+) -> (tempfile::TempDir, EvolveServer) {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -197,7 +214,7 @@ async fn review_server(endpoint: &str, content: &str) -> (tempfile::TempDir, Evo
     };
     let config = Config {
         endpoint: endpoint.to_string(),
-        context_length: 1_000_000,
+        context_length,
         ..Default::default()
     };
     let server = EvolveServer::with_config(graph, dir.path(), &config).unwrap();
@@ -243,21 +260,102 @@ async fn clean_review_reports_structural_trust_state() {
 
 #[tokio::test]
 async fn partial_evidence_review_reports_degraded_trust_state() {
-    // 900 lines against the 800-line selected-document budget truncates the
-    // snapshot (the partial-evidence fixture pattern from assistant_test.rs),
-    // so the review succeeds but evidence_complete is false.
+    // R2-F9-2: 900 lines against a tight 4_096-token context window genuinely
+    // overflows the measured evidence budget and ships a partial prefix
+    // (`evidence_complete == false`, `trust_state == "degraded"`), while the
+    // same 900-line file under a 1_000_000-token window fits in full without
+    // an artificial 800-line cap (`evidence_complete == true`, `"structural"`).
     let content = (1..=900)
         .map(|line| format!("pub fn item_{line}() {{}}\n"))
         .collect::<String>();
-    let (_mock, endpoint) = spawn_scripted_mock(vec![VALID_REVIEW.to_string()]).await;
-    let (_dir, server) = review_server(&endpoint, &content).await;
+    let (_mock, endpoint) =
+        spawn_scripted_mock_with_usage(vec![VALID_REVIEW.to_string()], 25_000, 7, 25_007).await;
 
-    let job = run_review(&server).await;
+    let (_tight_dir, tight_server) =
+        review_server_with_context_length(&endpoint, &content, 4_096).await;
+    let tight_job = run_review(&tight_server).await;
+    assert_eq!(
+        tight_job["status"], "done",
+        "tight review failed: {tight_job}"
+    );
+    let tight_review = &tight_job["result"]["review"];
+    assert_eq!(tight_review["evidence_complete"], false);
+    assert_eq!(tight_review["trust_state"], "degraded");
+    let tight_chunks = tight_review["evidence"].as_array().unwrap();
+    assert!(!tight_chunks.is_empty());
+    assert!(tight_chunks.last().unwrap()["end_line"].as_u64().unwrap() < 900);
 
-    assert_eq!(job["status"], "done", "review failed: {job}");
-    let review = &job["result"]["review"];
-    assert_eq!(review["evidence_complete"], false);
-    assert_eq!(review["trust_state"], "degraded");
+    let (_full_dir, full_server) = review_server(&endpoint, &content).await;
+    let full_job = run_review(&full_server).await;
+    assert_eq!(full_job["status"], "done", "full review failed: {full_job}");
+    let full_review = &full_job["result"]["review"];
+    assert_eq!(full_review["evidence_complete"], true);
+    assert_eq!(full_review["trust_state"], "structural");
+    assert_eq!(
+        full_review["evidence"].as_array().unwrap().last().unwrap()["end_line"],
+        900
+    );
+}
+
+#[tokio::test]
+async fn task_scoped_review_ships_over_120_lines_when_fitting_and_truncates_on_tight_window() {
+    let content = (1..=250)
+        .map(|line| format!("pub fn task_item_{line}() {{}}\n"))
+        .collect::<String>();
+    let (_mock, endpoint) =
+        spawn_scripted_mock_with_usage(vec![VALID_REVIEW.to_string()], 25_000, 7, 25_007).await;
+
+    let (_full_dir, full_server) = review_server(&endpoint, &content).await;
+    let (status, full_body) = post_json(
+        &full_server,
+        "/api/assistant/task",
+        json!({
+            "kind": "understand",
+            "target": "src/reviewed.rs",
+            "question": "Review this file",
+            "orient": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "full task failed: {full_body}");
+    let full_json: Value = serde_json::from_str(&full_body).unwrap();
+    assert_eq!(full_json["truncated"], false);
+    assert_eq!(full_json["review"]["evidence_complete"], true);
+    assert_eq!(full_json["review"]["trust_state"], "structural");
+    assert_eq!(
+        full_json["review"]["evidence"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["end_line"],
+        250
+    );
+
+    let (_tight_dir, tight_server) =
+        review_server_with_context_length(&endpoint, &content, 2_048).await;
+    let (tight_status, tight_body) = post_json(
+        &tight_server,
+        "/api/assistant/task",
+        json!({
+            "kind": "understand",
+            "target": "src/reviewed.rs",
+            "question": "Review this file",
+            "orient": false
+        }),
+    )
+    .await;
+    assert_eq!(
+        tight_status,
+        StatusCode::OK,
+        "tight task failed: {tight_body}"
+    );
+    let tight_json: Value = serde_json::from_str(&tight_body).unwrap();
+    assert_eq!(tight_json["truncated"], true);
+    assert_eq!(tight_json["review"]["evidence_complete"], false);
+    assert_eq!(tight_json["review"]["trust_state"], "degraded");
+    let tight_chunks = tight_json["review"]["evidence"].as_array().unwrap();
+    assert!(!tight_chunks.is_empty());
+    assert!(tight_chunks.last().unwrap()["end_line"].as_u64().unwrap() < 250);
 }
 
 #[tokio::test]

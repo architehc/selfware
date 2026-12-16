@@ -279,3 +279,119 @@ async fn dropping_guarded_proxy_closes_active_tunnels() {
         .expect("upstream side of tunnel remained open after proxy drop");
     assert!(matches!(server_closed, Ok(0) | Err(_)));
 }
+
+#[test]
+fn test_net_policy_blocks_ipv6_link_local_site_local_and_zone_ids() {
+    for host in [
+        "[fe80::1]",
+        "[fe80::a9fe:a9fe]",
+        "[fe80::1%25en0]",
+        "[fe80::1%en0]",
+        "[fec0::1]",
+        "[fec0::1%25eth0]",
+    ] {
+        assert!(
+            is_private_network_host(host),
+            "is_private_network_host must classify `{host}` as private/internal"
+        );
+        assert!(
+            !is_trusted_local_network_host(host),
+            "is_trusted_local_network_host must not trust `{host}`"
+        );
+    }
+    assert!(!is_trusted_local_network_host("[::1%25lo0]"));
+    assert!(is_trusted_local_network_host("[::1]"));
+
+    for url_str in [
+        "http://[fe80::1]/latest/meta-data/",
+        "http://[fe80::a9fe:a9fe]/latest/meta-data/",
+        "http://[fec0::1]/latest/meta-data/",
+    ] {
+        // `url::Url::parse` may itself reject a malformed IPv6 literal; in that
+        // case the policy layer never sees a URL to validate, which is equally
+        // a rejection. Only assert when parsing succeeds.
+        if let Ok(parsed) = url::Url::parse(url_str) {
+            assert!(
+                validate_url_target(&parsed, false).is_err(),
+                "validate_url_target must reject `{url_str}`"
+            );
+        }
+    }
+
+    // Zone-ID literals fail `url::Url::parse`, AND `parse_host_ip_with_zone` /
+    // `is_private_network_host` still strip `%` / `%25` consistently if called directly.
+    for zone_url in [
+        "http://[fe80::1%25en0]/latest/meta-data/",
+        "http://[2001:db8::1%25en0]/",
+    ] {
+        assert!(
+            url::Url::parse(zone_url).is_err(),
+            "url::Url::parse must reject zone-ID URL `{zone_url}`"
+        );
+    }
+    assert_eq!(
+        parse_host_ip_with_zone("[fe80::1%25en0]"),
+        Some(("fe80::1".parse().unwrap(), true))
+    );
+    assert_eq!(
+        parse_host_ip_with_zone("[2001:db8::1%25en0]"),
+        Some(("2001:db8::1".parse().unwrap(), true))
+    );
+}
+
+#[test]
+fn test_net_policy_blocks_cloud_metadata_unconditionally_even_when_allow_private_is_true() {
+    let initial_private = validate_url_target(
+        &url::Url::parse("http://192.168.1.10:8080/start").unwrap(),
+        true,
+    )
+    .expect("regular LAN IPv4 must still be allowed when allow_private is true");
+
+    for metadata_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.170.2/v2/credentials",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://168.63.129.16/machine/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:169.254.170.2]/v2/credentials",
+        "http://[::ffff:100.100.100.200]/latest/meta-data/",
+        "http://[::ffff:168.63.129.16]/machine/",
+        "http://[0:0:0:0:0:ffff:a9fe:a9fe]/latest/meta-data/",
+        "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+        "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "http://[64:ff9b::100.100.100.200]/latest/meta-data/",
+        "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+        "http://[::169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://instance-data.ec2.internal/latest/meta-data/",
+    ] {
+        let parsed = url::Url::parse(metadata_url).unwrap();
+        for allow_private in [false, true] {
+            assert!(
+                validate_url_target(&parsed, allow_private).is_err(),
+                "validate_url_target(allow_private={allow_private}) must block `{metadata_url}`"
+            );
+        }
+        assert!(
+            validate_redirect_target(&parsed, &initial_private).is_err(),
+            "validate_redirect_target with allow_private=true must block redirect to `{metadata_url}`"
+        );
+    }
+
+    for meta_ip in [
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "168.63.129.16",
+        "fd00:ec2::254",
+        "::ffff:169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "2002:a9fe:a9fe::1",
+    ] {
+        assert!(
+            !resolved_address_allowed("rebind.example.com", meta_ip.parse().unwrap(), true, true),
+            "resolved_address_allowed must reject DNS answer `{meta_ip}` even when allow_private=true"
+        );
+    }
+}

@@ -627,46 +627,64 @@ fn capture_test_summary(repo_root: &Path) -> Result<Option<TestSummary>, Telemet
     Ok(parse_cargo_test_output(&combined, duration))
 }
 
-fn extract_test_count(s: &str, keyword: &str) -> Option<usize> {
-    if let Some(pos) = s.find(keyword) {
-        let before = s[..pos].trim_end();
-        if let Some(start) = before.rfind(|c: char| !c.is_ascii_digit()) {
-            before[start + 1..].parse().ok()
-        } else {
-            before.parse().ok()
+fn parse_strict_libtest_summary_line(rest: &str) -> Option<(usize, usize, usize)> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let mut passed = None;
+    let mut failed = None;
+    let mut ignored = 0usize;
+    for (idx, raw) in words.iter().enumerate() {
+        match raw.trim_end_matches([';', ',', '.']) {
+            "passed" => {
+                let n = idx
+                    .checked_sub(1)
+                    .and_then(|prev| words[prev].parse::<usize>().ok())?;
+                passed = Some(n);
+            }
+            "failed" => {
+                let n = idx
+                    .checked_sub(1)
+                    .and_then(|prev| words[prev].parse::<usize>().ok())?;
+                failed = Some(n);
+            }
+            "ignored" => {
+                let n = idx
+                    .checked_sub(1)
+                    .and_then(|prev| words[prev].parse::<usize>().ok())?;
+                ignored = n;
+            }
+            _ => {}
         }
-    } else {
-        None
     }
+    Some((passed?, failed?, ignored))
 }
 
 pub(crate) fn parse_cargo_test_output(output: &str, duration: Duration) -> Option<TestSummary> {
-    let mut total_passed = 0;
-    let mut total_failed = 0;
-    let mut total_ignored = 0;
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    let mut total_ignored = 0usize;
     let mut found_summary = false;
 
     // Standard libtest prints:
     // "test result: ok. 42 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.23s"
     // "test result: FAILED. 40 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s"
+    // Any `test result:` line missing valid numeric `passed` or `failed` counts invalidates
+    // the suite totals so partial/truncated runs are never reported as complete counts.
     for line in output.lines() {
         if let Some(idx) = line.find("test result:") {
             let rest = &line[idx + "test result:".len()..];
-            if let Some(passed) = extract_test_count(rest, "passed") {
-                let failed = extract_test_count(rest, "failed").unwrap_or(0);
-                let ignored = extract_test_count(rest, "ignored").unwrap_or(0);
-
-                found_summary = true;
-                total_passed += passed;
-                total_failed += failed;
-                total_ignored += ignored;
-            }
+            let (passed, failed, ignored) = parse_strict_libtest_summary_line(rest)?;
+            found_summary = true;
+            total_passed = total_passed.saturating_add(passed);
+            total_failed = total_failed.saturating_add(failed);
+            total_ignored = total_ignored.saturating_add(ignored);
         }
     }
 
     if found_summary {
         Some(TestSummary {
-            total: total_passed + total_failed + total_ignored,
+            total: total_passed
+                .saturating_add(total_failed)
+                .saturating_add(total_ignored),
             passed: total_passed,
             failed: total_failed,
             ignored: total_ignored,
@@ -697,3 +715,36 @@ impl std::error::Error for TelemetryError {}
 #[cfg(test)]
 #[path = "../../tests/unit/evolution/telemetry/telemetry_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod strict_summary_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cargo_test_output_rejects_partial_or_malformed_test_result_lines() {
+        assert!(parse_cargo_test_output(
+            "test result: ok. 10 passed;\n",
+            Duration::from_millis(25),
+        )
+        .is_none());
+
+        assert!(parse_cargo_test_output(
+            "test result: ok. 10 passed; 0 failed; 0 ignored\ntest result: truncated\n",
+            Duration::from_millis(25),
+        )
+        .is_none());
+
+        assert!(parse_cargo_test_output(
+            "test result: ok. 10 passed; 0 failed; oops ignored\n",
+            Duration::from_millis(25),
+        )
+        .is_none());
+
+        let ok = parse_cargo_test_output(
+            "test result: ok. 10 passed; 0 failed; 1 ignored\ntest result: FAILED. 3 passed; 2 failed; 0 ignored\n",
+            Duration::from_millis(50),
+        )
+        .expect("complete multi-binary libtest output");
+        assert_eq!((ok.passed, ok.failed, ok.ignored, ok.total), (13, 2, 1, 16));
+    }
+}

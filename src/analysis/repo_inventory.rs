@@ -25,11 +25,11 @@
 
 use crate::safety::git_exec::{GitScope, SanitizedGitExt};
 use anyhow::Result;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path};
+use std::sync::LazyLock;
 
 use crate::evolve::graph::{
     classify_repository_paths, is_tooling_module_path, repository_file_census_walk, rust_use_paths,
@@ -69,11 +69,17 @@ pub enum FileRole {
 pub enum GitignoreStatus {
     /// `git ls-files --cached --others --exclude-standard` filtered the walk.
     Applied,
+    /// `.gitignore` was not probed because discovery refused a private root.
+    NotProbed,
     /// The root is not inside a git work tree: only the built-in pruning ran.
     NotAGitRepository,
     /// Running `git ls-files` failed (missing `git`, `safe.directory` refusal,
     /// corrupt index, etc.): `.gitignore` could not be applied.
     GitCommandFailed(String),
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// One text or binary file of the inventory.
@@ -85,29 +91,55 @@ pub struct InventoryFile {
     /// Source code in a programming language (not docs, config or data).
     pub code: bool,
     pub role: FileRole,
-    /// `str::lines().count()` of the (lossy UTF-8) content — the same count
-    /// `file_read` reports as `total_lines`. 0 for binary / oversized files.
+    /// `str::lines().count()` of valid UTF-8 content — the same count
+    /// `file_read` reports as `total_lines`. 0 for binary / invalid-UTF-8 / oversized files.
     pub lines: usize,
     pub bytes: u64,
     pub binary: bool,
+    /// True when the file lacked a NUL binary header in the sniff window but
+    /// contained invalid UTF-8 bytes (never lossy-decoded or fed to imports).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invalid_utf8: bool,
     /// Distinct files importing this one (see [`CENTRALITY_METRIC`]).
     pub in_degree: usize,
     pub entry_point: bool,
     /// A code file whose text could not be read (why: "read failed: …",
-    /// "over 4 MB"). It is not counted as code — its lines are unknown — but
-    /// it is never silently dropped: the inventory, the review plan and the
-    /// coverage line name it.
+    /// "invalid UTF-8", "over 4 MB"). It is not counted as code — its lines are
+    /// unknown — but it is never silently dropped: the inventory, the review
+    /// plan and the coverage line name it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
 }
 
+/// Non-file or non-code completeness counters and omitted/refused discovery
+/// lists attached to an inventory without altering `RepoInventory` struct
+/// literals used by external callers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InventoryCompleteness {
+    pub walk_errors: usize,
+    pub skipped_symlinks: usize,
+    pub private_root_refused: bool,
+    pub invalid_utf8_paths: Vec<String>,
+    pub refused_files: Vec<String>,
+}
+
 /// Files / lines / bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Totals {
     pub files: usize,
     pub lines: usize,
     pub bytes: u64,
+    #[serde(skip)]
+    pub(crate) completeness: InventoryCompleteness,
 }
+
+impl PartialEq for Totals {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files && self.lines == other.lines && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Totals {}
 
 impl Totals {
     fn add(&mut self, file: &InventoryFile) {
@@ -167,14 +199,37 @@ impl Serialize for RepoInventory {
     {
         use serde::ser::SerializeStruct;
 
-        let field_count = 16 + usize::from(!self.unreadable.is_empty());
+        let invalid_utf8 = self.invalid_utf8();
+        let invalid_utf8_paths = self.invalid_utf8_paths();
+        let refused_files = self.refused_files();
+        let skipped_symlinks = self.skipped_symlinks();
+        let field_count = 18
+            + usize::from(!self.unreadable.is_empty())
+            + usize::from(!invalid_utf8.is_empty())
+            + usize::from(!invalid_utf8_paths.is_empty())
+            + usize::from(!refused_files.is_empty())
+            + usize::from(skipped_symlinks > 0);
         let mut state = serializer.serialize_struct("RepoInventory", field_count)?;
         state.serialize_field("root", &self.root)?;
         state.serialize_field("gitignore", &self.gitignore)?;
+        state.serialize_field("walk_errors", &self.walk_errors())?;
+        if skipped_symlinks > 0 {
+            state.serialize_field("skipped_symlinks", &skipped_symlinks)?;
+        }
+        state.serialize_field("private_root_refused", &self.private_root_refused())?;
         state.serialize_field("totals", &self.totals)?;
         state.serialize_field("binary_files", &self.binary_files)?;
         if !self.unreadable.is_empty() {
             state.serialize_field("unreadable", &self.unreadable)?;
+        }
+        if !refused_files.is_empty() {
+            state.serialize_field("refused_files", refused_files)?;
+        }
+        if !invalid_utf8.is_empty() {
+            state.serialize_field("invalid_utf8", &invalid_utf8)?;
+        }
+        if !invalid_utf8_paths.is_empty() {
+            state.serialize_field("invalid_utf8_paths", invalid_utf8_paths)?;
         }
         state.serialize_field("code", &self.code)?;
         state.serialize_field("languages", &self.languages)?;
@@ -317,36 +372,137 @@ impl RepoInventory {
         self.most_central_total() > self.most_central.len()
     }
 
-    /// True when either top-N ranked list (`largest_code_files` or `most_central`) was truncated.
+    /// Relative paths of non-binary files whose bytes were not valid UTF-8.
+    pub fn invalid_utf8(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|f| f.invalid_utf8)
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// Number of directory-walk errors encountered during census discovery.
+    pub fn walk_errors(&self) -> usize {
+        self.totals.completeness.walk_errors
+    }
+
+    /// Number of symlink files or unfollowed symlink directories skipped during census discovery.
+    pub fn skipped_symlinks(&self) -> usize {
+        self.totals.completeness.skipped_symlinks
+    }
+
+    /// True when the scan root itself was refused as private discovery state.
+    pub fn private_root_refused(&self) -> bool {
+        self.totals.completeness.private_root_refused
+    }
+
+    /// Escaped representations of non-UTF-8 paths encountered in `git ls-files -z`
+    /// or during filesystem traversal (never published as `U+FFFD` paths).
+    pub fn invalid_utf8_paths(&self) -> &[String] {
+        &self.totals.completeness.invalid_utf8_paths
+    }
+
+    /// Every broad-discovery file refusal or read/oversize/UTF-8 error across
+    /// both code and non-code files (`Cargo.toml`, `Makefile`, manifests, etc.).
+    pub fn refused_files(&self) -> &[String] {
+        &self.totals.completeness.refused_files
+    }
+
+    /// True when a top-N ranked list was cut or any walk/root/path/file/git
+    /// failure made the inventory incomplete.
     pub fn truncated(&self) -> bool {
-        self.largest_code_files_truncated() || self.most_central_truncated()
+        self.largest_code_files_truncated()
+            || self.most_central_truncated()
+            || !self.unreadable.is_empty()
+            || !self.refused_files().is_empty()
+            || !self.invalid_utf8_paths().is_empty()
+            || self.walk_errors() > 0
+            || self.skipped_symlinks() > 0
+            || self.private_root_refused()
+            || self.files.iter().any(|f| f.invalid_utf8)
+            || matches!(
+                self.gitignore,
+                GitignoreStatus::GitCommandFailed(_) | GitignoreStatus::NotProbed
+            )
     }
 
     /// Walk `root` and build the inventory. Deterministic: same tree, same
     /// output (paths sorted, ties broken by path).
     pub fn scan(root: &Path) -> Result<Self> {
+        let caller_private =
+            crate::safety::source_context::path_contains_private_discovery_state(root);
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let mut paths = repository_file_census_walk(&root)?;
-        let gitignore = match probe_git_visible_files(&root) {
-            GitVisibleProbe::Visible(visible) => {
-                paths.retain(|p| {
-                    p.strip_prefix(&root)
-                        .map(|rel| visible.contains(&slash_path(rel)))
-                        .unwrap_or(false)
-                });
-                GitignoreStatus::Applied
+        let census = repository_file_census_walk(&root)?;
+        let private_root_refused = caller_private || census.private_root_refused;
+        let walk_errors = census.walk_errors;
+        let mut skipped_symlinks = census.skipped_symlinks;
+        let mut symlink_paths = census.symlink_paths;
+        let mut paths = census.paths;
+        let mut invalid_utf8_paths_set = std::collections::BTreeSet::new();
+
+        let gitignore = if private_root_refused {
+            paths.clear();
+            symlink_paths.clear();
+            skipped_symlinks = 0;
+            GitignoreStatus::NotProbed
+        } else {
+            match probe_git_visible_files(&root) {
+                GitVisibleProbe::Visible {
+                    files: visible,
+                    invalid_utf8_paths: git_invalid,
+                } => {
+                    for bad in git_invalid {
+                        invalid_utf8_paths_set.insert(bad);
+                    }
+                    paths.retain(|p| match p.strip_prefix(&root) {
+                        Ok(rel) => match strict_slash_path(rel) {
+                            Ok(slashed) => visible.contains(&slashed),
+                            Err(_) => false,
+                        },
+                        Err(_) => false,
+                    });
+                    symlink_paths.retain(|p| match p.strip_prefix(&root) {
+                        Ok(rel) => match strict_slash_path(rel) {
+                            Ok(slashed) => visible.contains(&slashed),
+                            Err(escaped) => invalid_utf8_paths_set.contains(&escaped),
+                        },
+                        Err(_) => false,
+                    });
+                    skipped_symlinks = symlink_paths.len();
+                    GitignoreStatus::Applied
+                }
+                GitVisibleProbe::NotAGitRepository => GitignoreStatus::NotAGitRepository,
+                GitVisibleProbe::GitCommandFailed(reason) => {
+                    GitignoreStatus::GitCommandFailed(reason)
+                }
             }
-            GitVisibleProbe::NotAGitRepository => GitignoreStatus::NotAGitRepository,
-            GitVisibleProbe::GitCommandFailed(reason) => GitignoreStatus::GitCommandFailed(reason),
         };
 
         // Contents of text files, kept only for the import pass.
+        let mut valid_paths: Vec<std::path::PathBuf> = Vec::with_capacity(paths.len());
         let mut contents: Vec<Option<String>> = Vec::with_capacity(paths.len());
         let mut files: Vec<InventoryFile> = Vec::with_capacity(paths.len());
+        let mut refused_files: Vec<String> = Vec::new();
+        for sym_path in &symlink_paths {
+            match strict_slash_path(sym_path.strip_prefix(&root).unwrap_or(sym_path)) {
+                Ok(rel) => refused_files.push(format!("{rel} (symlink refused)")),
+                Err(escaped) => {
+                    invalid_utf8_paths_set.insert(escaped);
+                }
+            }
+        }
         for path in &paths {
-            let rel = slash_path(path.strip_prefix(&root).unwrap_or(path));
+            let rel = match strict_slash_path(path.strip_prefix(&root).unwrap_or(path)) {
+                Ok(valid) => valid,
+                Err(escaped) => {
+                    invalid_utf8_paths_set.insert(escaped);
+                    continue;
+                }
+            };
+            valid_paths.push(path.clone());
             let language = language_of(&rel);
             let mut unreadable: Option<String> = None;
+            let mut file_invalid_utf8 = false;
             let opened = crate::safety::source_context::open_broad_discovery_regular(path);
             let bytes = opened
                 .as_ref()
@@ -385,7 +541,14 @@ impl RepoInventory {
                                 if sniff.contains(&0) {
                                     (None, true)
                                 } else {
-                                    (Some(String::from_utf8_lossy(&raw).into_owned()), false)
+                                    match String::from_utf8(raw) {
+                                        Ok(valid) => (Some(valid), false),
+                                        Err(_) => {
+                                            file_invalid_utf8 = true;
+                                            unreadable = Some("invalid UTF-8".to_string());
+                                            (None, false)
+                                        }
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -396,6 +559,11 @@ impl RepoInventory {
                     }
                 }
             };
+            if !binary {
+                if let Some(ref why) = unreadable {
+                    refused_files.push(format!("{rel} ({why})"));
+                }
+            }
             // Only code matters to the review denominator (Review 2026-09-27,
             // F3: a read failure silently became `code: false` and left
             // the scope).
@@ -414,6 +582,7 @@ impl RepoInventory {
                 lines,
                 bytes,
                 binary,
+                invalid_utf8: file_invalid_utf8,
                 in_degree: 0,
                 entry_point: false,
                 unreadable,
@@ -422,7 +591,7 @@ impl RepoInventory {
         }
 
         // Test / example partition — the evolve graph's.
-        let classes = classify_repository_paths(&root, &paths)?;
+        let classes = classify_repository_paths(&root, &valid_paths)?;
         for (file, class) in files.iter_mut().zip(classes) {
             if file.role == FileRole::Generated {
                 continue;
@@ -523,6 +692,14 @@ impl RepoInventory {
                     .map(|why| format!("{} ({why})", f.path))
             })
             .collect();
+        refused_files.sort();
+        totals.completeness = InventoryCompleteness {
+            walk_errors,
+            skipped_symlinks,
+            private_root_refused,
+            invalid_utf8_paths: invalid_utf8_paths_set.into_iter().collect(),
+            refused_files,
+        };
         Ok(Self {
             root: root.display().to_string(),
             gitignore,
@@ -612,6 +789,9 @@ impl RepoInventory {
         out.push(format!("Repository inventory — {}", self.root));
         let ignore = match &self.gitignore {
             GitignoreStatus::Applied => "gitignore applied".to_string(),
+            GitignoreStatus::NotProbed => {
+                "gitignore not probed (private discovery root refused)".to_string()
+            }
             GitignoreStatus::NotAGitRepository => {
                 "not a git repository: gitignore NOT applied".to_string()
             }
@@ -627,6 +807,32 @@ impl RepoInventory {
             group(self.totals.lines),
             human_bytes(self.totals.bytes),
         ));
+        if self.private_root_refused() {
+            out.push(
+                "  private_root_refused: true — discovery refused private root (inventory truncated)"
+                    .to_string(),
+            );
+        }
+        if self.walk_errors() > 0 {
+            out.push(format!(
+                "  walk_errors: {} — unreadable directory entries omitted (inventory truncated)",
+                group(self.walk_errors())
+            ));
+        }
+        if !self.invalid_utf8_paths().is_empty() {
+            out.push(format!(
+                "  invalid_utf8_paths: {} — {}",
+                group(self.invalid_utf8_paths().len()),
+                list_with_more(self.invalid_utf8_paths(), 8)
+            ));
+        }
+        if !self.refused_files().is_empty() {
+            out.push(format!(
+                "  refused_files: {} — {}",
+                group(self.refused_files().len()),
+                list_with_more(self.refused_files(), 8)
+            ));
+        }
         out.push("  languages (by lines):".to_string());
         for lang in self.languages.iter().take(8) {
             out.push(format!(
@@ -741,13 +947,22 @@ impl RepoInventory {
     }
 
     /// The compact form injected into the model's context at review start,
-    /// kept within `max_tokens` (measured with
+    /// kept strictly within `max_tokens` (measured with
     /// [`crate::token_count::estimate_content_tokens`]): the header lines,
-    /// then as much of the reading plan as fits, the rest counted.
+    /// then as much of the reading plan as fits, the rest counted (or a
+    /// measured compact notice / empty string when the full header cannot fit).
     pub fn render_compact(&self, plan: &ReviewPlan, max_tokens: usize) -> String {
         use crate::token_count::estimate_content_tokens;
-        let mut head = vec![format!(
-            "Repository: {} files ({} code), {} lines, {}; review scope: {} → {} relevant files, {} lines{}.",
+        if max_tokens == 0 {
+            return String::new();
+        }
+        let totals_qualifier = if matches!(self.gitignore, GitignoreStatus::GitCommandFailed(_)) {
+            " (unfiltered — gitignore NOT applied)"
+        } else {
+            ""
+        };
+        let summary_line = format!(
+            "Repository{totals_qualifier}: {} files ({} code), {} lines, {}; review scope: {} → {} relevant files, {} lines{}.",
             group(self.totals.files),
             group(self.code.files),
             group(self.totals.lines),
@@ -756,14 +971,57 @@ impl RepoInventory {
             group(plan.relevant.files),
             group(plan.relevant.lines),
             excluded_note(&plan.scope),
-        )];
+        );
+        let mut warning_lines = Vec::new();
+        if let GitignoreStatus::GitCommandFailed(reason) = &self.gitignore {
+            warning_lines.push(format!(
+                "Incomplete discovery: git failed ({}): gitignore NOT applied, walk unfiltered (file/line totals are over-inclusive).",
+                crate::safety::source_context::quote_untrusted_label(reason),
+            ));
+        }
+        if self.private_root_refused() || matches!(self.gitignore, GitignoreStatus::NotProbed) {
+            warning_lines.push(
+                "Incomplete discovery: private_root_refused=true (scan root is private discovery state; gitignore not probed (private discovery root refused))."
+                    .to_string(),
+            );
+        }
+        if self.walk_errors() > 0 {
+            warning_lines.push(format!(
+                "Incomplete discovery: walk_errors={} (unreadable directory entries omitted).",
+                group(self.walk_errors())
+            ));
+        }
+        if !self.invalid_utf8_paths().is_empty() {
+            let quoted: Vec<String> = self
+                .invalid_utf8_paths()
+                .iter()
+                .map(|item| crate::safety::source_context::quote_untrusted_label(item))
+                .collect();
+            warning_lines.push(format!(
+                "Invalid UTF-8 paths ({}): {}.",
+                quoted.len(),
+                list_with_more(&quoted, 5)
+            ));
+        }
+        if !self.refused_files().is_empty() {
+            let quoted: Vec<String> = self
+                .refused_files()
+                .iter()
+                .map(|item| crate::safety::source_context::quote_untrusted_label(item))
+                .collect();
+            warning_lines.push(format!(
+                "Refused / unreadable discovery files ({}): {}.",
+                quoted.len(),
+                list_with_more(&quoted, 5)
+            ));
+        }
         if !plan.unreadable.is_empty() {
             let unreadable = plan
                 .unreadable
                 .iter()
                 .map(|item| crate::safety::source_context::quote_untrusted_label(item))
                 .collect::<Vec<_>>();
-            head.push(format!(
+            warning_lines.push(format!(
                 "Unreadable, not counted ({} code files in scope): {}.",
                 plan.unreadable.len(),
                 list_with_more(&unreadable, 5)
@@ -777,16 +1035,18 @@ impl RepoInventory {
             .take(5)
             .map(|l| format!("{} {} files/{} lines", l.language, l.files, l.lines))
             .collect();
-        if !langs.is_empty() {
+        let languages_line = if !langs.is_empty() {
             let lang_more = total_code_langs.saturating_sub(langs.len());
             let lang_suffix = if lang_more > 0 {
                 format!(" (+{} more)", group(lang_more))
             } else {
                 String::new()
             };
-            head.push(format!("Languages: {}{}.", langs.join(", "), lang_suffix));
-        }
-        if !self.most_central.is_empty() {
+            Some(format!("Languages: {}{}.", langs.join(", "), lang_suffix))
+        } else {
+            None
+        };
+        let central_line = if !self.most_central.is_empty() {
             let shown_central: Vec<String> = self
                 .most_central
                 .iter()
@@ -807,47 +1067,194 @@ impl RepoInventory {
             } else {
                 String::new()
             };
-            head.push(format!(
+            Some(format!(
                 "Most central ({}): {}{}.",
                 self.centrality_metric,
                 shown_central.join(", "),
                 central_suffix
-            ));
+            ))
+        } else {
+            None
+        };
+        let plan_intro =
+            "Reading plan (path, lines) — read every file, in this order, with file_read:";
+
+        let build_head = |include_langs: bool, include_central: bool, include_intro: bool| {
+            let mut lines = vec![summary_line.as_str()];
+            for w in &warning_lines {
+                lines.push(w.as_str());
+            }
+            if include_langs {
+                if let Some(ref l) = languages_line {
+                    lines.push(l.as_str());
+                }
+            }
+            if include_central {
+                if let Some(ref c) = central_line {
+                    lines.push(c.as_str());
+                }
+            }
+            if include_intro {
+                lines.push(plan_intro);
+            }
+            lines.join("\n")
+        };
+
+        let full_head = build_head(true, true, true);
+        if let Some(fitted) = fit_compact_plan_lines(&full_head, &plan.plan, max_tokens, false) {
+            return fitted;
         }
-        head.push(
-            "Reading plan (path, lines) — read every file, in this order, with file_read:"
-                .to_string(),
-        );
-        let mut text = head.join("\n");
-        let mut shown = 0;
-        for e in &plan.plan {
-            let line = format!(
+        if !plan.plan.is_empty() {
+            if let Some(fitted) = fit_compact_plan_lines(&full_head, &plan.plan, max_tokens, true) {
+                return fitted;
+            }
+        }
+        let no_central_head = build_head(true, false, true);
+        if let Some(fitted) = fit_compact_plan_lines(&no_central_head, &plan.plan, max_tokens, true)
+        {
+            return fitted;
+        }
+        let core_intro_head = build_head(false, false, true);
+        if let Some(fitted) = fit_compact_plan_lines(&core_intro_head, &plan.plan, max_tokens, true)
+        {
+            return fitted;
+        }
+
+        // Zero plan lines fit with the reading-plan header: step down through
+        // measured compact representations while keeping discovery qualifiers
+        // and the omitted reading-plan count truthful.
+        let core_head = build_head(false, false, false);
+        let fallback_qual = if !totals_qualifier.is_empty() {
+            totals_qualifier
+        } else if !warning_lines.is_empty() {
+            " (incomplete discovery)"
+        } else {
+            ""
+        };
+        let summary_with_qual = if !warning_lines.is_empty() && totals_qualifier.is_empty() {
+            format!(
+                "Repository (incomplete discovery): {} files ({} code), {} lines, {}; review scope: {} → {} relevant files, {} lines{}.",
+                group(self.totals.files),
+                group(self.code.files),
+                group(self.totals.lines),
+                human_bytes(self.totals.bytes),
+                plan.scope.label,
+                group(plan.relevant.files),
+                group(plan.relevant.lines),
+                excluded_note(&plan.scope),
+            )
+        } else {
+            summary_line
+        };
+
+        let n = plan.plan.len();
+        let candidates: Vec<String> = if n > 0 {
+            let short_tail =
+                format!("… +{n} more files omitted to fit {max_tokens}-token inventory budget");
+            let mut list = vec![
+                format!("{core_head}\n{short_tail}"),
+                format!("{summary_with_qual}\n{short_tail}"),
+                format!(
+                    "[Repository inventory{fallback_qual} truncated: +{n} more files omitted to fit {max_tokens}-token budget]"
+                ),
+                format!("[Inventory{fallback_qual} omitted: +{n} more files omitted]"),
+            ];
+            if fallback_qual.is_empty() {
+                list.push(format!("… +{n} more files omitted"));
+                list.push(format!("+{n} more files omitted"));
+                list.push(format!("+{n} files omitted"));
+            } else {
+                list.push(format!("[Incomplete inventory: +{n} more files omitted]"));
+                list.push(format!("[Incomplete inventory: +{n} files omitted]"));
+            }
+            list
+        } else {
+            vec![
+                core_head,
+                summary_with_qual,
+                format!(
+                    "[Repository inventory{fallback_qual} truncated to fit {max_tokens}-token budget]"
+                ),
+                if fallback_qual.is_empty() {
+                    "[Inventory omitted]".to_string()
+                } else {
+                    "[Incomplete inventory omitted]".to_string()
+                },
+            ]
+        };
+
+        for cand in candidates {
+            if estimate_content_tokens(&cand) <= max_tokens {
+                return cand;
+            }
+        }
+        String::new()
+    }
+}
+
+fn fit_compact_plan_lines(
+    head_text: &str,
+    plan: &[PlanEntry],
+    max_tokens: usize,
+    short_footer: bool,
+) -> Option<String> {
+    use crate::token_count::estimate_content_tokens;
+    let footer = |rest: usize| -> String {
+        if rest == 0 {
+            String::new()
+        } else if short_footer {
+            format!("\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget")
+        } else {
+            format!(
+                "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
+            )
+        }
+    };
+    let lines: Vec<String> = plan
+        .iter()
+        .map(|e| {
+            format!(
                 "\n- {} ({}){}",
                 crate::safety::source_context::quote_untrusted_label(&e.path),
                 e.lines,
                 reason_tag(e)
-            );
-            let rest = plan.plan.len() - shown - 1;
-            let tail = if rest > 0 {
-                format!(
-                    "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
-                )
-            } else {
-                String::new()
-            };
-            if estimate_content_tokens(&format!("{text}{line}{tail}")) > max_tokens {
-                break;
-            }
-            text.push_str(&line);
-            shown += 1;
+            )
+        })
+        .collect();
+    let build_candidate = |count: usize| -> String {
+        let tail = footer(plan.len() - count);
+        format!("{head_text}{}{tail}", lines[..count].concat())
+    };
+    let full = build_candidate(plan.len());
+    if estimate_content_tokens(&full) <= max_tokens {
+        return Some(full);
+    }
+    if plan.is_empty() {
+        return None;
+    }
+    let zero = build_candidate(0);
+    if estimate_content_tokens(&zero) > max_tokens {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = plan.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if estimate_content_tokens(&build_candidate(mid)) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        let rest = plan.plan.len() - shown;
-        if rest > 0 {
-            text.push_str(&format!(
-                "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
-            ));
+    }
+    while lo + 1 < plan.len() && estimate_content_tokens(&build_candidate(lo + 1)) <= max_tokens {
+        lo += 1;
+    }
+    loop {
+        let candidate = build_candidate(lo);
+        if estimate_content_tokens(&candidate) <= max_tokens {
+            return Some(candidate);
         }
-        text
+        lo = lo.checked_sub(1)?;
     }
 }
 
@@ -931,21 +1338,89 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-fn slash_path(path: &Path) -> String {
-    path.components()
+/// Render raw path bytes without `U+FFFD` replacement: valid UTF-8 runs are
+/// preserved while invalid bytes are escaped deterministically as `\xHH`.
+pub(crate) fn escape_non_utf8_bytes(mut bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 4);
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&bytes[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                let bad_len = err.error_len().unwrap_or(1);
+                let end = valid_up_to.saturating_add(bad_len).min(bytes.len());
+                for &b in &bytes[valid_up_to..end] {
+                    use std::fmt::Write;
+                    let _ = write!(out, "\\x{:02x}", b);
+                }
+                bytes = &bytes[end..];
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn escape_os_str(os_str: &std::ffi::OsStr) -> String {
+    if let Some(valid) = os_str.to_str() {
+        return valid.to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        escape_non_utf8_bytes(os_str.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{os_str:?}")
+    }
+}
+
+/// Convert normal path components to a `/`-separated UTF-8 string using strict
+/// `OsStr::to_str()`, returning `Err(escaped_path)` (with zero `U+FFFD`) when
+/// any component contains non-UTF-8 bytes.
+pub(crate) fn strict_slash_path(path: &Path) -> std::result::Result<String, String> {
+    let mut parts = Vec::new();
+    let mut has_invalid = false;
+    for c in path.components() {
+        if let Component::Normal(s) = c {
+            if let Some(valid) = s.to_str() {
+                parts.push(valid);
+            } else {
+                has_invalid = true;
+            }
+        }
+    }
+    if !has_invalid {
+        return Ok(parts.join("/"));
+    }
+    let escaped = path
+        .components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            Component::Normal(s) => Some(escape_os_str(s)),
             _ => None,
         })
         .collect::<Vec<_>>()
-        .join("/")
+        .join("/");
+    Err(escaped)
 }
 
 /// Outcome of probing `git ls-files` for `.gitignore` filtering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GitVisibleProbe {
-    /// `git ls-files` succeeded in a work tree.
-    Visible(HashSet<String>),
+    /// `git ls-files` succeeded in a work tree: valid UTF-8 paths plus any
+    /// escaped non-UTF-8 paths emitted by `git ls-files -z`.
+    Visible {
+        files: HashSet<String>,
+        invalid_utf8_paths: Vec<String>,
+    },
     /// `root` is outside any git work tree (or inside a bare repo).
     NotAGitRepository,
     /// `git` could not be executed or exited non-zero for a reason other than
@@ -955,6 +1430,24 @@ pub(crate) enum GitVisibleProbe {
 
 pub(crate) fn probe_git_visible_files(root: &Path) -> GitVisibleProbe {
     probe_git_visible_files_with_program(root, "git")
+}
+
+pub(crate) fn decode_git_ls_files_nul_stdout(stdout: &[u8]) -> (HashSet<String>, Vec<String>) {
+    let mut files = HashSet::new();
+    let mut invalid_utf8_paths = Vec::new();
+    for chunk in stdout.split(|&b| b == 0).filter(|chunk| !chunk.is_empty()) {
+        match std::str::from_utf8(chunk) {
+            Ok(valid) => {
+                files.insert(valid.to_string());
+            }
+            Err(_) => {
+                invalid_utf8_paths.push(escape_non_utf8_bytes(chunk));
+            }
+        }
+    }
+    invalid_utf8_paths.sort();
+    invalid_utf8_paths.dedup();
+    (files, invalid_utf8_paths)
 }
 
 fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVisibleProbe {
@@ -1005,14 +1498,11 @@ fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVi
         return GitVisibleProbe::GitCommandFailed(summary);
     }
 
-    GitVisibleProbe::Visible(
-        output
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|chunk| !chunk.is_empty())
-            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-            .collect(),
-    )
+    let (files, invalid_utf8_paths) = decode_git_ls_files_nul_stdout(&output.stdout);
+    GitVisibleProbe::Visible {
+        files,
+        invalid_utf8_paths,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1688,11 +2178,11 @@ fn rust_edges(
 
 // --- Python -----------------------------------------------------------------
 
-static PY_IMPORT: Lazy<Regex> = Lazy::new(|| {
+static PY_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*import\s+([\w\.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w\.]+(?:\s+as\s+\w+)?)*)")
         .expect("valid regex")
 });
-static PY_FROM: Lazy<Regex> = Lazy::new(|| {
+static PY_FROM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*from\s+(\.*)([\w\.]*)\s+import\s+\(?\s*([\w\s,\*]+)").expect("valid regex")
 });
 
@@ -1828,7 +2318,7 @@ fn python_edges(files: &[InventoryFile], contents: &[Option<String>]) -> Vec<(us
 
 // --- JavaScript / TypeScript ------------------------------------------------
 
-static JS_SPECIFIER: Lazy<Regex> = Lazy::new(|| {
+static JS_SPECIFIER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\bexport\s*\*\s*from\s*)['"](\.{1,2}/[^'"]*)['"]"#,
     )
@@ -1879,11 +2369,13 @@ fn js_edges(
 
 // --- Go ---------------------------------------------------------------------
 
-static GO_IMPORT_SINGLE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?m)^\s*import\s+(?:[\w\.]+\s+)?"([^"]+)""#).expect("valid regex"));
-static GO_IMPORT_BLOCK: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?s)\bimport\s*\((.*?)\)"#).expect("valid regex"));
-static GO_QUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#""([^"]+)""#).expect("valid regex"));
+static GO_IMPORT_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*import\s+(?:[\w\.]+\s+)?"([^"]+)""#).expect("valid regex")
+});
+static GO_IMPORT_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)\bimport\s*\((.*?)\)"#).expect("valid regex"));
+static GO_QUOTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]+)""#).expect("valid regex"));
 
 fn go_edges(files: &[InventoryFile], contents: &[Option<String>]) -> Vec<(usize, usize)> {
     // go.mod dir → module path.
@@ -2427,6 +2919,30 @@ mod tests {
         assert_eq!(manifest.lines, 0);
         let api = inv.files.iter().find(|f| f.path == "src/api.rs").unwrap();
         assert_eq!(api.in_degree, 0);
+        assert!(
+            inv.truncated(),
+            "hard-linked Cargo.toml refusal must mark inventory truncated"
+        );
+        assert!(
+            inv.refused_files()
+                .iter()
+                .any(|item| item.starts_with("Cargo.toml (read failed")),
+            "expected Cargo.toml in refused_files, got {:?}",
+            inv.refused_files()
+        );
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(json_val["truncated"], true);
+        assert!(json_val["refused_files"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.starts_with("Cargo.toml (read failed"))
+            })));
+        let text = inv.render_text(None);
+        assert!(
+            text.contains("refused_files:") && text.contains("Cargo.toml"),
+            "expected refused_files line in render_text:\n{text}"
+        );
     }
 
     #[test]
@@ -2569,13 +3085,68 @@ mod tests {
         assert!(full.contains("- \"src/b/mod.rs\" (6)"));
         let tight = inv.render_compact(&plan, 120);
         assert!(
-            crate::token_count::estimate_content_tokens(&tight) <= 160,
+            crate::token_count::estimate_content_tokens(&tight) <= 120,
             "{tight}"
         );
         assert!(tight.contains("more files"), "{tight}");
         let text = inv.render_text(Some(&plan));
         assert!(text.contains("most central (import in-degree"));
         assert!(text.contains("reading plan: 1. src/lib.rs [entry]"));
+    }
+
+    #[test]
+    fn compact_rendering_honors_exact_max_tokens_down_to_zero() {
+        use crate::token_count::estimate_content_tokens;
+
+        let dir = rust_fixture();
+        let inv = RepoInventory::scan(dir.path()).unwrap();
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+
+        assert_eq!(inv.render_compact(&plan, 0), "");
+
+        let tiny_five = inv.render_compact(&plan, 5);
+        assert!(
+            estimate_content_tokens(&tiny_five) <= 5,
+            "max_tokens=5 produced {} tokens: {tiny_five:?}",
+            estimate_content_tokens(&tiny_five)
+        );
+        assert!(
+            tiny_five.contains("5") && tiny_five.contains("omitted"),
+            "max_tokens=5 should preserve omitted file count: {tiny_five:?}"
+        );
+
+        // Budgets smaller than the full ~111-token header, plus 120.
+        for budget in [1, 2, 3, 5, 10, 25, 45, 75, 100, 120] {
+            let rendered = inv.render_compact(&plan, budget);
+            let measured = estimate_content_tokens(&rendered);
+            assert!(
+                measured <= budget,
+                "render_compact({budget}) returned {measured} tokens: {rendered:?}"
+            );
+            if budget >= 10 {
+                assert!(
+                    rendered.contains("more files"),
+                    "sub-header budget={budget} must disclose omitted reading-plan files: {rendered:?}"
+                );
+            }
+        }
+
+        // Empty-plan scope must also strictly obey `max_tokens` instead of
+        // returning an unmeasured header.
+        let empty_dir = tempfile::tempdir().unwrap();
+        write(empty_dir.path(), "README.md", "# docs only\n");
+        let empty_inv = RepoInventory::scan(empty_dir.path()).unwrap();
+        let empty_plan = empty_inv.review_plan(ReviewScope::whole_repository());
+        assert!(empty_plan.plan.is_empty());
+        assert_eq!(empty_inv.render_compact(&empty_plan, 0), "");
+        for budget in [1, 3, 5, 15, 40, 120] {
+            let rendered = empty_inv.render_compact(&empty_plan, budget);
+            let measured = estimate_content_tokens(&rendered);
+            assert!(
+                measured <= budget,
+                "empty-plan render_compact({budget}) returned {measured} tokens: {rendered:?}"
+            );
+        }
     }
 
     #[test]
@@ -2651,6 +3222,25 @@ mod tests {
             assert!(
                 rendered.contains("[git failed") && !rendered.contains("[not a git repository:"),
                 "render_text must report git failure honestly: {rendered}"
+            );
+            let broken_plan = inv.review_plan(ReviewScope::whole_repository());
+            let broken_compact = inv.render_compact(&broken_plan, 2_000);
+            assert!(
+                broken_compact.contains("Repository (unfiltered — gitignore NOT applied):")
+                    && broken_compact.contains("Incomplete discovery: git failed (")
+                    && broken_compact.contains("gitignore NOT applied, walk unfiltered"),
+                "render_compact must surface GitCommandFailed unfiltered-totals notice: {broken_compact}"
+            );
+
+            // Plain non-git directory (`NotAGitRepository`) keeps clean `render_compact` header.
+            let non_git_inv = RepoInventory::scan(dir.path()).unwrap();
+            assert_eq!(non_git_inv.gitignore, GitignoreStatus::NotAGitRepository);
+            let non_git_plan = non_git_inv.review_plan(ReviewScope::whole_repository());
+            let non_git_compact = non_git_inv.render_compact(&non_git_plan, 2_000);
+            assert!(
+                non_git_compact.starts_with("Repository: ")
+                    && !non_git_compact.contains("Incomplete discovery: git failed"),
+                "NotAGitRepository must stay clean in render_compact: {non_git_compact}"
             );
         }
     }
@@ -2730,5 +3320,298 @@ mod tests {
         assert_eq!(json_val["most_central_total"], 11);
         assert_eq!(json_val["most_central_truncated"], true);
         assert_eq!(json_val["truncated"], true);
+    }
+
+    #[test]
+    fn invalid_utf8_source_is_marked_unreadable_and_excluded_from_imports_and_sets_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(r, "Cargo.toml", "[package]\nname = \"utf8-check\"\n");
+        write(r, "src/lib.rs", "pub mod clean;\npub fn entry() {}\n");
+        write(r, "src/clean.rs", "pub fn clean_fn() {}\n");
+
+        // Non-NUL invalid UTF-8 bytes embedding a fake `use crate::clean;` line:
+        // must NOT be lossy-decoded into `import_graph` or counted as valid code.
+        let mut corrupt = b"use crate::clean;\n// invalid byte: ".to_vec();
+        corrupt.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        std::fs::write(r.join("src/corrupt.rs"), &corrupt).unwrap();
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert!(
+            inv.truncated(),
+            "invalid UTF-8 source must mark inventory truncated"
+        );
+        assert_eq!(inv.invalid_utf8(), vec!["src/corrupt.rs".to_string()]);
+        assert!(
+            inv.unreadable
+                .iter()
+                .any(|u| u == "src/corrupt.rs (invalid UTF-8)"),
+            "{:?}",
+            inv.unreadable
+        );
+
+        let corrupt_file = inv
+            .files
+            .iter()
+            .find(|f| f.path == "src/corrupt.rs")
+            .expect("corrupt file entry");
+        assert!(!corrupt_file.code);
+        assert!(corrupt_file.invalid_utf8);
+        assert_eq!(corrupt_file.lines, 0);
+
+        // `src/clean.rs` must have in_degree 0 because `src/corrupt.rs` was NOT fed to import_graph
+        // (and `src/lib.rs` only has `pub mod clean;`, not `use crate::clean`).
+        let clean_file = inv
+            .files
+            .iter()
+            .find(|f| f.path == "src/clean.rs")
+            .expect("clean file entry");
+        assert_eq!(
+            clean_file.in_degree, 0,
+            "lossy replacement text from invalid UTF-8 must not feed import_graph"
+        );
+
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(json_val["truncated"], true);
+        assert_eq!(
+            json_val["invalid_utf8"],
+            serde_json::json!(["src/corrupt.rs"])
+        );
+    }
+
+    #[test]
+    fn all_gitignored_work_tree_retains_zero_files_under_applied_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(r)
+                .output()
+                .unwrap()
+        };
+        if !git(&["init", "-q"]).status.success() {
+            return; // git unavailable: nothing to assert
+        }
+        write(r, ".gitignore", "*\n");
+        write(r, "src/ignored.rs", "pub fn ignored_only() {}\n");
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert_eq!(inv.gitignore, GitignoreStatus::Applied);
+        assert!(
+            inv.files.is_empty(),
+            "all-ignored git work tree must retain 0 files when GitignoreStatus::Applied, got {:?}",
+            inv.files
+        );
+        assert_eq!(inv.totals.files, 0);
+        assert_eq!(inv.code.files, 0);
+        assert!(!inv.truncated());
+        assert!(inv.render_text(None).contains("[gitignore applied;"));
+    }
+
+    #[test]
+    fn private_root_refusal_and_child_private_pruning_honesty() {
+        let parent = tempfile::tempdir().unwrap();
+        let private_root = parent.path().join(".claude/project");
+        write(&private_root, "src/lib.rs", "pub fn secret() {}\n");
+
+        let inv = RepoInventory::scan(&private_root).unwrap();
+        assert!(inv.files.is_empty());
+        assert_eq!(inv.gitignore, GitignoreStatus::NotProbed);
+        assert!(inv.private_root_refused());
+        assert_eq!(inv.walk_errors(), 0);
+        assert!(inv.truncated());
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(json_val["gitignore"], "not_probed");
+        assert_eq!(json_val["private_root_refused"], true);
+        assert_eq!(json_val["truncated"], true);
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        let rendered_text = inv.render_text(Some(&plan));
+        assert!(
+            rendered_text.contains("gitignore not probed (private discovery root refused)"),
+            "{rendered_text}"
+        );
+        assert!(
+            !rendered_text.contains("not a git repository"),
+            "{rendered_text}"
+        );
+        assert!(rendered_text.contains("private_root_refused: true"));
+        let rendered_compact = inv.render_compact(&plan, 2_000);
+        assert!(rendered_compact.contains("private_root_refused=true"));
+        assert!(
+            rendered_compact.contains("gitignore not probed (private discovery root refused)"),
+            "{rendered_compact}"
+        );
+
+        // Normal child `.git`, `.selfware`, and `.claude` directories are pruned
+        // without marking the parent repository truncated.
+        let clean = tempfile::tempdir().unwrap();
+        write(clean.path(), "src/lib.rs", "pub fn clean_entry() {}\n");
+        write(clean.path(), ".selfware/state.json", "{}\n");
+        write(clean.path(), ".claude/notes.rs", "pub fn note() {}\n");
+        let clean_inv = RepoInventory::scan(clean.path()).unwrap();
+        assert!(!clean_inv.private_root_refused());
+        assert_eq!(clean_inv.walk_errors(), 0);
+        assert!(!clean_inv.truncated());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_and_non_code_refusals_mark_inventory_truncated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(r, "src/lib.rs", "pub fn ok() {}\n");
+        let locked_dir = r.join("src/locked_sub");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        std::fs::write(locked_dir.join("hidden.rs"), "pub fn hidden() {}\n").unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked_dir).is_ok() {
+            return; // running as root
+        }
+
+        let inv = RepoInventory::scan(r).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(inv.walk_errors() >= 1, "expected walk_errors >= 1");
+        assert!(inv.truncated());
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert!(json_val["walk_errors"].as_u64().unwrap() >= 1);
+        assert_eq!(json_val["truncated"], true);
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        assert!(inv.render_text(Some(&plan)).contains("walk_errors:"));
+        assert!(inv.render_compact(&plan, 2_000).contains("walk_errors="));
+
+        // Non-code unreadable Makefile also sets `refused_files` and `truncated`.
+        let dir2 = tempfile::tempdir().unwrap();
+        write(dir2.path(), "src/lib.rs", "pub fn ok() {}\n");
+        let makefile = dir2.path().join("Makefile");
+        std::fs::write(&makefile, "all:\n\tcargo test\n").unwrap();
+        std::fs::set_permissions(&makefile, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let inv2 = RepoInventory::scan(dir2.path()).unwrap();
+        std::fs::set_permissions(&makefile, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(inv2.truncated());
+        assert!(inv2
+            .refused_files()
+            .iter()
+            .any(|item| item.starts_with("Makefile (read failed")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_git_and_walk_paths_are_recorded_strictly_without_lossy_replacement() {
+        use std::ffi::OsStr;
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_component = OsStr::from_bytes(b"bad\xffname.rs");
+        let bad_rel = Path::new("src").join(raw_component);
+        let err_escaped = strict_slash_path(&bad_rel).expect_err("non-UTF-8 path must fail");
+        assert_eq!(err_escaped, "src/bad\\xffname.rs");
+        assert!(!err_escaped.contains('\u{fffd}'));
+
+        let (visible, invalid) = decode_git_ls_files_nul_stdout(b"src/lib.rs\0src/bad\xff.rs\0\0");
+        assert!(visible.contains("src/lib.rs"));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(invalid, vec!["src/bad\\xff.rs".to_string()]);
+
+        // Real git index entry containing raw 0xFF byte (works on APFS & ext4).
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(r)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        write(r, "src/lib.rs", "pub fn clean() {}\n");
+        let hash_out = std::process::Command::new("git")
+            .args(["hash-object", "-w", "src/lib.rs"])
+            .current_dir(r)
+            .output()
+            .unwrap();
+        if !hash_out.status.success() {
+            return;
+        }
+        let blob = String::from_utf8(hash_out.stdout).unwrap();
+        let blob = blob.trim();
+        let mut child = std::process::Command::new("git")
+            .args(["update-index", "-z", "--index-info"])
+            .current_dir(r)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            stdin
+                .write_all(format!("100644 {blob} 0\t").as_bytes())
+                .unwrap();
+            stdin.write_all(b"src/non_utf8_\xff.rs\0").unwrap();
+        }
+        if !child.wait().unwrap().success() {
+            return;
+        }
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert!(inv.truncated());
+        assert_eq!(
+            inv.invalid_utf8_paths(),
+            &["src/non_utf8_\\xff.rs".to_string()]
+        );
+        assert!(inv.files.iter().all(|f| !f.path.contains('\u{fffd}')));
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(
+            json_val["invalid_utf8_paths"],
+            serde_json::json!(["src/non_utf8_\\xff.rs"])
+        );
+        assert!(inv
+            .render_text(None)
+            .contains("invalid_utf8_paths: 1 — src/non_utf8_\\xff.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_manifest_and_symlink_sources_mark_inventory_truncated_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(r, "src/lib.rs", "pub fn clean() {}\n");
+
+        let outside = tempfile::tempdir().unwrap();
+        let ext_manifest = outside.path().join("Cargo.toml");
+        std::fs::write(&ext_manifest, "[package]\nname = \"sym-crate\"\n").unwrap();
+        let ext_src = outside.path().join("extra.rs");
+        std::fs::write(&ext_src, "pub fn sym_fn() {}\n").unwrap();
+        let ext_dir = outside.path().join("sub");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("mod.rs"), "pub fn hidden_dir_fn() {}\n").unwrap();
+
+        std::os::unix::fs::symlink(&ext_manifest, r.join("Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(&ext_src, r.join("src/sym.rs")).unwrap();
+        std::os::unix::fs::symlink(&ext_dir, r.join("src/linked_dir")).unwrap();
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert!(
+            inv.truncated(),
+            "symlink entries must mark RepoInventory truncated"
+        );
+        assert_eq!(inv.skipped_symlinks(), 3);
+        assert!(inv.files.iter().all(|f| f.path == "src/lib.rs"));
+        for expected in [
+            "Cargo.toml (symlink refused)",
+            "src/linked_dir (symlink refused)",
+            "src/sym.rs (symlink refused)",
+        ] {
+            assert!(
+                inv.refused_files().iter().any(|item| item == expected),
+                "missing {expected} in {:?}",
+                inv.refused_files()
+            );
+        }
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(json_val["truncated"], true);
+        assert_eq!(json_val["skipped_symlinks"], 3);
     }
 }

@@ -7,15 +7,41 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const MAX_SOURCE_SCAN_BYTES: u64 = 128 * 1024;
 
 static TMP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static FAILED_ARENA_PROFILE_LOADS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+fn failed_arena_profile_loads() -> &'static Mutex<HashMap<PathBuf, String>> {
+    FAILED_ARENA_PROFILE_LOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn latch_arena_profile_load_error(canon_root: &Path, reason: impl Into<String>) {
+    if let Ok(mut guard) = failed_arena_profile_loads().lock() {
+        guard.insert(canon_root.to_path_buf(), reason.into());
+    }
+}
+
+fn clear_arena_profile_load_error(canon_root: &Path) {
+    if let Ok(mut guard) = failed_arena_profile_loads().lock() {
+        guard.remove(canon_root);
+    }
+}
+
+fn latched_arena_profile_load_error(canon_root: &Path) -> Option<String> {
+    failed_arena_profile_loads()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(canon_root).cloned())
+}
 
 fn default_schema_version() -> u32 {
     1
@@ -51,6 +77,12 @@ pub struct PhiArenaProfile {
     pub citations_inspected: u32,
     #[serde(default)]
     pub achievements: Vec<String>,
+    /// Populated when `.selfware/phi/arena_profile.json` failed to load for a
+    /// non-`NotFound` reason (symlink, non-directory, permission error,
+    /// oversized/hard-linked file, or corrupt/unsupported JSON). Blocks
+    /// [`save_arena_profile`] from overwriting the existing file with defaults.
+    #[serde(skip)]
+    pub load_error: Option<String>,
 }
 
 impl Default for PhiArenaProfile {
@@ -64,6 +96,7 @@ impl Default for PhiArenaProfile {
             drills_completed: 0,
             citations_inspected: 0,
             achievements: Vec::new(),
+            load_error: None,
         }
     }
 }
@@ -149,6 +182,7 @@ impl PhiArenaProfile {
             "drills_completed": self.drills_completed,
             "achievements": self.achievements,
             "achievement_badges": badges,
+            "load_error": self.load_error,
         })
     }
 }
@@ -190,100 +224,220 @@ fn open_child_nofollow(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Safely load `.selfware/phi/arena_profile.json` rejecting symlinks, hardlinks, and oversized files.
-pub fn load_arena_profile(workspace_root: &Path) -> PhiArenaProfile {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(canon) = workspace_root.canonicalize() else {
-            return PhiArenaProfile::default();
-        };
-        let Ok(root_dir) = File::open(&canon) else {
-            return PhiArenaProfile::default();
-        };
-        let Ok(selfware_dir) = open_child_nofollow(&root_dir, ".selfware".as_ref(), true) else {
-            return PhiArenaProfile::default();
-        };
-        let Ok(phi_dir) = open_child_nofollow(&selfware_dir, "phi".as_ref(), true) else {
-            return PhiArenaProfile::default();
-        };
-        let Ok(file) = open_child_nofollow(&phi_dir, "arena_profile.json".as_ref(), false) else {
-            return PhiArenaProfile::default();
-        };
-        let Ok(meta) = file.metadata() else {
-            return PhiArenaProfile::default();
-        };
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_PROFILE_BYTES {
-            return PhiArenaProfile::default();
-        };
-        let mut buf = Vec::new();
-        if file
-            .take(MAX_PROFILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || (buf.len() as u64) > MAX_PROFILE_BYTES
-        {
-            return PhiArenaProfile::default();
-        }
-        let Ok(mut parsed) = serde_json::from_slice::<PhiArenaProfile>(&buf) else {
-            return PhiArenaProfile::default();
-        };
-        if parsed.schema_version != 1 {
-            return PhiArenaProfile::default();
-        }
-        parsed.level = 1 + (parsed.xp / 100) as u32;
-        parsed
-    }
-    #[cfg(not(unix))]
-    {
-        let Ok(canon) = workspace_root.canonicalize() else {
-            return PhiArenaProfile::default();
-        };
+/// Checked loader for `.selfware/phi/arena_profile.json` distinguishing genuine
+/// `NotFound` (`Ok(PhiArenaProfile::default())` with `load_error == None`) from
+/// symlinks, non-directories, permission/stat failures, hardlinks, oversized
+/// files, and corrupt or unsupported JSON (`Err(...)`, latching overwrite refusal).
+pub fn try_load_arena_profile(workspace_root: &Path) -> Result<PhiArenaProfile, String> {
+    let canon = workspace_root.canonicalize().map_err(|e| {
+        format!(
+            "failed to resolve workspace root {}: {e}",
+            workspace_root.display()
+        )
+    })?;
+
+    let res = (|| -> Result<PhiArenaProfile, String> {
         let selfware_path = canon.join(".selfware");
-        let phi_path = selfware_path.join("phi");
-        for dir in [&selfware_path, &phi_path] {
-            let Ok(meta) = std::fs::symlink_metadata(dir) else {
-                return PhiArenaProfile::default();
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return PhiArenaProfile::default();
+        match std::fs::symlink_metadata(&selfware_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PhiArenaProfile::default());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect {}: {e}",
+                    selfware_path.display()
+                ))
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing symlink or non-directory {}",
+                        selfware_path.display()
+                    ));
+                }
             }
         }
+
+        let phi_path = selfware_path.join("phi");
+        match std::fs::symlink_metadata(&phi_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PhiArenaProfile::default());
+            }
+            Err(e) => return Err(format!("failed to inspect {}: {e}", phi_path.display())),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing symlink or non-directory {}",
+                        phi_path.display()
+                    ));
+                }
+            }
+        }
+
         let target = phi_path.join("arena_profile.json");
-        let Ok(meta) = std::fs::symlink_metadata(&target) else {
-            return PhiArenaProfile::default();
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
-            return PhiArenaProfile::default();
+        match std::fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PhiArenaProfile::default());
+            }
+            Err(e) => return Err(format!("failed to inspect {}: {e}", target.display())),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "refusing symlink or non-regular {}",
+                        target.display()
+                    ));
+                }
+                if meta.len() > MAX_PROFILE_BYTES {
+                    return Err(format!(
+                        "{} exceeds {MAX_PROFILE_BYTES}-byte arena profile cap",
+                        target.display()
+                    ));
+                }
+            }
         }
-        let Ok(file) = File::open(&target) else {
-            return PhiArenaProfile::default();
+
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            let root_dir = File::open(&canon)
+                .map_err(|e| format!("failed to open {}: {e}", canon.display()))?;
+            let selfware_dir = open_child_nofollow(&root_dir, ".selfware".as_ref(), true)
+                .map_err(|e| format!("failed to open .selfware without following symlinks: {e}"))?;
+            let phi_dir =
+                open_child_nofollow(&selfware_dir, "phi".as_ref(), true).map_err(|e| {
+                    format!("failed to open .selfware/phi without following symlinks: {e}")
+                })?;
+            let file = open_child_nofollow(&phi_dir, "arena_profile.json".as_ref(), false)
+                .map_err(|e| format!("failed to open arena_profile.json: {e}"))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("failed to stat opened arena_profile.json: {e}"))?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_PROFILE_BYTES {
+                return Err(format!(
+                    "refusing non-regular, hard-linked (nlink={}), or oversized ({} bytes) arena_profile.json",
+                    meta.nlink(),
+                    meta.len()
+                ));
+            }
+            file
         };
+        #[cfg(not(unix))]
+        let file = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(
+                        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                    )
+                    .open(&target)
+                    .map_err(|e| format!("failed to open {}: {e}", target.display()))?;
+                let fm = f
+                    .metadata()
+                    .map_err(|e| format!("failed to stat {}: {e}", target.display()))?;
+                if fm.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+                    || !fm.is_file()
+                    || fm.len() > MAX_PROFILE_BYTES
+                {
+                    return Err(
+                        "refusing reparse point, non-regular, or oversized arena_profile.json"
+                            .to_string(),
+                    );
+                }
+                f
+            }
+            #[cfg(not(windows))]
+            {
+                File::open(&target)
+                    .map_err(|e| format!("failed to open {}: {e}", target.display()))?
+            }
+        };
+
         let mut buf = Vec::new();
-        if file
-            .take(MAX_PROFILE_BYTES + 1)
+        file.take(MAX_PROFILE_BYTES + 1)
             .read_to_end(&mut buf)
-            .is_err()
-            || (buf.len() as u64) > MAX_PROFILE_BYTES
-        {
-            return PhiArenaProfile::default();
+            .map_err(|e| format!("failed to read arena_profile.json: {e}"))?;
+        if (buf.len() as u64) > MAX_PROFILE_BYTES {
+            return Err(format!(
+                "arena_profile.json exceeds {MAX_PROFILE_BYTES}-byte cap"
+            ));
         }
-        let Ok(mut parsed) = serde_json::from_slice::<PhiArenaProfile>(&buf) else {
-            return PhiArenaProfile::default();
-        };
+        let mut parsed = serde_json::from_slice::<PhiArenaProfile>(&buf)
+            .map_err(|e| format!("corrupt arena_profile.json: {e}"))?;
         if parsed.schema_version != 1 {
-            return PhiArenaProfile::default();
+            return Err(format!(
+                "unsupported arena_profile.json schema_version {}",
+                parsed.schema_version
+            ));
         }
         parsed.level = 1 + (parsed.xp / 100) as u32;
-        parsed
+        parsed.load_error = None;
+        Ok(parsed)
+    })();
+
+    match &res {
+        Ok(_) => clear_arena_profile_load_error(&canon),
+        Err(reason) => latch_arena_profile_load_error(&canon, reason.clone()),
+    }
+    res
+}
+
+/// Safely load `.selfware/phi/arena_profile.json` rejecting symlinks, hardlinks, and oversized files.
+///
+/// Only genuine `NotFound` returns a clean default (`load_error == None`); any
+/// stat, symlink, permission, size, or JSON failure populates `load_error` and
+/// latches the workspace root so [`save_arena_profile`] refuses to overwrite it.
+pub fn load_arena_profile(workspace_root: &Path) -> PhiArenaProfile {
+    match try_load_arena_profile(workspace_root) {
+        Ok(profile) => profile,
+        Err(err) => PhiArenaProfile {
+            load_error: Some(err),
+            ..PhiArenaProfile::default()
+        },
     }
 }
 
-/// Atomically persist `.selfware/phi/arena_profile.json` when `.selfware/phi` is free of symlinks.
+/// Atomically persist `.selfware/phi/arena_profile.json` when `.selfware/phi` is free of symlinks
+/// and no prior load failure is latched against an existing file.
 pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> std::io::Result<()> {
+    if let Some(ref reason) = profile.load_error {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite arena_profile.json after failed load: {reason}"),
+        ));
+    }
     let canon = workspace_root.canonicalize()?;
     let selfware_path = canon.join(".selfware");
     let phi_path = selfware_path.join("phi");
+    let target = phi_path.join("arena_profile.json");
+
+    if let Some(latched_reason) = latched_arena_profile_load_error(&canon) {
+        // Only lift a prior load-failure latch if the corrupt/blocked paths are now genuinely absent.
+        let target_absent = matches!(
+            std::fs::symlink_metadata(&target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        let dirs_clean =
+            [&selfware_path, &phi_path]
+                .into_iter()
+                .all(|d| match std::fs::symlink_metadata(d) {
+                    Ok(m) => !m.file_type().is_symlink() && m.is_dir(),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                });
+        if target_absent && dirs_clean {
+            clear_arena_profile_load_error(&canon);
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite arena_profile.json after failed load: {latched_reason}"
+                ),
+            ));
+        }
+    }
 
     for dir in [&selfware_path, &phi_path] {
         match std::fs::symlink_metadata(dir) {
@@ -312,14 +466,17 @@ pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> s
         }
     }
 
-    let target = phi_path.join("arena_profile.json");
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to overwrite symlinked arena_profile.json",
-            ));
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite symlinked or non-regular arena_profile.json",
+                ));
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
     let seq = TMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1687,76 +1844,167 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
 /// Safely read grounded RSI umbrella telemetry from `.selfware/` (`rsi_state.json`,
 /// `active_policy.json`, `replay_validation_latest.json`) using `O_NOFOLLOW` and size caps.
 ///
-/// Honest status (`AGENTS.md` Rule 3): always reports `trust_state: "observed_signals"`
-/// and explicitly marks whether each artifact is present on disk.
+/// Honest status (`AGENTS.md` Rule 3): always reports `trust_state: "observed_signals"`,
+/// explicitly marks whether each artifact is genuinely absent (`NotFound`), and
+/// fails closed (`circuit_breaker_open: true`, `rsi_state_error: Some(...)`) on
+/// any symlink, non-directory, permission, read, or JSON parse failure.
 pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
-    #[cfg(unix)]
-    let read_selfware_json = |file_name: &str| -> Option<Value> {
-        use std::os::unix::fs::MetadataExt;
-        let canon = workspace_root.canonicalize().ok()?;
-        let root_dir = File::open(&canon).ok()?;
-        let selfware_dir = open_child_nofollow(&root_dir, ".selfware".as_ref(), true).ok()?;
-        let file = open_child_nofollow(&selfware_dir, file_name.as_ref(), false).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_PROFILE_BYTES {
-            return None;
-        }
-        let mut buf = Vec::new();
-        if file
-            .take(MAX_PROFILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || (buf.len() as u64) > MAX_PROFILE_BYTES
-        {
-            return None;
-        }
-        serde_json::from_slice::<Value>(&buf).ok()
-    };
-    #[cfg(not(unix))]
-    let read_selfware_json = |file_name: &str| -> Option<Value> {
-        let canon = workspace_root.canonicalize().ok()?;
+    enum ArtifactLoad {
+        Absent,
+        Loaded(Value),
+        Failed(String),
+    }
+
+    let read_selfware_json = |file_name: &str| -> ArtifactLoad {
+        let canon = match workspace_root.canonicalize() {
+            Ok(c) => c,
+            Err(e) => {
+                return ArtifactLoad::Failed(format!(
+                    "failed to resolve workspace root {}: {e}",
+                    workspace_root.display()
+                ));
+            }
+        };
         let selfware_path = canon.join(".selfware");
-        let dir_meta = std::fs::symlink_metadata(&selfware_path).ok()?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return None;
+        match std::fs::symlink_metadata(&selfware_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ArtifactLoad::Absent,
+            Err(e) => {
+                return ArtifactLoad::Failed(format!(
+                    "failed to inspect {}: {e}",
+                    selfware_path.display()
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return ArtifactLoad::Failed(format!(
+                        "refusing symlink or non-directory {}",
+                        selfware_path.display()
+                    ));
+                }
+            }
         }
         let target = selfware_path.join(file_name);
-        let meta = std::fs::symlink_metadata(&target).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
-            return None;
+        match std::fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ArtifactLoad::Absent,
+            Err(e) => {
+                return ArtifactLoad::Failed(format!(
+                    "failed to inspect {}: {e}",
+                    target.display()
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return ArtifactLoad::Failed(format!(
+                        "refusing symlink or non-regular {}",
+                        target.display()
+                    ));
+                }
+                if meta.len() > MAX_PROFILE_BYTES {
+                    return ArtifactLoad::Failed(format!(
+                        "{} exceeds {MAX_PROFILE_BYTES}-byte telemetry cap",
+                        target.display()
+                    ));
+                }
+            }
         }
-        let file = File::open(&target).ok()?;
+
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            let root_dir = match File::open(&canon) {
+                Ok(f) => f,
+                Err(e) => return ArtifactLoad::Failed(format!("failed to open root: {e}")),
+            };
+            let selfware_dir = match open_child_nofollow(&root_dir, ".selfware".as_ref(), true) {
+                Ok(d) => d,
+                Err(e) => return ArtifactLoad::Failed(format!("failed to open .selfware: {e}")),
+            };
+            let file = match open_child_nofollow(&selfware_dir, file_name.as_ref(), false) {
+                Ok(f) => f,
+                Err(e) => return ArtifactLoad::Failed(format!("failed to open {file_name}: {e}")),
+            };
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(e) => return ArtifactLoad::Failed(format!("failed to stat {file_name}: {e}")),
+            };
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_PROFILE_BYTES {
+                return ArtifactLoad::Failed(format!(
+                    "refusing non-regular, hard-linked (nlink={}), or oversized {file_name}",
+                    meta.nlink()
+                ));
+            }
+            file
+        };
+        #[cfg(not(unix))]
+        let file = match File::open(&target) {
+            Ok(f) => f,
+            Err(e) => return ArtifactLoad::Failed(format!("failed to open {file_name}: {e}")),
+        };
+
         let mut buf = Vec::new();
-        if file
-            .take(MAX_PROFILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || (buf.len() as u64) > MAX_PROFILE_BYTES
-        {
-            return None;
+        if let Err(e) = file.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut buf) {
+            return ArtifactLoad::Failed(format!("failed to read {file_name}: {e}"));
         }
-        serde_json::from_slice::<Value>(&buf).ok()
+        if (buf.len() as u64) > MAX_PROFILE_BYTES {
+            return ArtifactLoad::Failed(format!(
+                "{file_name} exceeds {MAX_PROFILE_BYTES}-byte cap"
+            ));
+        }
+        match serde_json::from_slice::<Value>(&buf) {
+            Ok(val) if val.is_object() => ArtifactLoad::Loaded(val),
+            Ok(_) => ArtifactLoad::Failed(format!("{file_name} is not a JSON object")),
+            Err(e) => ArtifactLoad::Failed(format!("corrupt {file_name}: {e}")),
+        }
     };
 
-    let rsi_state = read_selfware_json("rsi_state.json");
-    let active_policy = read_selfware_json("active_policy.json");
-    let replay_validation = read_selfware_json("replay_validation_latest.json");
+    #[derive(Deserialize)]
+    struct RsiStateSnapshot {
+        total_iterations: usize,
+        consecutive_failures: usize,
+        #[allow(dead_code)]
+        max_iterations: usize,
+        max_consecutive_failures: usize,
+    }
 
-    let rsi_state_present = rsi_state.is_some();
-    let total_iterations = rsi_state
-        .as_ref()
-        .and_then(|v| v["total_iterations"].as_u64())
-        .unwrap_or(0);
-    let consecutive_failures = rsi_state
-        .as_ref()
-        .and_then(|v| v["consecutive_failures"].as_u64())
-        .unwrap_or(0);
-    let max_consecutive_failures = rsi_state
-        .as_ref()
-        .and_then(|v| v["max_consecutive_failures"].as_u64())
-        .unwrap_or(5);
-    let circuit_breaker_open =
-        rsi_state_present && consecutive_failures >= max_consecutive_failures;
+    let (
+        rsi_state_present,
+        rsi_state_error,
+        total_iterations,
+        consecutive_failures,
+        max_consecutive_failures,
+        circuit_breaker_open,
+    ) = match read_selfware_json("rsi_state.json") {
+        ArtifactLoad::Absent => (false, None, 0u64, 0u64, 5u64, false),
+        ArtifactLoad::Loaded(val) => match serde_json::from_value::<RsiStateSnapshot>(val) {
+            Ok(state) => {
+                let cf = state.consecutive_failures as u64;
+                let mcf = state.max_consecutive_failures as u64;
+                let open = cf >= mcf;
+                (true, None, state.total_iterations as u64, cf, mcf, open)
+            }
+            Err(e) => (
+                false,
+                Some(format!("invalid rsi_state.json schema: {e}")),
+                0u64,
+                0u64,
+                5u64,
+                true,
+            ),
+        },
+        ArtifactLoad::Failed(err) => (false, Some(err), 0u64, 0u64, 5u64, true),
+    };
+
+    let (active_policy, active_policy_error) = match read_selfware_json("active_policy.json") {
+        ArtifactLoad::Absent => (None, None),
+        ArtifactLoad::Loaded(v) => (Some(v), None),
+        ArtifactLoad::Failed(e) => (None, Some(e)),
+    };
+    let (replay_validation, replay_validation_error) =
+        match read_selfware_json("replay_validation_latest.json") {
+            ArtifactLoad::Absent => (None, None),
+            ArtifactLoad::Loaded(v) => (Some(v), None),
+            ArtifactLoad::Failed(e) => (None, Some(e)),
+        };
 
     let active_policy_name = active_policy
         .as_ref()
@@ -1770,13 +2018,16 @@ pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
     json!({
         "trust_state": "observed_signals",
         "rsi_state_present": rsi_state_present,
+        "rsi_state_error": rsi_state_error,
         "total_iterations": total_iterations,
         "consecutive_failures": consecutive_failures,
         "max_consecutive_failures": max_consecutive_failures,
         "circuit_breaker_open": circuit_breaker_open,
         "active_policy_present": active_policy.is_some(),
+        "active_policy_error": active_policy_error,
         "active_policy_name": active_policy_name,
         "replay_validation_present": replay_validation.is_some(),
+        "replay_validation_error": replay_validation_error,
         "kendall_w": kendall_w,
     })
 }
@@ -2535,5 +2786,66 @@ mod tests {
         assert_eq!(null_boss.raw_hp, 40);
         assert!(null_boss.boss_name.contains("Phantom Specter"));
         assert!(!null_boss.boss_name.contains("Arena Clear"));
+    }
+
+    #[test]
+    fn arena_profile_and_rsi_umbrella_fail_closed_on_corrupt_or_symlink_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+
+        // 1. Genuine NotFound returns clean profile (no load_error) and closed absent RSI breaker.
+        let clean_prof = load_arena_profile(ws);
+        assert!(clean_prof.load_error.is_none());
+        let absent_rsi = read_rsi_umbrella_summary(ws);
+        assert_eq!(absent_rsi["rsi_state_present"], false);
+        assert!(absent_rsi["rsi_state_error"].is_null());
+        assert_eq!(absent_rsi["circuit_breaker_open"], false);
+
+        // 2. Corrupt arena_profile.json surfaces `load_error` and blocks `save_arena_profile` overwrite.
+        let phi_dir = ws.join(".selfware/phi");
+        std::fs::create_dir_all(&phi_dir).unwrap();
+        let prof_path = phi_dir.join("arena_profile.json");
+        std::fs::write(&prof_path, "{corrupt-profile").unwrap();
+        assert!(try_load_arena_profile(ws).is_err());
+        let poisoned = load_arena_profile(ws);
+        assert!(poisoned.load_error.is_some());
+        assert!(
+            save_arena_profile(ws, &poisoned).is_err(),
+            "save_arena_profile must refuse to overwrite corrupt arena_profile.json"
+        );
+        assert!(
+            save_arena_profile(ws, &PhiArenaProfile::default()).is_err(),
+            "latched workspace must refuse default overwrite until corrupt file is resolved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&prof_path).unwrap(),
+            "{corrupt-profile"
+        );
+
+        // Removing the corrupt file clears the latch and allows fresh persistence.
+        std::fs::remove_file(&prof_path).unwrap();
+        let recovered = load_arena_profile(ws);
+        assert!(recovered.load_error.is_none());
+        save_arena_profile(ws, &recovered).unwrap();
+
+        // 3. Corrupt or symlinked `.selfware/rsi_state.json` fails closed (`circuit_breaker_open: true`).
+        let rsi_path = ws.join(".selfware/rsi_state.json");
+        std::fs::write(&rsi_path, "{corrupt-rsi").unwrap();
+        let corrupt_rsi = read_rsi_umbrella_summary(ws);
+        assert_eq!(corrupt_rsi["rsi_state_present"], false);
+        assert!(corrupt_rsi["rsi_state_error"].is_string());
+        assert_eq!(
+            corrupt_rsi["circuit_breaker_open"], true,
+            "corrupt rsi_state.json must fail closed with circuit_breaker_open=true"
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&rsi_path).unwrap();
+            std::os::unix::fs::symlink(ws.join("missing_rsi_target.json"), &rsi_path).unwrap();
+            let linked_rsi = read_rsi_umbrella_summary(ws);
+            assert!(linked_rsi["rsi_state_error"].is_string());
+            assert_eq!(linked_rsi["circuit_breaker_open"], true);
+        }
     }
 }

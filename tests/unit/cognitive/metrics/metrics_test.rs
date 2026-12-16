@@ -353,7 +353,9 @@ fn test_metrics_store_append_only() {
 
 /// Legacy lines (pre-fix, success-only, verbatim from the val083 audit's
 /// long_review and ts_notsc snapshots) are not loaded: they are survivorship
-/// samples and would re-inflate the success rate.
+/// samples and would re-inflate the success rate. Under R2-49C, a store
+/// containing legacy or corrupt lines fails closed (`Err`) rather than
+/// masquerading as `Ok(empty)` or dropping lines into a partial average.
 #[test]
 fn legacy_success_only_lines_are_not_loaded() {
     let dir = tempfile::tempdir().unwrap();
@@ -369,16 +371,69 @@ fn legacy_success_only_lines_are_not_loaded() {
     )
     .unwrap();
     let store = MetricsStore::with_path(path.clone());
-    assert!(store.trend(10).unwrap().is_empty());
+    assert!(
+        store.load_all().is_err(),
+        "legacy-only store must fail closed instead of returning Ok([])"
+    );
+    assert!(store.latest().is_err());
+    assert!(store.trend(10).is_err());
+    assert!(store.running_average(10).is_err());
 
+    // Appending a valid terminal-outcome snapshot after legacy lines still
+    // refuses to load or average the mixed file, keeping legacy lines out of
+    // any success-rate average while preserving all lines on disk.
     store
         .record(&run(TerminalOutcome::Timeout, 40, 50, 0, 0, None, 900_000))
         .unwrap();
-    let trend = store.trend(10).unwrap();
-    assert_eq!(trend.len(), 1, "only the terminal-outcome snapshot loads");
-    assert_eq!(trend[0].task_success_rate, 0.0);
+    assert!(store.load_all().is_err());
+    assert!(store.trend(10).is_err());
+    assert!(store.running_average(10).is_err());
     let raw = std::fs::read_to_string(&path).unwrap();
     assert_eq!(raw.lines().count(), 3, "legacy lines are kept on disk");
+}
+
+#[cfg(unix)]
+#[test]
+fn metrics_store_refuses_symlinks_and_unreadable_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Dangling symlink must return Err, never Ok(empty).
+    let dangling = dir.path().join("dangling.jsonl");
+    std::os::unix::fs::symlink(dir.path().join("nonexistent-target.jsonl"), &dangling).unwrap();
+    let dangling_store = MetricsStore::with_path(dangling);
+    assert!(dangling_store.load_all().is_err());
+    assert!(dangling_store.latest().is_err());
+    assert!(dangling_store.trend(10).is_err());
+    assert!(dangling_store.running_average(10).is_err());
+
+    // 2. Live symlink to valid snapshot file must also return Err.
+    let target = dir.path().join("real.jsonl");
+    let real_store = MetricsStore::with_path(target.clone());
+    real_store.record(&completed(3, 5, 1000)).unwrap();
+    let live_link = dir.path().join("live_link.jsonl");
+    std::os::unix::fs::symlink(&target, &live_link).unwrap();
+    let linked_store = MetricsStore::with_path(live_link);
+    assert!(linked_store.load_all().is_err());
+
+    // 3. Unreadable regular file (chmod 000, when not running as root) must return Err.
+    if unsafe { libc::geteuid() } != 0 {
+        let unreadable = dir.path().join("unreadable.jsonl");
+        std::fs::write(
+            &unreadable,
+            format!(
+                "{}\n",
+                serde_json::to_string(&completed(2, 4, 500)).unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_store = MetricsStore::with_path(unreadable.clone());
+        let res = unreadable_store.load_all();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(res.is_err(), "unreadable metrics file must fail closed");
+    }
 }
 
 /// A completed run that the banner did not mark clean (e.g. an edit with
@@ -415,4 +470,49 @@ fn clean_success_rate_follows_the_banner_not_the_completion() {
     json.as_object_mut().unwrap().remove("clean_success_rate");
     let loaded: PerformanceSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(loaded.clean_success_rate, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn metrics_store_refuses_symlinked_ancestor_above_selfware() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+    let store = MetricsStore::with_path(
+        home_link
+            .join(".selfware")
+            .join("metrics")
+            .join("snapshots.jsonl"),
+    );
+
+    // 1. Neither `.selfware` nor `metrics` exists yet inside `real_target`.
+    assert!(
+        store.load_all().is_err(),
+        "load_all must fail closed on missing leaf under symlinked ancestor instead of Ok([])"
+    );
+    assert!(store.latest().is_err());
+    assert!(store.trend(10).is_err());
+    assert!(store.running_average(10).is_err());
+    assert!(
+        store.record(&completed(3, 5, 1000)).is_err(),
+        "record() must refuse create_dir_all through symlinked ancestor"
+    );
+    assert!(!real_target.join(".selfware").exists());
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+    //    existing ancestor is real while `home_link` above it is a symlink), both load and record
+    //    must still fail closed without creating `metrics`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(store.load_all().is_err());
+    assert!(store.latest().is_err());
+    assert!(store.trend(10).is_err());
+    assert!(store.running_average(10).is_err());
+    assert!(store.record(&completed(3, 5, 1000)).is_err());
+    assert!(
+        !real_target.join(".selfware").join("metrics").exists(),
+        "metrics directory must never be created inside real_target"
+    );
 }

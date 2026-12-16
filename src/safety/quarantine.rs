@@ -779,8 +779,8 @@ impl ArmQuarantine {
                 out.status.code(),
                 false,
                 out.killed_descendants,
-                out.stdout,
-                out.stderr,
+                redact_output_bytes(out.stdout),
+                redact_output_bytes(out.stderr),
                 out.stdout_truncated,
                 out.stderr_truncated,
             )),
@@ -794,10 +794,14 @@ impl ArmQuarantine {
                 false,
                 false,
             )),
-            Err(e) => Err(anyhow::anyhow!(
-                "{program} in arm {}: {e}",
-                self.root.display()
-            )),
+            Err(e) => {
+                let err_msg = e.to_string();
+                Err(anyhow::anyhow!(
+                    "{program} in arm {}: {}",
+                    self.root.display(),
+                    crate::safety::redact::redact_secrets(&err_msg)
+                ))
+            }
         }
     }
 
@@ -806,6 +810,25 @@ impl ArmQuarantine {
         make_writable(&self.root);
         std::fs::remove_dir_all(&self.root)
             .with_context(|| format!("removing arm {}", self.root.display()))
+    }
+}
+
+fn redact_output_bytes(raw: Vec<u8>) -> Vec<u8> {
+    if raw.is_empty() {
+        return raw;
+    }
+    match std::str::from_utf8(&raw) {
+        Ok(text) => match crate::safety::redact::redact_secrets(text) {
+            std::borrow::Cow::Borrowed(_) => raw,
+            std::borrow::Cow::Owned(redacted) => redacted.into_bytes(),
+        },
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(&raw);
+            match crate::safety::redact::redact_secrets(&lossy) {
+                std::borrow::Cow::Borrowed(_) => raw,
+                std::borrow::Cow::Owned(redacted) => redacted.into_bytes(),
+            }
+        }
     }
 }
 

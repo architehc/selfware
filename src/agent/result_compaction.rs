@@ -34,9 +34,9 @@
 
 use crate::api::types::{Message, MessageContent};
 use crate::token_count::{estimate_content_tokens, estimate_messages_tokens};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 /// JSON key marking a tool result that was compacted in place (a stub or a
 /// truncated head). Its value is the kind: `"stub"` or `"truncated"`.
@@ -58,9 +58,6 @@ pub(crate) const MIN_SOFT_RESULT_COMPACTION_TOKENS: usize = 65_536;
 /// A result is only worth compacting when it is larger than its stub by at
 /// least this many tokens.
 const MIN_SAVING_TOKENS: usize = 64;
-
-/// The latest result is never cut below this many tokens.
-const MIN_TRUNCATED_RESULT_TOKENS: usize = 256;
 
 /// JSON key of a whole-file `file_read` of an unchanged file answered with
 /// its outline instead of its content (tool dispatch,
@@ -319,7 +316,7 @@ fn arg_range(args: &Value) -> Option<(usize, usize)> {
 // Symbol digest
 // ---------------------------------------------------------------------------
 
-static SYMBOL_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
+static SYMBOL_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         // Rust items (visibility, qualifiers), including test fns.
         r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*(?:fn|struct|enum|trait|impl|mod|type|union|macro_rules!)[\s<{(!]"#,
@@ -340,8 +337,8 @@ static SYMBOL_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
 
 /// A leading `NNN|` / `NNN:` / `NNN\t` line-number prefix (a numbered
 /// `file_read` view).
-static LINE_NUMBER_PREFIX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\s*(\d+)\s?(?:\||:|\t|→)\s?").expect("valid prefix pattern"));
+static LINE_NUMBER_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(\d+)\s?(?:\||:|\t|→)\s?").expect("valid prefix pattern"));
 
 fn symbol_text(line: &str) -> Option<String> {
     let is_symbol = SYMBOL_PATTERNS.iter().any(|re| re.is_match(line));
@@ -673,7 +670,7 @@ pub(crate) fn build_stub(
             if let Some(f) = finding.filter(|f| !f.trim().is_empty()) {
                 stub["findings"] = Value::String(f.to_string());
             }
-            return fit_stub_outline(stub, &symbols, max_tokens, original_tokens);
+            return fit_stub_outline(stub, &symbols, 0, max_tokens, original_tokens);
         }
         // An outline re-read note (tool dispatch) is already an outline:
         // compacted, it stays one (refitted), never a head of its JSON.
@@ -706,18 +703,7 @@ pub(crate) fn build_stub(
                      numbers, not code. Read only the line_range you need."
                 ),
             });
-            let mut out = fit_stub_outline(stub, &symbols, max_tokens, original_tokens);
-            if omitted > 0 {
-                if let Ok(mut v) = serde_json::from_str::<Value>(&out) {
-                    let now = v
-                        .get("symbols_omitted")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    v["symbols_omitted"] = json!(now + omitted as u64);
-                    out = v.to_string();
-                }
-            }
-            return out;
+            return fit_stub_outline(stub, &symbols, omitted, max_tokens, original_tokens);
         }
     }
 
@@ -742,12 +728,13 @@ pub(crate) fn build_stub(
                              matches as line: text (definitions by kind and name). Re-read \
                              the line_range you need before quoting.",
                 });
-                return fit_stub_outline(stub, &hits, max_tokens, original_tokens);
+                return fit_stub_outline(stub, &hits, 0, max_tokens, original_tokens);
             }
         }
     }
 
-    // Any other result: keep a measured head of the payload.
+    // Any other result: keep a measured head of the payload, remeasuring after
+    // JSON string escaping so heavily quoted/escaped payloads never exceed `max_tokens`.
     let args_short: String = args.chars().take(200).collect();
     let mut stub = json!({
         COMPACTED_RESULT_KEY: "stub",
@@ -761,7 +748,22 @@ pub(crate) fn build_stub(
     });
     let base = estimate_content_tokens(&stub.to_string());
     let room = max_tokens.saturating_sub(base);
-    stub["head"] = Value::String(head_within(payload, room));
+    let raw_head = head_within(payload, room);
+    stub["head"] = Value::String(raw_head.clone());
+    let rendered = stub.to_string();
+    if estimate_content_tokens(&rendered) <= max_tokens || room == 0 {
+        return rendered;
+    }
+    let chars: Vec<char> = raw_head.chars().collect();
+    let escaped_head_tokens = estimate_content_tokens(&rendered)
+        .saturating_sub(base)
+        .max(1);
+    let guess = chars.len().saturating_mul(room) / escaped_head_tokens;
+    let keep = largest_fitting(chars.len(), guess, &mut |k| {
+        stub["head"] = Value::String(chars[..k].iter().collect());
+        estimate_content_tokens(&stub.to_string()) <= max_tokens
+    });
+    stub["head"] = Value::String(chars[..keep].iter().collect());
     stub.to_string()
 }
 
@@ -828,28 +830,33 @@ pub(crate) fn parse_outline_line(line: &Value) -> Option<(usize, String)> {
 
 /// Put the file's outline into a `file_read` stub (measured): full
 /// signatures when they fit `max_tokens`; else the COMPLETE outline in
-/// kind-and-name form when that fits [`OUTLINE_STUB_MAX_TOKENS`] (and the
-/// stub still saves tokens over the `original_tokens` it replaces); else
-/// the first items that fit `max_tokens`, the rest counted as omitted.
+/// kind-and-name form when that fits `max_tokens`; else the first items
+/// that fit `max_tokens`, the rest counted as omitted. Never inflates
+/// the caller's `max_tokens` (`R2-4`).
 fn fit_stub_outline(
     mut stub: Value,
     symbols: &[(usize, String)],
+    base_omitted: usize,
     max_tokens: usize,
-    original_tokens: usize,
+    _original_tokens: usize,
 ) -> String {
-    let complete = max_tokens
-        .max(OUTLINE_STUB_MAX_TOKENS.min(original_tokens.saturating_sub(MIN_SAVING_TOKENS)));
-    let budgets = OutlineBudgets {
-        full: max_tokens,
-        complete,
-        partial: max_tokens,
-    };
-    let outline = fit_outline(symbols, budgets, &mut |o| {
-        o.write_into(&mut stub);
+    let budgets = OutlineBudgets::uniform(max_tokens);
+    let mut outline = fit_outline(symbols, budgets, &mut |o| {
+        let mut candidate = o.clone();
+        candidate.omitted = candidate.omitted.saturating_add(base_omitted);
+        candidate.write_into(&mut stub);
         estimate_content_tokens(&stub.to_string())
     });
+    outline.omitted = outline.omitted.saturating_add(base_omitted);
     outline.write_into(&mut stub);
-    stub.to_string()
+    let mut rendered = stub.to_string();
+    while !outline.lines.is_empty() && estimate_content_tokens(&rendered) > max_tokens {
+        outline.lines.pop();
+        outline.omitted = outline.omitted.saturating_add(1);
+        outline.write_into(&mut stub);
+        rendered = stub.to_string();
+    }
+    rendered
 }
 
 /// The largest `k` in `0..=upper` for which `fits(k)` holds, for a
@@ -992,13 +999,21 @@ fn head_within(text: &str, max_tokens: usize) -> String {
     }
     let chars: Vec<char> = text.chars().collect();
     let guess = chars.len() * max_tokens / estimate_content_tokens(text).max(1);
-    let upper = chars.len().min(guess * 5 / 4 + 16);
+    let upper = chars.len();
     let lo = largest_fitting(upper, guess, &mut |mid| {
         let candidate: String = chars[..mid].iter().collect();
         measure_candidate(&candidate) <= max_tokens
     });
     chars[..lo].iter().collect()
 }
+
+/// Phrase used when a truncated result fits within the requested token budget.
+const CUT_TO_FIT_PHRASE: &str = "cut to fit the context budget";
+
+/// Honest phrase used when a truncated result (or the overall post-compaction
+/// message list) still exceeds the requested token budget.
+const PARTIAL_TRIM_PHRASE: &str =
+    "partially trimmed toward the context budget (budget still exceeded)";
 
 /// Cut the LATEST result to at most `max_tokens`, keeping it valid JSON. A
 /// `file_read` keeps whole leading lines and names the lines that are and
@@ -1087,15 +1102,14 @@ fn truncate_result_with(
                 }
                 v.to_string()
             };
-            // Largest whole-line prefix that fits (measured), bounded above
-            // by a proportional guess so the search measures short strings.
-            // The search starts at an arithmetic estimate (the wrapper
-            // measured once, the lines at the content's measured tokens per
-            // byte) and measures only around it; the cut is the one a
-            // bisection of the whole range finds.
+            // Largest whole-line prefix across `0..=lines.len()` that fits
+            // (measured). The search starts at an arithmetic estimate (the
+            // wrapper measured once, the lines at the content's measured tokens
+            // per byte, then re-estimated from one measured prefix) and gallops
+            // without a 5/4 cap so cheap-head + dense-tail files keep the full
+            // fitting prefix (`S2-S1`).
             let total_tokens = estimate_content_tokens(content).max(1);
-            let guess = lines.len() * max_tokens / total_tokens;
-            let upper = lines.len().min(guess * 5 / 4 + 8);
+            let upper = lines.len();
             #[cfg(test)]
             if bisect {
                 let lo = bisect_fitting(upper, &mut |keep| {
@@ -1121,17 +1135,73 @@ fn truncate_result_with(
         }
     }
     let args_short: String = args.chars().take(200).collect();
+    let cut_note = format!(
+        "This result was {CUT_TO_FIT_PHRASE}: only `head` is in your \
+         context. Re-run the tool with a narrower query if you need the rest."
+    );
+    let partial_note = format!(
+        "This result was {PARTIAL_TRIM_PHRASE}: only `head` is in your \
+         context. Re-run the tool with a narrower query if you need the rest."
+    );
     let mut out = json!({
         COMPACTED_RESULT_KEY: "truncated",
         "tool": name,
         "args": args_short,
-        "note": "This result was cut to fit the context budget: only `head` is in your \
-                 context. Re-run the tool with a narrower query if you need the rest.",
+        "note": cut_note,
         "head": "",
     });
     let base = estimate_content_tokens(&out.to_string());
-    out["head"] = Value::String(head_within(payload, max_tokens.saturating_sub(base)));
-    out.to_string()
+    if base > max_tokens {
+        // Even `head: ""` exceeds `max_tokens`: return the measured minimal
+        // empty-head payload with the honest partial-trim note up front.
+        out["note"] = Value::String(partial_note);
+        let rendered = out.to_string();
+        let _ = estimate_content_tokens(&rendered);
+        return rendered;
+    }
+
+    let room = max_tokens - base;
+    let raw_head = head_within(payload, room);
+    out["head"] = Value::String(raw_head.clone());
+    let rendered = out.to_string();
+    if !bisect && estimate_content_tokens(&rendered) <= max_tokens {
+        return rendered;
+    }
+
+    let chars: Vec<char> = raw_head.chars().collect();
+    let escaped_head_tokens = estimate_content_tokens(&rendered)
+        .saturating_sub(base)
+        .max(1);
+    let guess = chars.len().saturating_mul(room) / escaped_head_tokens;
+    let mut keep = {
+        #[cfg(test)]
+        if bisect {
+            bisect_fitting(chars.len(), &mut |k| {
+                out["head"] = Value::String(chars[..k].iter().collect());
+                estimate_content_tokens(&out.to_string()) <= max_tokens
+            })
+        } else {
+            largest_fitting(chars.len(), guess, &mut |k| {
+                out["head"] = Value::String(chars[..k].iter().collect());
+                estimate_content_tokens(&out.to_string()) <= max_tokens
+            })
+        }
+        #[cfg(not(test))]
+        {
+            largest_fitting(chars.len(), guess, &mut |k| {
+                out["head"] = Value::String(chars[..k].iter().collect());
+                estimate_content_tokens(&out.to_string()) <= max_tokens
+            })
+        }
+    };
+    out["head"] = Value::String(chars[..keep].iter().collect());
+    let mut final_rendered = out.to_string();
+    while keep > 0 && estimate_content_tokens(&final_rendered) > max_tokens {
+        keep -= 1;
+        out["head"] = Value::String(chars[..keep].iter().collect());
+        final_rendered = out.to_string();
+    }
+    final_rendered
 }
 
 // ---------------------------------------------------------------------------
@@ -1556,12 +1626,13 @@ fn replace_payload(messages: &mut [Message], r: &PairedResult, new_payload: &str
 /// 2. stubs left by earlier passes are slimmed (symbol index and findings
 ///    dropped — the work ledger keeps both per file), duplicate-path stubs
 ///    first, then oldest first;
-/// 3. results older than the `keep_recent` most recent become stubs (the
+/// 3. results older than the `keep_recent` most recent are head-trimmed when
+///    a measured head pays the remaining excess, or else become stubs (the
 ///    ledger's finding goes only into the stub of a path's last result);
 /// 4. those new stubs are slimmed too;
-/// 5. then the recent results, except the very latest, become stubs;
-/// 6. then the latest result is cut to a head that fits (never below
-///    [`MIN_TRUNCATED_RESULT_TOKENS`]);
+/// 5. then the recent results, except the very latest, are head-trimmed or
+///    become stubs the same way;
+/// 6. then the latest result is cut to a measured head that fits;
 /// 7. an "unchanged since turn N" note whose earlier result no longer
 ///    delivers its lines says so ([`repoint_orphaned_unchanged_notes`]).
 ///
@@ -1704,12 +1775,11 @@ pub(crate) fn compact_tool_results_to_budget_opts(
         };
     slim_pass(messages, &mut total, &mut report);
 
-    // Stages 3 and 5: shrink older results, oldest first. When a single
-    // candidate holds more than `excess + stub_tokens.max(MIN_TRUNCATED_RESULT_TOKENS)`
-    // tokens, trim ONLY the measured excess from its tail (`truncate_result`)
+    // Stages 3 and 5: shrink older results, oldest first. Whenever
+    // `old_tokens > excess` and a measured head can pay `excess`
+    // (`head_trim_paired_result`), trim ONLY the measured excess from its tail
     // so the model keeps everything the configured window still holds; fall
-    // back to a 200–500 token stub only when the result must lose almost all
-    // of its body anyway.
+    // back to a `stub_tokens` stub only when a measured head cannot pay `excess`.
     let stub_range = |messages: &mut [Message],
                       total: &mut usize,
                       report: &mut ResultCompactionReport,
@@ -1740,9 +1810,7 @@ pub(crate) fn compact_tool_results_to_budget_opts(
             }
             let old_tokens = estimate_content_tokens(&text);
             let excess = total.saturating_sub(max_tokens);
-            if messages[r.idx].content.image_count() == 0
-                && old_tokens > excess.saturating_add(stub_tokens.max(MIN_TRUNCATED_RESULT_TOKENS))
-            {
+            if messages[r.idx].content.image_count() == 0 && old_tokens > excess {
                 if let Some(new_text) = head_trim_paired_result(&text, &env, r, excess) {
                     messages[r.idx].content = MessageContent::Text(new_text);
                     *total = estimate_messages_tokens(messages);
@@ -1807,13 +1875,319 @@ pub(crate) fn compact_tool_results_to_budget_opts(
         total = estimate_messages_tokens(messages);
     }
 
+    if total > max_tokens {
+        relabel_partial_budget_cuts(messages);
+        total = estimate_messages_tokens(messages);
+    } else {
+        relabel_resolved_budget_cuts(messages, max_tokens);
+        total = estimate_messages_tokens(messages);
+    }
+
     report.after_tokens = total;
     report.changed().then_some(report)
 }
 
+/// Replace provisional `"partially trimmed toward the context budget (budget still exceeded)"`
+/// notes back to `"cut to fit the context budget"` when the full message list
+/// meets `max_tokens` at completion.
+fn relabel_resolved_budget_cuts(messages: &mut [Message], max_tokens: usize) {
+    let results = paired_tool_results(messages);
+    for r in &results {
+        if messages[r.idx].content.image_count() > 0 {
+            continue;
+        }
+        let text = messages[r.idx].content.text().to_string();
+        let Some(env) = open_envelope(&text, r.xml) else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_str::<Value>(&env.payload) else {
+            continue;
+        };
+        if parsed.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) != Some("truncated") {
+            continue;
+        }
+        let Some(note) = parsed.get("note").and_then(Value::as_str) else {
+            continue;
+        };
+        if note.contains(PARTIAL_TRIM_PHRASE) {
+            let resolved = note.replace(PARTIAL_TRIM_PHRASE, CUT_TO_FIT_PHRASE);
+            parsed["note"] = Value::String(resolved);
+            let updated = close_envelope(&env, &parsed.to_string(), r.xml);
+            let prev =
+                std::mem::replace(&mut messages[r.idx].content, MessageContent::Text(updated));
+            if estimate_messages_tokens(messages) > max_tokens {
+                messages[r.idx].content = prev;
+            }
+        }
+    }
+}
+
+/// Replace `"cut to fit the context budget"` with an honest partial-trim label
+/// whenever the post-trim message list still exceeds `max_tokens` (`R2-5`),
+/// shrinking each relabeled message's body (`head` / `preview` / `content` + `symbols`)
+/// so no message's `estimate_message_tokens` ever increases (`G2-4`).
+pub(crate) fn relabel_partial_budget_cuts(messages: &mut [Message]) {
+    use crate::token_count::estimate_message_tokens;
+
+    fn try_install(
+        messages: &mut [Message],
+        idx: usize,
+        env: &Envelope,
+        xml: bool,
+        candidate: &Value,
+        prev_text_tokens: usize,
+        prev_msg_tokens: usize,
+    ) -> bool {
+        let closed = close_envelope(env, &candidate.to_string(), xml);
+        if estimate_content_tokens(&closed) > prev_text_tokens {
+            return false;
+        }
+        let prev = std::mem::replace(&mut messages[idx].content, MessageContent::Text(closed));
+        if estimate_message_tokens(&messages[idx]) <= prev_msg_tokens {
+            true
+        } else {
+            messages[idx].content = prev;
+            false
+        }
+    }
+
+    let results = paired_tool_results(messages);
+    for r in &results {
+        if messages[r.idx].content.image_count() > 0 {
+            continue;
+        }
+        let prev_msg_tokens = estimate_message_tokens(&messages[r.idx]);
+        let text = messages[r.idx].content.text().to_string();
+        let prev_text_tokens = estimate_content_tokens(&text);
+        let Some(env) = open_envelope(&text, r.xml) else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_str::<Value>(&env.payload) else {
+            continue;
+        };
+        if parsed.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) != Some("truncated") {
+            continue;
+        }
+        let Some(note) = parsed
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !note.contains(CUT_TO_FIT_PHRASE) {
+            continue;
+        }
+
+        let honest = note.replace(CUT_TO_FIT_PHRASE, PARTIAL_TRIM_PHRASE);
+        parsed["note"] = Value::String(honest);
+        if try_install(
+            messages,
+            r.idx,
+            &env,
+            r.xml,
+            &parsed,
+            prev_text_tokens,
+            prev_msg_tokens,
+        ) {
+            continue;
+        }
+
+        // Non-`file_read` truncated payloads carry `"head"` (or `"preview"`).
+        if let Some(body_key) = ["head", "preview"]
+            .into_iter()
+            .find(|k| parsed.get(*k).and_then(Value::as_str).is_some())
+        {
+            let current_body = parsed[body_key].as_str().unwrap_or_default().to_string();
+            let chars: Vec<char> = current_body.chars().collect();
+            if !chars.is_empty() {
+                let mut probe_msg = messages[r.idx].clone();
+                let mut fits_prefix = |k: usize, cand: &mut Value| -> bool {
+                    cand[body_key] = Value::String(chars[..k].iter().collect());
+                    let closed = close_envelope(&env, &cand.to_string(), r.xml);
+                    if estimate_content_tokens(&closed) > prev_text_tokens {
+                        return false;
+                    }
+                    probe_msg.content = MessageContent::Text(closed);
+                    estimate_message_tokens(&probe_msg) <= prev_msg_tokens
+                };
+
+                if fits_prefix(0, &mut parsed) {
+                    let (mut lo, mut hi) = (0usize, chars.len());
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        if fits_prefix(mid, &mut parsed) {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    parsed[body_key] = Value::String(chars[..lo].iter().collect());
+                    let _ = try_install(
+                        messages,
+                        r.idx,
+                        &env,
+                        r.xml,
+                        &parsed,
+                        prev_text_tokens,
+                        prev_msg_tokens,
+                    );
+                }
+            }
+            continue;
+        }
+
+        // `file_read` truncated payloads carry `"content"`, `"shown_line_range"`, and optional `"symbols"`.
+        if let Some(content_str) = parsed
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let path = parsed
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let (first_line, old_shown_end) = shown_line_range(&parsed).unwrap_or((1, 1));
+            let last_line = note
+                .rsplit_once("line_range [")
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .and_then(|(inside, _)| inside.split_once(','))
+                .and_then(|(_, end)| end.trim().parse::<usize>().ok())
+                .or_else(|| {
+                    parsed
+                        .get("total_lines")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or_else(|| old_shown_end.saturating_add(1));
+            let content_lines: Vec<&str> = if content_str.is_empty() {
+                Vec::new()
+            } else {
+                content_str.split('\n').collect()
+            };
+            let orig_symbols: Vec<Value> = parsed
+                .get("symbols")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let base_omitted = parsed
+                .get("symbols_omitted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+
+            let build_file_read_candidate = |keep_lines: usize, keep_syms: usize| -> Value {
+                let mut cand = parsed.clone();
+                if keep_lines > 0 {
+                    let new_shown_end = first_line + keep_lines - 1;
+                    cand["shown_line_range"] = json!([first_line, new_shown_end]);
+                    cand["content"] = Value::String(content_lines[..keep_lines].join("\n"));
+                    cand["note"] = Value::String(format!(
+                        "Only lines {first_line}-{new_shown_end} of this read of `{path}` are in your \
+                         context; lines {}-{last_line} were {PARTIAL_TRIM_PHRASE} and are \
+                         NOT in your context. Read them with file_read line_range [{}, {last_line}] \
+                         before quoting or citing them.",
+                        new_shown_end + 1,
+                        new_shown_end + 1
+                    ));
+                } else {
+                    cand["shown_line_range"] = json!([]);
+                    cand["content"] = Value::String(String::new());
+                    cand["note"] = Value::String(format!(
+                        "No full lines of this read of `{path}` fit; lines {first_line}-{last_line} \
+                         were {PARTIAL_TRIM_PHRASE} and are NOT in your context. Read them with \
+                         file_read line_range [{first_line}, {last_line}] before quoting or citing them."
+                    ));
+                }
+                if !orig_symbols.is_empty() {
+                    let kept = keep_syms.min(orig_symbols.len());
+                    let dropped = orig_symbols.len() - kept;
+                    if kept > 0 {
+                        cand["symbols"] = Value::Array(orig_symbols[..kept].to_vec());
+                    } else if let Some(obj) = cand.as_object_mut() {
+                        obj.remove("symbols");
+                    }
+                    let total_omitted = base_omitted + dropped;
+                    if total_omitted > 0 {
+                        cand["symbols_omitted"] = json!(total_omitted);
+                    }
+                }
+                cand
+            };
+
+            let mut probe_msg = messages[r.idx].clone();
+            let fits_cand = |cand: &Value, probe_msg: &mut Message| -> bool {
+                let closed = close_envelope(&env, &cand.to_string(), r.xml);
+                if estimate_content_tokens(&closed) > prev_text_tokens {
+                    return false;
+                }
+                probe_msg.content = MessageContent::Text(closed);
+                estimate_message_tokens(probe_msg) <= prev_msg_tokens
+            };
+
+            let full_syms = orig_symbols.len();
+            if !content_lines.is_empty()
+                && fits_cand(&build_file_read_candidate(1, full_syms), &mut probe_msg)
+            {
+                let (mut lo, mut hi) = (1usize, content_lines.len());
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if fits_cand(&build_file_read_candidate(mid, full_syms), &mut probe_msg) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let cand = build_file_read_candidate(lo, full_syms);
+                let _ = try_install(
+                    messages,
+                    r.idx,
+                    &env,
+                    r.xml,
+                    &cand,
+                    prev_text_tokens,
+                    prev_msg_tokens,
+                );
+                continue;
+            }
+
+            for keep_lines in [1usize, 0usize] {
+                if keep_lines > content_lines.len() {
+                    continue;
+                }
+                if fits_cand(&build_file_read_candidate(keep_lines, 0), &mut probe_msg) {
+                    let (mut lo, mut hi) = (0usize, full_syms);
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        if fits_cand(&build_file_read_candidate(keep_lines, mid), &mut probe_msg) {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    let cand = build_file_read_candidate(keep_lines, lo);
+                    if try_install(
+                        messages,
+                        r.idx,
+                        &env,
+                        r.xml,
+                        &cand,
+                        prev_text_tokens,
+                        prev_msg_tokens,
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Trim `r` down by `excess` tokens using [`truncate_result`], returning the
-/// closed envelope text when it either pays the full `excess` (`measured <= needed`
-/// and `< old_tokens`) or strictly saves at least [`MIN_SAVING_TOKENS`] tokens.
+/// closed envelope text strictly when it pays the full `excess`
+/// (`measured <= needed` and `measured < old_tokens`), without stopping at an
+/// artificial 256-token floor or accepting a 64-token trim that leaves `excess`
+/// unpaid (`S2-7` / `R2-5`).
 fn head_trim_paired_result(
     text: &str,
     env: &Envelope,
@@ -1821,72 +2195,130 @@ fn head_trim_paired_result(
     excess: usize,
 ) -> Option<String> {
     let old_tokens = estimate_content_tokens(text);
-    let needed = old_tokens.saturating_sub(excess);
-    let mut target = needed.saturating_sub(4).max(MIN_TRUNCATED_RESULT_TOKENS);
-    let mut new_text = String::new();
-    for _ in 0..5 {
-        let cut = truncate_result(&r.name, &r.args, &env.payload, target);
-        new_text = close_envelope(env, &cut, r.xml);
-        let measured = estimate_content_tokens(&new_text);
-        if measured <= needed || target == MIN_TRUNCATED_RESULT_TOKENS {
-            break;
-        }
-        target = target
-            .saturating_sub((measured - needed).max(8))
-            .max(MIN_TRUNCATED_RESULT_TOKENS);
-    }
-    if new_text.is_empty() {
+    if excess >= old_tokens {
         return None;
     }
-    let measured = estimate_content_tokens(&new_text);
-    (measured < old_tokens && (measured <= needed || measured + MIN_SAVING_TOKENS <= old_tokens))
-        .then_some(new_text)
+    let needed = old_tokens - excess;
+    let mut target = needed.saturating_sub(4);
+    if target == 0 {
+        return None;
+    }
+    for _ in 0..6 {
+        let cut = truncate_result(&r.name, &r.args, &env.payload, target);
+        let is_truncated_head = serde_json::from_str::<Value>(&cut)
+            .ok()
+            .and_then(|v| {
+                v.get(COMPACTED_RESULT_KEY)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .as_deref()
+            == Some("truncated");
+        if !is_truncated_head {
+            break;
+        }
+        let new_text = close_envelope(env, &cut, r.xml);
+        let measured = estimate_content_tokens(&new_text);
+        if measured < old_tokens && measured <= needed {
+            return Some(new_text);
+        }
+        if target <= 1 {
+            break;
+        }
+        let step = measured.saturating_sub(needed).max(4);
+        target = target.saturating_sub(step).max(1);
+    }
+    None
 }
 
-/// Trim kept tool results in `messages` ONLY when `estimate_messages_tokens`
-/// exceeds `max_tokens`, shrinking oldest-first by the measured excess with
-/// [`truncate_result`] (naming the omitted span and re-read instructions).
+/// Trim kept tool results (and, if `excess` still remains, oversized non-tool
+/// text messages) in `messages` ONLY when `estimate_messages_tokens` exceeds
+/// `max_tokens`, shrinking oldest-first by the measured excess (`S2-7` / `R2-5`).
 pub(crate) fn trim_kept_tool_results_to_budget(messages: &mut [Message], max_tokens: usize) {
     let mut total = estimate_messages_tokens(messages);
     if total <= max_tokens {
         return;
     }
     let results = paired_tool_results(messages);
-    if results.is_empty() {
-        return;
+    if !results.is_empty() {
+        // First pass skips the last 2 tool results; second pass touches them only
+        // if the history still exceeds `max_tokens`.
+        let protected_tail = results.len().saturating_sub(2);
+        'trim_tools: for range in [0..protected_tail, protected_tail..results.len()] {
+            for pos in range {
+                if total <= max_tokens {
+                    break 'trim_tools;
+                }
+                let r = &results[pos];
+                if messages[r.idx].content.image_count() > 0 {
+                    continue;
+                }
+                let text = messages[r.idx].content.text().to_string();
+                let Some(env) = open_envelope(&text, r.xml) else {
+                    continue;
+                };
+                if is_compacted_payload(&env.payload) {
+                    continue;
+                }
+                let excess = total.saturating_sub(max_tokens);
+                let old_tokens = estimate_content_tokens(&text);
+                let trimmed = head_trim_paired_result(&text, &env, r, excess).or_else(|| {
+                    // Single result cannot close the entire `excess` on its own
+                    // (or `needed` is below `head_trim_paired_result`'s target):
+                    // shrink toward `old_tokens.saturating_sub(excess)` with no
+                    // 96-token floor so later messages pay only what remains (`E2-3`).
+                    let floor_target = old_tokens.saturating_sub(excess);
+                    let cut = truncate_result(&r.name, &r.args, &env.payload, floor_target);
+                    let closed = close_envelope(&env, &cut, r.xml);
+                    (estimate_content_tokens(&closed) < old_tokens).then_some(closed)
+                });
+                if let Some(new_text) = trimmed {
+                    messages[r.idx].content = MessageContent::Text(new_text);
+                    total = estimate_messages_tokens(messages);
+                }
+            }
+        }
     }
-    // First pass skips the last 2 tool results; second pass touches them only
-    // if the history still exceeds `max_tokens`.
-    let protected_tail = results.len().saturating_sub(2);
-    for range in [0..protected_tail, protected_tail..results.len()] {
-        for pos in range {
+
+    // When tool results alone cannot close `excess` (or there are no tool
+    // results / only image results), shrink oversized non-tool text messages
+    // oldest-first (system message last) by the remaining measured excess.
+    if total > max_tokens {
+        let tool_indices: std::collections::HashSet<usize> =
+            results.iter().map(|r| r.idx).collect();
+        let mut order: Vec<usize> = (0..messages.len())
+            .filter(|i| {
+                !tool_indices.contains(i)
+                    && messages[*i].role != "tool"
+                    && messages[*i].content.image_count() == 0
+                    && !messages[*i].content.text().contains("<tool_result>")
+                    && !messages[*i].content.text().starts_with("[MICRO-COMPACT:")
+            })
+            .collect();
+        order.sort_by_key(|&i| (messages[i].role == "system", i));
+        for idx in order {
             if total <= max_tokens {
-                return;
+                break;
             }
-            let r = &results[pos];
-            if messages[r.idx].content.image_count() > 0 {
-                continue;
-            }
-            let text = messages[r.idx].content.text().to_string();
-            let Some(env) = open_envelope(&text, r.xml) else {
-                continue;
-            };
-            if is_compacted_payload(&env.payload) {
+            let current = messages[idx].content.text().to_string();
+            let old_tok = estimate_content_tokens(&current);
+            if old_tok <= 4 {
                 continue;
             }
             let excess = total.saturating_sub(max_tokens);
-            let old_tokens = estimate_content_tokens(&text);
-            let trimmed = head_trim_paired_result(&text, &env, r, excess).or_else(|| {
-                let needed = old_tokens.saturating_sub(excess).max(96);
-                let cut = truncate_result(&r.name, &r.args, &env.payload, needed);
-                let closed = close_envelope(&env, &cut, r.xml);
-                (estimate_content_tokens(&closed) < old_tokens).then_some(closed)
-            });
-            if let Some(new_text) = trimmed {
-                messages[r.idx].content = MessageContent::Text(new_text);
+            let target = old_tok.saturating_sub(excess);
+            let shrunk = super::context::shrink_text_head_tail_to_tokens(&current, target);
+            if estimate_content_tokens(&shrunk) < old_tok {
+                messages[idx].content = MessageContent::Text(shrunk);
                 total = estimate_messages_tokens(messages);
             }
         }
+    }
+
+    if total > max_tokens {
+        relabel_partial_budget_cuts(messages);
+    } else {
+        relabel_resolved_budget_cuts(messages, max_tokens);
     }
 }
 
@@ -1975,8 +2407,19 @@ impl ContextPresence {
 
     /// [`Self::from_messages`] with each path keyed by `key(result message,
     /// path)` — the root the result was produced under (see `PathKeys`).
+    #[cfg(test)]
     pub(crate) fn from_messages_keyed(
         messages: &[Message],
+        key: &dyn Fn(&Message, &str) -> String,
+    ) -> Self {
+        Self::from_messages_keyed_at(messages, None, key)
+    }
+
+    /// [`Self::from_messages_keyed_at`] with an optional workspace `root` for
+    /// resolving relative paths when probing [`crate::tools::file::is_file_stale`].
+    pub(crate) fn from_messages_keyed_at(
+        messages: &[Message],
+        root: Option<&std::path::Path>,
         key: &dyn Fn(&Message, &str) -> String,
     ) -> Self {
         let mut out = Self {
@@ -1988,6 +2431,24 @@ impl ContextPresence {
                     || t.contains("...[truncated to fit context budget]")
             }),
             ..Self::default()
+        };
+        let is_stale_on_disk = |raw_path: &str, norm_key: &str| -> bool {
+            if crate::tools::file::is_file_stale(raw_path) == Some(true)
+                || crate::tools::file::is_file_stale(norm_key) == Some(true)
+            {
+                return true;
+            }
+            if let Some(r) = root {
+                let anchored = r.join(raw_path).to_string_lossy().into_owned();
+                if crate::tools::file::is_file_stale(&anchored) == Some(true) {
+                    return true;
+                }
+                let anchored_key = r.join(norm_key).to_string_lossy().into_owned();
+                if crate::tools::file::is_file_stale(&anchored_key) == Some(true) {
+                    return true;
+                }
+            }
+            false
         };
         for r in paired_tool_results(messages) {
             if r.name != "file_read" {
@@ -2007,11 +2468,29 @@ impl ContextPresence {
                     {
                         out.evicted_by_budget.insert(key);
                     }
+                } else if out.whole.contains(&key) && is_stale_on_disk(&path, &key) {
+                    if let Some(v) = open_envelope(messages[r.idx].content.text(), r.xml)
+                        .and_then(|env| serde_json::from_str::<Value>(&env.payload).ok())
+                    {
+                        let partial_flag = v.get("has_more").and_then(Value::as_bool) == Some(true)
+                            || v.get("truncated").and_then(Value::as_bool) == Some(true);
+                        if v.get("error").is_none()
+                            && v.get("content").and_then(Value::as_str).is_some()
+                            && partial_flag
+                        {
+                            out.whole.remove(&key);
+                        }
+                    }
                 }
                 continue;
             };
             match lines {
-                Some(range) => out.ranges.entry(key).or_default().push(range),
+                Some(range) => {
+                    if out.whole.contains(&key) && is_stale_on_disk(&path, &key) {
+                        out.whole.remove(&key);
+                    }
+                    out.ranges.entry(key).or_default().push(range);
+                }
                 None => {
                     out.whole.insert(key);
                 }

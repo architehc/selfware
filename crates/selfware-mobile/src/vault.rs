@@ -30,7 +30,7 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::micro_app::{
-    evaluate_guardrails, measure_ui_tree, serialize_swl_manifest, validate_app_id,
+    evaluate_guardrails_with_records, measure_ui_tree, serialize_swl_manifest, validate_app_id,
     validate_micro_app_bundle, MicroAppBundle, MicroAppError, MicroAppSummary,
 };
 use crate::privacy::PrivacyMode;
@@ -1029,14 +1029,24 @@ impl EncryptedVault {
         let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
         let bundle = self.load_bundle_envelope_unlocked(app_id)?.bundle;
         let mut store = self.load_data_unlocked(app_id)?;
-        let existing_len = store.records.get(collection).map_or(0, Vec::len);
+        let existing_records = store
+            .records
+            .get(collection)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let obj = record.as_object().ok_or_else(|| {
             VaultError::InvalidAppId(MicroAppError::InvalidField {
                 field: "record".to_string(),
                 reason: "record must be a JSON object".to_string(),
             })
         })?;
-        evaluate_guardrails(&bundle.swl_workflow, collection, obj, existing_len)?;
+        evaluate_guardrails_with_records(
+            &bundle.swl_workflow,
+            collection,
+            obj,
+            existing_records,
+            None,
+        )?;
         store
             .records
             .entry(collection.to_string())

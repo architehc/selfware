@@ -405,8 +405,9 @@ async fn git_patch_paths(patch_file: &str) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-/// Reject absolute paths, parent-directory escapes, and private discovery trees,
-/// then run the mutation safety validator on a path the diff touches.
+/// Reject absolute paths, parent-directory escapes, private discovery trees,
+/// non-regular files, and multiply-linked files (`nlink != 1`), then run the
+/// mutation safety validator on a path the diff touches.
 fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Result<()> {
     if path.starts_with('/') {
         anyhow::bail!("patch_apply rejects absolute paths: {}", path);
@@ -426,7 +427,32 @@ fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Resu
         );
     }
     crate::tools::file::validate_tool_path_for_write(path, safety)
-        .map_err(|e| anyhow!("patch_apply path validation failed for '{}': {}", path, e))
+        .map_err(|e| anyhow!("patch_apply path validation failed for '{}': {}", path, e))?;
+
+    let resolved = crate::tools::workspace_root::anchor(path);
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                anyhow::bail!("patch_apply refuses non-regular target '{}'", path);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    anyhow::bail!(
+                        "patch_apply refuses regular file with multiple hard links (nlink={}): '{}'",
+                        meta.nlink(),
+                        path
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            anyhow::bail!("patch_apply could not inspect '{}': {}", path, e);
+        }
+    }
+    Ok(())
 }
 
 /// Build a sanitized, hardened `git apply` invocation: the tool applies
@@ -545,13 +571,27 @@ impl Tool for PatchApply {
 
         // Added lines copied from a DISPLAY of the file (a `[REDACTED:…]`
         // secret marker, an entity-escaped character) would corrupt it.
+        // Fail closed if an existing target cannot be read (e.g. `nlink != 1`,
+        // oversized, or non-regular) so `original: None` is only used when the
+        // target file genuinely does not exist yet.
         for (path, removed, added) in diff_sides_by_target(diff) {
             let resolved = crate::tools::workspace_root::anchor(&path);
-            let original = crate::tools::file::read_to_string_capped(
+            let original = match crate::tools::file::read_to_string_capped(
                 std::path::Path::new(&resolved),
                 crate::tools::file::MAX_SOURCE_READ_SIZE,
-            )
-            .ok();
+            ) {
+                Ok(text) => Some(text),
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    None
+                }
+                Err(err) => {
+                    anyhow::bail!("patch_apply refused pre-image read for '{}': {}", path, err);
+                }
+            };
             crate::tools::file::refuse_display_artifacts(
                 "patch_apply",
                 &path,

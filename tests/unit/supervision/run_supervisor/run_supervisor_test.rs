@@ -782,13 +782,13 @@ async fn steer_and_abort_all_behaviors() {
     let sup = RunSupervisor::new();
     let proceed = Arc::new(tokio::sync::Notify::new());
     let proceed_c = Arc::clone(&proceed);
-    let captured_msg = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let captured_msg = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let captured_c = Arc::clone(&captured_msg);
 
     let active_id = sup
         .spawn_controlled("controlled".into(), |gate| async move {
             proceed_c.notified().await;
-            *captured_c.lock() = gate.take_steering_messages();
+            *captured_c.lock().unwrap_or_else(|e| e.into_inner()) = gate.take_steering_messages();
             Ok(())
         })
         .await;
@@ -814,7 +814,7 @@ async fn steer_and_abort_all_behaviors() {
         .unwrap();
     assert_eq!(res.status, RunStatus::Completed);
     assert_eq!(
-        *captured_msg.lock(),
+        *captured_msg.lock().unwrap_or_else(|e| e.into_inner()),
         vec!["focus on edge cases".to_string()]
     );
 
@@ -937,13 +937,13 @@ async fn steer_queue_refuses_overflow_without_dropping_oldest_guidance() {
     let sup = RunSupervisor::new();
     let proceed = Arc::new(tokio::sync::Notify::new());
     let proceed_c = Arc::clone(&proceed);
-    let captured = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let captured_c = Arc::clone(&captured);
 
     let id = sup
         .spawn_controlled("bounded-steer".into(), |gate| async move {
             proceed_c.notified().await;
-            *captured_c.lock() = gate.take_steering_messages();
+            *captured_c.lock().unwrap_or_else(|e| e.into_inner()) = gate.take_steering_messages();
             Ok(())
         })
         .await;
@@ -973,7 +973,7 @@ async fn steer_queue_refuses_overflow_without_dropping_oldest_guidance() {
         .wait_result(&id, Some(Duration::from_secs(2)))
         .await
         .unwrap();
-    let msgs = captured.lock().clone();
+    let msgs = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(msgs.len(), 100);
     assert_eq!(msgs.first().map(String::as_str), Some("msg-0"));
     assert_eq!(msgs.last().map(String::as_str), Some("msg-99"));

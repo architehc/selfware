@@ -140,19 +140,35 @@ async fn fire_pre_tool_hook_nonzero_exit_is_policy_block() {
 }
 
 #[tokio::test]
-async fn fire_post_tool_hook_timeout_continues() {
+async fn fire_post_tool_hook_timeout_surfaces_error() {
     let registry = HookRegistry::from_config(&[hook(HookEvent::PostToolUse, "sleep 10", 1)]);
     let ctx = HookContext::post_tool("file_write", r#"{"path":"a.rs"}"#, true, "ok");
     let action = registry.fire(&ctx).await;
     assert!(
-        matches!(action, HookAction::Continue),
-        "post-tool hook errors stay non-fatal, got: {action:?}"
+        matches!(action, HookAction::Error { ref message } if message.contains("timed out")),
+        "post-tool hook timeout must surface HookAction::Error, got: {action:?}"
     );
 }
 
 #[tokio::test]
-async fn fire_stop_hook_failure_continues() {
-    let registry = HookRegistry::from_config(&[hook(HookEvent::Stop, "exit 2", 5)]);
+async fn fire_stop_hook_failure_surfaces_error_and_short_circuits() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("ran_after_error");
+    let registry = HookRegistry::from_config(&[
+        hook(HookEvent::Stop, "echo 'test failed' >&2; exit 2", 5),
+        hook(
+            HookEvent::Stop,
+            &format!("touch '{}'", sentinel.display()),
+            5,
+        ),
+    ]);
     let action = registry.fire(&HookContext::stop()).await;
-    assert!(matches!(action, HookAction::Continue), "got: {action:?}");
+    assert!(
+        matches!(action, HookAction::Error { ref message } if message.contains("exited with code 2")),
+        "failing Stop hook must surface HookAction::Error, got: {action:?}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "short-circuit on Stop hook error must prevent subsequent hooks from running"
+    );
 }

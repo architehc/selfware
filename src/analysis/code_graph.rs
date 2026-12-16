@@ -860,6 +860,16 @@ pub struct NodeMetrics {
     pub centrality: f32,
 }
 
+/// Format a cycle count honestly, distinguishing an exact count from a capped
+/// partial enumeration (`cycles_partial == true`).
+pub fn format_cycle_count(cycle_count: usize, cycles_partial: bool) -> String {
+    if cycles_partial {
+        format!(">={cycle_count} (partial, cap reached)")
+    } else {
+        cycle_count.to_string()
+    }
+}
+
 /// Output format for graph rendering
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -937,7 +947,14 @@ impl GraphRenderer {
 
     /// Write DOT format to `w`.
     fn write_dot(&self, graph: &CodeGraph, w: &mut dyn IoWrite) -> io::Result<()> {
+        let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+        let cycles_display = format_cycle_count(cycles.len(), cycles_partial);
         writeln!(w, "digraph {} {{", sanitize_id(&graph.name))?;
+        writeln!(
+            w,
+            "  // truncated={}, omitted_nodes={}, cycles_partial={}, cycles={}",
+            graph.truncated, graph.omitted_nodes, cycles_partial, cycles_display
+        )?;
         writeln!(w, "  rankdir={};", self.direction)?;
         writeln!(w, "  node [fontname=\"Arial\"];")?;
         writeln!(w, "  edge [fontname=\"Arial\", fontsize=10];")?;
@@ -1015,7 +1032,14 @@ impl GraphRenderer {
 
     /// Write Mermaid format to `w`.
     fn write_mermaid(&self, graph: &CodeGraph, w: &mut dyn IoWrite) -> io::Result<()> {
+        let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+        let cycles_display = format_cycle_count(cycles.len(), cycles_partial);
         writeln!(w, "graph {}", self.direction)?;
+        writeln!(
+            w,
+            "    %% truncated={}, omitted_nodes={}, cycles_partial={}, cycles={}",
+            graph.truncated, graph.omitted_nodes, cycles_partial, cycles_display
+        )?;
 
         for node in graph.nodes.values() {
             let shape = match node.node_type {
@@ -1055,9 +1079,17 @@ impl GraphRenderer {
 
     /// Write ASCII art to `w`.
     fn write_ascii(&self, graph: &CodeGraph, w: &mut dyn IoWrite) -> io::Result<()> {
+        let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+        let cycles_display = format_cycle_count(cycles.len(), cycles_partial);
         writeln!(w, "=== {} ===\n", graph.name)?;
         writeln!(w, "Nodes: {}", graph.node_count())?;
-        writeln!(w, "Edges: {}\n", graph.edge_count())?;
+        writeln!(w, "Edges: {}", graph.edge_count())?;
+        writeln!(w, "Cycles: {}", cycles_display)?;
+        writeln!(
+            w,
+            "Completeness: truncated={}, omitted_nodes={}, cycles_partial={}\n",
+            graph.truncated, graph.omitted_nodes, cycles_partial
+        )?;
 
         for node in graph.nodes.values() {
             let deps = graph.dependencies(&node.id);
@@ -1150,20 +1182,28 @@ impl GraphRenderer {
             .collect();
         write!(w, "{}", edges.join(",\n"))?;
 
-        if graph.truncated {
-            writeln!(w, "\n  ],")?;
-            writeln!(w, "  \"truncated\": true,")?;
-            writeln!(w, "  \"omitted_nodes\": {}", graph.omitted_nodes)?;
-        } else {
-            writeln!(w, "\n  ]")?;
-        }
+        let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+        let cycles_display = format_cycle_count(cycles.len(), cycles_partial);
+        writeln!(w, "\n  ],")?;
+        writeln!(w, "  \"truncated\": {},", graph.truncated)?;
+        writeln!(w, "  \"omitted_nodes\": {},", graph.omitted_nodes)?;
+        writeln!(w, "  \"cycles_partial\": {},", cycles_partial)?;
+        writeln!(w, "  \"cycle_count\": {},", cycles.len())?;
+        writeln!(w, "  \"cycles_display\": {}", json_str(&cycles_display))?;
         writeln!(w, "}}")?;
         Ok(())
     }
 
     /// Write PlantUML to `w`.
     fn write_plantuml(&self, graph: &CodeGraph, w: &mut dyn IoWrite) -> io::Result<()> {
-        writeln!(w, "@startuml\n")?;
+        let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+        let cycles_display = format_cycle_count(cycles.len(), cycles_partial);
+        writeln!(w, "@startuml")?;
+        writeln!(
+            w,
+            "' truncated={}, omitted_nodes={}, cycles_partial={}, cycles={}\n",
+            graph.truncated, graph.omitted_nodes, cycles_partial, cycles_display
+        )?;
 
         for node in graph.nodes.values() {
             let uml_type = match node.node_type {

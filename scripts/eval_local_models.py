@@ -24,6 +24,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -409,10 +410,10 @@ BFCL_PROBLEMS = [
     },
     {
         "id": "bfcl_5_git_status",
-        "prompt": "Run git status in the repository '/Users/ivo/selfware'.",
+        "prompt": "Run git status in the repository '/Users/dev/selfware'.",
         "expected_name": "git_status",
-        "expected_arg": ("repo_path", "/Users/ivo/selfware"),
-        "expected_args": [("repo_path", "/Users/ivo/selfware")],
+        "expected_arg": ("repo_path", "/Users/dev/selfware"),
+        "expected_args": [("repo_path", "/Users/dev/selfware")],
         "tools": [
             {
                 "type": "function",
@@ -1839,6 +1840,25 @@ def main(argv: list[str] | None = None) -> int:
         metavar="SELFWARE_BIN",
         help="Verify all 8 canonical hardware profiles via SELFWARE_SIMULATE_HARDWARE_JSON and exit.",
     )
+    parser.add_argument(
+        "--tier1-model",
+        type=Path,
+        default=None,
+        metavar="GGUF_PATH",
+        help="Optional custom GGUF path for Tier 1 FunctionGemma evaluation.",
+    )
+    parser.add_argument(
+        "--only-tier1",
+        action="store_true",
+        help="Evaluate only Tier 1 FunctionGemma and skip Tiers 2-4.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        metavar="JSON_PATH",
+        help="Optional output path for JSON evaluation report.",
+    )
     args = parser.parse_args(argv)
 
     if args.hardware_matrix_check is not None:
@@ -1856,7 +1876,8 @@ def main(argv: list[str] | None = None) -> int:
     boot = default_boot_dir()
     exe_suffix = ".exe" if platform.system() == "Windows" else ""
     server_bin = boot / "bin" / f"llama-server{exe_suffix}"
-    fg_model = boot / "functiongemma-270m-it-UD-Q6_K_XL.gguf"
+    fg_model = args.tier1_model if args.tier1_model is not None else (boot / "functiongemma-270m-it-UD-Q6_K_XL.gguf")
+    fg_alias = fg_model.stem if args.tier1_model is not None else "functiongemma-270m-it"
     lfm3_model = boot / "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"
     bonsai_model = boot / "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
     prism_bin = find_prism_server_bin(boot, exe_suffix)
@@ -1867,11 +1888,11 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if fg_model.is_file() and server_bin.is_file():
-        print("=== Tier 1: Support System Eval (functiongemma-270m-it-UD-Q6_K_XL.gguf, 32k ctx) ===")
+        print(f"=== Tier 1: Support System Eval ({fg_model.name}, 32k ctx) ===")
         fg_eval = evaluate_model(
             server_bin=server_bin,
             model_path=fg_model,
-            alias="functiongemma-270m-it",
+            alias=fg_alias,
             ctx_size=32768,
             port=18901,
             is_functiongemma=True,
@@ -1891,78 +1912,92 @@ def main(argv: list[str] | None = None) -> int:
             "reason": f"missing artifact(s): model={fg_model.is_file()}, llama_server={server_bin.is_file()}",
         }
 
-    if lfm3_model.is_file() and server_bin.is_file():
-        print("\n=== Tier 2: Local Coding Model Eval (LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf, 64k ctx) ===")
-        lfm3_eval = evaluate_model(
-            server_bin=server_bin,
-            model_path=lfm3_model,
-            alias="lfm3-1.7b-gsq-64k",
-            ctx_size=65536,
-            port=18902,
-            is_functiongemma=False,
-            tier="tier2_lfm3",
-        )
-        print(
-            f"  RSS: {lfm3_eval['idle_rss_mib']} MiB idle / {lfm3_eval['peak_rss_mib']} MiB peak "
-            f"(gate <= {lfm3_eval['memory_gate_mib']} MiB: {'PASS' if lfm3_eval['memory_gate_passed'] else 'FAIL'}) | "
-            f"Decode: {lfm3_eval['avg_decode_tps']} tok/s"
-        )
-        for bench_key, label in [
-            ("gsm8k", "GSM8K (Math Reasoning)"),
-            ("humaneval_coding", "HumanEval (Python Coding)"),
-            ("bfcl_function_calling", "BFCL (Native Tool Calling)"),
-            ("mmlu_cs", "MMLU-CS (Systems & CS)"),
-        ]:
-            b = lfm3_eval[bench_key]
-            print(f"  {label:<28}: {b['passed']}/{b['total']} ({b['accuracy_pct']}%)")
-        report["tier2_coding_lfm3_1_7b_gsq"] = lfm3_eval
+    if args.only_tier1:
+        skip_reason = "skipped via --only-tier1"
+        report["tier2_coding_lfm3_1_7b_gsq"] = {"status": "not_run", "reason": skip_reason}
+        report["tier3_bonsai_2_5_27b_ptq1"] = {"status": "not_run", "reason": skip_reason}
+        report["tier4_inkling_2_mini_q2k_xl"] = {"status": "not_run", "reason": skip_reason}
     else:
-        report["tier2_coding_lfm3_1_7b_gsq"] = {
-            "status": "not_run",
-            "reason": f"missing artifact(s): model={lfm3_model.is_file()}, llama_server={server_bin.is_file()}",
-        }
+        if lfm3_model.is_file() and server_bin.is_file():
+            print("\n=== Tier 2: Local Coding Model Eval (LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf, 64k ctx) ===")
+            lfm3_eval = evaluate_model(
+                server_bin=server_bin,
+                model_path=lfm3_model,
+                alias="lfm3-1.7b-gsq-64k",
+                ctx_size=65536,
+                port=18902,
+                is_functiongemma=False,
+                tier="tier2_lfm3",
+            )
+            print(
+                f"  RSS: {lfm3_eval['idle_rss_mib']} MiB idle / {lfm3_eval['peak_rss_mib']} MiB peak "
+                f"(gate <= {lfm3_eval['memory_gate_mib']} MiB: {'PASS' if lfm3_eval['memory_gate_passed'] else 'FAIL'}) | "
+                f"Decode: {lfm3_eval['avg_decode_tps']} tok/s"
+            )
+            for bench_key, label in [
+                ("gsm8k", "GSM8K (Math Reasoning)"),
+                ("humaneval_coding", "HumanEval (Python Coding)"),
+                ("bfcl_function_calling", "BFCL (Native Tool Calling)"),
+                ("mmlu_cs", "MMLU-CS (Systems & CS)"),
+            ]:
+                b = lfm3_eval[bench_key]
+                print(f"  {label:<28}: {b['passed']}/{b['total']} ({b['accuracy_pct']}%)")
+            report["tier2_coding_lfm3_1_7b_gsq"] = lfm3_eval
+        else:
+            report["tier2_coding_lfm3_1_7b_gsq"] = {
+                "status": "not_run",
+                "reason": f"missing artifact(s): model={lfm3_model.is_file()}, llama_server={server_bin.is_file()}",
+            }
 
-    if bonsai_model.is_file() and prism_bin.is_file():
-        print("\n=== Tier 3: <8 GiB Dense Coder Eval (Ternary-Bonsai-2.5-27B-PTQ1_0.gguf, 32k q8_0) ===")
-        report["tier3_bonsai_2_5_27b_ptq1"] = evaluate_model(
-            server_bin=prism_bin,
-            model_path=bonsai_model,
-            alias="ternary-bonsai-2.5-27b-ptq1",
-            ctx_size=32768,
-            port=18903,
-            tier="tier3_bonsai_27b",
-            gpu_layers=99,
-        )
-    else:
-        report["tier3_bonsai_2_5_27b_ptq1"] = {
-            "status": "not_run",
-            "reason": f"missing optional Tier 3 artifact(s): model={bonsai_model.is_file()}, prism_server={prism_bin.is_file()}",
-        }
+        if bonsai_model.is_file() and prism_bin.is_file():
+            print("\n=== Tier 3: <8 GiB Dense Coder Eval (Ternary-Bonsai-2.5-27B-PTQ1_0.gguf, 32k q8_0) ===")
+            report["tier3_bonsai_2_5_27b_ptq1"] = evaluate_model(
+                server_bin=prism_bin,
+                model_path=bonsai_model,
+                alias="ternary-bonsai-2.5-27b-ptq1",
+                ctx_size=32768,
+                port=18903,
+                tier="tier3_bonsai_27b",
+                gpu_layers=99,
+            )
+        else:
+            report["tier3_bonsai_2_5_27b_ptq1"] = {
+                "status": "not_run",
+                "reason": f"missing optional Tier 3 artifact(s): model={bonsai_model.is_file()}, prism_server={prism_bin.is_file()}",
+            }
 
-    if inkling_model.is_file() and server_bin.is_file():
-        print("\n=== Tier 4: Largest Cohort Eval (Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf, 32k bounded SWA) ===")
-        report["tier4_inkling_2_mini_q2k_xl"] = evaluate_model(
-            server_bin=server_bin,
-            model_path=inkling_model,
-            alias="inkling-2-mini-gsq-rco-q2k-xl",
-            ctx_size=32768,
-            port=18904,
-            tier="tier4_inkling_2_mini",
-            gpu_layers=99,
-        )
-    else:
-        report["tier4_inkling_2_mini_q2k_xl"] = {
-            "status": "not_run",
-            "reason": f"missing optional Tier 4 artifact(s): model={inkling_model.is_file()}, llama_server={server_bin.is_file()}",
-        }
+        if inkling_model.is_file() and server_bin.is_file():
+            print("\n=== Tier 4: Largest Cohort Eval (Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf, 32k bounded SWA) ===")
+            report["tier4_inkling_2_mini_q2k_xl"] = evaluate_model(
+                server_bin=server_bin,
+                model_path=inkling_model,
+                alias="inkling-2-mini-gsq-rco-q2k-xl",
+                ctx_size=32768,
+                port=18904,
+                tier="tier4_inkling_2_mini",
+                gpu_layers=99,
+            )
+        else:
+            report["tier4_inkling_2_mini_q2k_xl"] = {
+                "status": "not_run",
+                "reason": f"missing optional Tier 4 artifact(s): model={inkling_model.is_file()}, llama_server={server_bin.is_file()}",
+            }
 
     gates_ok, failures = check_eval_report_gates(report)
     report["gates_passed"] = gates_ok
     report["gate_failures"] = failures
 
-    out_path = repo_root / "benchmarks" / "local_models_eval_results.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    out_path = args.output if args.output is not None else (repo_root / "benchmarks" / "local_models_eval_results.json")
+    try:
+        write_text_atomic_no_symlink(
+            Path(out_path),
+            json.dumps(report, indent=2) + "\n",
+            encoding="utf-8",
+            confine_dir=Path(out_path).parent,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"[OUTPUT_ERROR] {exc}", file=sys.stderr)
+        return 1
     print(f"\nSaved evaluation report to {out_path}")
 
     if not gates_ok:
@@ -1970,6 +2005,120 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[GATE_FAILURE] {failure}", file=sys.stderr)
         return 1
     return 0
+
+
+def _is_macos_system_root_symlink(candidate: Path, target_dir: Path, full_dir: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    if candidate == target_dir or candidate == full_dir:
+        return False
+    return str(candidate) in ("/var", "/tmp", "/etc")
+
+
+def _ensure_no_symlink_dir(directory: Path) -> Path:
+    target_dir = Path(directory)
+    if str(target_dir) == "":
+        raise ValueError("Output directory path must not be empty")
+
+    raw_cur = Path(target_dir.anchor) if target_dir.is_absolute() else Path(".")
+    raw_parts = target_dir.parts[1:] if target_dir.is_absolute() else target_dir.parts
+    for idx, part in enumerate(raw_parts):
+        if part in ("", "."):
+            continue
+        raw_cur = raw_cur / part
+        is_leaf = idx == len(raw_parts) - 1
+        try:
+            st = os.lstat(raw_cur)
+        except FileNotFoundError:
+            continue
+        full_probe = Path(os.path.abspath(target_dir))
+        if stat.S_ISLNK(st.st_mode):
+            if is_leaf or not _is_macos_system_root_symlink(raw_cur, target_dir, full_probe):
+                raise ValueError(f"Refusing symlinked output directory or ancestor: {raw_cur}")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(f"Refusing non-directory output path or ancestor: {raw_cur}")
+
+    full_dir = Path(os.path.abspath(target_dir))
+    for anc in (full_dir, *full_dir.parents):
+        try:
+            st = os.lstat(anc)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if not _is_macos_system_root_symlink(anc, target_dir, full_dir):
+                raise ValueError(f"Refusing symlinked output directory or ancestor: {anc}")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(f"Refusing non-directory output path or ancestor: {anc}")
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    st_after = os.lstat(target_dir)
+    if stat.S_ISLNK(st_after.st_mode) or not stat.S_ISDIR(st_after.st_mode):
+        raise ValueError(f"Output directory is not a real directory: {target_dir}")
+    return target_dir.resolve()
+
+
+def write_text_atomic_no_symlink(
+    path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    confine_dir: Path | None = None,
+) -> None:
+    """Reject symlinked output path/parent/ancestors before mkdir and write atomically without following symlinks."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be str, got {type(text).__name__}")
+    target = Path(path)
+    try:
+        dst_st = os.lstat(target)
+        if stat.S_ISLNK(dst_st.st_mode):
+            raise ValueError(f"Refusing symlinked evaluation output path: {target}")
+        if stat.S_ISDIR(dst_st.st_mode):
+            raise IsADirectoryError(f"Refusing to overwrite directory with file: {target}")
+    except FileNotFoundError:
+        pass
+
+    confine_real = _ensure_no_symlink_dir(confine_dir) if confine_dir is not None else None
+    parent_real = _ensure_no_symlink_dir(target.parent)
+    if confine_real is not None and parent_real != confine_real and confine_real not in parent_real.parents:
+        raise ValueError(f"Output parent {parent_real} escapes confined directory {confine_real}")
+
+    data = text.encode(encoding)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{os.urandom(8).hex()}"
+    fd = os.open(str(tmp_path), flags, 0o644)
+    replaced = False
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            race_st = os.lstat(target)
+            if stat.S_ISLNK(race_st.st_mode):
+                raise ValueError(f"Refusing symlinked evaluation output path: {target}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_path, target)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+
+    post_st = os.lstat(target)
+    if stat.S_ISLNK(post_st.st_mode) or not stat.S_ISREG(post_st.st_mode):
+        raise ValueError(f"Evaluation output is not a regular file: {target}")
+    resolved_parent = target.resolve().parent
+    expected_root = confine_real if confine_real is not None else parent_real
+    if resolved_parent != expected_root and expected_root not in resolved_parent.parents:
+        raise ValueError(f"Evaluation output {target} escaped directory {expected_root}")
 
 
 if __name__ == "__main__":

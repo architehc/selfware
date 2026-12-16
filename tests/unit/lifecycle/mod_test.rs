@@ -206,10 +206,10 @@ fn tracked_records_one_line_per_transition() {
         assert_eq!(r.pid, Some(std::process::id()));
     }
     assert_eq!(
-        log.last_state(Entity::Task, "task-a").as_deref(),
+        log.last_state(Entity::Task, "task-a").unwrap().as_deref(),
         Some("completed")
     );
-    assert_eq!(log.last_state(Entity::Task, "other"), None);
+    assert_eq!(log.last_state(Entity::Task, "other").unwrap(), None);
 }
 
 #[test]

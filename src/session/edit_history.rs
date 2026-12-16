@@ -36,24 +36,52 @@ pub struct FileSnapshot {
     pub size: usize,
     /// Content hash for comparison
     pub hash: String,
+    /// Recorded Unix file mode (`mode & 0o777`) when captured from disk
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<u32>,
 }
 
 impl FileSnapshot {
-    /// Create a new file snapshot
+    /// Create a new file snapshot (recording existing regular-file Unix permissions if present)
     pub fn new(path: PathBuf, content: String) -> Self {
         let size = content.len();
         let hash = compute_hash(&content);
+        let unix_mode = read_regular_file_unix_mode(&path);
         Self {
             path,
             content,
             size,
             hash,
+            unix_mode,
         }
+    }
+
+    /// Explicitly set the recorded Unix permission mode (`mode & 0o777`).
+    pub fn with_unix_mode(mut self, mode: u32) -> Self {
+        self.unix_mode = Some(mode & 0o777);
+        self
     }
 
     /// Check if content changed from another snapshot
     pub fn changed_from(&self, other: &FileSnapshot) -> bool {
         self.hash != other.hash
+    }
+}
+
+fn read_regular_file_unix_mode(path: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -494,6 +522,164 @@ pub enum RestoreOutcome {
     WriteFailed,
 }
 
+fn is_sensitive_restore_path(path: &std::path::Path) -> bool {
+    for comp in path.components() {
+        let std::path::Component::Normal(os) = comp else {
+            continue;
+        };
+        let lower = os.to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".selfware"
+                | ".claude"
+                | ".codex"
+                | ".agents"
+                | ".qwen"
+                | ".superpowers"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".env"
+                | "id_rsa"
+                | "id_ed25519"
+                | "credentials"
+                | "credentials.json"
+                | "credentials.toml"
+        ) || lower.starts_with(".env.")
+            || lower.ends_with(".env")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_restore_unix_mode(
+    path: &std::path::Path,
+    snapshot: &FileSnapshot,
+) -> std::io::Result<u32> {
+    let existing_mode: Option<u32> = match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to restore snapshot over non-regular path: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Some(meta.permissions().mode() & 0o777)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let mut mode = match snapshot.unix_mode {
+        Some(raw_recorded) => {
+            let recorded = raw_recorded & 0o777;
+            // Preserve recorded owner bits (including owner `+x` on executable scripts,
+            // and `0o000` when the snapshot had no owner permissions) while intersecting
+            // group/other bits against any live destination so restore reverts intermediate
+            // widening (0o640 -> 0o644 => 0o640) without ever re-widening a file tightened
+            // on disk (0o644 -> 0o600 => 0o600; 0o755 -> 0o600 => 0o700; 0o070 -> 0o600 => 0o000).
+            match existing_mode {
+                Some(existing) => (recorded & 0o700) | (recorded & existing & 0o077),
+                None => recorded,
+            }
+        }
+        None => {
+            let default_mode = 0o600;
+            // Intersect `0o600` against any live file's mode so a mode-less
+            // snapshot tightens `0o644` -> `0o600` without ever adding owner
+            // permissions a live `0o400` or `0o000` file does not have.
+            match existing_mode {
+                Some(existing) => default_mode & (existing & 0o777),
+                None => default_mode,
+            }
+        }
+    };
+
+    if is_sensitive_restore_path(path) {
+        mode &= 0o600;
+    }
+    Ok(mode)
+}
+
+#[cfg(unix)]
+fn fchmod_regular_file_nofollow(path: &std::path::Path, target_mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to fchmod non-regular restore destination: {}",
+                path.display()
+            ),
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(target_mode & 0o777))
+}
+
+fn write_restored_snapshot_atomically(
+    destination: &std::path::Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let target_mode = unix_mode & 0o777;
+    // Reserve the sibling temp inode at `0o600` (`create_new` + `O_NOFOLLOW`), write the
+    // snapshot bytes, and `fchmod` the open file handle (`file.set_permissions`) to
+    // `target_mode` (bypassing umask with zero post-rename path-based `chmod` TOCTOU race)
+    // BEFORE `replace_atomically` renames it over `destination`.
+    let (temporary, mut file) =
+        crate::session::checkpoint::create_atomic_temp_file(destination, 0o600)?;
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(target_mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = target_mode;
+        file.sync_all()?;
+        drop(file);
+        crate::session::checkpoint::replace_atomically(&temporary, destination)?;
+        #[cfg(unix)]
+        {
+            let parent = destination
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write_result
+}
+
 /// Restore a checkpoint's files with an integrity guard: the snapshot's
 /// recorded hash must match its own content before it is written back
 /// (temp file + rename, never a torn write). Files already holding the
@@ -515,6 +701,10 @@ pub(crate) async fn restore_checkpoint_guarded(
             outcomes.push((path.clone(), RestoreOutcome::SkippedCorrupt));
             continue;
         }
+        let Ok(target_mode) = resolve_restore_unix_mode(path, snapshot) else {
+            outcomes.push((path.clone(), RestoreOutcome::WriteFailed));
+            continue;
+        };
         if let Ok(current) = crate::tools::file::read_to_string_capped_async(
             path,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
@@ -522,16 +712,34 @@ pub(crate) async fn restore_checkpoint_guarded(
         .await
         {
             if current == snapshot.content {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if !meta.file_type().is_file() => {
+                            outcomes.push((path.clone(), RestoreOutcome::WriteFailed));
+                            continue;
+                        }
+                        Ok(meta) if (meta.permissions().mode() & 0o777) != target_mode => {
+                            if fchmod_regular_file_nofollow(path, target_mode).is_err() {
+                                outcomes.push((path.clone(), RestoreOutcome::WriteFailed));
+                                continue;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            outcomes.push((path.clone(), RestoreOutcome::WriteFailed));
+                            continue;
+                        }
+                    }
+                }
                 outcomes.push((path.clone(), RestoreOutcome::AlreadyCurrent));
                 continue;
             }
         }
-        let written = crate::session::checkpoint::write_bytes_atomically(
-            path,
-            snapshot.content.as_bytes(),
-            0o666,
-        )
-        .is_ok();
+        let written =
+            write_restored_snapshot_atomically(path, snapshot.content.as_bytes(), target_mode)
+                .is_ok();
         outcomes.push((
             path.clone(),
             if written {

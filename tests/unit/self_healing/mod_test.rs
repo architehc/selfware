@@ -72,6 +72,13 @@ fn test_state_manager_restore() {
 
     let restored = manager.restore(None);
     assert!(restored.is_some());
+    assert_eq!(
+        manager.summary().restores_performed,
+        0,
+        "lookup alone must not increment restores_performed"
+    );
+    manager.record_restore_applied();
+    assert_eq!(manager.summary().restores_performed, 1);
 }
 
 #[test]
@@ -157,17 +164,26 @@ async fn test_recovery_executor_clear_cache_preserves_checkpoints_and_requires_h
         "ClearCache must NEVER delete recovery checkpoints from StateManager"
     );
 
-    let cleared_scopes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let cleared_scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let scopes_clone = std::sync::Arc::clone(&cleared_scopes);
     executor.set_cache_clear_handler(move |scope| {
-        scopes_clone.lock().push(scope.to_string());
+        scopes_clone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(scope.to_string());
         Ok(3)
     });
 
     let result = executor.execute_with_state(&strategy, &state).await;
     assert!(result.success);
     assert!(!result.deferred_to_caller);
-    assert_eq!(cleared_scopes.lock().as_slice(), &["all".to_string()]);
+    assert_eq!(
+        cleared_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_slice(),
+        &["all".to_string()]
+    );
     assert!(
         state.peek(None).is_some(),
         "ClearCache with handler must still preserve recovery checkpoints"
@@ -215,6 +231,9 @@ fn test_self_healing_engine_restore() {
 
     let state = engine.restore(None);
     assert!(state.is_some());
+    assert_eq!(engine.state_manager().summary().restores_performed, 0);
+    engine.record_restore_applied();
+    assert_eq!(engine.state_manager().summary().restores_performed, 1);
 }
 
 #[test]
@@ -979,8 +998,8 @@ fn test_health_predictor_save_load_roundtrip() {
     let predictor2 = HealthPredictor::new();
     predictor2.load_history(&path).unwrap();
 
-    let h1 = predictor.history.read();
-    let h2 = predictor2.history.read();
+    let h1 = predictor.history.read().unwrap_or_else(|e| e.into_inner());
+    let h2 = predictor2.history.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(
         h1.get("svc_a").map(|v| v.len()),
         h2.get("svc_a").map(|v| v.len())
@@ -1008,8 +1027,8 @@ fn test_error_learner_save_load_roundtrip() {
     let learner2 = ErrorLearner::default();
     learner2.load_patterns(&path).unwrap();
 
-    let p1 = learner.patterns.read();
-    let p2 = learner2.patterns.read();
+    let p1 = learner.patterns.read().unwrap_or_else(|e| e.into_inner());
+    let p2 = learner2.patterns.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(p1.len(), p2.len());
 }
 
@@ -1037,6 +1056,66 @@ fn test_engine_load_state_missing_files() {
     let engine = SelfHealingEngine::default();
     // Should succeed even with no files present
     engine.load_state(dir.path()).unwrap();
+    engine
+        .load_state(&dir.path().join("nonexistent_subdir"))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_engine_load_state_rejects_dangling_symlinks_non_regular_and_unreadable_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = SelfHealingEngine::default();
+
+    // 1. Dangling symlink on `health_predictor.json` (where `Path::exists` would be false!)
+    //    must fail `load_state`, never load as empty.
+    let dangling_pred_dir = dir.path().join("dangling_pred");
+    std::fs::create_dir_all(&dangling_pred_dir).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("missing_predictor.json"),
+        dangling_pred_dir.join("health_predictor.json"),
+    )
+    .unwrap();
+    assert!(
+        engine.load_state(&dangling_pred_dir).is_err(),
+        "dangling health_predictor.json symlink must fail load_state"
+    );
+
+    // 2. Dangling symlink on `error_learner.json` must also fail `load_state`.
+    let dangling_learn_dir = dir.path().join("dangling_learn");
+    std::fs::create_dir_all(&dangling_learn_dir).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("missing_learner.json"),
+        dangling_learn_dir.join("error_learner.json"),
+    )
+    .unwrap();
+    assert!(
+        engine.load_state(&dangling_learn_dir).is_err(),
+        "dangling error_learner.json symlink must fail load_state"
+    );
+
+    // 3. Directory occupying `error_learner.json` (non-regular file) must fail `load_state`.
+    let non_reg_dir = dir.path().join("non_reg");
+    std::fs::create_dir_all(non_reg_dir.join("error_learner.json")).unwrap();
+    assert!(
+        engine.load_state(&non_reg_dir).is_err(),
+        "directory occupying error_learner.json must fail load_state"
+    );
+
+    // 4. Unreadable directory / file (`PermissionDenied`, when not running as root) must fail.
+    if unsafe { libc::geteuid() } != 0 {
+        let locked_dir = dir.path().join("locked");
+        engine.save_state(&locked_dir).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = engine.load_state(&locked_dir);
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            res.is_err(),
+            "unreadable state directory must fail load_state"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1099,15 +1178,27 @@ async fn test_restore_checkpoint_surfaces_payload_and_skips_discarded_restore_co
     });
     engine.checkpoint("saved_loop", serde_json::json!({"step": 9}));
 
-    let mut last_exec = None;
-    for _ in 0..3 {
-        let err = ErrorOccurrence::new("json", "invalid json", "parser");
-        let exec = engine.handle_error(err).await.unwrap();
-        assert!(exec.success);
-        assert!(exec.deferred_to_caller);
-        assert_eq!(engine.state_manager().summary().restores_performed, 0);
-        last_exec = Some(exec);
-    }
+    let exec1 = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "parser"))
+        .await
+        .unwrap();
+    assert_eq!(exec1.strategy, "parse_restart");
+    assert!(exec1.success);
+    assert!(exec1.deferred_to_caller);
+    assert!(exec1.restored_checkpoint.is_some());
+    assert_eq!(engine.state_manager().summary().restores_performed, 0);
+
+    // Second unconfirmed error for the same pattern escalates instead of repeating `parse_restart`,
+    // while reaching `pattern_threshold == 2` with zero confirmed restores.
+    let exec2 = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "parser"))
+        .await
+        .unwrap();
+    assert_eq!(exec2.strategy, "escalate_compress");
+    assert!(exec2.success);
+    assert!(exec2.deferred_to_caller);
+    assert_eq!(engine.state_manager().summary().restores_performed, 0);
+
     // Before confirm_recovery_outcome, learner and predictor must NOT have recorded success!
     assert!(
         engine
@@ -1117,10 +1208,17 @@ async fn test_restore_checkpoint_surfaces_payload_and_skips_discarded_restore_co
         "deferred recovery must not be learned before caller confirms application"
     );
 
-    // Caller confirms first two restores succeeded -> now restores_performed increments and learner recommends it.
-    let exec = last_exec.unwrap();
-    engine.confirm_recovery_outcome(&exec, true);
-    engine.confirm_recovery_outcome(&exec, true);
+    // Caller confirms first restore succeeded -> clears pending tracking so a subsequent restore
+    // can run and also be confirmed -> restores_performed == 2 and learner recommends `parse_restart`.
+    engine.confirm_recovery_outcome(&exec1, true);
+    assert_eq!(engine.state_manager().summary().restores_performed, 1);
+
+    let exec_second_restore = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "parser"))
+        .await
+        .unwrap();
+    assert_eq!(exec_second_restore.strategy, "parse_restart");
+    engine.confirm_recovery_outcome(&exec_second_restore, true);
     assert_eq!(engine.state_manager().summary().restores_performed, 2);
     assert_eq!(
         engine
@@ -1128,5 +1226,215 @@ async fn test_restore_checkpoint_surfaces_payload_and_skips_discarded_restore_co
             .recommend_recovery("json", "parser")
             .map(|s| s.name),
         Some("parse_restart".to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_deferred_recovery_keeps_attempt_state_armed_until_confirmed_and_escalates_on_rejection(
+) {
+    let engine = SelfHealingEngine::new(SelfHealingConfig {
+        pattern_threshold: 2,
+        ..Default::default()
+    });
+    engine.checkpoint("saved_ckpt", serde_json::json!({"turn": 1}));
+
+    // 1. Non-Retry deferred primary (`parse_restart` = `RestoreCheckpoint`):
+    //    `handle_error` arms attempt state instead of resetting it prematurely.
+    let err1 = ErrorOccurrence::new("json", "invalid json", "turn_loop");
+    let exec1 = engine.handle_error(err1).await.unwrap();
+    assert_eq!(exec1.strategy, "parse_restart");
+    assert!(exec1.success);
+    assert!(exec1.deferred_to_caller);
+    assert_eq!(
+        engine.executor().retry_attempt_count("json:turn_loop"),
+        1,
+        "deferred non-Retry primary must keep attempt state armed before caller confirmation"
+    );
+
+    // Caller rejects the deferred restore -> next turn must escalate to `escalate_compress`
+    // rather than looping on `parse_restart` attempt 1.
+    engine.confirm_recovery_outcome(&exec1, false);
+    assert_eq!(engine.executor().retry_attempt_count("json:turn_loop"), 1);
+
+    let err2 = ErrorOccurrence::new("json", "invalid json", "turn_loop");
+    let exec2 = engine.handle_error(err2).await.unwrap();
+    assert_eq!(
+        exec2.strategy, "escalate_compress",
+        "rejected deferred primary must escalate on the next turn instead of repeating attempt 1"
+    );
+    assert!(exec2.success);
+    assert!(exec2.deferred_to_caller);
+
+    // Confirming the escalated deferred recovery clears retry/rejection state for future errors.
+    engine.confirm_recovery_outcome(&exec2, true);
+    assert_eq!(engine.executor().retry_attempt_count("json:turn_loop"), 0);
+    assert_eq!(
+        engine
+            .executor()
+            .retry_attempt_count("json:turn_loop_escalated"),
+        0
+    );
+
+    let err3 = ErrorOccurrence::new("json", "invalid json", "turn_loop");
+    let exec3 = engine.handle_error(err3).await.unwrap();
+    assert_eq!(exec3.strategy, "parse_restart");
+
+    // 2. Retry exhaustion -> deferred escalation (`escalate_restart`):
+    //    do NOT clear exhausted retry state until caller confirms `applied_ok == true`.
+    let zero_delay_retry = RecoveryStrategy {
+        name: "fast_seed_retry".to_string(),
+        description: "seed retry attempts without sleeping".to_string(),
+        actions: vec![RecoveryAction::Retry {
+            delay_ms: 0,
+            max_attempts: 3,
+        }],
+        success_probability: 0.7,
+        estimated_duration_ms: 0,
+    };
+    for _ in 0..3 {
+        let seeded = engine
+            .executor()
+            .execute_for_pattern(&zero_delay_retry, engine.state_manager(), "network:fast")
+            .await;
+        assert!(seeded.success);
+    }
+    assert_eq!(engine.executor().retry_attempt_count("network:fast"), 3);
+
+    // 4th failure exhausts `network_retry` (`max_attempts: 3`) and returns deferred `escalate_restart`.
+    let net_err = ErrorOccurrence::new("network", "connection refused", "fast");
+    let esc_exec = engine.handle_error(net_err).await.unwrap();
+    assert_eq!(esc_exec.strategy, "escalate_restart");
+    assert!(esc_exec.success);
+    assert!(esc_exec.deferred_to_caller);
+    assert_eq!(
+        engine.executor().retry_attempt_count("network:fast"),
+        3,
+        "deferred escalation must not wipe exhausted retry count before caller confirms"
+    );
+
+    // Caller rejects the deferred checkpoint restore -> retry exhaustion stays armed at 3
+    // and next turn does NOT reset back to `network_retry` attempt 1.
+    engine.confirm_recovery_outcome(&esc_exec, false);
+    assert_eq!(engine.executor().retry_attempt_count("network:fast"), 3);
+
+    let net_err_after_reject = ErrorOccurrence::new("network", "connection refused", "fast");
+    let exhausted_exec = engine.handle_error(net_err_after_reject).await.unwrap();
+    assert_ne!(
+        exhausted_exec.strategy, "network_retry",
+        "rejected deferred escalation must not restart primary retries from attempt 1"
+    );
+    assert!(!exhausted_exec.success);
+}
+
+#[tokio::test]
+async fn test_unconfirmed_pending_deferred_strategy_escalates_and_bounds_pattern_tracking() {
+    let engine = SelfHealingEngine::default();
+    engine.checkpoint("saved_ckpt", serde_json::json!({"turn": 1}));
+
+    // 1. Primary deferred strategy (`parse_restart`) returned (`outcome_pending`).
+    let exec1 = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "unconfirmed"))
+        .await
+        .unwrap();
+    assert_eq!(exec1.strategy, "parse_restart");
+    assert!(exec1.success);
+    assert!(exec1.deferred_to_caller);
+    assert_eq!(engine.pending_deferred_pattern_count(), 1);
+
+    // 2. Calling `handle_error` again for the same `pattern_key` BEFORE
+    //    `confirm_recovery_outcome(..., true)` MUST escalate instead of repeating `parse_restart`.
+    let exec2 = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "unconfirmed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        exec2.strategy, "escalate_compress",
+        "unconfirmed deferred primary must escalate instead of repeating primary strategy"
+    );
+    assert!(exec2.success);
+    assert!(exec2.deferred_to_caller);
+
+    // 3. A 3rd call while both primary and escalation remain unconfirmed fails closed
+    //    rather than cycling back to `parse_restart`.
+    let exec3 = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "unconfirmed"))
+        .await
+        .unwrap();
+    assert!(!exec3.success);
+    assert!(!exec3.deferred_to_caller);
+
+    // 4. Confirming `true` clears pending tracking for the pattern.
+    engine.confirm_recovery_outcome(&exec2, true);
+    assert_eq!(engine.pending_deferred_pattern_count(), 0);
+    let exec4 = engine
+        .handle_error(ErrorOccurrence::new("json", "invalid json", "unconfirmed"))
+        .await
+        .unwrap();
+    assert_eq!(exec4.strategy, "parse_restart");
+    engine.reset_retry("json", "unconfirmed");
+    assert_eq!(engine.pending_deferred_pattern_count(), 0);
+
+    // 5. Pending deferred pattern tracking stays strictly bounded at `MAX_TRACKED_RETRY_PATTERNS` (1024).
+    for idx in 0..(MAX_TRACKED_RETRY_PATTERNS + 16) {
+        let ctx = format!("bounded_ctx_{idx}");
+        let exec = engine
+            .handle_error(ErrorOccurrence::new("json", "invalid json", &ctx))
+            .await
+            .unwrap();
+        assert_eq!(exec.strategy, "parse_restart");
+        assert!(engine.pending_deferred_pattern_count() <= MAX_TRACKED_RETRY_PATTERNS);
+    }
+    assert_eq!(
+        engine.pending_deferred_pattern_count(),
+        MAX_TRACKED_RETRY_PATTERNS
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_self_healing_refuses_symlinked_ancestor_above_selfware() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+    let engine = SelfHealingEngine::default();
+    let state_dir = home_link.join(".selfware").join("self_healing");
+    let predictor_path = state_dir.join("health_predictor.json");
+    let learner_path = state_dir.join("error_learner.json");
+
+    // 1. Neither `.selfware` nor `self_healing` exists yet inside `real_target`.
+    assert!(
+        engine.load_state(&state_dir).is_err(),
+        "load_state on missing leaf under symlinked ancestor must return Err, never Ok(())"
+    );
+    assert!(
+        engine.save_state(&state_dir).is_err(),
+        "save_state must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(
+        engine.predictor().save_history(&predictor_path).is_err(),
+        "HealthPredictor::save_history must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(
+        engine.learner().save_patterns(&learner_path).is_err(),
+        "ErrorLearner::save_patterns must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(engine.predictor().load_history(&predictor_path).is_err());
+    assert!(engine.learner().load_patterns(&learner_path).is_err());
+    assert!(!real_target.join(".selfware").exists());
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+    //    existing ancestor is real while `home_link` above it is a symlink), load and save must
+    //    still fail closed without creating `self_healing`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(engine.load_state(&state_dir).is_err());
+    assert!(engine.save_state(&state_dir).is_err());
+    assert!(engine.predictor().save_history(&predictor_path).is_err());
+    assert!(engine.learner().save_patterns(&learner_path).is_err());
+    assert!(
+        !real_target.join(".selfware").join("self_healing").exists(),
+        "self_healing directory must never be created inside real_target"
     );
 }

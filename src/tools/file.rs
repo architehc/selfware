@@ -14,7 +14,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 use tempfile::NamedTempFile;
 
 /// Global safety configuration set at startup from the user-loaded config.
@@ -242,10 +242,10 @@ fn read_checked_handle(mut file: std::fs::File, limit: Option<u64>) -> Result<(S
     Ok((text, bytes))
 }
 
-/// Read an already-opened file handle into a `String`, refusing a file larger
-/// than `limit` (checked on the descriptor's size and bounded while reading).
-pub(crate) fn read_handle_to_string_capped(file: std::fs::File, limit: u64) -> Result<String> {
-    use std::io::Read;
+/// Validate that an already-opened handle refers to a regular file with a
+/// single filesystem link (`nlink == 1` on Unix; non-reparse `nNumberOfLinks == 1`
+/// on Windows).
+fn validate_single_link_regular_handle(file: &std::fs::File) -> Result<std::fs::Metadata> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -254,6 +254,396 @@ pub(crate) fn read_handle_to_string_capped(file: std::fs::File, limit: u64) -> R
         )
         .into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to read regular file with multiple hard links (nlink={})",
+                    meta.nlink()
+                ),
+            )
+            .into());
+        }
+        Ok(meta)
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::MaybeUninit;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr())
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let info = unsafe { info.assume_init() };
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to read reparse point or multiply-linked file",
+            )
+            .into());
+        }
+        Ok(meta)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot verify symlink or hard-link properties on this platform",
+        )
+        .into())
+    }
+}
+
+/// Normalize `.` and `..` components purely lexically without touching the
+/// filesystem (so intermediate symlinks are NOT collapsed before comparing
+/// against the opened descriptor's kernel path).
+#[cfg(any(unix, windows))]
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Map macOS top-level root symlinks (`/var` -> `/private/var`,
+/// `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc`) without touching the
+/// filesystem.
+#[cfg(any(unix, windows))]
+fn macos_private_root_alias(path: &Path) -> Option<PathBuf> {
+    for (alias, real) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rel) = path.strip_prefix(alias) {
+            return Some(if rel.as_os_str().is_empty() {
+                PathBuf::from(real)
+            } else {
+                Path::new(real).join(rel)
+            });
+        }
+    }
+    None
+}
+
+/// Resolve the real path of an ALREADY-OPENED file handle strictly from the OS
+/// descriptor/handle itself (never falling back to `path.canonicalize()`).
+#[cfg(any(unix, windows))]
+fn descriptor_real_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let raw_fd = file.as_raw_fd();
+        let proc_fd = format!("/proc/self/fd/{raw_fd}");
+        if let Ok(resolved) = std::fs::read_link(&proc_fd) {
+            return Ok(resolved);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = vec![0u8; libc::PATH_MAX as usize];
+            // SAFETY: `F_GETPATH` writes at most `MAXPATHLEN` (`PATH_MAX`) bytes
+            // into `buf`, and `raw_fd` is live for the borrow of `file`.
+            let ret = unsafe { libc::fcntl(raw_fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+            if ret != -1 {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                buf.truncate(len);
+                use std::os::unix::ffi::OsStringExt;
+                return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)));
+            }
+            Err(std::io::Error::last_os_error())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "failed to resolve opened file descriptor via /proc/self/fd",
+            ))
+        }
+    }
+    #[cfg(windows)]
+    {
+        crate::safety::path_validator::fd_real_path(file, Path::new(""))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot resolve file descriptor path on this platform",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Verify on the opened descriptor that no intermediate directory along `path`
+/// was swapped for (or traversed through) a symlink and that the resolved
+/// descriptor did not jump into private discovery state.
+#[cfg(any(unix, windows))]
+fn verify_opened_descriptor_matches_path(path: &Path, file: &std::fs::File) -> Result<()> {
+    let real_path = descriptor_real_path(file)?;
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let lex_abs = normalize_lexical_path(&raw_abs);
+    let lex_sys = macos_private_root_alias(&lex_abs);
+
+    if crate::safety::source_context::path_contains_private_discovery_state(&real_path)
+        && !crate::safety::source_context::path_contains_private_discovery_state(&lex_abs)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read {}: descriptor resolved into private discovery state ({})",
+                path.display(),
+                real_path.display()
+            ),
+        )
+        .into());
+    }
+
+    // 1. Inside `workspace_root`: canonicalize the workspace root anchor once
+    //    (handling macOS `/var -> /private/var`, Windows `\\?\` / 8.3 names, or
+    //    an explicitly symlinked workspace root) and require zero symlink hops
+    //    along the workspace-relative tail.
+    let ws_cur = super::workspace_root::current_path();
+    let ws_abs = if ws_cur.is_absolute() {
+        ws_cur
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&ws_cur))
+            .unwrap_or(ws_cur)
+    };
+    let ws_lex = normalize_lexical_path(&ws_abs);
+    let ws_sys = macos_private_root_alias(&ws_lex);
+    let ws_canon = std::fs::canonicalize(&ws_lex).ok();
+
+    let rel_in_ws = lex_abs
+        .strip_prefix(&ws_lex)
+        .ok()
+        .or_else(|| {
+            lex_sys
+                .as_deref()
+                .zip(ws_sys.as_deref())
+                .and_then(|(ls, ws)| ls.strip_prefix(ws).ok())
+        })
+        .or_else(|| {
+            ws_canon
+                .as_deref()
+                .and_then(|wc| lex_abs.strip_prefix(wc).ok())
+        })
+        .or_else(|| {
+            ws_canon
+                .as_deref()
+                .zip(lex_sys.as_deref())
+                .and_then(|(wc, ls)| ls.strip_prefix(wc).ok())
+        });
+
+    if let Some(rel) = rel_in_ws {
+        let canon_ws = ws_canon.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot canonicalize workspace root for descriptor verification",
+            )
+        })?;
+        let expected = canon_ws.join(rel);
+        if real_path != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to read {}: intermediate symlink or directory swap detected (expected {}, opened {})",
+                    path.display(),
+                    expected.display(),
+                    real_path.display()
+                ),
+            )
+            .into());
+        }
+        return Ok(());
+    }
+
+    // 2. Outside `workspace_root`: fast exact match against lexical path (or
+    //    macOS `/private/{var,tmp,etc}` root alias / Windows verbatim prefix).
+    if real_path == lex_abs || lex_sys.as_deref() == Some(real_path.as_path()) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if strip_windows_verbatim_prefix(&real_path) == lex_abs {
+        return Ok(());
+    }
+
+    // 3. Fallback for OS-managed roots that may carry platform aliases (such as
+    //    Windows 8.3 `RUNNER~1` in `TEMP` or an admin-symlinked `HOME`/`TMPDIR`):
+    //    require zero symlink hops below the deepest matching OS root anchor.
+    let os_anchors = [
+        Some(std::env::temp_dir()),
+        dirs::data_local_dir(),
+        dirs::config_dir(),
+        dirs::home_dir(),
+    ];
+    let mut best_match: Option<(usize, PathBuf, PathBuf)> = None;
+    for anchor in os_anchors.into_iter().flatten() {
+        let anchor_lex = normalize_lexical_path(&anchor);
+        let anchor_sys = macos_private_root_alias(&anchor_lex);
+        let rel_opt = lex_abs.strip_prefix(&anchor_lex).ok().or_else(|| {
+            lex_sys
+                .as_deref()
+                .zip(anchor_sys.as_deref())
+                .and_then(|(ls, asys)| ls.strip_prefix(asys).ok())
+        });
+        if let Some(rel) = rel_opt.filter(|r| !r.as_os_str().is_empty()) {
+            let depth = anchor_lex.components().count();
+            if best_match.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                best_match = Some((depth, anchor_lex, rel.to_path_buf()));
+            }
+        }
+    }
+    if let Some((_, anchor_lex, rel)) = best_match {
+        let canon_anchor = std::fs::canonicalize(&anchor_lex)?;
+        let expected = canon_anchor.join(rel);
+        if real_path == expected {
+            return Ok(());
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "refusing to read {}: intermediate symlink or directory swap detected (opened {})",
+            path.display(),
+            real_path.display()
+        ),
+    )
+    .into())
+}
+
+/// Open `path` directly without following a final symlink or Windows reparse
+/// point, and require a regular single-link file (`nlink == 1`) whose opened
+/// descriptor resolves without intermediate directory symlink hops.
+pub(crate) fn open_regular_single_link_nofollow(path: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        validate_single_link_regular_handle(&file)?;
+        verify_opened_descriptor_matches_path(path, &file)?;
+        {
+            use std::os::unix::io::AsRawFd;
+            // Regular file confirmed: restore blocking mode before reading.
+            // SAFETY: plain fcntl flag get/set on a live descriptor.
+            unsafe {
+                let fd = file.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags != -1 {
+                    libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                }
+            }
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        validate_single_link_regular_handle(&file)?;
+        verify_opened_descriptor_matches_path(path, &file)?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot open file without following symlinks on this platform",
+        )
+        .into())
+    }
+}
+
+/// Read an already-opened file handle into a `Vec<u8>`, refusing a file larger
+/// than `limit` (checked on the descriptor's size and bounded while reading)
+/// or a reparse-point / multiply-linked file (`nlink != 1`).
+pub(crate) fn read_handle_to_bytes_capped(mut file: std::fs::File, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = validate_single_link_regular_handle(&file)?;
+    let size = meta.len();
+    if size > limit {
+        return Err(ToolError::FileTooLarge { size, limit }.into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    (&mut file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let read_size = bytes.len() as u64;
+    if read_size > limit {
+        return Err(ToolError::FileTooLarge {
+            size: read_size,
+            limit,
+        }
+        .into());
+    }
+    Ok(bytes)
+}
+
+/// Open `path` without following symlinks/reparse points and read raw bytes up
+/// to `limit`, refusing non-regular or multiply-linked (`nlink != 1`) files.
+pub(crate) fn read_regular_single_link_bytes_capped(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = open_regular_single_link_nofollow(path)?;
+    read_handle_to_bytes_capped(file, limit)
+}
+
+/// Read an already-opened file handle into a `String`, refusing a file larger
+/// than `limit` (checked on the descriptor's size and bounded while reading)
+/// or a multiply-linked regular file (`nlink != 1`).
+pub(crate) fn read_handle_to_string_capped(file: std::fs::File, limit: u64) -> Result<String> {
+    use std::io::Read;
+    let meta = validate_single_link_regular_handle(&file)?;
     let size = meta.len();
     if size > limit {
         return Err(ToolError::FileTooLarge { size, limit }.into());
@@ -275,27 +665,12 @@ pub(crate) fn read_handle_to_string_capped(file: std::fs::File, limit: u64) -> R
 /// `std::fs::read_to_string` with the bound `file_read` applies: refuse a
 /// file larger than `limit` (checked on the opened descriptor's size, then
 /// enforced again while reading so a file growing under the read is cut
-/// off rather than loaded whole). For the tools that read source content
-/// whole after their own path check; see [`MAX_SOURCE_READ_SIZE`].
+/// off rather than loaded whole) and refuse symlinks/reparse points and
+/// hard-linked files (`nlink != 1`) directly on the non-following open.
+/// For the tools that read source content whole after their own path check;
+/// see [`MAX_SOURCE_READ_SIZE`].
 pub(crate) fn read_to_string_capped(path: &Path, limit: u64) -> Result<String> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to read non-regular file: {}", path.display()),
-        )
-        .into());
-    }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path)?;
+    let file = open_regular_single_link_nofollow(path)?;
     read_handle_to_string_capped(file, limit)
 }
 
@@ -538,24 +913,28 @@ impl Tool for FileRead {
         // A line_range lets us stream ONLY the requested slice, so a large file
         // can be sliced without loading it whole or tripping the size limit.
         if let Some((start, end)) = args.line_range {
-            if let Ok((full_content, _)) =
-                read_file_checked(&args.path, &safety, Some(MAX_READ_SIZE)).await
-            {
-                record_file_snapshot(&args.path, &full_content);
-            }
             let file = {
                 let p = args.path.clone();
                 let cfg = safety.clone();
                 crate::tools::workspace_root::spawn_blocking(move || open_checked_regular(&p, &cfg))
                     .await??
             };
-            let (selected, lines_scanned, lossy, reached_eof) =
+            let (selected, lines_scanned, lossy, reached_eof, raw_full_bytes) =
                 read_line_slice(file, start, end).await?;
             // Counted on the lines, not on their joined text: a slice ending
             // on a blank line joins to "…\n", which `str::lines` counts one
             // short — the review ledger then saw a one-line hole and a final
             // blank line could never be read (review 2026-09-27).
             let lines_returned = selected.len();
+            let has_more = !reached_eof;
+            let was_truncated =
+                has_more || (lines_scanned > 0 && (start > 1 || lines_returned < lines_scanned));
+            if !has_more && !was_truncated {
+                if let Some(raw) = raw_full_bytes {
+                    let full_content = String::from_utf8_lossy(&raw);
+                    record_file_snapshot(&args.path, &full_content);
+                }
+            }
             // Absolute numbering: the first returned line is `start` (the
             // slice begins there; an empty slice has nothing to number).
             // Every returned line is numbered, a trailing blank one included.
@@ -572,7 +951,7 @@ impl Tool for FileRead {
                     LINE_NUMBERS_KEY: numbered,
                     "lines_returned": lines_returned,
                     "total_lines": lines_scanned,
-                    "truncated": false,
+                    "truncated": was_truncated,
                     "encoding": if lossy { "utf-8-lossy" } else { "utf-8" },
                     "valid_utf8": !lossy
                 }));
@@ -760,7 +1139,7 @@ impl Tool for FileWrite {
         validate_rust_source_if_needed(&path, &content_to_write)?;
 
         write_atomic_checked(&path, &content_to_write, &safety).await?;
-        clear_file_snapshot(&args.path);
+        record_file_snapshot(&args.path, &content_to_write);
 
         Ok(serde_json::json!({
             "success": true,
@@ -1246,12 +1625,24 @@ struct TreeNode {
     children: Vec<TreeNode>,
 }
 
+/// Return strict UTF-8 slices for a walked directory_tree entry's filename and full path,
+/// returning `None` if either contains non-UTF-8 bytes (never lossy-decoding).
+fn strict_tree_entry_utf8<'a>(
+    file_name: &'a std::ffi::OsStr,
+    path: &'a Path,
+) -> Option<(&'a str, &'a str)> {
+    Some((file_name.to_str()?, path.to_str()?))
+}
+
 /// Insert a walked entry into the nested tree based on its relative path.
 fn insert_tree_entry(root: &mut TreeNode, relative: &Path, type_: &str, size: u64) {
-    let mut components: Vec<String> = relative
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
+    let mut components: Vec<String> = Vec::new();
+    for component in relative.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            return;
+        };
+        components.push(name.to_string());
+    }
     if components.is_empty() {
         return;
     }
@@ -1381,30 +1772,129 @@ impl Tool for DirectoryTree {
                     "cmake-build-debug",
                 ];
 
+                let walk_root = Path::new(&walk_path);
                 let root_refused =
-                    crate::safety::source_context::discovery_root_is_private(Path::new(&walk_path));
-                let is_visible_entry = |e: &walkdir::DirEntry| -> bool {
-                    if e.depth() == 0 {
-                        return !root_refused;
+                    crate::safety::source_context::discovery_root_is_private(walk_root);
+
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum TreeEntryAction {
+                    PruneQuietly,
+                    OmitWithWalkError,
+                    EmitSymlinkDirectory { size: u64 },
+                    EmitFile { size: u64 },
+                    EmitDirectory,
+                }
+
+                let classify_entry = |e: &walkdir::DirEntry| -> TreeEntryAction {
+                    let Some((name, path_str)) = strict_tree_entry_utf8(e.file_name(), e.path())
+                    else {
+                        return TreeEntryAction::OmitWithWalkError;
+                    };
+                    let ft = e.file_type();
+                    let is_symlink = ft.is_symlink() || e.path_is_symlink();
+
+                    if ft.is_dir()
+                        && !is_symlink
+                        && (crate::evolve::graph::is_excluded_repository_directory(e.file_name())
+                            || e.path().join("pyvenv.cfg").is_file())
+                    {
+                        return TreeEntryAction::PruneQuietly;
                     }
-                    if !crate::evolve::graph::retain_repository_entry(e) {
-                        return false;
+
+                    if !include_hidden && (name.starts_with('.') || SKIP_DIRS.contains(&name)) {
+                        return TreeEntryAction::PruneQuietly;
                     }
-                    if validate_tool_path(&e.path().to_string_lossy(), &safety).is_err() {
-                        return false;
+
+                    if is_symlink {
+                        if validate_tool_path(path_str, &safety).is_err() {
+                            return TreeEntryAction::OmitWithWalkError;
+                        }
+                        let Ok(target_meta) = std::fs::metadata(e.path()) else {
+                            return TreeEntryAction::OmitWithWalkError;
+                        };
+                        if target_meta.is_dir() {
+                            return TreeEntryAction::EmitSymlinkDirectory {
+                                size: target_meta.len(),
+                            };
+                        }
+                        if target_meta.is_file() {
+                            let target_safe = std::fs::File::open(e.path())
+                                .and_then(|f| {
+                                    crate::safety::source_context::validate_broad_discovery_file_handle(&f)
+                                })
+                                .is_ok();
+                            if target_safe {
+                                return TreeEntryAction::EmitFile {
+                                    size: target_meta.len(),
+                                };
+                            }
+                        }
+                        return TreeEntryAction::OmitWithWalkError;
                     }
-                    if include_hidden {
-                        return true;
+
+                    if let Err(err) = validate_tool_path(path_str, &safety) {
+                        let is_io_failure = err
+                            .downcast_ref::<crate::errors::SelfwareError>()
+                            .is_some_and(|se| {
+                                matches!(
+                                    se,
+                                    crate::errors::SelfwareError::Safety(
+                                        crate::errors::SafetyError::PathCanonicalizationFailed { .. }
+                                    )
+                                )
+                            });
+                        return if is_io_failure {
+                            TreeEntryAction::OmitWithWalkError
+                        } else {
+                            TreeEntryAction::PruneQuietly
+                        };
                     }
-                    let name = e.file_name().to_str().unwrap_or("");
-                    // Skip hidden entries and known-large directories
-                    !name.starts_with('.') && !SKIP_DIRS.contains(&name)
+
+                    if ft.is_dir() {
+                        return TreeEntryAction::EmitDirectory;
+                    }
+
+                    if ft.is_file() {
+                        match crate::safety::source_context::open_broad_discovery_regular_in_root(
+                            walk_root,
+                            e.path(),
+                        ) {
+                            Ok(file) => match file.metadata() {
+                                Ok(meta) => TreeEntryAction::EmitFile { size: meta.len() },
+                                Err(_) => TreeEntryAction::OmitWithWalkError,
+                            },
+                            Err(_) => TreeEntryAction::OmitWithWalkError,
+                        }
+                    } else {
+                        TreeEntryAction::OmitWithWalkError
+                    }
                 };
 
+                let filter_walk_errors = std::cell::Cell::new(0usize);
                 let walker = walkdir::WalkDir::new(&walk_path)
+                    .follow_links(false)
                     .max_depth(max_depth)
                     .into_iter()
-                    .filter_entry(is_visible_entry);
+                    .filter_entry(|e| {
+                        if e.depth() == 0 {
+                            return !root_refused;
+                        }
+                        if e.file_type().is_dir() && !e.path_is_symlink() {
+                            match classify_entry(e) {
+                                TreeEntryAction::EmitDirectory => true,
+                                TreeEntryAction::PruneQuietly => false,
+                                TreeEntryAction::OmitWithWalkError
+                                | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                | TreeEntryAction::EmitFile { .. } => {
+                                    filter_walk_errors
+                                        .set(filter_walk_errors.get().saturating_add(1));
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                    });
 
                 #[derive(Serialize)]
                 struct EntryInfo {
@@ -1426,48 +1916,137 @@ impl Tool for DirectoryTree {
                         }
                     };
                     let path = entry.path();
-                    let metadata = match entry.metadata() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            walk_errors += 1;
-                            continue;
-                        }
-                    };
 
-                    if metadata.is_dir() && entry.depth() == max_depth {
-                        let mut has_visible_child = false;
-                        for child_res in walkdir::WalkDir::new(path).min_depth(1).max_depth(1) {
-                            match child_res {
-                                Ok(child) => {
-                                    if is_visible_entry(&child) {
-                                        has_visible_child = true;
-                                        break;
-                                    }
+                    if entry.depth() == 0 {
+                        if entry.file_type().is_symlink() || entry.path_is_symlink() {
+                            match std::fs::metadata(path) {
+                                Ok(m) if m.is_dir() => {
+                                    omitted_subdirs += 1;
                                 }
-                                Err(_) => {
+                                _ => {
                                     walk_errors += 1;
                                 }
                             }
+                            continue;
                         }
-                        if has_visible_child {
-                            omitted_subdirs += 1;
+                        let metadata = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                walk_errors += 1;
+                                continue;
+                            }
+                        };
+                        if metadata.is_dir() && max_depth == 0 {
+                            let mut has_visible_child = false;
+                            for child_res in walkdir::WalkDir::new(path)
+                                .follow_links(false)
+                                .min_depth(1)
+                                .max_depth(1)
+                            {
+                                match child_res {
+                                    Ok(child) => match classify_entry(&child) {
+                                        TreeEntryAction::PruneQuietly => {}
+                                        TreeEntryAction::OmitWithWalkError => {
+                                            walk_errors += 1;
+                                        }
+                                        TreeEntryAction::EmitDirectory
+                                        | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                        | TreeEntryAction::EmitFile { .. } => {
+                                            has_visible_child = true;
+                                            break;
+                                        }
+                                    },
+                                    Err(_) => {
+                                        walk_errors += 1;
+                                    }
+                                }
+                            }
+                            if has_visible_child {
+                                omitted_subdirs += 1;
+                            }
+                        } else if metadata.is_file()
+                            && crate::safety::source_context::open_broad_discovery_regular(path)
+                                .is_err()
+                        {
+                            walk_errors += 1;
                         }
+                        continue;
                     }
 
-                    entries.push(EntryInfo {
-                        path: path.to_path_buf(),
-                        type_: if metadata.is_dir() {
-                            "directory"
-                        } else {
-                            "file"
-                        },
-                        size: metadata.len(),
-                    });
+                    if entry.file_type().is_dir() && !entry.path_is_symlink() {
+                        let metadata = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                walk_errors += 1;
+                                continue;
+                            }
+                        };
+                        if entry.depth() == max_depth {
+                            let mut has_visible_child = false;
+                            for child_res in walkdir::WalkDir::new(path)
+                                .follow_links(false)
+                                .min_depth(1)
+                                .max_depth(1)
+                            {
+                                match child_res {
+                                    Ok(child) => match classify_entry(&child) {
+                                        TreeEntryAction::PruneQuietly => {}
+                                        TreeEntryAction::OmitWithWalkError => {
+                                            walk_errors += 1;
+                                        }
+                                        TreeEntryAction::EmitDirectory
+                                        | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                        | TreeEntryAction::EmitFile { .. } => {
+                                            has_visible_child = true;
+                                            break;
+                                        }
+                                    },
+                                    Err(_) => {
+                                        walk_errors += 1;
+                                    }
+                                }
+                            }
+                            if has_visible_child {
+                                omitted_subdirs += 1;
+                            }
+                        }
+                        entries.push(EntryInfo {
+                            path: path.to_path_buf(),
+                            type_: "directory",
+                            size: metadata.len(),
+                        });
+                        continue;
+                    }
+
+                    match classify_entry(&entry) {
+                        TreeEntryAction::PruneQuietly => {}
+                        TreeEntryAction::OmitWithWalkError => {
+                            walk_errors += 1;
+                        }
+                        TreeEntryAction::EmitSymlinkDirectory { size } => {
+                            omitted_subdirs += 1;
+                            entries.push(EntryInfo {
+                                path: path.to_path_buf(),
+                                type_: "directory",
+                                size,
+                            });
+                        }
+                        TreeEntryAction::EmitFile { size } => {
+                            entries.push(EntryInfo {
+                                path: path.to_path_buf(),
+                                type_: "file",
+                                size,
+                            });
+                        }
+                        TreeEntryAction::EmitDirectory => {}
+                    }
                 }
+                walk_errors = walk_errors.saturating_add(filter_walk_errors.get());
 
                 let root_name = Path::new(&walk_path)
                     .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
                     .unwrap_or_else(|| walk_path.clone());
 
                 let mut root = TreeNode {
@@ -1606,11 +2185,12 @@ fn validate_rust_source_if_needed(path: &Path, content: &str) -> Result<()> {
 ///
 /// Takes the descriptor-checked handle from [`open_checked_regular`] — never
 /// a path — so the slice is read from exactly the object that was validated.
+#[allow(clippy::type_complexity)]
 async fn read_line_slice(
     file: std::fs::File,
     start: usize,
     end: usize,
-) -> Result<(Vec<String>, usize, bool, bool)> {
+) -> Result<(Vec<String>, usize, bool, bool, Option<Vec<u8>>)> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     // Preserve the legacy contract that an inverted range (end < start) yields
     // the single line at `start`.
@@ -1621,6 +2201,7 @@ async fn read_line_slice(
     let mut lineno = 0usize;
     let mut lossy = false;
     let mut reached_eof = false;
+    let mut raw_full_bytes: Option<Vec<u8>> = Some(Vec::new());
     let mut buf: Vec<u8> = Vec::new();
     let mut key_state = crate::safety::redact::KeyBlockState::default();
     loop {
@@ -1631,6 +2212,15 @@ async fn read_line_slice(
             break;
         }
         lineno += 1;
+        if start > 1 && lineno == 1 {
+            raw_full_bytes = None;
+        } else if let Some(ref mut acc) = raw_full_bytes {
+            if (acc.len() as u64).saturating_add(buf.len() as u64) <= MAX_READ_SIZE {
+                acc.extend_from_slice(&buf);
+            } else {
+                raw_full_bytes = None;
+            }
+        }
         if lineno >= start && lineno <= effective_end && std::str::from_utf8(&buf).is_err() {
             lossy = true;
         }
@@ -1646,10 +2236,16 @@ async fn read_line_slice(
             selected.push(line);
         }
         if lineno >= effective_end {
+            if reader.fill_buf().await?.is_empty() {
+                reached_eof = true;
+            }
             break; // stop early — don't read the rest of a huge file
         }
     }
-    Ok((selected, lineno, lossy, reached_eof))
+    if !reached_eof {
+        raw_full_bytes = None;
+    }
+    Ok((selected, lineno, lossy, reached_eof, raw_full_bytes))
 }
 
 /// Result note when an edit's line-number prefixes were removed.
@@ -2191,13 +2787,55 @@ fn write_all_blocking(files: &[(PathBuf, String)], config: Option<&SafetyConfig>
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn write_all_blocking(files: &[(PathBuf, String)], _config: Option<&SafetyConfig>) -> Result<()> {
+#[cfg(any(not(unix), test))]
+enum PortablePreImage {
+    /// Target path did not exist before the batch (`ErrorKind::NotFound`);
+    /// rollback removes the newly persisted file.
+    Absent,
+    /// Target existed as a readable single-link regular file; rollback restores
+    /// its exact pre-image bytes.
+    Bytes(Vec<u8>),
+    /// Target is an existing directory (`persist` over a directory fails and
+    /// rollback must never `remove_file` it).
+    ExistingDirectory,
+}
+
+#[cfg(any(not(unix), test))]
+fn write_all_portable_blocking_with_cap(
+    files: &[(PathBuf, String)],
+    pre_image_limit: u64,
+) -> Result<()> {
     // Capture pre-images up front so a mid-batch persist failure can roll back.
-    let pre_images: Vec<(PathBuf, Option<Vec<u8>>)> = files
-        .iter()
-        .map(|(path, _)| (path.clone(), std::fs::read(path).ok()))
-        .collect();
+    // Distinguish genuine `NotFound` from any existing file whose pre-image
+    // cannot be read (symlink/reparse point, `nlink != 1`, oversize, or
+    // permission error), aborting the batch before mutating anything so
+    // rollback never deletes an unreadable existing file.
+    let mut pre_images: Vec<(PathBuf, PortablePreImage)> = Vec::with_capacity(files.len());
+    for (path, _) in files {
+        let pre_image = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PortablePreImage::Absent,
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "Failed to inspect target metadata before atomic batch write: {}",
+                    path.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_dir() => PortablePreImage::ExistingDirectory,
+            Ok(_) => {
+                let bytes =
+                    read_regular_single_link_bytes_capped(path, pre_image_limit).with_context(
+                        || {
+                            format!(
+                                "Refusing atomic batch write because existing pre-image could not be captured: {}",
+                                path.display()
+                            )
+                        },
+                    )?;
+                PortablePreImage::Bytes(bytes)
+            }
+        };
+        pre_images.push((path.clone(), pre_image));
+    }
 
     // Phase 1: stage every replacement in a temp file in the target dir.
     let mut staged: Vec<(NamedTempFile, PathBuf)> = Vec::with_capacity(files.len());
@@ -2216,14 +2854,15 @@ fn write_all_blocking(files: &[(PathBuf, String)], _config: Option<&SafetyConfig
         if let Err(e) = temp.persist(&path) {
             for (rb_path, pre_image) in pre_images.iter().take(idx) {
                 match pre_image {
-                    Some(bytes) => {
+                    PortablePreImage::Bytes(bytes) => {
                         let _ = crate::session::checkpoint::write_bytes_atomically(
                             rb_path, bytes, 0o600,
                         );
                     }
-                    None => {
+                    PortablePreImage::Absent => {
                         let _ = std::fs::remove_file(rb_path);
                     }
+                    PortablePreImage::ExistingDirectory => {}
                 }
             }
             return Err(anyhow::anyhow!(
@@ -2235,6 +2874,11 @@ fn write_all_blocking(files: &[(PathBuf, String)], _config: Option<&SafetyConfig
         }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_all_blocking(files: &[(PathBuf, String)], _config: Option<&SafetyConfig>) -> Result<()> {
+    write_all_portable_blocking_with_cap(files, MAX_READ_SIZE)
 }
 
 /// Refuse to rewrite a file whose bytes are not valid UTF-8.

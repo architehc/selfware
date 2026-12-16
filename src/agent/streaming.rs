@@ -1673,11 +1673,24 @@ impl Agent {
             .and_then(|a| a.prompt_floor_verified);
         let effective_prompt_for_floor = reported_usage.effective_prompt_tokens_for_floor();
         let prompt_floor_verified = ledger_floor_verified.or_else(|| {
+            let floor = expected_prompt_floor?;
+            if let Some(raw) = ledger_attempt.as_ref().and_then(|a| a.raw_usage.as_ref()) {
+                let raw_effective = raw.effective_prompt_tokens_for_floor();
+                let ok = raw.is_complete_for_budget() && raw.verifies_prompt_floor(floor);
+                if !ok {
+                    warn!(
+                        reported_prompt_tokens = raw.prompt_tokens,
+                        effective_prompt_tokens = raw_effective,
+                        expected_prompt_floor = floor,
+                        "Streaming response failed prompt-floor verification"
+                    );
+                }
+                return Some(ok);
+            }
             let _ = captured_prompt_tokens.filter(|&p| p > 0)?;
             if effective_prompt_for_floor == 0 {
                 return None;
             }
-            let floor = expected_prompt_floor?;
             let ok = reported_usage.verifies_prompt_floor(floor);
             if !ok {
                 warn!(
@@ -1734,12 +1747,14 @@ impl Agent {
         }
 
         if prompt_floor_verified == Some(false) {
-            let effective_prompt_tokens = ledger_attempt
-                .as_ref()
-                .and_then(|a| a.raw_usage.as_ref().or(a.usage.as_ref()))
-                .map(|u| u.effective_prompt_tokens_for_floor())
-                .filter(|&p| p > 0)
-                .unwrap_or(effective_prompt_for_floor);
+            let effective_prompt_tokens = match ledger_attempt.as_ref() {
+                Some(a) => a
+                    .raw_usage
+                    .as_ref()
+                    .map(|u| u.effective_prompt_tokens_for_floor())
+                    .unwrap_or(0),
+                None => effective_prompt_for_floor,
+            };
             let expected_floor = ledger_attempt
                 .as_ref()
                 .and_then(|a| a.expected_prompt_floor)
@@ -1878,5 +1893,97 @@ mod truncated_stream_guard_tests {
             errors, 1,
             "the consumer guard must match the producer contract exactly"
         );
+    }
+}
+
+#[cfg(test)]
+mod sticky_prompt_floor_guard_tests {
+    use super::*;
+    use crate::errors::ApiError;
+
+    #[tokio::test]
+    async fn chat_streaming_fails_closed_when_trailing_zero_or_all_zero_usage_follows_above_floor_chunk(
+    ) {
+        const SSE_ABOVE_FLOOR_THEN_ZERO_PROMPT: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":1,\"total_tokens\":3001}}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":5,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+        const SSE_ABOVE_FLOOR_THEN_ALL_ZERO: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":1,\"total_tokens\":3001}}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: [DONE]\n\n";
+
+        let (endpoint, _, server) = crate::api::client::review_regressions::server(vec![
+            (200, SSE_ABOVE_FLOOR_THEN_ZERO_PROMPT),
+            (200, SSE_ABOVE_FLOOR_THEN_ALL_ZERO),
+        ])
+        .await;
+        let mut config = crate::config::Config {
+            endpoint,
+            context_length: 65_536,
+            max_tokens: 4_096,
+            ..Default::default()
+        };
+        config.cache.enabled = false;
+        config.retry.max_retries = 0;
+        let agent = Agent::new(config).await.unwrap();
+        let large_messages = vec![Message::user(
+            (0..1_200)
+                .map(|i| format!("context_chunk_{i} "))
+                .collect::<String>(),
+        )];
+
+        // 1. Trailing 0/5/5 snapshot after 3000/1/3001 flips prompt_floor_verified to Some(false)
+        //    and fails chat_streaming closed with effective_prompt_tokens == 0.
+        let mut meta = crate::api::types::ChatMetadata::default();
+        let err_zero_prompt = agent
+            .chat_streaming(
+                large_messages.clone(),
+                None,
+                ThinkingMode::Disabled,
+                Some(&mut meta),
+            )
+            .await
+            .expect_err("trailing 0/5/5 usage snapshot must fail chat_streaming closed");
+        assert!(
+            matches!(
+                err_zero_prompt.downcast_ref::<ApiError>(),
+                Some(ApiError::PromptFloorViolation {
+                    effective_prompt_tokens: 0,
+                    ..
+                })
+            ),
+            "expected PromptFloorViolation(0) for trailing 0/5/5, got: {err_zero_prompt:?}"
+        );
+        assert_eq!(meta.prompt_floor_verified, Some(false));
+        assert_eq!(
+            agent
+                .client
+                .usage_attempts()
+                .last()
+                .and_then(|a| a.prompt_floor_verified),
+            Some(false)
+        );
+
+        // 2. Trailing 0/0/0 snapshot after 3000/1/3001 also flips prompt_floor_verified to Some(false)
+        //    and fails chat_streaming closed even when meta_out is None.
+        let err_all_zero = agent
+            .chat_streaming(large_messages, None, ThinkingMode::Disabled, None)
+            .await
+            .expect_err("trailing 0/0/0 usage snapshot must fail chat_streaming closed");
+        assert!(
+            matches!(
+                err_all_zero.downcast_ref::<ApiError>(),
+                Some(ApiError::PromptFloorViolation {
+                    effective_prompt_tokens: 0,
+                    ..
+                })
+            ),
+            "expected PromptFloorViolation(0) for trailing 0/0/0, got: {err_all_zero:?}"
+        );
+        assert_eq!(
+            agent
+                .client
+                .usage_attempts()
+                .last()
+                .and_then(|a| a.prompt_floor_verified),
+            Some(false)
+        );
+
+        server.await.unwrap();
     }
 }

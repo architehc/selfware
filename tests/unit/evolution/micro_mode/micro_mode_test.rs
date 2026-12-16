@@ -75,3 +75,36 @@ fn test_select_micro_targets_detailed_tracks_omitted_targets() {
     assert_eq!(full.targets.len(), 2);
     assert!(full.omitted_targets.is_empty());
 }
+
+#[test]
+fn test_select_and_validate_micro_pack_with_four_files_above_3000_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let body = "pub fn compute_step(x: usize) -> usize { x.wrapping_mul(31).wrapping_add(7) }\n"
+        .repeat(55);
+    let mut targets = Vec::new();
+    for idx in 0..4 {
+        let rel = PathBuf::from(format!("src/mod_{idx}.rs"));
+        std::fs::write(dir.path().join(&rel), &body).unwrap();
+        targets.push(rel);
+    }
+
+    let selection = select_micro_targets_detailed(&targets, dir.path(), 20_000);
+    assert_eq!(selection.targets.len(), 4, "{selection:?}");
+    assert!(selection.omitted_targets.is_empty(), "{selection:?}");
+    assert!(
+        selection.total_tokens > 3_000 && selection.total_tokens <= 20_000,
+        "expected total_tokens in (3000, 20000], got {}",
+        selection.total_tokens
+    );
+
+    let hyp = Hypothesis {
+        id: "hyp-4-files".to_string(),
+        description: "single edit in a 4-file target pack".to_string(),
+        patch: r#"[{"file": "src/mod_0.rs", "search": "wrapping_add(7)", "replace": "wrapping_add(9)"}]"#
+            .to_string(),
+        target_files: targets,
+        property_test: None,
+    };
+    assert!(validate_micro_hypothesis(&hyp).is_ok());
+}

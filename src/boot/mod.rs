@@ -13,27 +13,33 @@ pub mod enablement_orchestrator;
 pub mod endpoint_scout;
 pub mod env_doctor;
 pub mod model;
+pub mod sim;
 pub mod wizard;
 
 pub use bench::{
-    generate_bootstrap_recommendations, render_bootstrap_bench_report, run_axis1_hardware_matrix,
-    run_axis2_env_chaos, run_axis3_functiongemma_accuracy, run_axis4_functiongemma_perf,
-    run_bootstrap_benchmark, Axis3FunctionGemmaOutcome, Axis4PerfOutcome, AxisStatus,
-    BootstrapBenchConfig, BootstrapBenchReport, EnvChaosCaseResult, FunctionGemmaPerfRow,
-    FunctionGemmaPromptResult, FunctionGemmaScoutCaseResult, HardwareMatrixCaseResult,
+    ensure_bootstrap_bench_passed, generate_bootstrap_recommendations,
+    render_bootstrap_bench_report, run_axis1_hardware_matrix, run_axis2_env_chaos,
+    run_axis3_functiongemma_accuracy, run_axis4_functiongemma_perf, run_bootstrap_benchmark,
+    Axis3FunctionGemmaOutcome, Axis4PerfOutcome, AxisStatus, BootstrapBenchConfig,
+    BootstrapBenchReport, EnvChaosCaseResult, FunctionGemmaPerfRow, FunctionGemmaPromptResult,
+    FunctionGemmaScoutCaseResult, HardwareMatrixCaseResult,
 };
 pub use cards::{find_card, RecipeCard, CARDS};
 pub use chat::{
-    build_hardware_capability_brief, build_hardware_guided_messages,
+    build_boot_chat_environment_from_parts, build_hardware_capability_brief,
+    build_hardware_guided_messages, build_hardware_guided_messages_with_tools,
     consult_functiongemma_onboarding_advisory, detect_direct_boot_chat_command,
     detect_installed_local_runtimes, execute_boot_chat_action, execute_boot_chat_action_async,
     execute_boot_chat_action_with_input_async, find_executable_in_path,
     format_boot_chat_welcome_banner, format_cold_start_onboarding_notice,
     functiongemma_auto_onboarding_tools_json, functiongemma_boot_tools_json,
-    infer_relevant_actions, onboarding_advisory_timeout, parse_functiongemma_tool_call,
+    functiongemma_canonical_schemas_json, functiongemma_desktop_tools_json,
+    functiongemma_mobile_tools_json, infer_relevant_actions, onboarding_advisory_timeout,
+    parse_functiongemma_boot_call, parse_functiongemma_desktop_call, parse_functiongemma_tool_call,
     probe_boot_chat_environment, retrieve_bundled_snippet, retrieve_snippet,
-    upgrade_alias_for_model_id, BootChatAction, BootChatEnvironment, CohortTierAssessment,
-    InstalledLocalRuntimes,
+    upgrade_alias_for_model_id, BootChatAction, BootChatEnvironment, BootToolOutcome,
+    CohortTierAssessment, DesktopBootTool, InstalledLocalRuntimes, ParsedBootChatCall,
+    ParsedDesktopToolCall,
 };
 pub use check::{check_environment_preflight, checks_from_env_report, BootCheck, BootCheckStatus};
 pub use enablement_orchestrator::{
@@ -93,6 +99,8 @@ pub use model::{
     MODEL_SHA256, MODEL_SIZE_BYTES, MODEL_URL, SERVER_ALIAS, SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
 };
 pub use wizard::{
-    build_auto_wizard_plan, run_boot_auto_for_path, select_best_verified_card_for_environment,
-    BootIo, DetectedModel, ScriptedIo, StdinIo, WizardPlan,
+    build_auto_wizard_plan, merge_preserved_safety_section, run_boot_auto_for_path,
+    select_best_verified_card_for_environment, write_validated_config_atomically,
+    write_validated_config_atomically_with_trust, BootIo, DetectedModel, ScriptedIo, StdinIo,
+    WizardPlan,
 };

@@ -731,6 +731,29 @@ fn symlink_target_is_private_discovery(entry: &walkdir::DirEntry) -> bool {
         })
 }
 
+fn followed_workspace_file_is_safe(path: &Path, workspace: Option<&Path>) -> Option<PathBuf> {
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        return None;
+    }
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if crate::safety::source_context::path_contains_private_discovery_state(&raw_abs) {
+        return None;
+    }
+    let ws = workspace?;
+    let real = std::fs::canonicalize(path).ok()?;
+    if !real.starts_with(ws)
+        || crate::safety::source_context::path_contains_private_discovery_state(&real)
+    {
+        return None;
+    }
+    crate::safety::source_context::open_broad_discovery_regular(&real).ok()?;
+    Some(real)
+}
+
 fn vet_root(
     plan: &Plan,
     base: &Path,
@@ -849,16 +872,30 @@ fn vet_root(
         // bytes an innocuous name. Refuse the whole recursive command when
         // the discovered file identity cannot be confined. Depth zero is an
         // explicitly selected file and retains the ordinary exact-read path.
+        let mut followed_real: Option<PathBuf> = None;
         if entry.depth() > 0
             && entry.file_type().is_file()
             && !crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
         {
-            return Some(format!(
-                "`{}` would read `{rel}` whose file identity is not safe for broad discovery",
-                plan.program
-            ));
+            if plan.follow {
+                followed_real = followed_workspace_file_is_safe(entry.path(), workspace.as_deref());
+            }
+            if followed_real.is_none() {
+                return Some(format!(
+                    "`{}` would read `{rel}` whose file identity is not safe for broad discovery",
+                    plan.program
+                ));
+            }
         }
         let mut candidates = vec![rel.clone()];
+        if let (Some(real), Some(ws)) = (followed_real.as_deref(), workspace.as_deref()) {
+            if let Ok(ws_rel) = real.strip_prefix(ws) {
+                let ws_rel_str = ws_rel.to_string_lossy().into_owned();
+                if !ws_rel_str.is_empty() && !candidates.contains(&ws_rel_str) {
+                    candidates.push(ws_rel_str);
+                }
+            }
+        }
         if entry.path_is_symlink() {
             if let Ok(target) = std::fs::read_link(entry.path()) {
                 candidates.push(target.to_string_lossy().into_owned());
@@ -937,19 +974,107 @@ pub fn git_prints_denied_path(
     git_paths_violation(dir, root, scope, denied, false, &mut budget)
 }
 
+/// Fail-closed variant of [`git_prints_denied_path`] for `GitDiff`: requires
+/// both repository-root resolution and a complete, error-free `git rev-list`
+/// listing before returning `Ok(None)`.
+pub(crate) fn git_prints_denied_path_checked(
+    dir: &Path,
+    root: &str,
+    scope: GitPaths,
+    denied: &[String],
+    git_program: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let Some(top) = repo_root_of(dir) else {
+        return Err(format!("`git` cannot resolve repository root for `{root}`"));
+    };
+    let mut budget = MAX_ENTRIES;
+    let paths = git_listed_paths_with_program(dir, root, scope, &mut budget, git_program)?;
+    for rel in paths {
+        let abs = top.join(&rel);
+        let abs = abs.to_string_lossy();
+        if let Some(glob) =
+            crate::safety::yolo::denied_glob_among(&[rel.as_str(), abs.as_ref()], denied)
+        {
+            return Ok(Some(format!(
+                "`git` would print `{rel}`, tracked in `{root}` (denied: {glob})"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Parse `<id> <path>` lines from `git rev-list --objects`, failing closed on
+/// any mid-stream stdout read error or when unique paths exceed `budget`.
+pub(crate) fn collect_git_listed_paths<R: std::io::BufRead>(
+    reader: R,
+    root: &str,
+    budget: &mut usize,
+    on_abort: impl FnOnce(),
+) -> Result<Vec<String>, String> {
+    let failed =
+        |detail: String| format!("`git` cannot list what it would print in `{root}`: {detail}");
+    let mut seen = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    for line in reader.split(b'\n') {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                on_abort();
+                return Err(failed(format!("stdout read error: {err}")));
+            }
+        };
+        // `<id> <path>`; commits and the root tree have no path.
+        let Some(space) = line.iter().position(|b| *b == b' ') else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&line[space + 1..]).into_owned();
+        if path.is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        if *budget == 0 {
+            on_abort();
+            return Err(format!(
+                "`git` would print more than {MAX_ENTRIES} tracked paths in `{root}`; too many to vet"
+            ));
+        }
+        *budget -= 1;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
 /// The distinct paths git lists for `scope` in `dir`'s repository, as `git
 /// rev-list --objects` prints them (relative to the top level; trees and
 /// blobs alike), counted against `budget`. `Err` names why they cannot be
-/// vetted: git failed (not a repository, …) or there are too many.
+/// vetted: git failed (not a repository, mid-read I/O error, …) or there are
+/// too many.
 fn git_listed_paths(
     dir: &Path,
     root: &str,
     scope: GitPaths,
     budget: &mut usize,
 ) -> Result<Vec<String>, String> {
-    use std::io::BufRead;
-    let mut cmd =
-        crate::safety::git_exec::git_command(dir, crate::safety::git_exec::GitScope::Internal);
+    git_listed_paths_with_program(dir, root, scope, budget, None)
+}
+
+fn git_listed_paths_with_program(
+    dir: &Path,
+    root: &str,
+    scope: GitPaths,
+    budget: &mut usize,
+    git_program: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let mut cmd = match git_program {
+        Some(prog) => {
+            use crate::safety::git_exec::SanitizedGitExt;
+            let mut c = std::process::Command::new(prog);
+            c.sanitized_git_preserve(dir, crate::safety::git_exec::GitScope::Internal, &[]);
+            c
+        }
+        None => {
+            crate::safety::git_exec::git_command(dir, crate::safety::git_exec::GitScope::Internal)
+        }
+    };
     cmd.args(["rev-list", "--objects", "--indexed-objects"])
         .args(match scope {
             GitPaths::Index => ["--no-walk", "--all"],
@@ -962,30 +1087,14 @@ fn git_listed_paths(
         |detail: String| format!("`git` cannot list what it would print in `{root}`: {detail}");
     let mut child = cmd.spawn().map_err(|e| failed(e.to_string()))?;
     let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(failed("no output".to_string()));
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut paths = Vec::new();
-    for line in std::io::BufReader::new(stdout).split(b'\n') {
-        let Ok(line) = line else { break };
-        // `<id> <path>`; commits and the root tree have no path.
-        let Some(space) = line.iter().position(|b| *b == b' ') else {
-            continue;
-        };
-        let path = String::from_utf8_lossy(&line[space + 1..]).into_owned();
-        if path.is_empty() || !seen.insert(path.clone()) {
-            continue;
-        }
-        if *budget == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "`git` would print more than {MAX_ENTRIES} tracked paths in `{root}`; too many to vet"
-            ));
-        }
-        *budget -= 1;
-        paths.push(path);
-    }
+    let paths = collect_git_listed_paths(std::io::BufReader::new(stdout), root, budget, || {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
     match child.wait() {
         Ok(status) if status.success() => Ok(paths),
         Ok(status) => Err(failed(status.to_string())),

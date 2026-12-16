@@ -50,8 +50,25 @@ pub fn container_sandbox_image() -> String {
         .unwrap_or_else(|| "alpine:latest".to_string())
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CONTAINER_SANDBOX_OVERRIDE: bool;
+}
+
+#[cfg(test)]
+pub(crate) async fn scope_test_container_sandbox_enabled<F, R>(enabled: bool, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    TEST_CONTAINER_SANDBOX_OVERRIDE.scope(enabled, fut).await
+}
+
 /// Check whether `shell_exec` should run inside an isolated container (`docker`/`podman`).
 pub fn is_container_sandbox_enabled() -> bool {
+    #[cfg(test)]
+    if let Ok(override_enabled) = TEST_CONTAINER_SANDBOX_OVERRIDE.try_with(|v| *v) {
+        return override_enabled;
+    }
     CONTAINER_SANDBOX_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
         || std::env::var("SELFWARE_SANDBOX").ok().is_some_and(|v| {
             matches!(
@@ -61,9 +78,62 @@ pub fn is_container_sandbox_enabled() -> bool {
         })
 }
 
-/// Detect an available container runtime (`docker` or `podman`) on PATH.
-pub fn detect_container_runtime() -> Option<&'static str> {
-    ["docker", "podman"].into_iter().find(|&candidate| {
+fn find_executable_in_path(name: &str, path_var: &str) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() {
+                #[cfg(unix)]
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+                return Some(candidate);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if let Ok(meta) = std::fs::metadata(&exe) {
+                if meta.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detect an available container runtime (`docker` or `podman`) using an
+/// optional `env_override` `PATH`, returning both the runtime name and
+/// resolved executable path.
+pub(crate) fn resolve_container_runtime_with_env(
+    env_override: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<(&'static str, std::path::PathBuf)> {
+    if let Some(path_val) = env_override.and_then(|m| m.get("PATH")) {
+        return ["docker", "podman"].into_iter().find_map(|candidate| {
+            let bin = find_executable_in_path(candidate, path_val)?;
+            let mut cmd = std::process::Command::new(&bin);
+            crate::safety::process_env::sanitize_std_command_env_preserve(
+                &mut cmd,
+                crate::safety::process_env::CONTAINER_RUNTIME_ENV,
+            );
+            cmd.env("PATH", path_val);
+            cmd.arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                .then_some((candidate, bin))
+        });
+    }
+
+    ["docker", "podman"].into_iter().find_map(|candidate| {
         let mut cmd = std::process::Command::new(candidate);
         crate::safety::process_env::sanitize_std_command_env_preserve(
             &mut cmd,
@@ -74,7 +144,66 @@ pub fn detect_container_runtime() -> Option<&'static str> {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+            .then(|| (candidate, std::path::PathBuf::from(candidate)))
     })
+}
+
+/// Detect an available container runtime (`docker` or `podman`) using an
+/// optional `env_override` `PATH`.
+#[allow(dead_code)]
+pub(crate) fn detect_container_runtime_with_env(
+    env_override: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<&'static str> {
+    resolve_container_runtime_with_env(env_override).map(|(name, _)| name)
+}
+
+/// Detect an available container runtime (`docker` or `podman`) on PATH.
+pub fn detect_container_runtime() -> Option<&'static str> {
+    detect_container_runtime_with_env(None)
+}
+
+/// Build the hardened, network-isolated container `run` command shared by
+/// `ShellExec::execute` and `schedule::runner::run_due_schedules`.
+pub(crate) fn build_sandbox_container_command(
+    runtime: &str,
+    image: &str,
+    mount_dir: &Path,
+    command: &str,
+    env: &HashMap<String, String>,
+) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(runtime);
+    crate::safety::process_env::sanitize_command_env_preserve(
+        &mut c,
+        crate::safety::process_env::CONTAINER_RUNTIME_ENV,
+    );
+    c.args([
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--memory",
+        "4g",
+        "--cpus",
+        "2",
+        "--pids-limit",
+        "256",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--mount",
+        &format!(
+            "type=bind,source={},destination=/workspace",
+            mount_dir.display()
+        ),
+        "-w",
+        "/workspace",
+    ]);
+    for (k, v) in env {
+        c.arg("-e").arg(format!("{k}={v}"));
+    }
+    c.arg(image).arg("sh").arg("-c").arg(command);
+    c
 }
 
 /// A `sed -i 's/old/new/[g]' file` invocation simple enough to intercept.
@@ -712,10 +841,14 @@ impl Tool for ShellExec {
         }
 
         // Intercept simple sed -i substitutions and route through file tools
-        // for stale-guard protection. Only the safe literal subset parses;
-        // anything more complex (real regexes, empty patterns, unusual flags)
-        // falls through to the real sed binary with real sed semantics.
-        if let Some(sub) = try_parse_sed_substitution(&args.command) {
+        // for stale-guard protection — ONLY when container sandbox mode is NOT
+        // active. When sandbox mode is active, `sed -i` must flow through
+        // `validate_sandbox_mount_dir`, `detect_container_runtime`, and the
+        // isolated container runtime instead of writing the host file directly.
+        let sed_sub = (!is_container_sandbox_enabled())
+            .then(|| try_parse_sed_substitution(&args.command))
+            .flatten();
+        if let Some(sub) = sed_sub {
             // Real sed resolves relative paths against the command's cwd; the
             // interception must do the same or it would edit the wrong file.
             let resolved = resolve_sed_path(&sub.file, args.cwd.as_deref());
@@ -737,39 +870,7 @@ impl Tool for ShellExec {
                 )
             })?;
             let image = container_sandbox_image();
-            let mut c = tokio::process::Command::new(runtime);
-            crate::safety::process_env::sanitize_command_env_preserve(
-                &mut c,
-                crate::safety::process_env::CONTAINER_RUNTIME_ENV,
-            );
-            c.args([
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "--memory",
-                "4g",
-                "--cpus",
-                "2",
-                "--pids-limit",
-                "256",
-                "--cap-drop",
-                "ALL",
-                "--security-opt",
-                "no-new-privileges",
-                "--mount",
-                &format!(
-                    "type=bind,source={},destination=/workspace",
-                    mount_dir.display()
-                ),
-                "-w",
-                "/workspace",
-            ]);
-            for (k, v) in &args.env {
-                c.arg("-e").arg(format!("{k}={v}"));
-            }
-            c.arg(&image).arg("sh").arg("-c").arg(&args.command);
-            c
+            build_sandbox_container_command(runtime, &image, &mount_dir, &args.command, &args.env)
         } else {
             let (shell, flag) = default_shell();
             let mut c = tokio::process::Command::new(shell);
@@ -982,3 +1083,38 @@ impl Tool for ShellExec {
 #[cfg(test)]
 #[path = "../../../tests/unit/tools/shell_exec/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sandbox_sed_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sed_in_place_does_not_bypass_container_sandbox_via_host_interception() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let victim = ws.path().join("victim.txt");
+        std::fs::write(&victim, "old\n").expect("write victim");
+
+        let args = serde_json::json!({
+            "command": format!("sed -i 's/old/new/' {}", victim.display()),
+            "cwd": "/etc",
+            "timeout_secs": 5
+        });
+
+        let err = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path()),
+            scope_test_container_sandbox_enabled(true, ShellExec.execute(args)),
+        )
+        .await
+        .expect_err("sandbox mode must reject /etc cwd instead of intercepting sed -i on host");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("sandbox") || msg.contains("workspace") || msg.contains("/etc"),
+            "unexpected sandbox rejection: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "old\n",
+            "host file must not be mutated by sed interception while container sandbox is active"
+        );
+    }
+}

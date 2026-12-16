@@ -631,7 +631,14 @@ impl Agent {
         request_messages = Self::finish_request_with_tail_and_ledger(
             request_messages,
             turn_hints,
-            &|history, cap| compressor.render_work_ledger_for(cap, history),
+            &|history, cap| {
+                let ledger_cap = self.work_ledger_cap_for_tail_room(cap);
+                if ledger_cap == 0 {
+                    None
+                } else {
+                    compressor.render_work_ledger_for(ledger_cap, history)
+                }
+            },
             self.max_context_tokens,
             self.current_checkpoint.as_ref(),
             &compressor.path_keys(),

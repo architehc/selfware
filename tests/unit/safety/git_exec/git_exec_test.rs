@@ -9,6 +9,7 @@ fn neutral_values_cover_the_exec_capable_keys() {
         ("pager.log", "cat"),
         ("core.sshcommand", ""),
         ("diff.external", NEUTRAL_EXTERNAL_DIFF),
+        ("diff.submodule", "short"),
         ("diff.evil.textconv", NEUTRAL_FILTER),
         ("diff.evil.command", NEUTRAL_EXTERNAL_DIFF),
         ("filter.evil.clean", NEUTRAL_FILTER),
@@ -235,7 +236,7 @@ fn trusted_or_clean_repositories_get_only_what_they_need() {
     // A clean untrusted repository still gets the fixed keys (a later
     // `git clone` + `cd` is covered for fsmonitor/hooks/pager).
     let env = shell_git_env(tmp.path());
-    assert_eq!(env[0], ("GIT_CONFIG_COUNT".to_string(), "5".to_string()));
+    assert_eq!(env[0], ("GIT_CONFIG_COUNT".to_string(), "6".to_string()));
     assert!(is_git_config_env("GIT_CONFIG_COUNT"));
     assert!(is_git_config_env("git_config_key_0"));
     assert!(is_git_config_env("GIT_CONFIG_PARAMETERS"));

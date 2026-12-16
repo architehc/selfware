@@ -86,7 +86,17 @@ impl std::fmt::Display for SubprocessError {
 /// Run a command asynchronously with process group isolation and cancellation polling.
 /// If shutdown is requested while the command runs, terminates the entire process group with SIGKILL.
 pub(crate) async fn run_cancellable_subprocess(
+    cmd: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, SubprocessError> {
+    run_cancellable_subprocess_with_stdin(cmd, None, timeout).await
+}
+
+/// Run a command asynchronously with optional `stdin` bytes piped concurrently,
+/// process group isolation, and cancellation polling.
+pub(crate) async fn run_cancellable_subprocess_with_stdin(
     mut cmd: tokio::process::Command,
+    stdin_bytes: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, SubprocessError> {
     if crate::is_shutdown_requested() {
@@ -99,16 +109,31 @@ pub(crate) async fn run_cancellable_subprocess(
 
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    cmd.stdin(std::process::Stdio::null());
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
 
     let mut child = cmd.spawn().map_err(SubprocessError::Io)?;
     let child_pid = child.id();
     let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child_pid);
+    let child_stdin = child.stdin.take();
 
-    let wait_fut = tokio::time::timeout(
-        timeout,
-        crate::tools::process_guard::wait_with_output_without_reaping(&mut child),
-    );
+    let wait_fut = tokio::time::timeout(timeout, async move {
+        let feed = async move {
+            if let (Some(mut pipe), Some(bytes)) = (child_stdin, stdin_bytes) {
+                use tokio::io::AsyncWriteExt;
+                let _ = pipe.write_all(bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let (_, out) = tokio::join!(
+            feed,
+            crate::tools::process_guard::wait_with_output_without_reaping(&mut child)
+        );
+        out
+    });
     tokio::pin!(wait_fut);
 
     let wait_res = loop {
@@ -136,6 +161,95 @@ pub(crate) async fn run_cancellable_subprocess(
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum RustfmtTargetsError {
+    ShutdownRequested,
+    Failed(String),
+}
+
+/// Format ONLY the specified target `.rs` files in `worktree` by piping each
+/// file's bytes via `stdin` into `rustfmt --edition <edition> --config-path <dir> --emit stdout`.
+///
+/// Reading from `stdin` prevents `rustfmt` from recursively resolving and rewriting
+/// out-of-line `mod child;` or `#[path = "..."] mod tests;` files on disk outside
+/// `hyp_edited_paths`. Writes formatted `stdout` back ONLY to the target file when
+/// its bytes actually differ.
+pub(crate) async fn format_rustfmt_targets_via_stdin(
+    worktree: &Path,
+    rustfmt_targets: &[PathBuf],
+    edition: &str,
+    timeout: std::time::Duration,
+) -> Result<usize, RustfmtTargetsError> {
+    let mut rewritten = 0usize;
+    for rel_target in rustfmt_targets {
+        let Some(full_path) = contained_nonsymlink_path(worktree, rel_target) else {
+            return Err(RustfmtTargetsError::Failed(format!(
+                "rustfmt target '{}' escaped worktree or traversed symlink",
+                rel_target.display()
+            )));
+        };
+        let original_bytes = std::fs::read(&full_path).map_err(|e| {
+            RustfmtTargetsError::Failed(format!(
+                "failed to read rustfmt target '{}': {e}",
+                rel_target.display()
+            ))
+        })?;
+        let mut config_dir: Option<PathBuf> = None;
+        let mut cursor = full_path.parent();
+        while let Some(dir) = cursor {
+            if !dir.starts_with(worktree) {
+                break;
+            }
+            if dir.join("rustfmt.toml").is_file() || dir.join(".rustfmt.toml").is_file() {
+                config_dir = Some(dir.to_path_buf());
+                break;
+            }
+            if dir == worktree {
+                break;
+            }
+            cursor = dir.parent();
+        }
+        let mut fmt_cmd = evolution_rustfmt_command();
+        fmt_cmd.arg("--edition").arg(edition);
+        if let Some(ref cfg_dir) = config_dir {
+            fmt_cmd.arg("--config-path").arg(cfg_dir);
+        }
+        fmt_cmd.args(["--emit", "stdout"]).current_dir(worktree);
+        let output =
+            match run_cancellable_subprocess_with_stdin(fmt_cmd, Some(&original_bytes), timeout)
+                .await
+            {
+                Ok(out) => out,
+                Err(SubprocessError::ShutdownRequested) => {
+                    return Err(RustfmtTargetsError::ShutdownRequested);
+                }
+                Err(err) => {
+                    return Err(RustfmtTargetsError::Failed(format!("rustfmt error: {err}")));
+                }
+            };
+        if !output.status.success() {
+            let stderr_tail = redacted_tail_lines(&String::from_utf8_lossy(&output.stderr), 50);
+            return Err(RustfmtTargetsError::Failed(stderr_tail));
+        }
+        if output.stdout != original_bytes {
+            let Some(verified_path) = contained_nonsymlink_path(worktree, rel_target) else {
+                return Err(RustfmtTargetsError::Failed(format!(
+                    "rustfmt target '{}' became a symlink before writeback",
+                    rel_target.display()
+                )));
+            };
+            std::fs::write(&verified_path, &output.stdout).map_err(|e| {
+                RustfmtTargetsError::Failed(format!(
+                    "failed to write formatted target '{}': {e}",
+                    rel_target.display()
+                ))
+            })?;
+            rewritten += 1;
+        }
+    }
+    Ok(rewritten)
+}
+
 fn rating_from_score(score: f64) -> GenerationRating {
     match score as u32 {
         85..=100 => GenerationRating::Bloom,
@@ -156,6 +270,34 @@ fn evolution_cargo_command() -> tokio::process::Command {
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
     cmd
+}
+
+fn evolution_rustfmt_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("rustfmt");
+    crate::safety::process_env::sanitize_command_env(&mut cmd);
+    crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+    cmd
+}
+
+fn detect_worktree_rust_edition(worktree: &Path) -> &'static str {
+    let Ok(cargo_toml) = std::fs::read_to_string(worktree.join("Cargo.toml")) else {
+        return "2021";
+    };
+    for line in cargo_toml.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() == "edition" {
+            return match rhs.trim().trim_matches('"').trim_matches('\'') {
+                "2024" => "2024",
+                "2018" => "2018",
+                "2015" => "2015",
+                _ => "2021",
+            };
+        }
+    }
+    "2021"
 }
 
 /// A bare `git` command with a SANITIZED environment (see
@@ -210,8 +352,41 @@ fn redacted_tail_lines(text: &str, max_lines: usize) -> String {
     crate::safety::redact::redact_secrets(&tail_lines(text, max_lines)).into_owned()
 }
 
+fn every_test_result_line_has_numeric_passed_and_failed(output: &str) -> bool {
+    output.lines().all(|line| {
+        let Some(rest) = line.trim_start().strip_prefix("test result:") else {
+            return true;
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut has_passed = false;
+        let mut has_failed = false;
+        for (idx, raw) in words.iter().enumerate() {
+            match raw.trim_end_matches([';', ',', '.']) {
+                "passed" => {
+                    if idx == 0 || words[idx - 1].parse::<usize>().is_err() {
+                        return false;
+                    }
+                    has_passed = true;
+                }
+                "failed" => {
+                    if idx == 0 || words[idx - 1].parse::<usize>().is_err() {
+                        return false;
+                    }
+                    has_failed = true;
+                }
+                "ignored" if idx == 0 || words[idx - 1].parse::<usize>().is_err() => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        has_passed && has_failed
+    })
+}
+
 /// Require a zero exit status, at least one parsed libtest `test result:`
-/// summary line, and zero failing tests (`failed == 0`).
+/// summary line, every `test result:` line contributing a numeric summary,
+/// and zero failing tests (`failed == 0`).
 pub(crate) fn verified_passing_test_summary(
     output: &std::process::Output,
 ) -> Result<(usize, usize), String> {
@@ -222,9 +397,27 @@ pub(crate) fn verified_passing_test_summary(
         let tail = redacted_tail_lines(&combined, 50);
         return Err(format!("cargo test exited {}:\n{tail}", output.status));
     }
-    let Some(totals) = crate::tools::cargo::libtest_totals(&combined) else {
+    let summary_line_count = combined
+        .lines()
+        .filter(|line| line.trim_start().starts_with("test result:"))
+        .count();
+    if summary_line_count == 0 {
         return Err("cargo test exited 0 without a `test result:` summary line".to_string());
+    }
+    let Some(totals) = crate::tools::cargo::libtest_totals(&combined) else {
+        return Err(
+            "cargo test output contained a malformed non-numeric `test result:` summary line"
+                .to_string(),
+        );
     };
+    if totals.binaries < summary_line_count
+        || !every_test_result_line_has_numeric_passed_and_failed(&combined)
+    {
+        return Err(
+            "cargo test output contained a malformed non-numeric `test result:` summary line"
+                .to_string(),
+        );
+    }
     if totals.failed > 0 {
         return Err(format!(
             "cargo test summary reported failing tests (passed={}, failed={}, ignored={})",
@@ -232,6 +425,86 @@ pub(crate) fn verified_passing_test_summary(
         ));
     }
     Ok((totals.passed, totals.passed + totals.failed))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateTestFailureClassification {
+    pub status: AttemptStatus,
+    pub failure_class: FailureClass,
+    pub failure_reason: String,
+    pub is_infrastructure_failure: bool,
+    pub log_message: String,
+}
+
+pub(crate) fn classify_failed_candidate_test_output(
+    test_output: &std::process::Output,
+    hypothesis_id: &str,
+) -> CandidateTestFailureClassification {
+    let stdout = String::from_utf8_lossy(&test_output.stdout);
+    let stderr = String::from_utf8_lossy(&test_output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let summary_line_count = combined
+        .lines()
+        .filter(|line| line.trim_start().starts_with("test result:"))
+        .count();
+    let libtest = crate::tools::cargo::libtest_totals(&combined);
+    let has_test_summary = libtest.is_some();
+    let cand_failed = libtest.map_or(0, |t| t.failed);
+    let verify_err = verified_passing_test_summary(test_output).err();
+    let has_malformed_test_summary = summary_line_count > 0
+        && libtest.is_none_or(|t| {
+            t.binaries < summary_line_count
+                || !every_test_result_line_has_numeric_passed_and_failed(&combined)
+        });
+
+    let summary = libtest
+        .map(|t| {
+            format!(
+                "{} passed; {} failed; {} ignored across {} test binaries",
+                t.passed, t.failed, t.ignored, t.binaries
+            )
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let names = failing_test_names(&combined);
+    let failing = if names.is_empty() {
+        String::new()
+    } else {
+        format!("; failing: {}", names.join(", "))
+    };
+
+    if has_malformed_test_summary {
+        let detail = verify_err.unwrap_or_else(|| "malformed `test result:` summary".to_string());
+        CandidateTestFailureClassification {
+            status: AttemptStatus::TestFailed,
+            failure_class: FailureClass::RepairableTestFailure,
+            failure_reason: format!(
+                "Tests failed: malformed `test result:` summary ({summary}){failing}"
+            ),
+            is_infrastructure_failure: false,
+            log_message: format!(
+                "Tests failed (malformed `test result:` summary: {detail}; {summary}{failing}) — {hypothesis_id}"
+            ),
+        }
+    } else if has_test_summary && (!test_output.status.success() || cand_failed > 0) {
+        CandidateTestFailureClassification {
+            status: AttemptStatus::TestFailed,
+            failure_class: FailureClass::RepairableTestFailure,
+            failure_reason: format!("Tests failed: {summary}{failing}"),
+            is_infrastructure_failure: false,
+            log_message: format!("Tests failed: {summary}{failing} — {hypothesis_id}"),
+        }
+    } else {
+        CandidateTestFailureClassification {
+            status: AttemptStatus::InternalError,
+            failure_class: FailureClass::EnvironmentError,
+            failure_reason: "Tests failed without summary (harness/environment failure)"
+                .to_string(),
+            is_infrastructure_failure: true,
+            log_message: format!(
+                "Tests failed without summary (harness/environment failure): {hypothesis_id}"
+            ),
+        }
+    }
 }
 
 fn features_arg(features: &[&str]) -> String {
@@ -1974,7 +2247,13 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 // Restore parent/root worktree to inspect exact source state.
                 // Read root context from the latest active incumbent/baseline checkout used for testing.
                 // Restoration errors produce a recorded failure instead of silently falling back to repo_root.
-                let (source_context, parent_context, temp_worktree) = match action {
+                let system_prompt_for_budget =
+                    if super::micro_mode::is_micro_model(&config.llm.model) {
+                        super::micro_mode::build_micro_system_prompt(1)
+                    } else {
+                        build_system_prompt(1)
+                    };
+                let (source_read, parent_context, temp_worktree) = match action {
                     LegalAction::RefineFrontier { parent_id, .. } => {
                         let worktree = match ast_tools::create_shadow_worktree_for_parent(
                             repo_root,
@@ -2034,24 +2313,19 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         };
                         let parent_info =
                             format_parent_refinement_context(&attempts_file, parent_id);
-                        let overhead_tokens =
-                            crate::token_count::estimate_content_tokens(&telemetry_prompt)
-                                .saturating_add(crate::token_count::estimate_content_tokens(
-                                    &history_prompt,
-                                ))
-                                .saturating_add(crate::token_count::estimate_content_tokens(
-                                    &parent_info,
-                                ))
-                                .saturating_add(1_536);
-                        let target_budget = mutation_target_token_budget(
-                            config.llm.context_length,
-                            config.llm.max_tokens,
-                            overhead_tokens,
-                        );
-                        let source = read_mutation_targets_with_budget(
+                        let source = read_mutation_targets_fitting_prompt(
                             &config.mutation_targets,
                             &worktree,
-                            target_budget,
+                            &config.llm,
+                            &system_prompt_for_budget,
+                            |ctx| {
+                                build_action_user_prompt(
+                                    &telemetry_prompt,
+                                    &history_prompt,
+                                    ctx,
+                                    &parent_info,
+                                )
+                            },
                         );
                         (source, parent_info, Some(worktree))
                     }
@@ -2112,21 +2386,19 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 continue;
                             }
                         };
-                        let overhead_tokens =
-                            crate::token_count::estimate_content_tokens(&telemetry_prompt)
-                                .saturating_add(crate::token_count::estimate_content_tokens(
-                                    &history_prompt,
-                                ))
-                                .saturating_add(1_536);
-                        let target_budget = mutation_target_token_budget(
-                            config.llm.context_length,
-                            config.llm.max_tokens,
-                            overhead_tokens,
-                        );
-                        let source = read_mutation_targets_with_budget(
+                        let source = read_mutation_targets_fitting_prompt(
                             &config.mutation_targets,
                             &worktree,
-                            target_budget,
+                            &config.llm,
+                            &system_prompt_for_budget,
+                            |ctx| {
+                                build_action_user_prompt(
+                                    &telemetry_prompt,
+                                    &history_prompt,
+                                    ctx,
+                                    "",
+                                )
+                            },
                         );
                         (source, String::new(), Some(worktree))
                     }
@@ -2141,11 +2413,13 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     .as_ref()
                     .map(|w| WorktreeGuard::new(repo_root, w.clone()));
                 let source_dir = temp_worktree.as_deref().unwrap_or(repo_root);
+                let incomplete_targets = source_read.incomplete_targets();
                 let hyp = generate_single_action_hypothesis(
                     &config,
                     &telemetry_prompt,
                     &history_prompt,
-                    &source_context,
+                    &source_read.context,
+                    &incomplete_targets,
                     &parent_context,
                     source_dir,
                 )
@@ -2616,6 +2890,59 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let _worktree_guard = WorktreeGuard::new(repo_root, worktree.clone());
             total_candidates_evaluated += 1;
 
+            let parent_dirty_paths = match worktree_dirty_and_untracked_paths(&worktree) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    log_warning(&format!(
+                        "  Failed to inspect restored worktree status: {e}"
+                    ));
+                    total_infrastructure_failures += 1;
+                    total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
+                    let node = AttemptNode {
+                        id: attempt_id.clone(),
+                        parent_id: hyp_parent_id.clone(),
+                        generation,
+                        branch_id: hyp_branch_id.clone(),
+                        hypothesis_id: hypothesis.id.clone(),
+                        description: hypothesis.description.clone(),
+                        diff_sha256: raw_diff_sha256.clone(),
+                        patch: Some(hypothesis.patch.clone()),
+                        sab_report_path: None,
+                        metrics: None,
+                        composite_score: None,
+                        tokens_used: None,
+                        wall_time_ms: attempt_start.elapsed().as_millis() as u64,
+                        status: AttemptStatus::InternalError,
+                        failure_class: Some(FailureClass::EnvironmentError),
+                        failure_reason: Some(format!(
+                            "Failed to inspect restored worktree status: {e}"
+                        )),
+                        output_tail: None,
+                        binary_sha256: None,
+                        base_commit: attempt_base_commit.clone(),
+                        committed_commit: None,
+                        action_type: Some(*hyp_action_type),
+                        git_tree_id: None,
+                        created_at: chrono_now(),
+                    };
+                    if let Err(err) = log_and_append_attempt(
+                        &attempts_file,
+                        &node,
+                        repo_root,
+                        generation,
+                        gen_start,
+                    ) {
+                        abort_run!(
+                            format!("attempt logging failed: {err}"),
+                            generation.saturating_sub(1),
+                            current_baseline_metrics.sab_score,
+                            hall_of_fame
+                        );
+                    }
+                    continue;
+                }
+            };
+
             // Apply edits (search-and-replace or unified diff), enforcing both
             // PROTECTED_PATHS and configured MutationTargets allowlist.
             if !apply_patch_to_worktree_with_targets(
@@ -2662,101 +2989,148 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 continue;
             }
 
-            // Format FIRST — the fmt auto-fix must not change code after it
-            // was tested, otherwise the committed bytes differ from the
-            // tested bytes.
-            let mut fmt_check_cmd = evolution_cargo_command();
-            fmt_check_cmd
-                .args(["fmt", "--", "--check"])
-                .current_dir(&worktree);
-            let fmt_check =
-                run_cancellable_subprocess(fmt_check_cmd, std::time::Duration::from_secs(120))
-                    .await;
-            if matches!(&fmt_check, Err(SubprocessError::ShutdownRequested)) {
-                log_warning("Shutdown requested during candidate fmt check; halting cleanly");
-                let node = make_cancelled_node("fmt check");
-                let _ =
-                    log_and_append_attempt(&attempts_file, &node, repo_root, generation, gen_start);
-                break;
+            let hyp_edited_paths = patch_edited_paths(&hypothesis.patch);
+            let mut attempt_target_paths: Vec<PathBuf> = Vec::new();
+            for p in parent_dirty_paths
+                .iter()
+                .chain(hyp_edited_paths.iter())
+                .map(|p| normalize_rel_worktree_path(p))
+            {
+                if !attempt_target_paths.contains(&p) {
+                    attempt_target_paths.push(p);
+                }
             }
 
-            if fmt_check.map(|o| !o.status.success()).unwrap_or(true) {
-                let mut fmt_fix_cmd = evolution_cargo_command();
-                fmt_fix_cmd.arg("fmt").current_dir(&worktree);
-                let fmt_fix =
-                    run_cancellable_subprocess(fmt_fix_cmd, std::time::Duration::from_secs(120))
-                        .await;
-                if matches!(&fmt_fix, Err(SubprocessError::ShutdownRequested)) {
-                    log_warning(
-                        "Shutdown requested during candidate fmt auto-fix; halting cleanly",
-                    );
-                    let node = make_cancelled_node("fmt fix");
-                    let _ = log_and_append_attempt(
-                        &attempts_file,
-                        &node,
-                        repo_root,
-                        generation,
-                        gen_start,
-                    );
-                    break;
-                }
-                let (fmt_failed, fmt_tail) = match &fmt_fix {
-                    Ok(o) => (
-                        !o.status.success(),
-                        Some(redacted_tail_lines(
-                            &format!(
-                                "{}\n{}",
-                                String::from_utf8_lossy(&o.stdout),
-                                String::from_utf8_lossy(&o.stderr)
-                            ),
-                            50,
-                        )),
-                    ),
-                    Err(e) => (true, Some(format!("cargo fmt error: {e}"))),
-                };
-                if fmt_failed {
-                    log_frost(generation, &format!("cargo fmt failed: {}", hypothesis.id));
-                    let node = AttemptNode {
-                        id: attempt_id.clone(),
-                        parent_id: hyp_parent_id.clone(),
-                        generation,
-                        branch_id: hyp_branch_id.clone(),
-                        hypothesis_id: hypothesis.id.clone(),
-                        description: hypothesis.description.clone(),
-                        diff_sha256: raw_diff_sha256.clone(),
-                        patch: Some(hypothesis.patch.clone()),
-                        sab_report_path: None,
-                        metrics: None,
-                        composite_score: None,
-                        tokens_used: None,
-                        wall_time_ms: attempt_start.elapsed().as_millis() as u64,
-                        status: AttemptStatus::FormatFailed,
-                        failure_class: Some(FailureClass::RepairableSyntax),
-                        failure_reason: Some("cargo fmt failed".into()),
-                        output_tail: fmt_tail,
-                        binary_sha256: None,
-                        base_commit: attempt_base_commit.clone(),
-                        committed_commit: None,
-                        action_type: Some(*hyp_action_type),
-                        git_tree_id: None,
-                        created_at: chrono_now(),
-                    };
-                    if let Err(err) = log_and_append_attempt(
-                        &attempts_file,
-                        &node,
-                        repo_root,
-                        generation,
-                        gen_start,
-                    ) {
-                        abort_run!(
-                            format!("attempt logging failed: {err}"),
-                            generation.saturating_sub(1),
-                            current_baseline_metrics.sab_score,
-                            hall_of_fame
+            // Format FIRST — run `rustfmt` ONLY on the mutated `.rs` target file(s)
+            // (never whole-tree `cargo fmt`, which could rewrite unrelated out-of-target
+            // files and distort evaluation scores before promotion allowlist rejection).
+            let rustfmt_targets: Vec<PathBuf> = hyp_edited_paths
+                .iter()
+                .map(|p| normalize_rel_worktree_path(p))
+                .filter(|p| {
+                    p.extension().is_some_and(|e| e == "rs")
+                        && contained_nonsymlink_path(&worktree, p)
+                            .is_some_and(|full| full.is_file())
+                })
+                .collect();
+            if !rustfmt_targets.is_empty() {
+                let edition = detect_worktree_rust_edition(&worktree);
+                match format_rustfmt_targets_via_stdin(
+                    &worktree,
+                    &rustfmt_targets,
+                    edition,
+                    std::time::Duration::from_secs(120),
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(RustfmtTargetsError::ShutdownRequested) => {
+                        log_warning(
+                            "Shutdown requested during candidate fmt auto-fix; halting cleanly",
                         );
+                        let node = make_cancelled_node("fmt fix");
+                        let _ = log_and_append_attempt(
+                            &attempts_file,
+                            &node,
+                            repo_root,
+                            generation,
+                            gen_start,
+                        );
+                        break;
                     }
-                    continue;
+                    Err(RustfmtTargetsError::Failed(fmt_tail)) => {
+                        log_frost(generation, &format!("rustfmt failed: {}", hypothesis.id));
+                        let node = AttemptNode {
+                            id: attempt_id.clone(),
+                            parent_id: hyp_parent_id.clone(),
+                            generation,
+                            branch_id: hyp_branch_id.clone(),
+                            hypothesis_id: hypothesis.id.clone(),
+                            description: hypothesis.description.clone(),
+                            diff_sha256: raw_diff_sha256.clone(),
+                            patch: Some(hypothesis.patch.clone()),
+                            sab_report_path: None,
+                            metrics: None,
+                            composite_score: None,
+                            tokens_used: None,
+                            wall_time_ms: attempt_start.elapsed().as_millis() as u64,
+                            status: AttemptStatus::FormatFailed,
+                            failure_class: Some(FailureClass::RepairableSyntax),
+                            failure_reason: Some("rustfmt failed".into()),
+                            output_tail: Some(fmt_tail),
+                            binary_sha256: None,
+                            base_commit: attempt_base_commit.clone(),
+                            committed_commit: None,
+                            action_type: Some(*hyp_action_type),
+                            git_tree_id: None,
+                            created_at: chrono_now(),
+                        };
+                        if let Err(err) = log_and_append_attempt(
+                            &attempts_file,
+                            &node,
+                            repo_root,
+                            generation,
+                            gen_start,
+                        ) {
+                            abort_run!(
+                                format!("attempt logging failed: {err}"),
+                                generation.saturating_sub(1),
+                                current_baseline_metrics.sab_score,
+                                hall_of_fame
+                            );
+                        }
+                        continue;
+                    }
                 }
+            }
+
+            // Fail closed BEFORE compiling/evaluating if any unexpected dirty or
+            // untracked file outside the declared mutation targets exists in the worktree.
+            if let Err(scope_err) = verify_worktree_dirty_within_targets(
+                &worktree,
+                &attempt_target_paths,
+                Some(&config.mutation_targets),
+            ) {
+                log_frost(
+                    generation,
+                    &format!("Out-of-target worktree change rejected: {scope_err}"),
+                );
+                let node = AttemptNode {
+                    id: attempt_id.clone(),
+                    parent_id: hyp_parent_id.clone(),
+                    generation,
+                    branch_id: hyp_branch_id.clone(),
+                    hypothesis_id: hypothesis.id.clone(),
+                    description: hypothesis.description.clone(),
+                    diff_sha256: raw_diff_sha256.clone(),
+                    patch: Some(hypothesis.patch.clone()),
+                    sab_report_path: None,
+                    metrics: None,
+                    composite_score: None,
+                    tokens_used: None,
+                    wall_time_ms: attempt_start.elapsed().as_millis() as u64,
+                    status: AttemptStatus::PatchFailed,
+                    failure_class: Some(FailureClass::Unclassified),
+                    failure_reason: Some(scope_err),
+                    output_tail: None,
+                    binary_sha256: None,
+                    base_commit: attempt_base_commit.clone(),
+                    committed_commit: None,
+                    action_type: Some(*hyp_action_type),
+                    git_tree_id: None,
+                    created_at: chrono_now(),
+                };
+                if let Err(err) =
+                    log_and_append_attempt(&attempts_file, &node, repo_root, generation, gen_start)
+                {
+                    abort_run!(
+                        format!("attempt logging failed: {err}"),
+                        generation.saturating_sub(1),
+                        current_baseline_metrics.sab_score,
+                        hall_of_fame
+                    );
+                }
+                continue;
             }
 
             // Compile check
@@ -2959,63 +3333,24 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let stdout = String::from_utf8_lossy(&test_output.stdout);
             let stderr = String::from_utf8_lossy(&test_output.stderr);
             let combined = format!("{}\n{}", stdout, stderr);
-            let libtest = crate::tools::cargo::libtest_totals(&combined);
-            let has_test_summary = libtest.is_some();
-            let cand_failed = libtest.map_or(0, |t| t.failed);
             let test_passed = verified_passing_test_summary(&test_output).is_ok();
 
             if !test_passed {
-                // Summed over every test binary: the FIRST `test result:`
-                // line is often a passing lib binary ("ok. 10 passed") while
-                // the failure sits in a later one.
-                let summary = crate::tools::cargo::libtest_totals(&combined)
-                    .map(|t| {
-                        format!(
-                            "{} passed; {} failed; {} ignored across {} test binaries",
-                            t.passed, t.failed, t.ignored, t.binaries
-                        )
-                    })
-                    .unwrap_or_else(|| "unknown".to_string());
-                let names = failing_test_names(&combined);
                 let tail = redacted_tail_lines(&combined, 50);
-
-                let (status, failure_class, failure_reason) =
-                    if has_test_summary && (!test_output.status.success() || cand_failed > 0) {
-                        // Name the failing tests, not just the counts. The digest the
-                        // next generation sees cannot act on "2 failed": it needs to
-                        // know whether the patch broke something unrelated or missed
-                        // the target it was aiming at — the difference between a
-                        // repairable attempt and a hopeless one.
-                        let failing = if names.is_empty() {
-                            String::new()
-                        } else {
-                            format!("; failing: {}", names.join(", "))
-                        };
-                        log_frost(
-                            generation,
-                            &format!("Tests failed: {summary}{failing} — {}", hypothesis.id),
-                        );
-                        (
-                            AttemptStatus::TestFailed,
-                            Some(FailureClass::RepairableTestFailure),
-                            Some(format!("Tests failed: {summary}{failing}")),
-                        )
-                    } else {
-                        log_warning(&format!(
-                            "Tests failed without summary (harness/environment failure): {}",
-                            hypothesis.id
-                        ));
-                        total_infrastructure_failures += 1;
-                        total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
-                        (
-                            AttemptStatus::InternalError,
-                            Some(FailureClass::EnvironmentError),
-                            Some(
-                                "Tests failed without summary (harness/environment failure)"
-                                    .to_string(),
-                            ),
-                        )
-                    };
+                let classified =
+                    classify_failed_candidate_test_output(&test_output, &hypothesis.id);
+                if classified.is_infrastructure_failure {
+                    log_warning(&classified.log_message);
+                    total_infrastructure_failures += 1;
+                    total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
+                } else {
+                    log_frost(generation, &classified.log_message);
+                }
+                let (status, failure_class, failure_reason) = (
+                    classified.status,
+                    Some(classified.failure_class),
+                    Some(classified.failure_reason),
+                );
 
                 let node = AttemptNode {
                     id: attempt_id.clone(),
@@ -3461,14 +3796,64 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             };
 
             // Capture the EXACT tested state as a diff against HEAD before the
-            // worktree guard cleans up. This includes the `cargo fmt` auto-fix
-            // above, which the raw LLM patch lacks — committing this diff (not
-            // the raw patch) is what makes the committed state match the
-            // tested state, and strict-applying it later avoids `patch -F3`
-            // fuzz landing hunks somewhere other than where they were tested.
-            let tested_diff = match capture_tested_diff(&worktree) {
-                Some(d) if !d.trim().is_empty() => d,
-                _ => {
+            // worktree guard cleans up, verifying no out-of-target dirty or
+            // untracked files appeared during evaluation and staging ONLY the
+            // declared target paths (`git add -A -- <targets>`).
+            let tested_diff = match capture_tested_diff_for_targets(
+                &worktree,
+                Some(&attempt_target_paths),
+                Some(&config.mutation_targets),
+            ) {
+                Ok(Some(d)) if !d.trim().is_empty() => d,
+                Err(capture_err) => {
+                    log_frost(
+                        generation,
+                        &format!(
+                            "Tested diff capture failed or rejected after evaluation: {capture_err}"
+                        ),
+                    );
+                    let node = AttemptNode {
+                        id: attempt_id.clone(),
+                        parent_id: hyp_parent_id.clone(),
+                        generation,
+                        branch_id: hyp_branch_id.clone(),
+                        hypothesis_id: hypothesis.id.clone(),
+                        description: hypothesis.description.clone(),
+                        diff_sha256: raw_diff_sha256.clone(),
+                        patch: Some(hypothesis.patch.clone()),
+                        sab_report_path: None,
+                        metrics: None,
+                        composite_score: None,
+                        tokens_used: None,
+                        wall_time_ms: attempt_start.elapsed().as_millis() as u64,
+                        status: AttemptStatus::PatchFailed,
+                        failure_class: Some(FailureClass::Unclassified),
+                        failure_reason: Some(capture_err),
+                        output_tail: None,
+                        binary_sha256: None,
+                        base_commit: attempt_base_commit.clone(),
+                        committed_commit: None,
+                        action_type: Some(*hyp_action_type),
+                        git_tree_id: None,
+                        created_at: chrono_now(),
+                    };
+                    if let Err(err) = log_and_append_attempt(
+                        &attempts_file,
+                        &node,
+                        repo_root,
+                        generation,
+                        gen_start,
+                    ) {
+                        abort_run!(
+                            format!("attempt logging failed: {err}"),
+                            generation.saturating_sub(1),
+                            current_baseline_metrics.sab_score,
+                            hall_of_fame
+                        );
+                    }
+                    continue;
+                }
+                Ok(None) | Ok(Some(_)) => {
                     log_frost(
                         generation,
                         &format!("No effective diff after evaluation: {}", hypothesis.id),
@@ -4074,34 +4459,22 @@ async fn generate_single_action_hypothesis(
     telemetry_prompt: &str,
     history_prompt: &str,
     source_context: &str,
+    omitted_targets: &[PathBuf],
     parent_context: &str,
     source_dir: &Path,
 ) -> Option<Hypothesis> {
-    if source_context.is_empty() {
-        log_warning("No mutation target files found or readable for action");
-        return None;
-    }
-
     let use_micro_mode = super::micro_mode::is_micro_model(&config.llm.model);
     if use_micro_mode {
         use super::micro_mode;
         let all_paths = config.mutation_targets.normalized_allowed_paths();
         let system_prompt = micro_mode::build_micro_system_prompt(1);
-        let empty_user_prompt =
-            build_action_user_prompt(telemetry_prompt, history_prompt, "", parent_context);
-        let prompt_overhead = crate::token_count::estimate_content_tokens(&system_prompt)
-            .saturating_add(crate::token_count::estimate_content_tokens(
-                &empty_user_prompt,
-            ))
-            .saturating_add(256);
-        let micro_budget = mutation_target_token_budget(
-            config.llm.context_length,
-            config.llm.max_tokens,
-            prompt_overhead,
-        )
-        .min(micro_mode::MICRO_MAX_CONTEXT_TOKENS);
-        let selection =
-            micro_mode::select_micro_targets_detailed(&all_paths, source_dir, micro_budget);
+        let (selection, micro_budget) = select_micro_targets_fitting_prompt(
+            &all_paths,
+            source_dir,
+            &config.llm,
+            &system_prompt,
+            |ctx| build_action_user_prompt(telemetry_prompt, history_prompt, ctx, parent_context),
+        );
         if selection.targets.is_empty() || !selection.omitted_targets.is_empty() {
             let omitted: Vec<String> = selection
                 .omitted_targets
@@ -4165,6 +4538,30 @@ async fn generate_single_action_hypothesis(
             }
         }
     } else {
+        if !omitted_targets.is_empty() {
+            let omitted: Vec<String> = omitted_targets
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            log_warning(&format!(
+                "Mutation target pack omitted {} configured target(s) ({:?}); refusing incomplete-target mutation",
+                omitted.len(),
+                omitted
+            ));
+            log_event(
+                source_dir,
+                &serde_json::json!({
+                    "event": "mutation_targets_omitted",
+                    "timestamp": chrono_now(),
+                    "omitted_targets": omitted,
+                }),
+            );
+            return None;
+        }
+        if source_context.is_empty() {
+            log_warning("No mutation target files found or readable for action");
+            return None;
+        }
         let system_prompt = build_system_prompt(1);
         let user_prompt = build_action_user_prompt(
             telemetry_prompt,
@@ -4196,7 +4593,6 @@ pub fn mutation_target_token_budget(
     context_length
         .saturating_sub(output_reserve)
         .saturating_sub(prompt_overhead_tokens)
-        .max(256)
 }
 
 /// Extract function signatures from Rust source code
@@ -4537,13 +4933,119 @@ fn truncate_lines_to_token_budget(numbered: &str, token_budget: usize) -> (Strin
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MutationTargetsRead {
+    pub context: String,
+    pub omitted_targets: Vec<PathBuf>,
+    pub truncated_targets: Vec<PathBuf>,
+}
+
+impl MutationTargetsRead {
+    pub(crate) fn incomplete_targets(&self) -> Vec<PathBuf> {
+        let mut all = self.omitted_targets.clone();
+        for p in &self.truncated_targets {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+        all
+    }
+}
+
 pub fn read_mutation_targets(
     targets: &super::MutationTargets,
     repo_root: &Path,
     llm: &LlmConfig,
 ) -> String {
-    let budget = mutation_target_token_budget(llm.context_length, llm.max_tokens, 2_048);
-    read_mutation_targets_with_budget(targets, repo_root, budget)
+    let system_prompt = if super::micro_mode::is_micro_model(&llm.model) {
+        super::micro_mode::build_micro_system_prompt(1)
+    } else {
+        build_system_prompt(1)
+    };
+    read_mutation_targets_fitting_prompt(targets, repo_root, llm, &system_prompt, |ctx| {
+        build_user_prompt("", "", ctx)
+    })
+    .context
+}
+
+pub(crate) fn read_mutation_targets_fitting_prompt(
+    targets: &super::MutationTargets,
+    repo_root: &Path,
+    llm: &LlmConfig,
+    system_prompt: &str,
+    assemble_user_prompt: impl Fn(&str) -> String,
+) -> MutationTargetsRead {
+    let empty_user_prompt = assemble_user_prompt("");
+    let overhead_tokens = measure_evolution_prompt_tokens(system_prompt, &empty_user_prompt);
+    let mut target_budget =
+        mutation_target_token_budget(llm.context_length, llm.max_tokens, overhead_tokens);
+    let mut read = read_mutation_targets_detailed(targets, repo_root, target_budget);
+    if llm.max_tokens == 0 {
+        return read;
+    }
+    let required_output = llm.max_tokens.min(llm.context_length / 2).max(1);
+    let max_input_tokens = llm.context_length.saturating_sub(required_output);
+    for _ in 0..4 {
+        if read.context.is_empty() {
+            break;
+        }
+        let assembled_user = assemble_user_prompt(&read.context);
+        let assembled_tokens = measure_evolution_prompt_tokens(system_prompt, &assembled_user);
+        if assembled_tokens <= max_input_tokens {
+            break;
+        }
+        let excess = assembled_tokens - max_input_tokens;
+        let used_tokens = crate::token_count::estimate_content_tokens(&read.context);
+        let next_budget = target_budget.min(used_tokens).saturating_sub(excess);
+        if next_budget == target_budget {
+            break;
+        }
+        target_budget = next_budget;
+        read = read_mutation_targets_detailed(targets, repo_root, target_budget);
+    }
+    read
+}
+
+pub(crate) fn select_micro_targets_fitting_prompt(
+    all_paths: &[PathBuf],
+    source_dir: &Path,
+    llm: &LlmConfig,
+    system_prompt: &str,
+    assemble_user_prompt: impl Fn(&str) -> String,
+) -> (super::micro_mode::MicroTargetSelection, usize) {
+    let empty_user_prompt = assemble_user_prompt("");
+    let prompt_overhead = measure_evolution_prompt_tokens(system_prompt, &empty_user_prompt);
+    let mut micro_budget =
+        mutation_target_token_budget(llm.context_length, llm.max_tokens, prompt_overhead);
+    let mut selection =
+        super::micro_mode::select_micro_targets_detailed(all_paths, source_dir, micro_budget);
+    if llm.max_tokens == 0 {
+        return (selection, micro_budget);
+    }
+    let required_output = llm.max_tokens.min(llm.context_length / 2).max(1);
+    let max_input_tokens = llm.context_length.saturating_sub(required_output);
+    for _ in 0..4 {
+        if selection.targets.is_empty() {
+            break;
+        }
+        let micro_context = super::micro_mode::build_micro_context(&selection.targets);
+        let assembled_user = assemble_user_prompt(&micro_context);
+        let assembled_tokens = measure_evolution_prompt_tokens(system_prompt, &assembled_user);
+        if assembled_tokens <= max_input_tokens {
+            break;
+        }
+        let excess = assembled_tokens - max_input_tokens;
+        let next_budget = micro_budget
+            .min(selection.total_tokens)
+            .saturating_sub(excess);
+        if next_budget == micro_budget {
+            break;
+        }
+        micro_budget = next_budget;
+        selection =
+            super::micro_mode::select_micro_targets_detailed(all_paths, source_dir, micro_budget);
+    }
+    (selection, micro_budget)
 }
 
 pub fn read_mutation_targets_with_budget(
@@ -4551,25 +5053,42 @@ pub fn read_mutation_targets_with_budget(
     repo_root: &Path,
     token_budget: usize,
 ) -> String {
+    read_mutation_targets_detailed(targets, repo_root, token_budget).context
+}
+
+pub(crate) fn read_mutation_targets_detailed(
+    targets: &super::MutationTargets,
+    repo_root: &Path,
+    token_budget: usize,
+) -> MutationTargetsRead {
     // Collect all files with their measured token sizes, then sort smallest-first
     // so we maximise the number of files sent in full within the token budget.
-    let all_paths: Vec<&PathBuf> = targets
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for p in targets
         .prompt_logic
         .iter()
         .chain(targets.tool_code.iter())
         .chain(targets.cognitive.iter())
-        .collect();
+    {
+        let key = p.to_string_lossy().to_string();
+        if seen.insert(key) {
+            unique_paths.push(p.clone());
+        }
+    }
 
-    let mut file_entries: Vec<(&PathBuf, String, usize, usize, Vec<String>)> = Vec::new();
-    for file in &all_paths {
+    let mut omitted_targets: Vec<PathBuf> = Vec::new();
+    let mut file_entries: Vec<(PathBuf, String, usize, usize, Vec<String>)> = Vec::new();
+    for file in unique_paths {
         // Contain the target inside the repo: an `[evolution]` config entry that
         // is absolute or uses `..` must not read arbitrary host files into the
         // model prompt.
-        let Some(full_path) = contained_path(repo_root, file) else {
+        let Some(full_path) = contained_path(repo_root, &file) else {
             log_warning(&format!(
                 "Refusing mutation target outside the repository: {}",
                 file.display()
             ));
+            omitted_targets.push(file);
             continue;
         };
         match crate::tools::file::read_to_string_capped(
@@ -4584,6 +5103,7 @@ pub fn read_mutation_targets_with_budget(
             }
             Err(e) => {
                 log_warning(&format!("Could not read {}: {}", file.display(), e));
+                omitted_targets.push(file);
             }
         }
     }
@@ -4595,24 +5115,20 @@ pub fn read_mutation_targets_with_budget(
     let mut files_full = 0usize;
     let mut files_truncated = 0usize;
     let mut total_signatures = 0usize;
-
-    // Add recent git changes at the top for context when within token budget
-    if let Some(recent_changes) = get_recent_git_changes(repo_root, 10) {
-        let git_block = format!("## Recent Git Changes\n{}\n\n", recent_changes);
-        if crate::token_count::estimate_content_tokens(&git_block) <= token_budget / 3 {
-            context.push_str(&git_block);
-        }
-    }
+    let mut truncated_targets: Vec<PathBuf> = Vec::new();
 
     for (file, contents, content_tokens, _len, signatures) in &file_entries {
         let used_tokens = crate::token_count::estimate_content_tokens(&context);
         let remaining_tokens = token_budget.saturating_sub(used_tokens);
-        if remaining_tokens < 128 {
+        if remaining_tokens == 0 {
             log_warning(&format!(
-                "Context token budget reached (~{} / {} tokens), skipping remaining files",
-                used_tokens, token_budget
+                "Context token budget exhausted (~{} / {} tokens), omitting {}",
+                used_tokens,
+                token_budget,
+                file.display()
             ));
-            break;
+            omitted_targets.push(file.clone());
+            continue;
         }
 
         // Add function signatures as a summary before the source
@@ -4632,69 +5148,103 @@ pub fn read_mutation_targets_with_budget(
             String::new()
         };
 
-        let wrapper_probe = format!(
-            "\n### {}\n{}\n```rust\n\n```\n",
-            file.display(),
-            sig_summary
-        );
-        let overhead_tokens =
-            crate::token_count::estimate_content_tokens(&wrapper_probe).saturating_add(24);
-        if remaining_tokens <= overhead_tokens {
-            log_warning(&format!(
-                "Context token budget reached (~{} / {} tokens), skipping remaining files",
-                used_tokens, token_budget
-            ));
-            break;
-        }
-        let file_token_budget = remaining_tokens.saturating_sub(overhead_tokens);
-
         // Add line numbers to source — helps the LLM generate accurate @@ hunk headers
         let numbered = add_line_numbers(contents);
-        let numbered_tokens = crate::token_count::estimate_content_tokens(&numbered);
-
-        let (display_content, was_truncated) = if numbered_tokens <= file_token_budget {
-            (numbered, false)
-        } else {
-            let (truncated, shown_lines) =
-                truncate_lines_to_token_budget(&numbered, file_token_budget.saturating_sub(24));
-            if shown_lines == 0 {
-                break;
-            }
-            let total_lines = contents.lines().count();
-            (
-                format!(
-                    "{}\n// ... [truncated at line {}/{}, ~{} total tokens]",
-                    truncated, shown_lines, total_lines, content_tokens
-                ),
-                true,
-            )
-        };
-
-        if was_truncated {
-            files_truncated += 1;
-        } else {
-            files_full += 1;
-        }
-
-        total_signatures += signatures.len();
-
-        context.push_str(&format!(
+        let full_block = format!(
             "\n### {}\n{}\n```rust\n{}\n```\n",
             file.display(),
             sig_summary,
-            display_content
-        ));
+            numbered
+        );
+        let full_block_tokens = crate::token_count::estimate_content_tokens(&full_block);
+
+        if full_block_tokens <= remaining_tokens {
+            files_full += 1;
+            total_signatures += signatures.len();
+            context.push_str(&full_block);
+            continue;
+        }
+
+        let total_lines = contents.lines().count();
+        let truncated_wrapper_probe = format!(
+            "\n### {}\n{}\n```rust\n\n// ... [truncated at line {}/{}, ~{} total tokens]\n```\n",
+            file.display(),
+            sig_summary,
+            total_lines,
+            total_lines,
+            content_tokens
+        );
+        let wrapper_tokens = crate::token_count::estimate_content_tokens(&truncated_wrapper_probe);
+        if remaining_tokens <= wrapper_tokens {
+            log_warning(&format!(
+                "Context token budget reached (~{} / {} tokens), omitting {}",
+                used_tokens,
+                token_budget,
+                file.display()
+            ));
+            omitted_targets.push(file.clone());
+            continue;
+        }
+
+        let file_token_budget = remaining_tokens.saturating_sub(wrapper_tokens);
+        let (truncated, shown_lines) = truncate_lines_to_token_budget(&numbered, file_token_budget);
+        if shown_lines == 0 {
+            omitted_targets.push(file.clone());
+            continue;
+        }
+
+        let truncated_block = format!(
+            "\n### {}\n{}\n```rust\n{}\n// ... [truncated at line {}/{}, ~{} total tokens]\n```\n",
+            file.display(),
+            sig_summary,
+            truncated,
+            shown_lines,
+            total_lines,
+            content_tokens
+        );
+        if crate::token_count::estimate_content_tokens(&truncated_block) > remaining_tokens {
+            omitted_targets.push(file.clone());
+            continue;
+        }
+
+        files_truncated += 1;
+        truncated_targets.push(file.clone());
+        total_signatures += signatures.len();
+        context.push_str(&truncated_block);
     }
+
+    // Prepend recent git changes ONLY when every configured target fit in full
+    // and the git log block fits in leftover token budget (capped at token_budget / 3).
+    if omitted_targets.is_empty() && truncated_targets.is_empty() && !file_entries.is_empty() {
+        if let Some(recent_changes) = get_recent_git_changes(repo_root, 10) {
+            let git_block = format!("## Recent Git Changes\n{}\n\n", recent_changes);
+            let git_tokens = crate::token_count::estimate_content_tokens(&git_block);
+            let used_tokens = crate::token_count::estimate_content_tokens(&context);
+            let remaining_tokens = token_budget.saturating_sub(used_tokens);
+            if git_tokens <= token_budget / 3 && git_tokens <= remaining_tokens {
+                let with_git = format!("{git_block}{context}");
+                if crate::token_count::estimate_content_tokens(&with_git) <= token_budget {
+                    context = with_git;
+                }
+            }
+        }
+    }
+
     log_phase(&format!(
-        "Source context: {} chars (~{} tokens) from {} files ({} full, {} truncated, {} signatures)",
+        "Source context: {} chars (~{} tokens) from {} files ({} full, {} truncated, {} omitted, {} signatures)",
         context.len(),
         crate::token_count::estimate_content_tokens(&context),
         files_full + files_truncated,
         files_full,
         files_truncated,
+        omitted_targets.len(),
         total_signatures,
     ));
-    context
+    MutationTargetsRead {
+        context,
+        omitted_targets,
+        truncated_targets,
+    }
 }
 
 /// Add line numbers to source code (e.g. "  1| fn main() {")
@@ -4821,6 +5371,34 @@ pub fn build_action_user_prompt(
     prompt
 }
 
+/// Measure the exact two-message request (`[system, user]`) sent by `call_llm`
+/// via `crate::token_count::estimate_messages_tokens`, with no unmeasured pad.
+pub(crate) fn measure_evolution_prompt_tokens(system_prompt: &str, user_prompt: &str) -> usize {
+    let messages = [
+        crate::api::types::Message::system(system_prompt),
+        crate::api::types::Message::user(user_prompt),
+    ];
+    crate::token_count::estimate_messages_tokens(&messages)
+}
+
+pub(crate) fn resolve_evolution_max_tokens(
+    llm: &LlmConfig,
+    input_tokens: usize,
+) -> Result<usize, String> {
+    if llm.max_tokens == 0 {
+        return Err("Evolution max_tokens must be at least 1".to_string());
+    }
+    let required_output = llm.max_tokens.min(llm.context_length / 2).max(1);
+    if input_tokens.saturating_add(required_output) > llm.context_length {
+        return Err(format!(
+            "Evolution prompt (~{input_tokens} tokens) + output reserve ({required_output}) exceeds configured context_length ({})",
+            llm.context_length
+        ));
+    }
+    let available_output = llm.context_length.saturating_sub(input_tokens);
+    Ok(llm.max_tokens.min(available_output))
+}
+
 async fn call_llm(
     llm: &LlmConfig,
     system_prompt: &str,
@@ -4843,17 +5421,8 @@ async fn call_llm(
         );
     }
 
-    let input_tokens = crate::token_count::estimate_content_tokens(system_prompt)
-        .saturating_add(crate::token_count::estimate_content_tokens(user_prompt))
-        .saturating_add(16);
-    if input_tokens.saturating_add(256) > llm.context_length {
-        return Err(format!(
-            "Evolution prompt (~{input_tokens} tokens) + min output (256) exceeds configured context_length ({})",
-            llm.context_length
-        ));
-    }
-    let available_output = llm.context_length.saturating_sub(input_tokens);
-    let effective_max_tokens = llm.max_tokens.min(available_output.max(256));
+    let input_tokens = measure_evolution_prompt_tokens(system_prompt, user_prompt);
+    let effective_max_tokens = resolve_evolution_max_tokens(llm, input_tokens)?;
     if effective_max_tokens < llm.max_tokens {
         log_warning(&format!(
             "Clamped evolution max_tokens from {} to {} to fit context_length {} (~{} input tokens)",
@@ -5608,37 +6177,174 @@ fn apply_patch_to_repo(repo_root: &Path, patch: &str) -> bool {
     apply_edits(repo_root, patch)
 }
 
-/// Capture the exact tested worktree state as a unified diff against HEAD.
-///
-/// Runs inside the throwaway shadow worktree, so `git add -A` stages into the
-/// worktree's OWN index — never the user's. The captured diff includes the
-/// `cargo fmt` auto-fix applied during evaluation, which the raw LLM patch
-/// lacks. Applying THIS diff to the repo is what makes the committed state
-/// byte-identical to the state that passed the gates.
-///
-/// A zero-commit repository has no resolvable HEAD, and `git diff --cached HEAD`
-/// fails there — the tested diff would silently read as absent and the candidate
-/// would be marked "no effective diff". Diff against the standard empty-tree
-/// object (the same fallback as `cli::headless::capture_patch`) so staged
-/// content is still captured as additions.
-fn capture_tested_diff(worktree: &Path) -> Option<String> {
-    // Sanitized git (see evolution_git_command): this runs in the candidate
-    // worktree whose files are model/project-controlled.
-    let add = evolution_git_command(worktree)
+/// Strip `.` (`CurDir`) components from a relative worktree path.
+pub(crate) fn normalize_rel_worktree_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+fn parse_porcelain_v1_z_paths(raw: &[u8]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut fields = raw.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path_str = String::from_utf8_lossy(&entry[3..]);
+        let norm = normalize_rel_worktree_path(Path::new(path_str.as_ref()));
+        if !norm.as_os_str().is_empty() && !paths.contains(&norm) {
+            paths.push(norm);
+        }
+        if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+            if let Some(orig) = fields.next() {
+                let orig_str = String::from_utf8_lossy(orig);
+                let orig_norm = normalize_rel_worktree_path(Path::new(orig_str.as_ref()));
+                if !orig_norm.as_os_str().is_empty() && !paths.contains(&orig_norm) {
+                    paths.push(orig_norm);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// List every modified, added, deleted, renamed, or untracked non-ignored path
+/// currently in `worktree` relative to its root.
+pub(crate) fn worktree_dirty_and_untracked_paths(worktree: &Path) -> Result<Vec<PathBuf>, String> {
+    let out = evolution_git_command(worktree)
         .env_remove("GIT_INDEX_FILE")
-        .args(["add", "-A"])
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         .current_dir(worktree)
         .output()
-        .ok()?;
-    if !add.status.success() {
-        return None;
+        .map_err(|e| format!("failed to run git status in shadow worktree: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status failed in shadow worktree: {}",
+            redacted_stderr_trimmed(&out.stderr)
+        ));
     }
+    Ok(parse_porcelain_v1_z_paths(&out.stdout))
+}
+
+/// Fail closed if any dirty or untracked path in `worktree` is protected,
+/// disallowed by `mutation_targets`, or outside `allowed_paths`.
+pub(crate) fn verify_worktree_dirty_within_targets(
+    worktree: &Path,
+    allowed_paths: &[PathBuf],
+    mutation_targets: Option<&super::MutationTargets>,
+) -> Result<Vec<PathBuf>, String> {
+    let dirty = worktree_dirty_and_untracked_paths(worktree)?;
+    let allowed: std::collections::BTreeSet<PathBuf> = allowed_paths
+        .iter()
+        .map(|p| normalize_rel_worktree_path(p.as_path()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for path in &dirty {
+        if is_protected(path) {
+            return Err(format!(
+                "Shadow worktree modified protected path '{}'",
+                path.display()
+            ));
+        }
+        if let Some(targets) = mutation_targets {
+            if !targets.allows_path(path) {
+                return Err(format!(
+                    "Shadow worktree modified path '{}' outside configured MutationTargets",
+                    path.display()
+                ));
+            }
+        }
+        if !allowed.contains(path) {
+            return Err(format!(
+                "Shadow worktree modified unexpected out-of-target path '{}'",
+                path.display()
+            ));
+        }
+    }
+    Ok(dirty)
+}
+
+/// Capture the exact tested worktree state as a unified diff against HEAD.
+///
+/// Unscoped helper preserved for unit tests that exercise full-worktree capture;
+/// daemon evaluation uses [`capture_tested_diff_for_targets`] to verify that no
+/// out-of-target files are dirty/untracked and to stage only the target paths.
+#[cfg_attr(not(test), allow(dead_code))]
+fn capture_tested_diff(worktree: &Path) -> Option<String> {
+    capture_tested_diff_for_targets(worktree, None, None)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn capture_tested_diff_for_targets(
+    worktree: &Path,
+    expected_targets: Option<&[PathBuf]>,
+    mutation_targets: Option<&super::MutationTargets>,
+) -> Result<Option<String>, String> {
+    if let Some(targets) = expected_targets {
+        verify_worktree_dirty_within_targets(worktree, targets, mutation_targets)?;
+        let mut norm_targets: Vec<PathBuf> = Vec::new();
+        for t in targets {
+            let norm = normalize_rel_worktree_path(t);
+            if !norm.as_os_str().is_empty() && !norm_targets.contains(&norm) {
+                norm_targets.push(norm);
+            }
+        }
+        if norm_targets.is_empty() {
+            return Ok(None);
+        }
+        let add = evolution_git_command(worktree)
+            .env_remove("GIT_INDEX_FILE")
+            .args(["add", "-A", "--"])
+            .args(&norm_targets)
+            .current_dir(worktree)
+            .output()
+            .map_err(|e| {
+                let msg = format!("failed to spawn git add on target paths: {e}");
+                crate::safety::redact::redact_secrets(&msg).into_owned()
+            })?;
+        if !add.status.success() {
+            return Err(format!(
+                "git add on target paths failed ({}): {}",
+                add.status,
+                redacted_stderr_trimmed(&add.stderr)
+            ));
+        }
+    } else {
+        // Sanitized git (see evolution_git_command): this runs in the candidate
+        // worktree whose files are model/project-controlled.
+        let add = evolution_git_command(worktree)
+            .env_remove("GIT_INDEX_FILE")
+            .args(["add", "-A"])
+            .current_dir(worktree)
+            .output()
+            .map_err(|e| {
+                let msg = format!("failed to spawn git add -A: {e}");
+                crate::safety::redact::redact_secrets(&msg).into_owned()
+            })?;
+        if !add.status.success() {
+            return Err(format!(
+                "git add -A failed ({}): {}",
+                add.status,
+                redacted_stderr_trimmed(&add.stderr)
+            ));
+        }
+    }
+
     // A freshly `git init`-ed repo has no HEAD: `git diff --cached HEAD` fails
     // there and the candidate's tested diff would silently read as 'no
     // effective diff' (PatchFailed) even for a staged change. Diff against the
     // standard empty-tree object instead, so a zero-commit repo reports its
-    // staged files as additions — mirroring `cli::headless::capture_patch`. A
-    // genuine diff failure with a real HEAD still returns None.
+    // staged files as additions — mirroring `cli::headless::capture_patch`.
+    // Genuine staging or diff command failures return `Err` with exit status
+    // and redacted stderr, reserving `Ok(None)` strictly for exit 0 with empty diff.
     let head_ok = evolution_git_command(worktree)
         .env_remove("GIT_INDEX_FILE")
         .args(["rev-parse", "--verify", "HEAD"])
@@ -5658,11 +6364,55 @@ fn capture_tested_diff(worktree: &Path) -> Option<String> {
         .args(["diff", "--cached", "--binary", diff_base])
         .current_dir(worktree)
         .output()
-        .ok()?;
+        .map_err(|e| {
+            let msg = format!("failed to spawn git diff --cached: {e}");
+            crate::safety::redact::redact_secrets(&msg).into_owned()
+        })?;
     if !diff.status.success() {
-        return None;
+        return Err(format!(
+            "git diff --cached failed ({}): {}",
+            diff.status,
+            redacted_stderr_trimmed(&diff.stderr)
+        ));
     }
-    Some(String::from_utf8_lossy(&diff.stdout).into_owned())
+    let diff_str = String::from_utf8_lossy(&diff.stdout).into_owned();
+    if diff_str.trim().is_empty() {
+        return Ok(None);
+    }
+    if expected_targets.is_some() || mutation_targets.is_some() {
+        let allowed_set: Option<std::collections::BTreeSet<PathBuf>> = expected_targets.map(|ts| {
+            ts.iter()
+                .map(|p| normalize_rel_worktree_path(p))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        for edited in patch_edited_paths(&diff_str) {
+            let norm = normalize_rel_worktree_path(&edited);
+            if is_protected(&norm) {
+                return Err(format!(
+                    "Captured diff touches protected path '{}'",
+                    norm.display()
+                ));
+            }
+            if let Some(mt) = mutation_targets {
+                if !mt.allows_path(&norm) {
+                    return Err(format!(
+                        "Captured diff touches path '{}' outside configured MutationTargets",
+                        norm.display()
+                    ));
+                }
+            }
+            if let Some(ref allowed) = allowed_set {
+                if !allowed.contains(&norm) {
+                    return Err(format!(
+                        "Captured diff touches unexpected out-of-target path '{}'",
+                        norm.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(Some(diff_str))
 }
 
 /// Capture the git tree object ID of the staged files in a worktree or repository.

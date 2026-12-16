@@ -322,8 +322,8 @@ impl HookRegistry {
                     };
                 }
                 HookAction::Error { ref message } => {
-                    // Post/Stop hook errors are non-fatal.
-                    warn!("Hook error (non-fatal): {}", message);
+                    warn!("{:?} hook failed: {}", ctx.event, message);
+                    return result;
                 }
                 HookAction::Continue => {
                     debug!("Hook completed successfully: {}", hook.command);

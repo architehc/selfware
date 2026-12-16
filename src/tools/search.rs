@@ -1,11 +1,11 @@
 use super::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::LazyLock;
 use tracing::instrument;
 use walkdir::WalkDir;
 
@@ -16,10 +16,17 @@ use crate::tools::grep_search::cached_regex;
 #[cfg(test)]
 use crate::tools::grep_search::MAX_PATTERN_LENGTH;
 
-/// Apply the shared repository discovery policy to selected roots and to
-/// directories found beneath them.
+/// Apply the shared repository directory-pruning policy to selected roots and
+/// to directories found beneath them, while allowing non-directory candidates
+/// (including symlinks and hard-linked files) to reach the walk loop so their
+/// refusal is accounted for in `incomplete_corpus` / `truncated`.
 fn retain_search_entry(entry: &walkdir::DirEntry) -> bool {
-    crate::evolve::graph::retain_repository_entry(entry)
+    if entry.depth() == 0 {
+        return !crate::safety::source_context::discovery_root_is_private(entry.path());
+    }
+    !entry.file_type().is_dir()
+        || (!crate::evolve::graph::is_excluded_repository_directory(entry.file_name())
+            && !entry.path().join("pyvenv.cfg").is_file())
 }
 
 fn has_relative_noise_component(root: &Path, candidate: &Path, dirs: &[&str]) -> bool {
@@ -188,8 +195,11 @@ impl Tool for GlobFind {
             };
 
             let mut files = Vec::new();
-            let mut truncated = false;
+            let mut hit_max_results = false;
             let mut walk_errors = 0usize;
+            let mut skipped_symlinks = 0usize;
+            let mut skipped_unsafe_files = 0usize;
+            let mut skipped_non_utf8 = 0usize;
             let mut first_walk_error: Option<String> = None;
 
             if crate::safety::source_context::discovery_root_is_private(std::path::Path::new(
@@ -201,6 +211,8 @@ impl Tool for GlobFind {
                         .to_string(),
                 );
             }
+
+            let base_dir = Path::new(base_path);
 
             // Walk directory and match against pattern
             for entry in WalkDir::new(base_path)
@@ -218,61 +230,59 @@ impl Tool for GlobFind {
                         continue;
                     }
                 };
-                if !entry.file_type().is_file() || entry.path_is_symlink() {
-                    continue;
-                }
                 let path = entry.path();
-                let path_str = path.to_string_lossy();
-
-                // Enforce the per-file path policy on every discovered entry:
-                // a denied subdirectory inside an allowed root must not even
-                // be enumerated (the root itself was validated up front).
-                if validate_tool_path(&path_str, &safety).is_err()
-                    || !crate::safety::source_context::broad_discovery_file_is_safe(path)
-                {
+                if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                    skipped_symlinks = skipped_symlinks.saturating_add(1);
                     continue;
                 }
-
-                // Skip common directories relative to `base_path`
-                if has_relative_noise_component(
-                    Path::new(base_path),
-                    path,
-                    &[".git", "target", "node_modules", "build", "dist"],
-                ) {
-                    continue;
-                }
-
-                let match_path = path_str.strip_prefix("./").unwrap_or(&path_str);
-
-                if glob_pattern.matches_with(match_path, glob_options) {
-                    if files.len() >= max_results {
-                        truncated = true;
-                        break;
+                if entry.file_type().is_dir() {
+                    if path.to_str().is_none() {
+                        skipped_non_utf8 = skipped_non_utf8.saturating_add(1);
                     }
-                    let metadata = std::fs::metadata(path).ok();
-                    let modified = metadata.as_ref().and_then(|m| {
-                        m.modified().ok().map(|t| {
-                            let datetime: chrono::DateTime<chrono::Utc> = t.into();
-                            datetime.to_rfc3339()
-                        })
-                    });
+                    continue;
+                }
+                if !entry.file_type().is_file() {
+                    skipped_unsafe_files = skipped_unsafe_files.saturating_add(1);
+                    continue;
+                }
 
-                    files.push(FileInfo {
-                        path: path_str.to_string(),
-                        size: metadata.map(|m| m.len()).unwrap_or(0),
-                        modified,
-                    });
+                match evaluate_glob_file_path(base_dir, path, &glob_pattern, glob_options, &safety)
+                {
+                    GlobCandidateDisposition::PolicyIgnored | GlobCandidateDisposition::NoMatch => {
+                        continue;
+                    }
+                    GlobCandidateDisposition::NonUtf8 => {
+                        skipped_non_utf8 = skipped_non_utf8.saturating_add(1);
+                        continue;
+                    }
+                    GlobCandidateDisposition::UnsafeOrUnreadable => {
+                        skipped_unsafe_files = skipped_unsafe_files.saturating_add(1);
+                        continue;
+                    }
+                    GlobCandidateDisposition::Matched(info) => {
+                        if files.len() >= max_results {
+                            hit_max_results = true;
+                            break;
+                        }
+                        files.push(info);
+                    }
                 }
             }
 
-            let incomplete_corpus = walk_errors > 0;
-            let truncated = truncated || incomplete_corpus;
+            let omitted_entries = skipped_symlinks
+                .saturating_add(skipped_unsafe_files)
+                .saturating_add(skipped_non_utf8);
+            let incomplete_corpus = walk_errors > 0 || omitted_entries > 0;
+            let truncated = hit_max_results || incomplete_corpus;
             let mut response = serde_json::json!({
                 "files": files,
                 "count": files.len(),
                 "truncated": truncated,
                 "incomplete_corpus": incomplete_corpus,
-                "walk_errors": walk_errors
+                "walk_errors": walk_errors,
+                "skipped_symlinks": skipped_symlinks,
+                "skipped_unsafe_files": skipped_unsafe_files,
+                "skipped_non_utf8": skipped_non_utf8
             });
             if let Some(error) = first_walk_error {
                 response["first_walk_error"] = Value::String(error);
@@ -314,7 +324,7 @@ impl Tool for SymbolSearch {
                 },
                 "symbol_type": {
                     "type": "string",
-                    "enum": ["function", "struct", "enum", "trait", "impl", "const", "type", "mod", "all"],
+                    "enum": ["function", "struct", "enum", "union", "trait", "impl", "const", "static", "type", "mod", "macro", "all"],
                     "default": "all",
                     "description": "Type of symbol to search for"
                 },
@@ -366,6 +376,9 @@ impl Tool for SymbolSearch {
             let mut skipped_large_files = 0usize;
             let mut unreadable_files = 0usize;
             let mut walk_errors = 0usize;
+            let mut skipped_symlinks = 0usize;
+            let mut skipped_non_utf8 = 0usize;
+            let mut partial_files = 0usize;
             let mut first_walk_error: Option<String> = None;
 
             if crate::safety::source_context::discovery_root_is_private(std::path::Path::new(
@@ -377,6 +390,8 @@ impl Tool for SymbolSearch {
                         .to_string(),
                 );
             }
+
+            let base_dir = Path::new(base_path);
 
             // Walk Rust files
             for entry in WalkDir::new(base_path)
@@ -394,33 +409,36 @@ impl Tool for SymbolSearch {
                         continue;
                     }
                 };
-                if !entry.file_type().is_file()
-                    || entry.path_is_symlink()
-                    || entry.path().extension() != Some(std::ffi::OsStr::new("rs"))
-                {
-                    continue;
-                }
                 let path = entry.path();
-                let path_str = path.to_string_lossy();
-
-                // Enforce the per-file path policy before reading: symbol
-                // search reads every `.rs` descendant, so a denied
-                // subdirectory inside an allowed root must not be read (the
-                // root itself was validated up front).
-                if crate::safety::source_context::path_contains_private_discovery_state(path)
-                    || validate_tool_path(&path_str, &safety).is_err()
-                {
+                if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                    skipped_symlinks = skipped_symlinks.saturating_add(1);
+                    continue;
+                }
+                if entry.file_type().is_dir() {
+                    if path.to_str().is_none() {
+                        skipped_non_utf8 = skipped_non_utf8.saturating_add(1);
+                    }
+                    continue;
+                }
+                if !entry.file_type().is_file() {
+                    unreadable_files = unreadable_files.saturating_add(1);
                     continue;
                 }
 
-                // Skip target/build/dist directories relative to `base_path`
-                if has_relative_noise_component(
-                    Path::new(base_path),
-                    path,
-                    &["target", "build", "dist", ".git", "node_modules"],
-                ) {
-                    continue;
-                }
+                let path_str = match classify_symbol_search_file_path(base_dir, path, &safety) {
+                    SymbolPathDisposition::PolicyIgnored | SymbolPathDisposition::NonRust => {
+                        continue;
+                    }
+                    SymbolPathDisposition::NonUtf8 => {
+                        skipped_non_utf8 = skipped_non_utf8.saturating_add(1);
+                        continue;
+                    }
+                    SymbolPathDisposition::UnsafeNonRust => {
+                        unreadable_files = unreadable_files.saturating_add(1);
+                        continue;
+                    }
+                    SymbolPathDisposition::RustCandidate(s) => s,
+                };
 
                 // Bind the broad-discovery decision to the descriptor whose
                 // bytes are consumed. Re-opening the pathname after the
@@ -452,69 +470,28 @@ impl Tool for SymbolSearch {
                     }
                 };
 
-                // Mask comments and string/char literals while preserving
-                // exact 1:1 line numbering so `// fn foo` and `"fn foo"`
-                // are never reported as definitions.
-                let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
-                    &content,
-                    crate::tools::introspect::parser::Language::Rust,
-                );
-                let mut line_starts = vec![0usize];
-                for (idx, b) in masked.bytes().enumerate() {
-                    if b == b'\n' {
-                        line_starts.push(idx + 1);
-                    }
-                }
-
-                for (line_num, (raw_line, masked_line)) in
-                    content.lines().zip(masked.lines()).enumerate()
-                {
-                    if masked_line.trim().is_empty() {
-                        continue;
-                    }
-                    let line_offset = line_starts.get(line_num).copied().unwrap_or(0);
-                    for (regex, sym_type) in &patterns {
-                        if let Some(caps) = regex.captures(masked_line) {
-                            let extracted_impl;
-                            let symbol_name = if *sym_type == "impl" {
-                                extracted_impl =
-                                    crate::tools::introspect::parser::parse_rust_impl_targets(
-                                        &masked,
-                                        line_offset,
-                                    )
-                                    .map(|(_, target)| target);
-                                extracted_impl.as_deref().unwrap_or("")
-                            } else {
-                                caps.get(1)
-                                    .or_else(|| caps.get(2))
-                                    .map(|m| m.as_str())
-                                    .unwrap_or("")
-                            };
-
-                            if symbol_name.is_empty()
-                                || !symbol_name.to_lowercase().contains(&name_pattern_lower)
-                            {
-                                continue;
-                            }
-
-                            total_matches += 1;
-                            if symbols.len() < max_results {
-                                symbols.push(Symbol {
-                                    name: symbol_name.to_string(),
-                                    symbol_type: sym_type.to_string(),
-                                    file: path_str.to_string(),
-                                    line: (line_num + 1) as u32,
-                                    signature: raw_line.trim().to_string(),
-                                });
-                            }
-                            break;
-                        }
-                    }
+                let max_remaining = max_results.saturating_sub(symbols.len());
+                let (mut file_symbols, file_matches, file_partial) =
+                    extract_rust_symbols_from_content(
+                        path_str,
+                        &content,
+                        &patterns,
+                        &name_pattern_lower,
+                        max_remaining,
+                    );
+                total_matches = total_matches.saturating_add(file_matches);
+                symbols.append(&mut file_symbols);
+                if file_partial {
+                    partial_files = partial_files.saturating_add(1);
                 }
             }
 
-            let incomplete_corpus =
-                skipped_large_files > 0 || unreadable_files > 0 || walk_errors > 0;
+            let omitted_entries = skipped_symlinks.saturating_add(skipped_non_utf8);
+            let incomplete_corpus = skipped_large_files > 0
+                || unreadable_files > 0
+                || walk_errors > 0
+                || omitted_entries > 0
+                || partial_files > 0;
             let truncated = total_matches > symbols.len() || incomplete_corpus;
 
             let mut response = serde_json::json!({
@@ -526,6 +503,9 @@ impl Tool for SymbolSearch {
                 "skipped_large_files": skipped_large_files,
                 "unreadable_files": unreadable_files,
                 "walk_errors": walk_errors,
+                "skipped_symlinks": skipped_symlinks,
+                "skipped_non_utf8": skipped_non_utf8,
+                "partial_files": partial_files,
             });
             if let Some(error) = first_walk_error {
                 response["first_walk_error"] = Value::String(error);
@@ -541,42 +521,470 @@ impl Tool for SymbolSearch {
     }
 }
 
+#[derive(Debug)]
+enum GlobCandidateDisposition {
+    PolicyIgnored,
+    NonUtf8,
+    UnsafeOrUnreadable,
+    NoMatch,
+    Matched(FileInfo),
+}
+
+fn evaluate_glob_file_path(
+    base_dir: &Path,
+    path: &Path,
+    glob_pattern: &glob::Pattern,
+    glob_options: glob::MatchOptions,
+    safety: &SafetyConfig,
+) -> GlobCandidateDisposition {
+    if has_relative_noise_component(
+        base_dir,
+        path,
+        &[".git", "target", "node_modules", "build", "dist"],
+    ) || crate::safety::source_context::path_contains_private_discovery_state(path)
+    {
+        return GlobCandidateDisposition::PolicyIgnored;
+    }
+    let Some(path_str) = path.to_str() else {
+        return GlobCandidateDisposition::NonUtf8;
+    };
+    if validate_tool_path(path_str, safety).is_err() {
+        return GlobCandidateDisposition::PolicyIgnored;
+    }
+    let Ok(opened) = crate::safety::source_context::open_broad_discovery_regular(path) else {
+        return GlobCandidateDisposition::UnsafeOrUnreadable;
+    };
+    let match_path = path_str.strip_prefix("./").unwrap_or(path_str);
+    if !glob_pattern.matches_with(match_path, glob_options) {
+        return GlobCandidateDisposition::NoMatch;
+    }
+    let Ok(metadata) = opened.metadata() else {
+        return GlobCandidateDisposition::UnsafeOrUnreadable;
+    };
+    let modified = metadata.modified().ok().map(|t| {
+        let datetime: chrono::DateTime<chrono::Utc> = t.into();
+        datetime.to_rfc3339()
+    });
+    GlobCandidateDisposition::Matched(FileInfo {
+        path: path_str.to_string(),
+        size: metadata.len(),
+        modified,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SymbolPathDisposition<'a> {
+    PolicyIgnored,
+    NonUtf8,
+    UnsafeNonRust,
+    NonRust,
+    RustCandidate(&'a str),
+}
+
+fn classify_symbol_search_file_path<'a>(
+    base_dir: &Path,
+    path: &'a Path,
+    safety: &SafetyConfig,
+) -> SymbolPathDisposition<'a> {
+    if has_relative_noise_component(
+        base_dir,
+        path,
+        &["target", "build", "dist", ".git", "node_modules"],
+    ) || crate::safety::source_context::path_contains_private_discovery_state(path)
+    {
+        return SymbolPathDisposition::PolicyIgnored;
+    }
+    let Some(path_str) = path.to_str() else {
+        return SymbolPathDisposition::NonUtf8;
+    };
+    if validate_tool_path(path_str, safety).is_err() {
+        return SymbolPathDisposition::PolicyIgnored;
+    }
+    if path.extension() != Some(std::ffi::OsStr::new("rs")) {
+        if !crate::safety::source_context::broad_discovery_file_is_safe(path) {
+            return SymbolPathDisposition::UnsafeNonRust;
+        }
+        return SymbolPathDisposition::NonRust;
+    }
+    SymbolPathDisposition::RustCandidate(path_str)
+}
+
+fn split_rust_masked_line_clauses(masked_line: &str) -> Vec<(usize, &str)> {
+    crate::tools::introspect::parser::split_rust_masked_line_clauses(masked_line)
+}
+
+fn extract_rust_symbols_from_content(
+    path_str: &str,
+    content: &str,
+    wanted_patterns: &[(&'static Regex, &'static str)],
+    name_pattern_lower: &str,
+    max_remaining: usize,
+) -> (Vec<Symbol>, usize, bool) {
+    // Mask comments, string/char literals, and balanced Rust attributes (`#[...]` / `#![...]`)
+    // while preserving exact 1:1 line numbering and byte layout so `// fn foo`, `"fn foo"`,
+    // and same-line attributes like `#[inline] pub fn only_decl()` are handled accurately.
+    let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+        content,
+        crate::tools::introspect::parser::Language::Rust,
+    );
+    let (attr_masked, has_unclosed_attr) =
+        crate::tools::introspect::parser::mask_rust_attributes_preserving_layout(&masked);
+    let mut file_partial = has_unclosed_attr;
+    let mut line_starts = vec![0usize];
+    for (idx, b) in attr_masked.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+
+    let all_patterns = all_symbol_patterns();
+    let mut symbols = Vec::new();
+    let mut matches_found = 0usize;
+
+    for (line_num, (raw_line, masked_line)) in content.lines().zip(attr_masked.lines()).enumerate()
+    {
+        if masked_line.trim().is_empty() {
+            continue;
+        }
+        let line_offset = line_starts.get(line_num).copied().unwrap_or(0);
+
+        for (clause_offset, clause) in split_rust_masked_line_clauses(masked_line) {
+            let clause_abs_offset = line_offset + clause_offset;
+            let mut extracted_in_clause: Option<(&'static str, String, usize)> = None;
+
+            for (regex, sym_type) in &all_patterns {
+                if let Some(caps) = regex.captures(clause) {
+                    let (symbol_name, scan_after) = if *sym_type == "impl" {
+                        let name = crate::tools::introspect::parser::parse_rust_impl_targets(
+                            &attr_masked,
+                            clause_abs_offset,
+                        )
+                        .map(|(_, target)| target)
+                        .unwrap_or_default();
+                        let after_impl = clause.find("impl").map(|idx| idx + 4).unwrap_or(0);
+                        (name, after_impl)
+                    } else if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                        let is_raw = m.start() >= 2 && &clause[m.start() - 2..m.start()] == "r#";
+                        let allow_underscore = *sym_type == "const";
+                        let name =
+                            if is_valid_rust_symbol_ident(is_raw, m.as_str(), allow_underscore) {
+                                m.as_str().to_string()
+                            } else {
+                                String::new()
+                            };
+                        (name, m.end())
+                    } else {
+                        (String::new(), 0)
+                    };
+
+                    if !symbol_name.is_empty() {
+                        extracted_in_clause = Some((*sym_type, symbol_name, scan_after));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((sym_type, symbol_name, scan_after)) = extracted_in_clause {
+                if crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
+                    clause, scan_after,
+                ) {
+                    file_partial = true;
+                }
+                let wanted = wanted_patterns.iter().any(|(_, kind)| *kind == sym_type);
+                if wanted && symbol_name.to_lowercase().contains(name_pattern_lower) {
+                    matches_found = matches_found.saturating_add(1);
+                    if symbols.len() < max_remaining {
+                        symbols.push(Symbol {
+                            name: symbol_name,
+                            symbol_type: sym_type.to_string(),
+                            file: path_str.to_string(),
+                            line: (line_num + 1) as u32,
+                            signature: raw_line.trim().to_string(),
+                        });
+                    }
+                }
+            } else if line_has_unextracted_rust_declaration(clause)
+                || crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
+                    clause, 0,
+                )
+            {
+                file_partial = true;
+            }
+        }
+    }
+
+    (symbols, matches_found, file_partial)
+}
+
+fn is_rust_strict_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "macro"
+    )
+}
+
+fn is_valid_rust_symbol_ident(is_raw: bool, name: &str, allow_underscore: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name == "_" {
+        return allow_underscore && !is_raw;
+    }
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return false;
+    }
+    is_raw || !is_rust_strict_keyword(name)
+}
+
+fn starts_with_rust_keyword_at(s: &str, idx: usize, kw: &str) -> bool {
+    let bytes = s.as_bytes();
+    if idx + kw.len() > bytes.len() || s.get(idx..idx + kw.len()) != Some(kw) {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let prev_is_raw_prefix =
+        bytes.get(idx.wrapping_sub(1)) == Some(&b'#') && idx >= 2 && bytes[idx - 2] == b'r';
+    let prev_is_lifetime = idx > 0 && bytes[idx - 1] == b'\'';
+    let prev_ok = idx == 0 || !(is_ident(bytes[idx - 1]) || prev_is_raw_prefix || prev_is_lifetime);
+    let next_ok = idx + kw.len() == bytes.len() || !is_ident(bytes[idx + kw.len()]);
+    prev_ok && next_ok
+}
+
+fn line_has_any_rust_decl_keyword(s: &str) -> bool {
+    for kw in [
+        "fn",
+        "trait",
+        "struct",
+        "enum",
+        "union",
+        "impl",
+        "type",
+        "const",
+        "static",
+        "mod",
+        "macro_rules",
+        "macro",
+    ] {
+        for (idx, _) in s.match_indices(kw) {
+            if starts_with_rust_keyword_at(s, idx, kw) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn line_has_unextracted_rust_declaration(masked_line: &str) -> bool {
+    if crate::tools::introspect::parser::line_has_unparsed_rust_fn(masked_line) {
+        return true;
+    }
+    let trimmed = masked_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(trimmed) = crate::tools::introspect::parser::strip_leading_rust_attributes(trimmed)
+    else {
+        return true;
+    };
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('#') {
+        return line_has_any_rust_decl_keyword(trimmed);
+    }
+    let Some((vis_str, mut rest)) =
+        crate::tools::introspect::parser::strip_rust_visibility(trimmed)
+    else {
+        return line_has_any_rust_decl_keyword(trimmed);
+    };
+    let mut saw_qual = false;
+    loop {
+        let mut stripped = false;
+        for kw in ["unsafe", "auto", "default", "safe", "async"] {
+            if let Some(after) = rest.strip_prefix(kw) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    rest = after.trim_start();
+                    stripped = true;
+                    saw_qual = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    for kw in ["trait", "struct", "enum", "type", "mod", "macro"] {
+        if starts_with_rust_keyword_at(rest, 0, kw) {
+            return true;
+        }
+    }
+    if starts_with_rust_keyword_at(rest, 0, "union") {
+        let after = &rest["union".len()..];
+        let after_trimmed = after.trim_start();
+        let is_field_or_expr = after_trimmed.starts_with(':')
+            || after_trimmed.starts_with('(')
+            || after_trimmed.starts_with('=')
+            || after_trimmed.starts_with('.')
+            || after_trimmed.starts_with(',')
+            || after_trimmed.starts_with(';');
+        if !is_field_or_expr
+            && (!vis_str.is_empty()
+                || saw_qual
+                || (after.starts_with(char::is_whitespace)
+                    && crate::tools::introspect::parser::take_rust_ident_str(after).is_some()))
+        {
+            return true;
+        }
+    }
+    if starts_with_rust_keyword_at(rest, 0, "macro_rules")
+        && (rest["macro_rules".len()..].trim_start().is_empty()
+            || rest["macro_rules".len()..].trim_start().starts_with('!'))
+    {
+        return true;
+    }
+    if starts_with_rust_keyword_at(rest, 0, "impl") || rest.starts_with("impl<") {
+        return true;
+    }
+    if starts_with_rust_keyword_at(rest, 0, "static") {
+        let after = rest["static".len()..].trim_start();
+        if !after.starts_with('|') && !starts_with_rust_keyword_at(after, 0, "move") {
+            return true;
+        }
+    }
+    if starts_with_rust_keyword_at(rest, 0, "const") {
+        let after = rest["const".len()..].trim_start();
+        // Bare `const { ... }` inside a function body is an inline const block expression.
+        if !(vis_str.is_empty() && !saw_qual && after.starts_with('{')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pre-compiled symbol regexes (compiled once, reused forever).
 struct SymbolRegexes {
     fn_pattern: Regex,
     struct_pattern: Regex,
     enum_pattern: Regex,
+    union_pattern: Regex,
     trait_pattern: Regex,
     impl_pattern: Regex,
     const_pattern: Regex,
+    static_pattern: Regex,
     type_pattern: Regex,
     mod_pattern: Regex,
+    macro_pattern: Regex,
 }
 
-static SYMBOL_REGEXES: Lazy<SymbolRegexes> = Lazy::new(|| {
+static SYMBOL_REGEXES: LazyLock<SymbolRegexes> = LazyLock::new(|| {
     SymbolRegexes {
-    fn_pattern: Regex::new(
-        r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?(\w+)"##,
-    )
-    .unwrap(),
-    struct_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(?:r#)?(\w+)").unwrap(),
-    enum_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(?:r#)?(\w+)").unwrap(),
-    trait_pattern: Regex::new(
-        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+(?:r#)?(\w+)",
-    )
-    .unwrap(),
-    impl_pattern: Regex::new(
-        r"^\s*(?:(?:default|unsafe)\s+)*impl(?:<[^>]*>)?(?:\s+(?:(?:r#)?\w+(?:::(?:r#)?\w+)*(?:<[^>]*>)?\s+for\s+)?(?:r#)?(\w+)|\s+|\s*<)",
-    )
-    .unwrap(),
-    const_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(?:r#)?(\w+)\s*:").unwrap(),
-    type_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(?:r#)?(\w+)").unwrap(),
-    mod_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)").unwrap(),
-}
+        fn_pattern: Regex::new(
+            r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"##,
+        )
+        .unwrap(),
+        struct_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        enum_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        union_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?union\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*[<\{]|\s+where\b|\s*$)",
+        )
+        .unwrap(),
+        trait_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        impl_pattern: Regex::new(
+            r"^\s*(?:(?:default|unsafe)\s+)*impl(?:<[^>]*>)?(?:\s+(?:(?:r#)?\w+(?:::(?:r#)?\w+)*(?:<[^>]*>)?\s+for\s+)?(?:r#)?(\w+)|\b|\s*<)",
+        )
+        .unwrap(),
+        const_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?const\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:",
+        )
+        .unwrap(),
+        static_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|unsafe|safe)\s+)*static(?:\s+mut\b)?\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:",
+        )
+        .unwrap(),
+        type_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?type\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        mod_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        macro_pattern: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:macro_rules!\s*|macro\s+)(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+    }
 });
 
+fn all_symbol_patterns() -> [(&'static Regex, &'static str); 11] {
+    let sr = &*SYMBOL_REGEXES;
+    [
+        (&sr.fn_pattern, "function"),
+        (&sr.struct_pattern, "struct"),
+        (&sr.enum_pattern, "enum"),
+        (&sr.union_pattern, "union"),
+        (&sr.trait_pattern, "trait"),
+        (&sr.impl_pattern, "impl"),
+        (&sr.const_pattern, "const"),
+        (&sr.static_pattern, "static"),
+        (&sr.type_pattern, "type"),
+        (&sr.mod_pattern, "mod"),
+        (&sr.macro_pattern, "macro"),
+    ]
+}
+
 /// Build regex patterns for different Rust symbol types.
-/// The underlying regexes are compiled once via `Lazy` statics.
+/// The underlying regexes are compiled once via `LazyLock` statics.
 fn build_symbol_patterns(
     symbol_type: &str,
     _name_pattern: &str,
@@ -588,20 +996,16 @@ fn build_symbol_patterns(
         "function" => patterns.push((&sr.fn_pattern, "function")),
         "struct" => patterns.push((&sr.struct_pattern, "struct")),
         "enum" => patterns.push((&sr.enum_pattern, "enum")),
+        "union" => patterns.push((&sr.union_pattern, "union")),
         "trait" => patterns.push((&sr.trait_pattern, "trait")),
         "impl" => patterns.push((&sr.impl_pattern, "impl")),
         "const" => patterns.push((&sr.const_pattern, "const")),
+        "static" => patterns.push((&sr.static_pattern, "static")),
         "type" => patterns.push((&sr.type_pattern, "type")),
         "mod" => patterns.push((&sr.mod_pattern, "mod")),
+        "macro" | "macro_rules" | "macro_rules!" => patterns.push((&sr.macro_pattern, "macro")),
         _ => {
-            patterns.push((&sr.fn_pattern, "function"));
-            patterns.push((&sr.struct_pattern, "struct"));
-            patterns.push((&sr.enum_pattern, "enum"));
-            patterns.push((&sr.trait_pattern, "trait"));
-            patterns.push((&sr.impl_pattern, "impl"));
-            patterns.push((&sr.const_pattern, "const"));
-            patterns.push((&sr.type_pattern, "type"));
-            patterns.push((&sr.mod_pattern, "mod"));
+            patterns.extend_from_slice(&all_symbol_patterns());
         }
     }
 
@@ -736,6 +1140,8 @@ mod private_state_walk_tests {
             .await
             .expect("glob");
         assert!(found["files"].as_array().expect("files").is_empty());
+        assert_eq!(found["truncated"], true, "{found}");
+        assert_eq!(found["incomplete_corpus"], true, "{found}");
 
         let symbols = SymbolSearch::with_safety_config(permissive_safety());
         let found = symbols
@@ -743,6 +1149,8 @@ mod private_state_walk_tests {
             .await
             .expect("symbol search");
         assert!(found["symbols"].as_array().expect("symbols").is_empty());
+        assert_eq!(found["truncated"], true, "{found}");
+        assert_eq!(found["incomplete_corpus"], true, "{found}");
     }
 
     #[tokio::test]

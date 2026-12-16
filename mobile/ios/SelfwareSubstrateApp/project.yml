@@ -69,6 +69,7 @@ targets:
       base:
         PRODUCT_NAME: SelfwareSubstrate
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: false

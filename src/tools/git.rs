@@ -284,7 +284,7 @@ fn vet_name_only_diff_output(
     names_out: &crate::tools::process_guard::BoundedCommandOutput,
     fail_prefix: &str,
     private_refusal_prefix: &str,
-) -> Result<()> {
+) -> Result<std::collections::HashSet<String>> {
     if !names_out.status.success() {
         anyhow::bail!(
             "{fail_prefix}: {}",
@@ -294,6 +294,7 @@ fn vet_name_only_diff_output(
     if names_out.stdout_truncated {
         anyhow::bail!("Safety error: git diff changed-file list exceeded vetting cap");
     }
+    let mut vetted = std::collections::HashSet::new();
     for raw_entry in names_out.stdout.split(|&b| b == 0) {
         if raw_entry.is_empty() {
             continue;
@@ -302,6 +303,234 @@ fn vet_name_only_diff_output(
         if path_has_private_discovery(rel.as_ref()) {
             anyhow::bail!("{private_refusal_prefix} '{rel}'");
         }
+        vetted.insert(rel.into_owned());
+    }
+    Ok(vetted)
+}
+
+fn unquote_git_c_token(input: &str) -> Option<(String, &str)> {
+    let bytes = input.as_bytes();
+    if bytes.first().copied() != Some(b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                return Some((String::from_utf8_lossy(&out).into_owned(), &input[i + 1..]));
+            }
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                let esc = bytes[i];
+                if (b'0'..=b'7').contains(&esc) {
+                    let mut val: u8 = esc - b'0';
+                    let mut count = 1;
+                    while count < 3 && i + 1 < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1])
+                    {
+                        i += 1;
+                        count += 1;
+                        val = val.wrapping_mul(8).wrapping_add(bytes[i] - b'0');
+                    }
+                    out.push(val);
+                } else {
+                    out.push(match esc {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b'f' => 0x0c,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'v' => 0x0b,
+                        b'\\' => b'\\',
+                        b'"' => b'"',
+                        other => other,
+                    });
+                }
+            }
+            ch => out.push(ch),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_rendered_diff_git_paths(rest: &str) -> Option<(String, String)> {
+    let rest = rest.trim_end_matches('\r');
+    if rest.starts_with('"') {
+        let (first, rem) = unquote_git_c_token(rest)?;
+        let rem = rem.strip_prefix(' ')?;
+        let second = if rem.starts_with('"') {
+            let (sec, tail) = unquote_git_c_token(rem)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            sec
+        } else {
+            rem.to_string()
+        };
+        return Some((
+            first.strip_prefix("a/").unwrap_or(&first).to_string(),
+            second.strip_prefix("b/").unwrap_or(&second).to_string(),
+        ));
+    }
+    if let Some((a_part, q_part)) = rest.split_once(" \"") {
+        let quoted = format!("\"{q_part}");
+        let (second, tail) = unquote_git_c_token(&quoted)?;
+        if !tail.is_empty() {
+            return None;
+        }
+        return Some((
+            a_part.strip_prefix("a/").unwrap_or(a_part).to_string(),
+            second.strip_prefix("b/").unwrap_or(&second).to_string(),
+        ));
+    }
+    if let Some(after_a) = rest.strip_prefix("a/") {
+        if after_a.len() >= 3 && (after_a.len() - 3).is_multiple_of(2) {
+            let plen = (after_a.len() - 3) / 2;
+            if &after_a[plen..3 + plen] == " b/" && after_a[..plen] == after_a[3 + plen..] {
+                let p = after_a[..plen].to_string();
+                return Some((p.clone(), p));
+            }
+        }
+        let (a_path, b_path) = after_a.rsplit_once(" b/")?;
+        return Some((a_path.to_string(), b_path.to_string()));
+    }
+    let (a_path, b_path) = rest.split_once(' ')?;
+    Some((
+        a_path.strip_prefix("a/").unwrap_or(a_path).to_string(),
+        b_path.strip_prefix("b/").unwrap_or(b_path).to_string(),
+    ))
+}
+
+fn vet_rendered_diff_against_name_list(
+    diff: &str,
+    vetted_paths: &std::collections::HashSet<String>,
+) -> Result<()> {
+    for line in diff.lines() {
+        let Some(rest) = line.strip_prefix("diff --git ") else {
+            continue;
+        };
+        let Some((a_path, b_path)) = parse_rendered_diff_git_paths(rest) else {
+            anyhow::bail!("Safety error: git diff emitted unparseable file header");
+        };
+        for candidate in [&a_path, &b_path] {
+            if path_has_private_discovery(candidate) {
+                anyhow::bail!(
+                    "Safety error: git diff would print private discovery path '{candidate}'"
+                );
+            }
+            if !vetted_paths.contains(candidate) {
+                anyhow::bail!(
+                    "Safety error: git diff printed unvetted path '{candidate}' absent from --name-only probe"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse any existing working-tree regular file whose link count is not 1
+/// (`nlink != 1` on Unix; reparse point or `nNumberOfLinks != 1` on Windows).
+/// Deleted tracked files (`ErrorKind::NotFound`) and directories/symlinks
+/// (submodules with `--submodule=short`, mode `120000` git symlinks) are allowed;
+/// any other stat error or special file fails closed.
+fn vet_working_tree_single_link(wt_path: &std::path::Path, display_label: &str) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(wt_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            anyhow::bail!(
+                "Safety error: cannot inspect working-tree path '{display_label}': {err}"
+            );
+        }
+    };
+    let ft = meta.file_type();
+    if ft.is_dir() || ft.is_symlink() {
+        return Ok(());
+    }
+    if !ft.is_file() {
+        anyhow::bail!("Safety error: refusing non-regular working-tree file '{display_label}'");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            anyhow::bail!(
+                "Safety error: refusing working-tree file '{display_label}' with multiple hard links (nlink={})",
+                meta.nlink()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(wt_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                anyhow::bail!(
+                    "Safety error: cannot open working-tree file '{display_label}' for link check: {err}"
+                );
+            }
+        };
+        crate::safety::source_context::validate_broad_discovery_file_handle(&file).map_err(
+            |err| {
+                anyhow::anyhow!("Safety error: refusing working-tree file '{display_label}': {err}")
+            },
+        )?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        anyhow::bail!(
+            "Safety error: cannot verify hard-link count for '{display_label}' on this platform"
+        )
+    }
+}
+
+fn resolve_git_worktree_root(config_dir: &std::path::Path, label: &str) -> Result<PathBuf> {
+    let repo = Repository::discover(config_dir).map_err(|e| {
+        anyhow::anyhow!("Safety error: cannot open git repository for '{label}': {e}")
+    })?;
+    crate::safety::git_exec::ensure_work_tree_is_checkout(
+        &repo,
+        config_dir,
+        crate::safety::git_exec::GitScope::UserOperation,
+    )?;
+    repo.workdir()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Safety error: bare repository has no working tree for '{label}'")
+        })
+}
+
+fn vet_rendered_diff_working_tree_links(diff: &str, worktree_root: &std::path::Path) -> Result<()> {
+    for line in diff.lines() {
+        let Some(rest) = line.strip_prefix("diff --git ") else {
+            continue;
+        };
+        let Some((a_path, b_path)) = parse_rendered_diff_git_paths(rest) else {
+            anyhow::bail!("Safety error: git diff emitted unparseable file header");
+        };
+        for candidate in [&a_path, &b_path] {
+            if path_has_private_discovery(candidate) {
+                anyhow::bail!(
+                    "Safety error: git diff would print private discovery path '{candidate}'"
+                );
+            }
+            vet_working_tree_single_link(&worktree_root.join(candidate), candidate)?;
+        }
     }
     Ok(())
 }
@@ -309,7 +538,8 @@ fn vet_name_only_diff_output(
 /// Vet tracked modifications/deletions (`git add -u` candidates) and/or
 /// already-staged index entries so private discovery directories (`.git`,
 /// `.selfware`, `.claude`, `.codex`, `.agents`, `.qwen`, `.superpowers`)
-/// cannot be staged or committed by `git_checkpoint` or `git_commit`.
+/// and multiply-linked working-tree files (`nlink != 1`) cannot be staged or
+/// committed by `git_checkpoint` or `git_commit`.
 async fn vet_commit_private_discovery_paths(
     config_dir: &std::path::Path,
     repo_path: Option<&str>,
@@ -321,6 +551,7 @@ async fn vet_commit_private_discovery_paths(
     } else {
         &[true]
     };
+    let mut worktree_root: Option<PathBuf> = None;
     for &cached in scopes {
         let mut cmd = crate::safety::git_exec::git_command_async(
             config_dir,
@@ -330,9 +561,14 @@ async fn vet_commit_private_discovery_paths(
         if let Some(rp) = repo_path {
             cmd.arg("-C").arg(rp);
         }
-        cmd.arg("diff")
+        cmd.arg("-c")
+            .arg("diff.relative=false")
+            .arg("-c")
+            .arg("diff.submodule=short")
+            .arg("diff")
             .arg("-z")
             .arg("--name-only")
+            .arg("--submodule=short")
             .args(crate::safety::git_exec::NO_EXTERNAL_DIFF)
             .arg("--no-renames");
         if cached {
@@ -340,11 +576,24 @@ async fn vet_commit_private_discovery_paths(
         }
         let out =
             run_local_git_bounded(cmd, &format!("Failed to vet {tool_name} tracked paths")).await?;
-        vet_name_only_diff_output(
+        let vetted = vet_name_only_diff_output(
             &out,
             "git add -u failed",
             &format!("Safety error: {tool_name} refuses private discovery path"),
         )?;
+        if !vetted.is_empty() {
+            let root = match &worktree_root {
+                Some(r) => r,
+                None => {
+                    let r = resolve_git_worktree_root(config_dir, repo_path.unwrap_or("."))?;
+                    worktree_root = Some(r);
+                    worktree_root.as_ref().unwrap()
+                }
+            };
+            for rel in &vetted {
+                vet_working_tree_single_link(&root.join(rel), rel)?;
+            }
+        }
     }
     Ok(())
 }
@@ -913,25 +1162,34 @@ impl Tool for GitDiff {
         let mut cmd = self.build_git_command(&cfg_dir);
         cmd.in_workspace_root();
 
+        let mut vetted_dir_paths: Option<std::collections::HashSet<String>> = None;
+        let mut vetted_worktree_root: Option<PathBuf> = None;
+        let mut single_file_wt_path: Option<PathBuf> = None;
         let path_obj = std::path::Path::new(repo_path);
         if path_obj.is_dir() {
             // A directory limits nothing: git prints every tracked path it
             // selects, which `validate_git_path` never saw. Refuse a denied
             // one before it is printed, as the headless shell guard refuses
             // `git diff` (`crate::safety::recursive_read`).
-            use crate::safety::recursive_read::{git_prints_denied_path, GitPaths};
+            use crate::safety::recursive_read::{git_prints_denied_path_checked, GitPaths};
             let scope = match base {
                 Some(base) if base != "HEAD" => GitPaths::History,
                 _ => GitPaths::Index,
             };
             let safety = resolve_safety_config(self.safety_config.as_ref());
-            if let Some(why) = git_prints_denied_path(
+            #[cfg(test)]
+            let git_prog = self.git_program_override.as_deref();
+            #[cfg(not(test))]
+            let git_prog: Option<&std::path::Path> = None;
+            match git_prints_denied_path_checked(
                 &git_config_dir(repo_path),
                 repo_path,
                 scope,
                 &safety.denied_paths,
+                git_prog,
             ) {
-                anyhow::bail!("Safety error: {why}");
+                Ok(Some(why)) | Err(why) => anyhow::bail!("Safety error: {why}"),
+                Ok(None) => {}
             }
             // Also vet the actual changed paths this `git diff` invocation will
             // print so tracked files under private discovery directories
@@ -940,17 +1198,22 @@ impl Tool for GitDiff {
             // without breaking clean diffs when another branch/stash in
             // `.git/refs` once tracked a private directory.
             // Run under the exact same `GitScope::UserOperation`, config dir,
-            // `-C repo_path`, `--no-ext-diff`, `--no-textconv`, `--no-renames`,
-            // `staged`, and `base` as `cmd`, and fail closed on non-zero exit
-            // or truncated output.
+            // `-C repo_path`, `-c diff.submodule=short`, `--submodule=short`,
+            // `--no-ext-diff`, `--no-textconv`, `--no-renames`, `staged`, and
+            // `base` as `cmd`, and fail closed on non-zero exit or truncated output.
             let mut names_cmd = self.build_git_command(&cfg_dir);
             names_cmd.in_workspace_root();
             names_cmd
                 .arg("-C")
                 .arg(repo_path)
+                .arg("-c")
+                .arg("diff.relative=false")
+                .arg("-c")
+                .arg("diff.submodule=short")
                 .arg("diff")
                 .arg("-z")
                 .arg("--name-only")
+                .arg("--submodule=short")
                 .args(crate::safety::git_exec::NO_EXTERNAL_DIFF)
                 .arg("--no-renames");
             if staged {
@@ -961,15 +1224,32 @@ impl Tool for GitDiff {
             }
             let names_out =
                 run_local_git_bounded(names_cmd, "Failed to vet git diff paths").await?;
-            vet_name_only_diff_output(
+            let vetted = vet_name_only_diff_output(
                 &names_out,
                 "git diff failed",
                 "Safety error: git diff would print private discovery path",
             )?;
+            let wt_root = resolve_git_worktree_root(&cfg_dir, repo_path)?;
+            for rel in &vetted {
+                vet_working_tree_single_link(&wt_root.join(rel), rel)?;
+            }
+            vetted_worktree_root = Some(wt_root);
+            vetted_dir_paths = Some(vetted);
 
             cmd.arg("-C")
                 .arg(repo_path)
+                .arg("-c")
+                .arg("diff.relative=false")
+                .arg("-c")
+                .arg("diff.submodule=short")
+                .arg("-c")
+                .arg("diff.noprefix=false")
+                .arg("-c")
+                .arg("diff.mnemonicPrefix=false")
                 .arg("diff")
+                .arg("--src-prefix=a/")
+                .arg("--dst-prefix=b/")
+                .arg("--submodule=short")
                 .args(crate::safety::git_exec::NO_EXTERNAL_DIFF)
                 .arg("--no-renames");
             if staged {
@@ -979,6 +1259,9 @@ impl Tool for GitDiff {
                 cmd.arg(base);
             }
         } else {
+            let resolved_single = crate::tools::workspace_root::current().resolve(path_obj);
+            vet_working_tree_single_link(&resolved_single, repo_path)?;
+            single_file_wt_path = Some(resolved_single);
             let (work_dir, file_spec) = if let Some(parent) = path_obj
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
@@ -992,7 +1275,18 @@ impl Tool for GitDiff {
             cmd.arg("--literal-pathspecs")
                 .arg("-C")
                 .arg(work_dir)
+                .arg("-c")
+                .arg("diff.relative=false")
+                .arg("-c")
+                .arg("diff.submodule=short")
+                .arg("-c")
+                .arg("diff.noprefix=false")
+                .arg("-c")
+                .arg("diff.mnemonicPrefix=false")
                 .arg("diff")
+                .arg("--src-prefix=a/")
+                .arg("--dst-prefix=b/")
+                .arg("--submodule=short")
                 .args(crate::safety::git_exec::NO_EXTERNAL_DIFF);
             if staged {
                 cmd.arg("--cached");
@@ -1020,6 +1314,22 @@ impl Tool for GitDiff {
         }
         let truncated = output.stdout_truncated;
         let diff = String::from_utf8_lossy(&output.stdout);
+        if let Some(ref vetted) = vetted_dir_paths {
+            vet_rendered_diff_against_name_list(&diff, vetted)?;
+            if let Some(ref wt_root) = vetted_worktree_root {
+                for rel in vetted {
+                    vet_working_tree_single_link(&wt_root.join(rel), rel)?;
+                }
+            }
+        }
+        if let Some(ref single_wt) = single_file_wt_path {
+            vet_working_tree_single_link(single_wt, repo_path)?;
+        }
+        let wt_root = match vetted_worktree_root {
+            Some(r) => r,
+            None => resolve_git_worktree_root(&cfg_dir, repo_path)?,
+        };
+        vet_rendered_diff_working_tree_links(&diff, &wt_root)?;
 
         Ok(serde_json::json!({
             "diff": diff.to_string(),
@@ -1113,6 +1423,9 @@ impl Tool for GitCommit {
                     if f.contains("..") || f.starts_with('/') {
                         anyhow::bail!("Invalid file path for git commit: {}", f);
                     }
+                    let resolved_wt =
+                        crate::tools::workspace_root::current().resolve(std::path::Path::new(f));
+                    vet_working_tree_single_link(&resolved_wt, f)?;
                     let mut cmd = crate::safety::git_exec::git_command_async(
                         &cfg_dir,
                         crate::safety::git_exec::GitScope::UserOperation,

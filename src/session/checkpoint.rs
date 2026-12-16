@@ -1579,6 +1579,7 @@ where
 /// predictable `.tmp` path cannot redirect the caller's write. The returned
 /// path stays on the destination filesystem and can be passed to
 /// [`replace_atomically`] after the file is written and synced.
+#[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) fn create_atomic_temp_file(
     destination: &std::path::Path,
     unix_mode: u32,
@@ -1940,9 +1941,102 @@ fn ensure_checkpoint_identity(
     Ok(())
 }
 
+fn is_macos_system_root_symlink(candidate: &std::path::Path, is_target_leaf: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if is_target_leaf {
+            return false;
+        }
+        (candidate == std::path::Path::new("/var")
+            && fs::read_link(candidate).ok().as_deref()
+                == Some(std::path::Path::new("private/var")))
+            || (candidate == std::path::Path::new("/tmp")
+                && fs::read_link(candidate).ok().as_deref()
+                    == Some(std::path::Path::new("private/tmp")))
+            || (candidate == std::path::Path::new("/etc")
+                && fs::read_link(candidate).ok().as_deref()
+                    == Some(std::path::Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, is_target_leaf);
+        false
+    }
+}
+
+fn inspect_no_symlink_dir_candidate(
+    candidate: &std::path::Path,
+    is_target_leaf: bool,
+) -> std::io::Result<()> {
+    match fs::symlink_metadata(candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                if !is_macos_system_root_symlink(candidate, is_target_leaf) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing directory or ancestor that is a symlink or non-directory: {}",
+                            candidate.display()
+                        ),
+                    ));
+                }
+            } else if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing directory or ancestor that is a symlink or non-directory: {}",
+                        candidate.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Walk every prefix component and every existing ancestor of `dir` using
+/// `std::fs::symlink_metadata`, refusing any symlink or non-directory ancestor
+/// before `std::fs::create_dir_all` can follow a symlink outside the intended tree.
+pub(crate) fn validate_no_symlink_dir_and_ancestors(dir: &std::path::Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must not be empty",
+        ));
+    }
+    let full_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = dir.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if cur.as_os_str() == "." || cur.as_os_str().is_empty() {
+            continue;
+        }
+        let is_leaf = idx + 1 == comps.len();
+        inspect_no_symlink_dir_candidate(&cur, is_leaf)?;
+    }
+
+    for (idx, anc) in full_dir.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        inspect_no_symlink_dir_candidate(anc, idx == 0)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_private_checkpoint_dir(path: &std::path::Path) -> Result<()> {
+    validate_no_symlink_dir_and_ancestors(path)
+        .with_context(|| format!("Invalid checkpoint directory path {:?}", path))?;
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.file_type().is_dir() => {}
         Ok(_) => bail!(
             "refusing checkpoint directory that is a symlink or non-directory: {:?}",
             path
@@ -1950,6 +2044,8 @@ pub(crate) fn ensure_private_checkpoint_dir(path: &std::path::Path) -> Result<()
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(path)
                 .with_context(|| format!("Failed to create checkpoints directory: {:?}", path))?;
+            validate_no_symlink_dir_and_ancestors(path)
+                .with_context(|| format!("Invalid checkpoint directory path {:?}", path))?;
         }
         Err(error) => return Err(error).context("Failed to inspect checkpoints directory"),
     }
@@ -3448,3 +3544,33 @@ pub fn capture_git_state(repo_path: &str) -> Option<GitCheckpointInfo> {
 #[cfg(test)]
 #[path = "../../tests/unit/session/checkpoint/checkpoint_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod slice10_ancestor_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn ensure_private_checkpoint_dir_rejects_missing_leaf_under_symlinked_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let confine = tmp.path().join("confine");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&confine).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let link = confine.join("link");
+        symlink(&outside, &link).unwrap();
+
+        let target = link.join("checkpoints");
+        let err = ensure_private_checkpoint_dir(&target)
+            .expect_err("missing leaf under symlinked ancestor must fail closed");
+        assert!(
+            err.to_string().contains("symlink") || format!("{err:#}").contains("symlink"),
+            "expected symlink error, got: {err:#}"
+        );
+        assert!(
+            !outside.join("checkpoints").exists(),
+            "outside/checkpoints must NOT be created through a symlinked ancestor"
+        );
+    }
+}

@@ -1953,8 +1953,12 @@ impl SwlRuntime {
                 unmetered: &self.budget_unmetered_tokens,
             };
 
-            let response = step_client
-                .chat(messages.clone(), tool_definitions, ThinkingMode::Enabled)
+            let (response, meta) = step_client
+                .chat_with_meta(
+                    messages.clone(),
+                    tool_definitions.clone(),
+                    ThinkingMode::Enabled,
+                )
                 .await?;
 
             let choice = response.choices.into_iter().next().ok_or_else(|| {
@@ -1964,9 +1968,7 @@ impl SwlRuntime {
             // Calculate inference latency
             let duration_ms = inference_start.elapsed().as_millis() as u64;
 
-            let provider_reported_usage = response.usage.total_tokens > 0
-                || response.usage.prompt_tokens > 0
-                || response.usage.completion_tokens > 0;
+            let provider_reported_usage = meta.has_complete_provider_token_usage(&response.usage);
             if self.budget_max_tokens.is_some() && !provider_reported_usage {
                 self.budget_unmetered_tokens.store(true, Ordering::Relaxed);
             }
@@ -2075,9 +2077,18 @@ impl SwlRuntime {
                     )
                     .content;
 
-                    let max_tool_tokens = crate::agent::tool_dispatch::max_tool_result_tokens(
+                    let next_round_has_tools =
+                        !available_tools.is_empty() && (iteration + 1 < self.max_tool_iterations);
+                    let remaining_room = crate::agent::tool_dispatch::swl_tool_result_token_budget(
+                        &messages,
+                        next_round_has_tools
+                            .then_some(tool_definitions.as_deref())
+                            .flatten(),
+                        &tool_call.id,
                         step_client.config().context_length,
+                        step_client.config().max_tokens,
                     );
+                    let spill_budget = remaining_room.max(256);
                     let final_tool_content = if tool_call.function.name == "file_read"
                         && crate::agent::tool_dispatch::is_tool_results_spill_path(
                             &tool_call.function.arguments,
@@ -2085,17 +2096,18 @@ impl SwlRuntime {
                         crate::agent::tool_dispatch::format_spill_read_for_context(
                             &tool_call.function.arguments,
                             &sanitized_content,
-                            max_tool_tokens,
+                            spill_budget,
                         )
                         .unwrap_or(sanitized_content)
                     } else {
                         let est = crate::token_count::estimate_content_tokens(&sanitized_content);
-                        if est > max_tool_tokens {
-                            crate::agent::tool_dispatch::summarize_and_spill(
+                        if est > remaining_room {
+                            crate::agent::tool_dispatch::summarize_and_spill_with_budget(
                                 &tool_call.function.name,
                                 &tool_call.id,
                                 &sanitized_content,
                                 est,
+                                spill_budget,
                             )
                             .await
                         } else {
@@ -2623,3 +2635,84 @@ pub enum ExecutionStatus {
 #[cfg(test)]
 #[path = "../../../tests/unit/swl/runtime/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod swl_measured_window_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn swl_runtime_preserves_over_half_window_tool_result_when_request_fits() {
+        let _g = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big_fit.txt");
+        let payload = (1..=1_350)
+            .map(|i| format!("SWL_RUNTIME_FIT_LINE_{i} alpha beta"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&target, &payload).unwrap();
+
+        let server = crate::testing::mock_api::MockLlmServer::builder()
+            .with_tool_calls(vec![crate::testing::mock_api::MockToolCall {
+                id: "swl_c1".to_string(),
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": target }).to_string(),
+            }])
+            .with_response("SWL_DONE")
+            .build()
+            .await;
+
+        let mut cfg = crate::config::Config {
+            endpoint: format!("{}/v1", server.url()),
+            model: "mock-model".to_string(),
+            context_length: 32_768,
+            max_tokens: 4_096,
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+        cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+        let swl = r#"
+version: "1.0"
+name: fit_test
+agents:
+  reader:
+    model: mock-model
+    role: Read files accurately.
+    instruction: Read the file.
+    tools:
+      - file_read
+workflows:
+  run_fit:
+    type: sequential
+    steps:
+      - name: read_step
+        agent: reader
+        action: Read the target file accurately.
+"#;
+        let doc = crate::swl::parse_document(swl).unwrap();
+        let client = Arc::new(ApiClient::new(&cfg).unwrap());
+        let runtime = SwlRuntime::new(client);
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+        let res = crate::tools::workspace_root::scope(
+            root,
+            runtime.execute_workflow(&doc, "run_fit", HashMap::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, ExecutionStatus::Completed);
+
+        let bodies = server.captured_request_bodies().await;
+        assert_eq!(bodies.len(), 2);
+        let second_body_tokens = crate::token_count::estimate_content_tokens(&bodies[1]);
+        assert!(
+            second_body_tokens > 16_384,
+            "precondition: tool result request must exceed half-window (16384), got {second_body_tokens}"
+        );
+        assert!(
+            !bodies[1].contains("[SUMMARY —") && bodies[1].contains("SWL_RUNTIME_FIT_LINE_1350"),
+            "SwlRuntime must not spill >16k-token tool result when 32k context window fits it whole"
+        );
+        server.stop().await;
+    }
+}

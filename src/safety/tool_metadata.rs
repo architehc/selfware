@@ -524,6 +524,16 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         // list/status/logs/wait are treated as read-only by call-level policy).
         "subagent" => ToolMetadata::custom(false, false, RiskLevel::Medium, false, false),
 
+        // Unified API, endpoint, proxy/TLS, folder, trust, and device access tools.
+        "access_check" => ToolMetadata::read_only(),
+        "access_set" => ToolMetadata::custom(false, false, RiskLevel::High, false, false),
+
+        // Cronjob & scheduled-function tools.
+        "schedule_list" | "schedule_check" => ToolMetadata::read_only(),
+        "schedule_set" => ToolMetadata::custom(false, false, RiskLevel::High, false, false),
+        "schedule_remove" => ToolMetadata::custom(false, true, RiskLevel::High, false, false),
+        "schedule_run_due" => ToolMetadata::custom(false, false, RiskLevel::High, false, true),
+
         // Unlisted tool: signal that no explicit classification exists.
         _ => return None,
     };

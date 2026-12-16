@@ -1,12 +1,12 @@
 //! E2E test for all tools on a test project
 
-use once_cell::sync::Lazy;
 use selfware::api::types::{ToolCall, ToolFunction};
 use selfware::safety::SafetyChecker;
 use selfware::tools::ToolRegistry;
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 use tempfile::{tempdir, NamedTempFile};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -20,7 +20,7 @@ const PNG_1X1_RED: &[u8] = &[
     0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
-static BROWSER_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static BROWSER_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 const BROWSER_ENV_KEYS: &[&str] = &[
     "SELFWARE_BROWSER_NO_SANDBOX",

@@ -255,12 +255,21 @@ impl Agent {
     /// `interrupted` be left. Inside an auto-continue chain the task is
     /// still live and nothing is recorded.
     pub(super) fn lifecycle_begin_resume(&mut self) {
+        if let Err(err) = self.try_lifecycle_begin_resume() {
+            warn!(
+                error = %err,
+                "Refusing to open resumed lifecycle segment over unreadable or corrupt event log"
+            );
+        }
+    }
+
+    pub(super) fn try_lifecycle_begin_resume(&mut self) -> Result<(), String> {
         let Some((task_id, task)) = self
             .current_checkpoint
             .as_ref()
             .map(|c| (c.task_id.clone(), c.task_description.clone()))
         else {
-            return;
+            return Ok(());
         };
         let in_memory = self
             .task_lifecycle
@@ -268,8 +277,15 @@ impl Agent {
             .filter(|t| t.id() == task_id)
             .map(|t| *t.state());
         if in_memory.is_some_and(|s| !s.is_terminal()) {
-            return; // auto-continue chain: same run, same live task
+            return Ok(()); // auto-continue chain: same run, same live task
         }
+        let last = match in_memory {
+            Some(state) => Some(state),
+            None => self
+                .event_log
+                .last_state(Entity::Task, &task_id)?
+                .and_then(|s| TaskState::from_label(&s)),
+        };
         self.lifecycle_supersede(&task_id);
         let preserve_pre_cancel = self.task_lifecycle.is_none()
             && self.cancelled.load(std::sync::atomic::Ordering::Relaxed);
@@ -281,11 +297,6 @@ impl Agent {
         // The restored usage includes earlier segments whose main/side split
         // was not recorded: report the total only.
         self.task_main_loop_base = None;
-        let last = in_memory.or_else(|| {
-            self.event_log
-                .last_state(Entity::Task, &task_id)
-                .and_then(|s| TaskState::from_label(&s))
-        });
         let task_type = Self::infer_task_type(&task);
         let log = self.event_log.clone();
         let agent = self.agent_id.clone();
@@ -310,6 +321,7 @@ impl Agent {
         self.lifecycle_apply(TaskEvent::Start, "run resumed");
         self.lifecycle_agent_assign(&assigned);
         self.publish_live_task();
+        Ok(())
     }
 
     /// Mirror the loop's `AgentState` into the task: entering `Executing`
@@ -618,3 +630,62 @@ impl Agent {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/lifecycle_wiring/lifecycle_wiring_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod resume_log_error_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::lifecycle::EventLog;
+
+    #[tokio::test]
+    async fn resume_refuses_to_open_no_earlier_record_segment_when_event_log_unreadable_or_partial()
+    {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unreadable current event log (directory occupying log path)
+        let bad_log_path = dir.path().join("dir_events.jsonl");
+        std::fs::create_dir(&bad_log_path).unwrap();
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let mut agent = Agent::new(cfg.clone()).await.unwrap();
+        agent.event_log = EventLog::at(&bad_log_path);
+        agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+            "t-unreadable".to_string(),
+            "Resume check".to_string(),
+        ));
+        let err = agent
+            .try_lifecycle_begin_resume()
+            .expect_err("unreadable log must refuse resume segment");
+        assert!(
+            err.contains("read failed") || err.contains("refusing to read non-regular file"),
+            "{err}"
+        );
+        assert!(agent.task_lifecycle.is_none());
+
+        // 2. Stale rotated `.1` record + unreadable current log must ALSO refuse resume!
+        let partial_path = dir.path().join("partial.jsonl");
+        let partial_rot = dir.path().join("partial.jsonl.1");
+        let seed_log = EventLog::at(&partial_path);
+        let tracked: Tracked<TaskMachine> =
+            Tracked::new("t-partial", TaskState::Interrupted, seed_log);
+        tracked.record_created("seed interrupted");
+        std::fs::rename(&partial_path, &partial_rot).unwrap();
+        std::fs::create_dir(&partial_path).unwrap();
+
+        let mut agent2 = Agent::new(cfg).await.unwrap();
+        agent2.event_log = EventLog::at(&partial_path);
+        agent2.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+            "t-partial".to_string(),
+            "Resume partial".to_string(),
+        ));
+        assert!(agent2.try_lifecycle_begin_resume().is_err());
+        assert!(
+            agent2.task_lifecycle.is_none(),
+            "stale rotated state must not be resumed when current generation failed to read"
+        );
+    }
+}

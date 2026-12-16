@@ -2109,7 +2109,10 @@ fn extract_functiongemma_braces(s: &str) -> Option<(&str, usize)> {
     while i < bytes.len() {
         if in_json_str {
             if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
+                }
                 continue;
             }
             if bytes[i] == b'"' {
@@ -3506,5 +3509,23 @@ mod cohort_dialect_tests {
                 "ctrl={ctrl:?}"
             );
         }
+    }
+
+    #[test]
+    fn functiongemma_extract_braces_handles_backslash_before_multibyte_utf8() {
+        // Direct brace scanner check: `\` followed by multi-byte UTF-8 `é` inside `"..."`
+        // must not panic on a non-char-boundary byte index.
+        let s = "{error_hint:\"\\é 🚀\"}<end_function_call>";
+        let (body, end) = extract_functiongemma_braces(s).expect("brace scan must not panic");
+        assert_eq!(body, "error_hint:\"\\é 🚀\"");
+        assert_eq!(&s[end..], "<end_function_call>");
+
+        // Valid `<escape>` payload with backslash + multi-byte UTF-8 parses cleanly.
+        let raw = "<start_function_call>call:diagnose_endpoint{error_hint:<escape>\\é 🚀<escape>}<end_function_call>";
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "diagnose_endpoint");
+        assert_eq!(res.tool_calls[0].arguments["error_hint"], "\\é 🚀");
     }
 }

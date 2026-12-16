@@ -1290,3 +1290,368 @@ async fn git_commit_and_checkpoint_refuse_tracked_modifications_in_private_disco
         );
     }
 }
+
+#[tokio::test]
+async fn git_diff_pins_submodule_short_and_never_leaks_submodule_private_files() {
+    let (_guard, parent) = isolated_git_repo();
+
+    // Build a standalone submodule repository containing a tracked `.claude/secret.txt`.
+    let sub_origin = tempfile::TempDir::new().unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "T"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(sub_origin.path())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::create_dir_all(sub_origin.path().join(".claude")).unwrap();
+    std::fs::write(
+        sub_origin.path().join(".claude/secret.txt"),
+        "SUBMODULE_SECRET_V1\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(sub_origin.path())
+        .args(["add", "-f", ".claude/secret.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(sub_origin.path())
+        .args(["commit", "-qm", "seed submodule secret"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Add submodule `vendor` to parent (allowing local file transport for this setup command only).
+    let sub_url = sub_origin.path().to_string_lossy().to_string();
+    assert!(std::process::Command::new("git")
+        .current_dir(parent.path())
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_url,
+            "vendor",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(parent.path())
+        .args(["commit", "-qm", "add vendor submodule"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Configure `diff.submodule=diff` in the parent repo AND modify `.claude/secret.txt`
+    // inside `vendor/` so an unpinned `git diff` prints `diff --git a/vendor/.claude/secret.txt`
+    // and the secret hunk.
+    assert!(std::process::Command::new("git")
+        .current_dir(parent.path())
+        .args(["config", "diff.submodule", "diff"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        parent.path().join("vendor/.claude/secret.txt"),
+        "SUBMODULE_SECRET_LEAKED_V2\n",
+    )
+    .unwrap();
+
+    // Sanity check: raw unhardened git diff DOES print the submodule private hunk.
+    let raw = std::process::Command::new("git")
+        .current_dir(parent.path())
+        .arg("diff")
+        .output()
+        .unwrap();
+    let raw_text = String::from_utf8_lossy(&raw.stdout);
+    assert!(
+        raw_text.contains("SUBMODULE_SECRET_LEAKED_V2"),
+        "fixture must reproduce diff.submodule=diff leak on raw git: {raw_text}"
+    );
+
+    // `GitDiff` must force `diff.submodule=short` and never emit submodule private files/hunks.
+    let out = GitDiff::new()
+        .execute(serde_json::json!({ "path": parent.path().to_string_lossy() }))
+        .await
+        .expect(
+            "directory git_diff with dirty submodule should succeed with short gitlink summary",
+        );
+    let rendered = out["diff"].as_str().unwrap();
+    assert!(
+        !rendered.contains("SUBMODULE_SECRET"),
+        "submodule private hunk leaked through git_diff: {rendered}"
+    );
+    assert!(
+        !rendered.contains(".claude"),
+        "submodule private path leaked through git_diff: {rendered}"
+    );
+    assert!(
+        rendered.contains("Subproject commit"),
+        "expected short submodule summary in git_diff: {rendered}"
+    );
+}
+
+#[test]
+fn vet_rendered_diff_against_name_list_rejects_unvetted_or_private_headers() {
+    let mut vetted = std::collections::HashSet::new();
+    vetted.insert("vendor".to_string());
+    vetted.insert("src/lib.rs".to_string());
+
+    let ok_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+diff --git a/.claude/fake b/.claude/fake\n";
+    vet_rendered_diff_against_name_list(ok_diff, &vetted)
+        .expect("vetted header and hunk line starting with +diff --git must pass");
+
+    let sub_leak = "diff --git a/vendor/.claude/secret.txt b/vendor/.claude/secret.txt\n--- a/vendor/.claude/secret.txt\n+++ b/vendor/.claude/secret.txt\n";
+    let err = vet_rendered_diff_against_name_list(sub_leak, &vetted)
+        .expect_err("private discovery header inside submodule must be refused");
+    assert!(err.to_string().contains("private discovery path"), "{err}");
+
+    let race_leak =
+        "diff --git a/unvetted.rs b/unvetted.rs\n--- a/unvetted.rs\n+++ b/unvetted.rs\n";
+    let race_err = vet_rendered_diff_against_name_list(race_leak, &vetted)
+        .expect_err("path absent from --name-only probe must be refused");
+    assert!(race_err.to_string().contains("unvetted path"), "{race_err}");
+}
+
+#[tokio::test]
+async fn git_diff_pins_a_b_prefixes_when_mnemonic_prefix_or_noprefix_configured() {
+    let (_guard, repo) = isolated_git_repo();
+    std::fs::create_dir_all(repo.path().join("sub dir")).unwrap();
+    let spaced_file = repo.path().join("sub dir/my file.rs");
+    let plain_file = repo.path().join("lib.rs");
+    std::fs::write(&spaced_file, "pub fn v1() {}\n").unwrap();
+    std::fs::write(&plain_file, "pub fn plain_v1() {}\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(repo.path())
+        .args(["add", "lib.rs", "sub dir/my file.rs"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(repo.path())
+        .args(["commit", "-qm", "seed files"])
+        .status()
+        .unwrap()
+        .success());
+
+    std::fs::write(&spaced_file, "pub fn v2() {}\n").unwrap();
+    std::fs::write(&plain_file, "pub fn plain_v2() {}\n").unwrap();
+
+    for (cfg_key, cfg_val) in [("diff.mnemonicPrefix", "true"), ("diff.noprefix", "true")] {
+        assert!(std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", cfg_key, cfg_val])
+            .status()
+            .unwrap()
+            .success());
+
+        let dir_out = GitDiff::new()
+            .execute(serde_json::json!({ "path": repo.path().to_string_lossy() }))
+            .await
+            .unwrap_or_else(|e| panic!("directory git_diff failed under {cfg_key}={cfg_val}: {e}"));
+        let dir_diff = dir_out["diff"].as_str().unwrap();
+        assert!(
+            dir_diff.contains("diff --git a/lib.rs b/lib.rs"),
+            "expected pinned a/ b/ header under {cfg_key}={cfg_val}:\n{dir_diff}"
+        );
+        assert!(
+            dir_diff.contains("diff --git a/sub dir/my file.rs b/sub dir/my file.rs"),
+            "expected pinned a/ b/ header on spaced path under {cfg_key}={cfg_val}:\n{dir_diff}"
+        );
+
+        let file_out = GitDiff::new()
+            .execute(serde_json::json!({ "path": plain_file.to_string_lossy() }))
+            .await
+            .unwrap_or_else(|e| {
+                panic!("single-file git_diff failed under {cfg_key}={cfg_val}: {e}")
+            });
+        let file_diff = file_out["diff"].as_str().unwrap();
+        assert!(
+            file_diff.contains("diff --git a/lib.rs b/lib.rs"),
+            "single-file git_diff should also emit pinned a/ b/ header under {cfg_key}={cfg_val}:\n{file_diff}"
+        );
+
+        let _ = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", "--unset", cfg_key])
+            .status();
+    }
+}
+
+#[tokio::test]
+async fn git_diff_and_commit_refuse_hard_linked_working_tree_files_and_allow_deleted_files() {
+    let (_guard, repo) = isolated_git_repo();
+    let tracked = repo.path().join("tracked.rs");
+    let subdir = repo.path().join("subdir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::write(&tracked, "pub fn clean_v1() {}\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(repo.path())
+        .args(["add", "tracked.rs"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(repo.path())
+        .args(["commit", "-qm", "seed tracked.rs"])
+        .status()
+        .unwrap()
+        .success());
+
+    let outside = tempfile::TempDir::new().unwrap();
+    let secret = outside.path().join("outside_secret.rs");
+    std::fs::write(&secret, "pub const SECRET_MARKER: &str = \"top-secret\";\n").unwrap();
+
+    // Replace tracked.rs with a hard link (`nlink == 2`) to the outside file.
+    std::fs::remove_file(&tracked).unwrap();
+    std::fs::hard_link(&secret, &tracked).unwrap();
+
+    let single_err = GitDiff::new()
+        .execute(serde_json::json!({ "path": tracked.to_string_lossy() }))
+        .await
+        .expect_err("single-file git_diff must refuse nlink != 1");
+    assert!(
+        single_err.to_string().contains("Safety error"),
+        "{single_err}"
+    );
+    assert!(
+        !single_err.to_string().contains("SECRET_MARKER"),
+        "error must not leak hard-linked file contents: {single_err}"
+    );
+
+    let dir_err = GitDiff::new()
+        .execute(serde_json::json!({ "path": repo.path().to_string_lossy() }))
+        .await
+        .expect_err("directory git_diff must refuse nlink != 1");
+    assert!(dir_err.to_string().contains("Safety error"), "{dir_err}");
+    assert!(!dir_err.to_string().contains("SECRET_MARKER"), "{dir_err}");
+
+    // Even when directory git_diff is invoked on an unrelated subdirectory,
+    // `--name-only` paths resolve against the worktree root and still refuse `tracked.rs`.
+    let subdir_err = GitDiff::new()
+        .execute(serde_json::json!({ "path": subdir.to_string_lossy() }))
+        .await
+        .expect_err("subdirectory git_diff must refuse repo-wide nlink != 1");
+    assert!(
+        subdir_err.to_string().contains("Safety error"),
+        "{subdir_err}"
+    );
+
+    // Commit and checkpoint must also refuse staging a multiply-linked working-tree file.
+    assert!(GitCommit::new()
+        .execute(serde_json::json!({ "message": "should fail", "files": [] }))
+        .await
+        .is_err());
+    assert!(GitCommit::new()
+        .execute(serde_json::json!({ "message": "should fail", "files": ["tracked.rs"] }))
+        .await
+        .is_err());
+    assert!(GitCheckpoint::new()
+        .execute(serde_json::json!({ "message": "should fail", "auto_branch": false }))
+        .await
+        .is_err());
+
+    // Restore `tracked.rs` to single-link (`nlink == 1`) by removing the outside link,
+    // and delete `f.txt` to confirm deleted tracked files (`NotFound`) remain diffable.
+    std::fs::remove_file(&secret).unwrap();
+    std::fs::remove_file(repo.path().join("f.txt")).unwrap();
+
+    let single_ok = GitDiff::new()
+        .execute(serde_json::json!({ "path": repo.path().join("f.txt").to_string_lossy() }))
+        .await
+        .expect("deleted tracked file must remain diffable on single-file git_diff");
+    assert_eq!(single_ok["has_changes"], true);
+
+    let dir_ok = GitDiff::new()
+        .execute(serde_json::json!({ "path": repo.path().to_string_lossy() }))
+        .await
+        .expect("single-link modified file and deleted tracked file must remain diffable");
+    assert_eq!(dir_ok["has_changes"], true);
+}
+
+#[tokio::test]
+async fn git_listed_paths_mid_read_error_fails_closed_and_blocks_directory_git_diff() {
+    struct BrokenMidStreamReader {
+        emitted_first: bool,
+    }
+    impl std::io::Read for BrokenMidStreamReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.emitted_first {
+                self.emitted_first = true;
+                let line = b"0123456789abcdef clean.rs\n";
+                buf[..line.len()].copy_from_slice(line);
+                Ok(line.len())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated mid-read pipe failure",
+                ))
+            }
+        }
+    }
+
+    let mut aborted = false;
+    let mut budget = 100usize;
+    let res = crate::safety::recursive_read::collect_git_listed_paths(
+        std::io::BufReader::with_capacity(
+            64,
+            BrokenMidStreamReader {
+                emitted_first: false,
+            },
+        ),
+        ".",
+        &mut budget,
+        || {
+            aborted = true;
+        },
+    );
+    let err =
+        res.expect_err("mid-read I/O error must fail closed instead of returning partial paths");
+    assert!(aborted, "on_abort must reap child on mid-read failure");
+    assert!(err.contains("stdout read error"), "unexpected error: {err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_cwd_guard, repo_dir) = isolated_git_repo();
+        let real_git = std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .map(|d| std::path::Path::new(d).join("git"))
+            .find(|p| p.is_file())
+            .expect("real git binary");
+
+        let stub_dir = tempfile::TempDir::new().unwrap();
+        let log_file = stub_dir.path().join("diff_invocations.log");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" rev-list --objects \"*)\n    printf '0123456789abcdef f.txt\\n'\n    exit 128\n    ;;\n  *\" diff \"*)\n    printf '%s\\n' \"$*\" >> '{}'\n    ;;\nesac\nexec '{}' \"$@\"\n",
+            log_file.display(),
+            real_git.display()
+        );
+        let stub_git = stub_dir.path().join("git");
+        std::fs::write(&stub_git, script).unwrap();
+        std::fs::set_permissions(&stub_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut diff_tool = GitDiff::new();
+        diff_tool.git_program_override = Some(stub_git);
+        let diff_err = diff_tool
+            .execute(serde_json::json!({ "path": repo_dir.path().to_string_lossy() }))
+            .await
+            .expect_err("failed rev-list denied-path probe must abort directory git_diff");
+        assert!(diff_err.to_string().contains("Safety error"), "{diff_err}");
+        assert!(
+            !log_file.exists(),
+            "neither --name-only nor printed git diff may run when denied-path probe fails"
+        );
+    }
+}

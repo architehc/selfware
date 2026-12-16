@@ -123,15 +123,24 @@ impl LongTermStore {
                         primary.display()
                     ));
                 }
-                if let Ok(raw) = crate::tools::file::read_to_string_capped(
+                let raw = crate::tools::file::read_to_string_capped(
                     &primary,
                     crate::tools::file::MAX_SOURCE_READ_SIZE,
-                ) {
-                    if let Ok(existing) = serde_json::from_str::<TemporalRecord>(&raw) {
-                        if existing.id == id {
-                            return Ok(primary);
-                        }
-                    }
+                )
+                .map_err(|e| {
+                    format!(
+                        "Failed to read existing primary file for {id} ({}): {e}",
+                        primary.display()
+                    )
+                })?;
+                let existing = serde_json::from_str::<TemporalRecord>(&raw).map_err(|e| {
+                    format!(
+                        "Refusing to bypass or overwrite corrupt primary file for {id} ({}): {e}",
+                        primary.display()
+                    )
+                })?;
+                if existing.id == id {
+                    return Ok(primary);
                 }
             }
         }
@@ -172,6 +181,48 @@ impl LongTermStore {
         }
     }
 
+    /// Inspect `self.storage_dir` and every ancestor without following symlinks.
+    ///
+    /// Returns `Ok(false)` only when `storage_dir` does not yet exist
+    /// (`ErrorKind::NotFound`) and every existing ancestor is a real directory.
+    /// Fails closed (`Err`) on `PermissionDenied`, symlinks (including dangling
+    /// symlinks or symlinked ancestors above `.selfware`), or non-directories.
+    fn validate_storage_dir(&self) -> Result<bool> {
+        let mut dir_exists = false;
+        for (idx, anc) in self.storage_dir.ancestors().enumerate() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            if is_macos_system_root_symlink(anc) {
+                if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                    dir_exists = true;
+                }
+                continue;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(anyhow!(
+                            "Refusing non-directory or symlink consolidation storage path: {}",
+                            anc.display()
+                        ));
+                    }
+                    if idx == 0 {
+                        dir_exists = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow!(
+                        "Failed to inspect consolidation storage directory {}: {e}",
+                        anc.display()
+                    ));
+                }
+            }
+        }
+        Ok(dir_exists)
+    }
+
     /// Store consolidated records.
     ///
     /// 1. Persist each record as a JSON file (disambiguating sanitized-ID collisions
@@ -179,8 +230,9 @@ impl LongTermStore {
     /// 2. Embed each record's textual content and add it to the in-memory
     ///    vector index for semantic retrieval.
     pub async fn store(&self, records: &[TemporalRecord]) -> Result<StoreResult> {
+        let dir_exists = self.validate_storage_dir()?;
         let was_index_complete = self.index_complete.load(Ordering::Acquire);
-        let had_existing_json = if was_index_complete || !self.storage_dir.exists() {
+        let had_existing_json = if was_index_complete || !dir_exists {
             false
         } else {
             match std::fs::read_dir(&self.storage_dir) {
@@ -193,6 +245,7 @@ impl LongTermStore {
         };
 
         tokio::fs::create_dir_all(&self.storage_dir).await?;
+        self.validate_storage_dir()?;
 
         let mut errors = Vec::new();
         let mut persisted_by_id: HashMap<String, TemporalRecord> = HashMap::new();
@@ -256,7 +309,7 @@ impl LongTermStore {
             }
         }
 
-        if embed_failed || (!was_index_complete && had_existing_json) {
+        if !errors.is_empty() || embed_failed || (!was_index_complete && had_existing_json) {
             self.index_complete.store(false, Ordering::Release);
         } else {
             self.index_complete.store(true, Ordering::Release);
@@ -267,6 +320,15 @@ impl LongTermStore {
             records.len(),
             self.storage_dir.display(),
         );
+
+        if !errors.is_empty() {
+            return Err(anyhow!(
+                "LongTermStore::store failed in {} (stored={stored}/{}): {}",
+                self.storage_dir.display(),
+                records.len(),
+                errors.join("; ")
+            ));
+        }
 
         Ok(StoreResult {
             stored,
@@ -286,7 +348,7 @@ impl LongTermStore {
         let mut skipped_errors = 0usize;
         let mut truncated = false;
 
-        if !self.storage_dir.exists() {
+        if !self.validate_storage_dir()? {
             return Ok(LoadAllReport {
                 records,
                 skipped_errors,
@@ -374,8 +436,23 @@ impl LongTermStore {
     }
 
     /// Load all stored records from disk (bounded to the 512 most recently modified files).
+    ///
+    /// Fails closed (`Err`) without deleting any on-disk files when any persisted
+    /// record file is unreadable, non-regular, or corrupt (`skipped_errors > 0`),
+    /// or when the directory exceeds `MAX_LOADED_FILES` (512, `truncated == true`).
+    /// Call [`Self::load_all_report`] directly to inspect partial diagnostic reports.
     pub fn load_all(&self) -> Result<Vec<TemporalRecord>> {
-        Ok(self.load_all_report()?.records)
+        let report = self.load_all_report()?;
+        if report.skipped_errors > 0 || report.truncated {
+            return Err(anyhow!(
+                "LongTermStore::load_all failed closed in {}: skipped_errors={}, truncated={} (loaded {} record(s))",
+                self.storage_dir.display(),
+                report.skipped_errors,
+                report.truncated,
+                report.records.len()
+            ));
+        }
+        Ok(report.records)
     }
 
     /// Query records by tag across every persisted record, failing closed if any
@@ -401,6 +478,18 @@ impl LongTermStore {
             for id in ids {
                 emb_map.remove(id);
                 rec_map.remove(id);
+            }
+        }
+        match self.validate_storage_dir() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                tracing::warn!(
+                    "Refusing to remove records from invalid consolidation storage dir {}: {e}",
+                    self.storage_dir.display()
+                );
+                return;
             }
         }
         for id in ids {
@@ -455,7 +544,7 @@ impl LongTermStore {
     /// fails deserialization.
     fn load_all_strict(&self) -> Result<Vec<TemporalRecord>> {
         let mut records = Vec::new();
-        if !self.storage_dir.exists() {
+        if !self.validate_storage_dir()? {
             return Ok(records);
         }
 
@@ -636,6 +725,26 @@ pub(crate) fn sanitize_record_id(id: &str) -> String {
             }
         })
         .collect()
+}
+
+fn is_macos_system_root_symlink(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == std::path::Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref()
+                == Some(std::path::Path::new("private/var")))
+            || (path == std::path::Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref()
+                    == Some(std::path::Path::new("private/tmp")))
+            || (path == std::path::Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref()
+                    == Some(std::path::Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn disambiguated_record_stem(id: &str) -> String {

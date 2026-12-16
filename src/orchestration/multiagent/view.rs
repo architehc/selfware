@@ -192,7 +192,9 @@ pub fn format_duration(d: Duration) -> String {
 
 /// Format a provider-reported token count, or [`NOT_MEASURED`].
 pub fn format_tokens(tokens: Option<usize>) -> String {
-    tokens.map_or_else(|| NOT_MEASURED.to_string(), |t| t.to_string())
+    tokens
+        .filter(|&t| t > 0)
+        .map_or_else(|| NOT_MEASURED.to_string(), |t| t.to_string())
 }
 
 /// Truncate to `max` display columns (ANSI- and grapheme-safe), appending `…` when cut.
@@ -435,7 +437,11 @@ impl MultiChatView {
             let panel =
                 self.ensure_panel(agent_id, Some(result.role), Some(result.agent_name.clone()));
             panel.duration = Some(result.duration);
-            panel.tokens = result.usage.as_ref().map(|u| u.total_tokens);
+            panel.tokens = result
+                .usage
+                .as_ref()
+                .filter(|u| u.is_complete_for_budget())
+                .map(|u| u.total_tokens);
             panel.status == AgentStatus::Failed
         };
 
@@ -495,7 +501,7 @@ pub fn summary_table_rows(results: &[AgentResult]) -> Vec<[String; 5]> {
             } else {
                 "failed"
             };
-            let tokens = match &r.usage {
+            let tokens = match r.usage.as_ref().filter(|u| u.is_complete_for_budget()) {
                 Some(u) => format!(
                     "{} ({}+{})",
                     u.total_tokens, u.prompt_tokens, u.completion_tokens

@@ -487,10 +487,25 @@ async fn layer2_micro_compact_and_context_compressor_preserve_json_and_budget() 
         .expect("compacted tool message must remain present");
     assert_eq!(intact_tool.content.text_all(), big_json);
 
-    // Over context window: `micro_compact_with_budget` trims via `truncate_result`
-    // while keeping valid JSON structure.
-    selfware::agent::compression::micro_compact_with_budget(&mut messages, Some(220));
-    let compacted_tool = messages
+    // Over context window (measured fitting budget above kept non-tool messages + wrapper):
+    // `micro_compact_with_budget` trims via `truncate_result` within budget while
+    // preserving valid JSON structure and `HEAD_GUARD_OK`.
+    let mut fitting_messages = messages.clone();
+    let non_tool_tokens: usize = fitting_messages
+        .iter()
+        .filter(|m| m.role != "tool")
+        .map(selfware::token_count::estimate_message_tokens)
+        .sum();
+    let fitting_budget = non_tool_tokens + 90;
+    selfware::agent::compression::micro_compact_with_budget(
+        &mut fitting_messages,
+        Some(fitting_budget),
+    );
+    assert!(
+        selfware::token_count::estimate_messages_tokens(&fitting_messages) <= fitting_budget,
+        "micro_compact_with_budget(Some({fitting_budget})) must fit within {fitting_budget} tokens"
+    );
+    let compacted_tool = fitting_messages
         .iter()
         .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
         .expect("compacted tool message must remain present");
@@ -498,6 +513,23 @@ async fn layer2_micro_compact_and_context_compressor_preserve_json_and_budget() 
         .expect("micro_compact must never corrupt role==tool JSON into invalid JSON");
     assert_eq!(parsed["compacted_tool_result"], "truncated");
     assert!(parsed["head"].as_str().unwrap().contains("HEAD_GUARD_OK"));
+
+    // Sub-base budget (`Some(220)`, where 24 kept messages leave <53 wrapper tokens
+    // once the 96-token floor is removed per R2-5/E2-3): keeps valid JSON and emits
+    // the honest partial-trim note without overflowing the wrapper.
+    selfware::agent::compression::micro_compact_with_budget(&mut messages, Some(220));
+    let sub_base_tool = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("sub-base compacted tool message must remain present");
+    let sub_base_parsed: serde_json::Value =
+        serde_json::from_str(&sub_base_tool.content.text_all())
+            .expect("sub-base micro_compact must remain valid JSON");
+    assert_eq!(sub_base_parsed["compacted_tool_result"], "truncated");
+    assert!(sub_base_parsed["note"]
+        .as_str()
+        .unwrap()
+        .contains("budget still exceeded"));
 
     // 2. `ContextCompressor::compress_with_task` sends >500-char messages untruncated when within budget.
     let server = MockLlmServer::builder()

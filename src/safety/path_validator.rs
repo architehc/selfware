@@ -45,25 +45,39 @@ pub(crate) fn open_nofollow_and_resolve(path: &Path) -> std::io::Result<PathBuf>
     path.canonicalize()
 }
 
-/// Resolve the real (symlink-free) path of an open descriptor.
+#[cfg(test)]
+thread_local! {
+    /// Test hook to simulate descriptor-path resolution failure (missing
+    /// `/proc/self/fd`, failed `F_GETPATH`, or `ErrorKind::Unsupported`).
+    static FORCE_FD_REAL_PATH_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Resolve the real (symlink-free) path of an open descriptor strictly from the
+/// OS file descriptor/handle itself (never falling back to `path.canonicalize()`).
 ///
 /// Linux: `/proc/self/fd/N`; macOS: `F_GETPATH`. Both describe the object the
 /// descriptor actually refers to, so a path swapped after the open cannot
-/// change the answer. Other Unix platforms without either fall back to
-/// canonicalizing `fallback` (the path that was opened).
+/// change the answer. Fails closed if descriptor resolution is unavailable.
 #[cfg(unix)]
-pub(crate) fn fd_real_path(file: &std::fs::File, fallback: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn fd_real_path(file: &std::fs::File, _fallback: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if FORCE_FD_REAL_PATH_ERROR.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "simulated descriptor path resolution failure",
+        ));
+    }
+
     use std::os::unix::io::AsRawFd;
     let raw_fd = file.as_raw_fd();
 
-    // Linux: resolve via /proc/self/fd which is atomic
-    let fd_path = format!("/proc/self/fd/{}", raw_fd);
-    let proc_path = Path::new(&fd_path);
-    if proc_path.exists() {
-        return std::fs::read_link(proc_path);
+    // Linux: resolve via /proc/self/fd which is atomic.
+    let fd_path = format!("/proc/self/fd/{raw_fd}");
+    if let Ok(resolved) = std::fs::read_link(&fd_path) {
+        return Ok(resolved);
     }
 
-    // macOS: use F_GETPATH to resolve fd to path atomically (no TOCTOU)
+    // macOS: use F_GETPATH to resolve fd to path atomically (no TOCTOU).
     #[cfg(target_os = "macos")]
     {
         let mut buf = vec![0u8; libc::PATH_MAX as usize];
@@ -77,10 +91,16 @@ pub(crate) fn fd_real_path(file: &std::fs::File, fallback: &Path) -> std::io::Re
             use std::os::unix::ffi::OsStringExt;
             return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)));
         }
+        Err(std::io::Error::last_os_error())
     }
 
-    // Final fallback for other Unix platforms without /proc
-    fallback.canonicalize()
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "failed to resolve opened file descriptor via /proc/self/fd",
+        ))
+    }
 }
 
 /// Resolve the final path from the opened Windows handle. Unlike
@@ -88,6 +108,14 @@ pub(crate) fn fd_real_path(file: &std::fs::File, fallback: &Path) -> std::io::Re
 /// after `File::open` returns.
 #[cfg(windows)]
 pub(crate) fn fd_real_path(file: &std::fs::File, _fallback: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if FORCE_FD_REAL_PATH_ERROR.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "simulated descriptor path resolution failure",
+        ));
+    }
+
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
@@ -113,6 +141,14 @@ pub(crate) fn fd_real_path(file: &std::fs::File, _fallback: &Path) -> std::io::R
     // same representation, so descriptor paths remain comparable with the
     // canonical repository root and retain their exact UNC/drive semantics.
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn fd_real_path(_file: &std::fs::File, _fallback: &Path) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cannot resolve file descriptor path on this platform",
+    ))
 }
 
 /// Refusal for a path that exists but is not a regular file (FIFO, socket,
@@ -689,7 +725,13 @@ impl PathValidator {
                     ));
                 }
             }
-            Err(_) => canonicalize_or_fail(&resolved)?,
+            Err(_) => {
+                return Err(SelfwareError::Safety(
+                    SafetyError::PathCanonicalizationFailed {
+                        path: resolved.display().to_string(),
+                    },
+                ))
+            }
         };
         let canonical_str = strip_unc_prefix(&canonical.to_string_lossy());
 
@@ -1047,33 +1089,28 @@ impl PathValidator {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .open(&target)?
         };
-        #[cfg(not(unix))]
-        let file = std::fs::File::open(&target)?;
-
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(not_regular_error(&target, &meta));
-        }
-
-        // Refuse files with multiple hard links (`nlink != 1`) so an in-workspace
-        // hard link to `.env`, `.git/config`, `.claude/...`, or an out-of-workspace
-        // file cannot be read through an allowed pathname.
-        #[cfg(unix)]
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&target)?
+        };
+        #[cfg(not(any(unix, windows)))]
         {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
-                    path: format!(
-                        "{} (refusing regular file with multiple hard links: nlink={})",
-                        target.display(),
-                        meta.nlink()
-                    ),
-                }));
-            }
+            let _ = target;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "cannot open regular file without following symlinks on this platform",
+            )
+            .into());
         }
+
         #[cfg(windows)]
         {
             use std::mem::MaybeUninit;
@@ -1103,6 +1140,28 @@ impl PathValidator {
             }
         }
 
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(not_regular_error(&target, &meta));
+        }
+
+        // Refuse files with multiple hard links (`nlink != 1`) so an in-workspace
+        // hard link to `.env`, `.git/config`, `.claude/...`, or an out-of-workspace
+        // file cannot be read through an allowed pathname.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                    path: format!(
+                        "{} (refusing regular file with multiple hard links: nlink={})",
+                        target.display(),
+                        meta.nlink()
+                    ),
+                }));
+            }
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1117,10 +1176,16 @@ impl PathValidator {
             }
         }
 
-        #[cfg(any(unix, windows))]
         let real_path = fd_real_path(&file, &target)?;
-        #[cfg(not(any(unix, windows)))]
-        let real_path = canonicalize_or_fail(&target)?;
+
+        if path_has_forbidden_private_discovery_component(&real_path, true, false)
+            || (!crate::safety::source_context::path_contains_private_discovery_state(&target)
+                && crate::safety::source_context::path_contains_private_discovery_state(&real_path))
+        {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: real_path.display().to_string(),
+            }));
+        }
 
         self.validate(&real_path.to_string_lossy())?;
         Ok(ValidatedFile { file, real_path })
@@ -1277,3 +1342,115 @@ pub fn lexical_normalize_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 #[path = "../../tests/unit/safety/path_validator/path_validator_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod nofollow_descriptor_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_final_symlink_and_fd_real_path_ignores_fallback() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let real_file = ws.join("real.txt");
+        let other_file = ws.join("other.txt");
+        std::fs::write(&real_file, "real-bytes").unwrap();
+        std::fs::write(&other_file, "other-bytes").unwrap();
+
+        let sym_file = ws.join("link.txt");
+        symlink(&real_file, &sym_file).unwrap();
+
+        let allowed = format!("{}/**", ws.display());
+        let config = SafetyConfig {
+            allowed_paths: vec![allowed],
+            denied_paths: vec![],
+            protected_branches: vec![],
+            require_confirmation: vec![],
+            strict_permissions: false,
+            permissions: vec![],
+            trust_gate_tool_results: true,
+        };
+        let validator = PathValidator::new(&config, ws);
+
+        // `open_regular_file` must open with `O_NOFOLLOW` and refuse a symlink
+        // even when its target lies inside the allowed workspace.
+        assert!(
+            validator
+                .open_regular_file(&sym_file.to_string_lossy())
+                .is_err(),
+            "open_regular_file must refuse final-component symlinks via O_NOFOLLOW"
+        );
+
+        // `fd_real_path` resolves from the opened file descriptor itself, never
+        // returning `fallback.canonicalize()`.
+        let opened = validator
+            .open_regular_file(&real_file.to_string_lossy())
+            .expect("single-link regular file inside workspace must open");
+        let resolved = fd_real_path(&opened.file, &other_file).unwrap();
+        assert_eq!(resolved, real_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_fails_closed_when_descriptor_resolution_fails_without_canonicalize_fallback() {
+        struct ResetForceErrorGuard;
+        impl Drop for ResetForceErrorGuard {
+            fn drop(&mut self) {
+                FORCE_FD_REAL_PATH_ERROR.with(|flag| flag.set(false));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let real_file = ws.join("real.txt");
+        std::fs::write(&real_file, "inside-workspace").unwrap();
+        let missing_child = ws.join("new_child.txt");
+        let missing_nested = ws.join("nested/deeper/new_child.txt");
+
+        let allowed = format!("{}/**", ws.display());
+        let config = SafetyConfig {
+            allowed_paths: vec![allowed],
+            denied_paths: vec![],
+            protected_branches: vec![],
+            require_confirmation: vec![],
+            strict_permissions: false,
+            permissions: vec![],
+            trust_gate_tool_results: true,
+        };
+        let validator = PathValidator::new(&config, ws);
+
+        // Baseline: all three validate cleanly when `fd_real_path` works.
+        assert!(validator.validate(&real_file.to_string_lossy()).is_ok());
+        assert!(validator.validate(&missing_child.to_string_lossy()).is_ok());
+        assert!(validator
+            .validate(&missing_nested.to_string_lossy())
+            .is_ok());
+
+        // Simulate `fd_real_path` returning an error after `open(O_NOFOLLOW)` has
+        // already succeeded: `validate` must fail closed with
+        // `PathCanonicalizationFailed` rather than falling back to `canonicalize`.
+        FORCE_FD_REAL_PATH_ERROR.with(|flag| flag.set(true));
+        let _guard = ResetForceErrorGuard;
+
+        for probe in [&real_file, &missing_child, &missing_nested] {
+            let err = validator
+                .validate(&probe.to_string_lossy())
+                .expect_err("descriptor resolution failure must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    SelfwareError::Safety(SafetyError::PathCanonicalizationFailed { .. })
+                ),
+                "expected PathCanonicalizationFailed for {}, got: {err:?}",
+                probe.display()
+            );
+        }
+
+        drop(_guard);
+        assert!(validator.validate(&real_file.to_string_lossy()).is_ok());
+    }
+}

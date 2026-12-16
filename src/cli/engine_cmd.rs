@@ -19,13 +19,15 @@ use crate::boot::model::{
 };
 use crate::cli::args::{EngineCommands, ModelsCommands};
 use crate::engine::native_server::{
-    spawn_native_openai_server_with_config, NativeServerConfig, DEFAULT_PREFIX_CACHE_IDLE_SECS,
+    spawn_native_openai_server_with_config, NativeServerConfig, NativeStreamResult,
+    DEFAULT_PREFIX_CACHE_IDLE_SECS,
 };
 use crate::engine::{
     inspect_gguf_file, plan_cohort_execution, probe_all_compute_backends, probe_hardware,
-    probe_local_engine_status, select_best_backend, ComputeDevicePreference, EngineKind,
-    HardwareProfile, KvCacheDtype, KvPrecision, NativeBonsaiEngine, NativeCausalModel,
-    NativeGemma3Engine, NativeGenOptions, NativeInkling2Engine, NativeLfm3Engine, RUNTIME_PACKS,
+    probe_local_engine_status, select_best_backend, ComputeBackendKind, ComputeDevicePreference,
+    CpuIsa, EngineKind, HardwareProfile, KvCacheDtype, KvPrecision, NativeBonsaiEngine,
+    NativeCausalModel, NativeGemma3Engine, NativeGenOptions, NativeInkling2Engine,
+    NativeLfm3Engine, RUNTIME_PACKS,
 };
 
 /// Inspect `path`'s GGUF architecture and construct the matching pure-Rust
@@ -84,6 +86,59 @@ pub(crate) fn open_native_model_with_provenance(
             path.display()
         ),
     }
+}
+
+fn run_engine_generation_sample_post_backend(
+    engine: &mut dyn NativeCausalModel,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+) -> Result<(NativeStreamResult, ComputeBackendKind, CpuIsa)> {
+    let opts = NativeGenOptions::default();
+    let result = engine.generate_streaming(
+        prompt,
+        max_tokens,
+        temperature,
+        opts.top_k,
+        opts.top_p,
+        opts.seed,
+        &mut |_| true,
+    )?;
+    let cpu_isa = engine.cpu_isa();
+    let compute_backend = engine.compute_backend();
+    Ok((result, compute_backend, cpu_isa))
+}
+
+pub(crate) fn render_engine_status_report(
+    report: &crate::engine::EngineStatusReport,
+    as_json: bool,
+) -> Result<String> {
+    if as_json {
+        return Ok(serde_json::to_string_pretty(report)?);
+    }
+    let backend_line = if report.neural_inference && !report.backend_measured {
+        "  Backend          : unknown (unreported by /health)".to_string()
+    } else {
+        format!("  Backend          : {}", report.backend.as_str())
+    };
+    let mut lines = vec![
+        "Selfware Local Engine Status".to_string(),
+        format!("  Engine kind      : {}", report.kind.as_str()),
+        format!("  Neural inference : {}", report.neural_inference),
+        backend_line,
+        format!(
+            "  Endpoint         : {}",
+            report
+                .endpoint
+                .as_deref()
+                .unwrap_or("none (no server listening)")
+        ),
+    ];
+    if let Some(model_id) = &report.model_id {
+        lines.push(format!("  Active model     : {model_id}"));
+    }
+    lines.push(format!("  Detail           : {}", report.detail));
+    Ok(lines.join("\n"))
 }
 
 /// Resolve `(ctx_size, context_explicit)` for `selfware engine {run, serve, preflight}`:
@@ -315,25 +370,7 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                 llama_bin.as_deref(),
                 Duration::from_millis(250),
             );
-            if *as_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("Selfware Local Engine Status");
-                println!("  Engine kind      : {}", report.kind.as_str());
-                println!("  Neural inference : {}", report.neural_inference);
-                println!("  Backend          : {}", report.backend.as_str());
-                println!(
-                    "  Endpoint         : {}",
-                    report
-                        .endpoint
-                        .as_deref()
-                        .unwrap_or("none (no server listening)")
-                );
-                if let Some(model_id) = &report.model_id {
-                    println!("  Active model     : {model_id}");
-                }
-                println!("  Detail           : {}", report.detail);
-            }
+            println!("{}", render_engine_status_report(&report, *as_json)?);
             Ok(())
         }
         EngineCommands::Preflight {
@@ -444,6 +481,9 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                     "unknown cohort model `{model}`; run `selfware models list` to view supported IDs"
                 );
             };
+            if *ctx == Some(0) {
+                bail!("requested context_length (`--ctx`) must be > 0 (got 0)");
+            }
             let hw = probe_hardware();
             let resolved_ctx = resolve_boot_model_context(Some(model), *ctx);
             let model_path = boot_dir().join(spec.file_name);
@@ -539,17 +579,11 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                 kv.to_kv_precision(),
                 ctx_explicit,
             )?;
-            let cpu_isa = engine.cpu_isa();
-            let compute_backend = engine.compute_backend();
-            let opts = NativeGenOptions::default();
-            let result = engine.generate_streaming(
+            let (result, compute_backend, cpu_isa) = run_engine_generation_sample_post_backend(
+                engine.as_mut(),
                 prompt,
                 *max_tokens,
                 *temperature,
-                opts.top_k,
-                opts.top_p,
-                opts.seed,
-                &mut |_| true,
             )?;
             let kv_stats = &result.kv_stats;
             if *as_json {
@@ -1309,5 +1343,84 @@ mod tests {
             "cuda:bad",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn engine_run_samples_compute_backend_after_generate_streaming_cpu_fallback() {
+        use crate::engine::kv_cache::KvCacheStats;
+
+        struct PosZeroFallbackMock {
+            fell_back: bool,
+        }
+
+        impl NativeCausalModel for PosZeroFallbackMock {
+            fn model_id(&self) -> &str {
+                "mock-pos0-fallback"
+            }
+            fn architecture(&self) -> &str {
+                "gemma3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Arm64Neon
+            }
+            fn compute_backend(&self) -> ComputeBackendKind {
+                if self.fell_back {
+                    ComputeBackendKind::CpuSimd
+                } else {
+                    ComputeBackendKind::AppleMetal
+                }
+            }
+            fn max_context(&self) -> usize {
+                1024
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: crate::engine::kv_cache::KvPrecision::F16,
+                    seq_len: 0,
+                    max_context: 1024,
+                    allocated_bytes: 0,
+                    logical_f32_bytes: 0,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 1.0,
+                    pages_allocated: 0,
+                    recurrent_state_bytes: 0,
+                }
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                // Simulate pos-0 Metal single-CB failure latching CPU fallback and finishing Ok.
+                self.fell_back = true;
+                let _ = on_piece("ok");
+                Ok(NativeStreamResult {
+                    text: "ok".to_string(),
+                    token_ids: vec![1],
+                    prompt_tokens: 2,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 2000.0,
+                    decode_tps: 1000.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+            fn reset_kv(&mut self) {}
+        }
+
+        let mut mock = PosZeroFallbackMock { fell_back: false };
+        assert_eq!(mock.compute_backend(), ComputeBackendKind::AppleMetal);
+        let (_res, reported_backend, reported_isa) =
+            run_engine_generation_sample_post_backend(&mut mock, "hi", 4, 0.0)
+                .expect("generation succeeded on CPU fallback");
+        assert_eq!(reported_backend, ComputeBackendKind::CpuSimd);
+        assert_eq!(reported_backend.as_str(), "cpu-simd");
+        assert_eq!(reported_isa, CpuIsa::Arm64Neon);
     }
 }

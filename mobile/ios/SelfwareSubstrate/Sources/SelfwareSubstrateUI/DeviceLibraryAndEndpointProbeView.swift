@@ -256,9 +256,13 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             if dev.supportsFamily(.apple9) { families.append("apple9") }
             if dev.supportsFamily(.metal3) { families.append("metal3") }
             if #available(iOS 26.0, macOS 26.0, *) {
-                if dev.supportsFamily(.apple10) { families.append("apple10") }
+                if let apple10 = MTLGPUFamily(rawValue: 1010), dev.supportsFamily(apple10) {
+                    families.append("apple10")
+                }
                 #if !targetEnvironment(simulator)
-                if dev.supportsFamily(.metal4) { families.append("metal4") }
+                if let metal4 = MTLGPUFamily(rawValue: 5002), dev.supportsFamily(metal4) {
+                    families.append("metal4")
+                }
                 #endif
             }
             metalInfo = [

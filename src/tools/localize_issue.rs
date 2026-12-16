@@ -8,7 +8,6 @@ use crate::tools::file::{resolve_safety_config, validate_tool_path};
 use crate::tools::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use tracing::instrument;
 use walkdir::WalkDir;
 
@@ -280,14 +280,19 @@ fn is_source_file(path: &Path) -> bool {
 fn parse_recent_git_nul_output(bytes: &[u8]) -> (HashSet<String>, bool) {
     let mut files = HashSet::new();
     let mut commit_count = 0usize;
-    let mut hit_commit_cap = false;
+    let mut truncated = false;
     let mut after_sentinel = false;
 
-    for chunk in String::from_utf8_lossy(bytes).split('\0') {
+    for raw_chunk in bytes.split(|&b| b == 0) {
+        let Ok(chunk) = std::str::from_utf8(raw_chunk) else {
+            truncated = true;
+            after_sentinel = false;
+            continue;
+        };
         if chunk == GIT_COMMIT_SENTINEL {
             commit_count = commit_count.saturating_add(1);
             if commit_count > MAX_RECENT_GIT_COMMITS {
-                hit_commit_cap = true;
+                truncated = true;
                 break;
             }
             after_sentinel = true;
@@ -307,7 +312,7 @@ fn parse_recent_git_nul_output(bytes: &[u8]) -> (HashSet<String>, bool) {
         }
     }
 
-    (files, hit_commit_cap)
+    (files, truncated)
 }
 
 /// Collect files recently modified in git (last 30 days), returning `(files, truncated)`.
@@ -317,6 +322,8 @@ fn recent_git_files_checked(repo_path: &str) -> (HashSet<String>, bool) {
     let child = std::process::Command::new("git")
         .sanitized_git(repo_path, GitScope::Internal)
         .args([
+            "-c",
+            "core.quotepath=off",
             "log",
             "-z",
             "--relative",
@@ -378,18 +385,19 @@ fn recent_git_files(repo_path: &str) -> HashSet<String> {
 
 /// Find the most relevant function name in a file for the given query terms.
 fn best_function_in_file(content: &str, query_terms: &[String]) -> String {
-    static FN_RE: Lazy<Regex> = Lazy::new(|| {
+    static FN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r##"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"##,
         )
         .unwrap()
     });
-    static DEF_RE: Lazy<Regex> = Lazy::new(|| {
+    static DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:def|function|func)\s+(\w+)").unwrap()
     });
-    static CLASS_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?m)^\s*(?:pub\s+)?class\s+(\w+)").unwrap());
-    static ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[a-zA-Z_][a-zA-Z0-9_]*").unwrap());
+    static CLASS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*(?:pub\s+)?class\s+(\w+)").unwrap());
+    static ID_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[a-zA-Z_][a-zA-Z0-9_]*").unwrap());
 
     let mut best = ("", 0usize);
     for cap in FN_RE.captures_iter(content) {
@@ -613,7 +621,12 @@ fn localize_issue_with_limits_and_candidates(
             walk_errors = walk_errors.saturating_add(1);
             continue;
         };
-        if !entry.file_type().is_file() {
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            continue;
+        }
+        if !ft.is_file() {
+            walk_errors = walk_errors.saturating_add(1);
             continue;
         }
         let path = entry.path();
@@ -667,9 +680,12 @@ fn localize_issue_with_limits_and_candidates(
     source_candidates.sort_by(|left, right| left.0.cmp(&right.0));
 
     for (relative_path, path) in source_candidates {
-        let path_str = path.to_string_lossy();
+        let Some(path_str) = path.to_str() else {
+            read_errors = read_errors.saturating_add(1);
+            continue;
+        };
         let read = read_source_file(
-            &path_str,
+            path_str,
             &canonical_repo_root,
             &relative_path,
             read_policy,
@@ -682,7 +698,10 @@ fn localize_issue_with_limits_and_candidates(
                 sha256,
                 byte_len,
             } => (content, sha256, byte_len),
-            SourceRead::Excluded => continue,
+            SourceRead::Excluded => {
+                read_errors = read_errors.saturating_add(1);
+                continue;
+            }
             SourceRead::ReadError => {
                 read_errors = read_errors.saturating_add(1);
                 continue;
@@ -899,9 +918,9 @@ fn read_source_file(
         Err(_) => return SourceRead::ReadError,
         Ok(_) => {}
     }
-    // A policy-denied path is intentionally outside the corpus. Failures
-    // after this lexical check are operational/integrity failures and make
-    // completeness false rather than silently shrinking the corpus.
+    // Policy-denied paths and non-UTF-8 source files keep their bytes 100%
+    // excluded from the payload while withholding census completeness via
+    // `read_errors` rather than silently reporting a complete scan.
     if validate_tool_path(path, policy).is_err() {
         return SourceRead::Excluded;
     }
@@ -1195,3 +1214,101 @@ impl Tool for LocalizeIssue {
 #[cfg(test)]
 #[path = "../../tests/unit/tools/localize_issue/localize_issue_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod census_completeness_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn allow_all_except(denied: Vec<String>) -> SafetyConfig {
+        SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            denied_paths: denied,
+            ..SafetyConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_denied_and_invalid_utf8_sources_withhold_census_complete_without_leaking_bytes()
+    {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("denied_dir")).unwrap();
+        let allowed_body = "pub fn allowed_needle() {}\n";
+        std::fs::write(repo.join("src/lib.rs"), allowed_body).unwrap();
+        std::fs::write(
+            repo.join("denied_dir/secret.rs"),
+            "pub fn allowed_needle() {}\npub fn secret_only_needle() {}\n",
+        )
+        .unwrap();
+
+        let safety = allow_all_except(vec!["denied_dir".to_string()]);
+        let tool = LocalizeIssue::with_safety_config(safety);
+        let denied_out = tool
+            .execute(serde_json::json!({
+                "issue": "allowed_needle secret_only_needle",
+                "repo_path": repo.to_str().unwrap(),
+                "max_candidates": 20
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied_out["census_complete"], false, "{denied_out}");
+        assert_eq!(denied_out["truncated"], true, "{denied_out}");
+        assert_eq!(denied_out["read_errors"], 1, "{denied_out}");
+        assert_eq!(
+            denied_out["scanned_bytes"],
+            allowed_body.len() as u64,
+            "denied source bytes must never be read: {denied_out}"
+        );
+        assert!(denied_out["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| !c["file"].as_str().unwrap().contains("denied_dir")));
+
+        let utf8_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(utf8_dir.path().join("src")).unwrap();
+        std::fs::write(utf8_dir.path().join("src/good.rs"), allowed_body).unwrap();
+        std::fs::write(
+            utf8_dir.path().join("src/bad_utf8.rs"),
+            [b'/', b'/', b' ', 0xff, b'\n'],
+        )
+        .unwrap();
+        let utf8_census = localize_issue_with_census_sync(
+            "allowed_needle",
+            utf8_dir.path().to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(!utf8_census.census_complete());
+        assert_eq!(utf8_census.read_errors, 1);
+        assert!(!utf8_census
+            .eligible_relative_paths
+            .contains("src/bad_utf8.rs"));
+
+        #[cfg(unix)]
+        {
+            let sym_dir = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            std::fs::write(sym_dir.path().join("ok.rs"), allowed_body).unwrap();
+            std::fs::write(outside.path().join("ext.rs"), "pub fn ext() {}\n").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("ext.rs"),
+                sym_dir.path().join("sym.rs"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.path(), sym_dir.path().join("sym_dir")).unwrap();
+
+            let sym_census = localize_issue_with_census_sync(
+                "allowed_needle",
+                sym_dir.path().to_str().unwrap(),
+                None,
+            )
+            .unwrap();
+            assert!(!sym_census.census_complete());
+            assert_eq!(sym_census.walk_errors, 2);
+            assert!(!sym_census.eligible_relative_paths.contains("sym.rs"));
+        }
+    }
+}

@@ -116,10 +116,37 @@ pub(crate) fn shrink_text_head_tail_to_tokens(text: &str, token_budget: usize) -
             hi = mid - 1;
         }
     }
-    if best.is_empty() {
-        format!("...[{} chars truncated]...", total_chars)
+    if !best.is_empty() {
+        return best;
+    }
+    let full_marker = format!("...[{total_chars} chars truncated]...");
+    if crate::token_count::estimate_content_tokens(&full_marker) <= token_budget {
+        return full_marker;
+    }
+    for short in ["...[truncated]...", "..."] {
+        if crate::token_count::estimate_content_tokens(short) <= token_budget {
+            return short.to_string();
+        }
+    }
+    let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut c_lo = 1usize;
+    let mut c_hi = offsets.len();
+    let mut best_chars = 0usize;
+    while c_lo <= c_hi {
+        let mid = c_lo + (c_hi - c_lo) / 2;
+        let end = offsets.get(mid).copied().unwrap_or(text.len());
+        if crate::token_count::estimate_content_tokens(&text[..end]) <= token_budget {
+            best_chars = mid;
+            c_lo = mid + 1;
+        } else {
+            c_hi = mid - 1;
+        }
+    }
+    if best_chars > 0 {
+        let end = offsets.get(best_chars).copied().unwrap_or(text.len());
+        text[..end].to_string()
     } else {
-        best
+        String::new()
     }
 }
 
@@ -163,14 +190,19 @@ pub(crate) fn format_messages_for_summarizer_with_meta(
         .iter()
         .map(|m| {
             let text_tok = crate::token_count::estimate_content_tokens(m.content.text());
-            let args_tok: usize = m
+            let calls_tok: usize = m
                 .tool_calls
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .map(|c| crate::token_count::estimate_content_tokens(&c.function.arguments))
+                .map(|c| {
+                    crate::token_count::estimate_content_tokens(&format!(
+                        " [called {} {}]",
+                        c.function.name, c.function.arguments
+                    ))
+                })
                 .sum();
-            text_tok.saturating_add(args_tok)
+            text_tok.saturating_add(calls_tok)
         })
         .collect();
     let total_tokens: usize = msg_tokens.iter().sum();
@@ -179,17 +211,7 @@ pub(crate) fn format_messages_for_summarizer_with_meta(
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let calls_shell: String = m
-                .tool_calls
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|c| format!(" [called {} ]", c.function.name))
-                .collect();
-            crate::token_count::estimate_content_tokens(&format!(
-                "[{}] {}: {}\n\n",
-                i, m.role, calls_shell
-            ))
+            crate::token_count::estimate_content_tokens(&format!("[{}] {}: \n\n", i, m.role))
         })
         .sum();
     let body_budget = summarizer_input_budget.saturating_sub(framing_overhead);
@@ -213,7 +235,10 @@ pub(crate) fn format_messages_for_summarizer_with_meta(
             let raw = m.content.text();
             let share = ((msg_tokens[i] as u128 * remaining_pool as u128)
                 / total_tokens.max(1) as u128) as usize;
-            let msg_budget = floor_per_msg.saturating_add(share).max(1);
+            let msg_budget = floor_per_msg.saturating_add(share);
+            if msg_budget == 0 {
+                return format!("[{}] {}:", i, m.role);
+            }
             let calls = m.tool_calls.as_deref().unwrap_or(&[]);
             if calls.is_empty() {
                 let content = shrink_text_head_tail_to_tokens(raw, msg_budget);
@@ -225,36 +250,94 @@ pub(crate) fn format_messages_for_summarizer_with_meta(
                 return format!("[{}] {}: {full_body}", i, m.role);
             }
             let raw_tok = crate::token_count::estimate_content_tokens(raw);
-            let args_tok: usize = calls
-                .iter()
-                .map(|c| crate::token_count::estimate_content_tokens(&c.function.arguments))
-                .sum();
-            let denom = raw_tok.saturating_add(args_tok).max(1) as u128;
-            let text_budget = ((raw_tok as u128 * msg_budget as u128) / denom) as usize;
-            let content = if raw.is_empty() {
-                String::new()
-            } else {
-                shrink_text_head_tail_to_tokens(raw, text_budget.max(1))
-            };
-            let args_pool = msg_budget.saturating_sub(text_budget).max(calls.len());
-            let per_call_floor = args_pool / calls.len().saturating_mul(2).max(1);
-            let args_rem = args_pool.saturating_sub(per_call_floor.saturating_mul(calls.len()));
-            let suffix: String = calls
+            let calls_tok: Vec<usize> = calls
                 .iter()
                 .map(|c| {
-                    let c_tok = crate::token_count::estimate_content_tokens(&c.function.arguments);
-                    let c_share =
-                        ((c_tok as u128 * args_rem as u128) / args_tok.max(1) as u128) as usize;
-                    let c_budget = per_call_floor.saturating_add(c_share).max(1);
-                    let shrunk_args =
-                        shrink_text_head_tail_to_tokens(&c.function.arguments, c_budget);
-                    format!(" [called {} {}]", c.function.name, shrunk_args)
+                    crate::token_count::estimate_content_tokens(&format!(
+                        " [called {} {}]",
+                        c.function.name, c.function.arguments
+                    ))
                 })
                 .collect();
+            let total_calls_tok: usize = calls_tok.iter().sum();
+            let denom = raw_tok.saturating_add(total_calls_tok).max(1) as u128;
+            let text_budget = ((raw_tok as u128 * msg_budget as u128) / denom) as usize;
+            let content = if raw.is_empty() || text_budget == 0 {
+                if !raw.is_empty() && msg_budget > 1 {
+                    shrink_text_head_tail_to_tokens(raw, 1)
+                } else {
+                    String::new()
+                }
+            } else {
+                shrink_text_head_tail_to_tokens(raw, text_budget)
+            };
+            let used_text_tok = crate::token_count::estimate_content_tokens(&content);
+            // Strictly cap `args_pool` at remaining `msg_budget` (never `.max(calls.len())`)
+            // and charge each `" [called {name} ...]"` wrapper inside `args_pool` (`S2-8`).
+            let args_pool = msg_budget.saturating_sub(used_text_tok);
+            let mut left_in_pool = args_pool;
+            let mut suffix = String::new();
+            for (idx, c) in calls.iter().enumerate() {
+                if left_in_pool == 0 {
+                    break;
+                }
+                let wrapper_only = format!(" [called {}]", c.function.name);
+                let wrapper_tok = crate::token_count::estimate_content_tokens(&wrapper_only);
+                if wrapper_tok > left_in_pool {
+                    break;
+                }
+                let proportional = ((calls_tok[idx] as u128 * args_pool as u128)
+                    / total_calls_tok.max(1) as u128) as usize;
+                let call_budget = if idx + 1 == calls.len() {
+                    left_in_pool
+                } else {
+                    proportional.max(wrapper_tok).min(left_in_pool)
+                };
+                let arg_budget = call_budget.saturating_sub(wrapper_tok);
+                let mut shrunk_args = if arg_budget == 0 {
+                    String::new()
+                } else {
+                    shrink_text_head_tail_to_tokens(&c.function.arguments, arg_budget)
+                };
+                let mut entry = if shrunk_args.is_empty() {
+                    wrapper_only.clone()
+                } else {
+                    format!(" [called {} {}]", c.function.name, shrunk_args)
+                };
+                while crate::token_count::estimate_content_tokens(&entry) > call_budget
+                    && !shrunk_args.is_empty()
+                {
+                    let cur = crate::token_count::estimate_content_tokens(&entry);
+                    let next_arg_budget = crate::token_count::estimate_content_tokens(&shrunk_args)
+                        .saturating_sub(cur.saturating_sub(call_budget).max(1));
+                    shrunk_args = if next_arg_budget == 0 {
+                        String::new()
+                    } else {
+                        shrink_text_head_tail_to_tokens(&c.function.arguments, next_arg_budget)
+                    };
+                    entry = if shrunk_args.is_empty() {
+                        wrapper_only.clone()
+                    } else {
+                        format!(" [called {} {}]", c.function.name, shrunk_args)
+                    };
+                }
+                let entry_tok = crate::token_count::estimate_content_tokens(&entry);
+                if entry_tok <= left_in_pool {
+                    suffix.push_str(&entry);
+                    left_in_pool = left_in_pool.saturating_sub(entry_tok);
+                } else {
+                    break;
+                }
+            }
             format!("[{}] {}: {}{}", i, m.role, content, suffix)
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+
+    if crate::token_count::estimate_content_tokens(&rendered) > summarizer_input_budget {
+        let fitted = shrink_text_head_tail_to_tokens(&rendered, summarizer_input_budget);
+        return (fitted, true);
+    }
     (rendered, true)
 }
 
@@ -445,7 +528,10 @@ impl ContextCompressor {
         messages: &[Message],
     ) -> Option<String> {
         let keys = self.path_keys();
-        let presence = ContextPresence::from_messages_keyed(messages, &|m, p| keys.key_in(m, p));
+        let presence =
+            ContextPresence::from_messages_keyed_at(messages, keys.current(), &|m, p| {
+                keys.key_in(m, p)
+            });
         self.with_ledger(|l| l.render_in_context(max_tokens, &presence))
     }
 
@@ -453,10 +539,57 @@ impl ContextCompressor {
     /// (as opposed to a chunked/ranged read or an evicted stub).
     pub fn is_file_whole_in_context(&self, path: &str, messages: &[Message]) -> bool {
         let keys = self.path_keys();
-        let presence = ContextPresence::from_messages_keyed(messages, &|m, p| keys.key_in(m, p));
+        let presence =
+            ContextPresence::from_messages_keyed_at(messages, keys.current(), &|m, p| {
+                keys.key_in(m, p)
+            });
         let root = self.key_root();
         let key = WorkLedger::normalize_path(path, Some(root.as_path()));
         presence.whole(&key)
+    }
+
+    /// Record that `path` was newly created from scratch in the current task.
+    pub(crate) fn note_session_created_file(&self, path: &str) {
+        let root = self.key_root();
+        let key = WorkLedger::normalize_path(path, Some(root.as_path()));
+        self.with_ledger(|l| {
+            l.created_files.insert(key);
+        });
+    }
+
+    /// Clear `path` from the session-created files set (e.g. after `file_delete`
+    /// or a failed greenfield scaffold write).
+    pub(crate) fn clear_session_created_file(&self, path: &str) {
+        let root = self.key_root();
+        let key = WorkLedger::normalize_path(path, Some(root.as_path()));
+        self.with_ledger(|l| {
+            l.created_files.remove(&key);
+        });
+    }
+
+    /// Whether overwriting an already-existing file `path` with whole-file
+    /// `file_write` is safe: either the full file is currently in `messages`,
+    /// or the agent itself created `path` from scratch in this task and no
+    /// budget eviction/drop has occurred since — and the file has not changed
+    /// on disk since its last recorded snapshot.
+    pub(crate) fn can_overwrite_existing_file(&self, path: &str, messages: &[Message]) -> bool {
+        let keys = self.path_keys();
+        let root = self.key_root();
+        let abs = canonical_absolute_path(path, Some(root.as_path()));
+        if crate::tools::file::is_file_stale(path) == Some(true)
+            || crate::tools::file::is_file_stale(&abs) == Some(true)
+        {
+            return false;
+        }
+        let presence =
+            ContextPresence::from_messages_keyed_at(messages, keys.current(), &|m, p| {
+                keys.key_in(m, p)
+            });
+        let key = WorkLedger::normalize_path(path, Some(root.as_path()));
+        presence.whole(&key)
+            || (!presence.had_budget_drop()
+                && !presence.was_evicted_by_budget(&key)
+                && self.with_ledger(|l| !l.had_budget_eviction && l.created_files.contains(&key)))
     }
 
     /// The ledger's recorded finding for a file (stub text for in-place
@@ -968,13 +1101,16 @@ impl ContextCompressor {
 
         // ONE boundary message combining the task anchor and the compression
         // note, sized strictly to `task_room` via binary search over UTF-8
-        // char boundaries (`AGENTS.md` Rules 3 & 4).
-        result.push(Message::user(
-            super::context_management::render_hard_compress_boundary(
-                raw_task.as_deref(),
-                task_room,
-            ),
-        ));
+        // char boundaries (`AGENTS.md` Rules 3 & 4). Omitted when `task_room`
+        // cannot hold even a minimal measured marker.
+        let boundary = super::context_management::render_hard_compress_boundary(
+            raw_task.as_deref(),
+            task_room,
+        );
+        let pushed_boundary = boundary.is_some();
+        if let Some(boundary_text) = boundary {
+            result.push(Message::user(boundary_text));
+        }
 
         // Keep only last few messages (must end with user for next assistant response)
         let mut first_tail = true;
@@ -993,8 +1129,9 @@ impl ContextCompressor {
             // tail cannot open on two consecutive user-role messages. XML
             // tool-result user messages and image-bearing turns are never
             // folded (the tool_use/tool_result pairing must keep its own
-            // user message).
-            let fold = first_tail && super::Agent::is_mergeable_user_turn(msg);
+            // user message). Never fold into the system message when no
+            // boundary user message fit `task_room`.
+            let fold = pushed_boundary && first_tail && super::Agent::is_mergeable_user_turn(msg);
             first_tail = false;
             if fold {
                 if let Some(last) = result.last_mut() {
@@ -1009,11 +1146,21 @@ impl ContextCompressor {
             result.push(msg.clone());
         }
 
-        // Always end with user message to prompt assistant
+        // End with a user message to prompt the assistant whenever measured budget allows.
+        // Never claim `"based on the summary above"` when no boundary note was emitted,
+        // and never push `cont` unconditionally past `self.token_budget`.
         if result.last().map(|m| m.role.as_str()) != Some("user") {
-            result.push(Message::user(
-                "[Continue the task based on the summary above]",
-            ));
+            let cont = Message::user(if pushed_boundary {
+                "[Continue the task based on the summary above]"
+            } else {
+                "[Continue the task]"
+            });
+            if crate::token_count::estimate_messages_tokens(&result)
+                .saturating_add(estimate_message_tokens(&cont))
+                <= self.token_budget
+            {
+                result.push(cont);
+            }
         }
 
         // The consecutive-assistant pruning above can strand a `tool` result
@@ -1048,32 +1195,110 @@ fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
     out.iter().map(|c| c.as_os_str()).collect()
 }
 
+/// Resolve existing symlinks on `path` or its deepest existing ancestor
+/// (`std::fs::canonicalize` on the file or existing ancestor + remaining tail),
+/// falling back to `lexical_normalize` when no ancestor exists.
+fn canonicalize_existing_or_ancestor(path: &std::path::Path, depth: usize) -> std::path::PathBuf {
+    if depth > 32 {
+        return lexical_normalize(path);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                if let Ok(link_target) = std::fs::read_link(cur) {
+                    let resolved_link = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        parent.join(link_target)
+                    };
+                    let mut base = canonicalize_existing_or_ancestor(&resolved_link, depth + 1);
+                    for comp in tail.iter().rev() {
+                        base.push(comp);
+                    }
+                    return lexical_normalize(&base);
+                }
+            }
+        }
+        tail.push(name.to_os_string());
+        if !parent.as_os_str().is_empty() {
+            if let Ok(mut canon_parent) = std::fs::canonicalize(parent) {
+                for comp in tail.iter().rev() {
+                    canon_parent.push(comp);
+                }
+                return lexical_normalize(&canon_parent);
+            }
+        }
+        cur = parent;
+    }
+    lexical_normalize(path)
+}
+
 /// ONE canonical key per file for every path-keyed record of the agent (the
 /// work ledger's reads, writes, modification tracking and summary findings,
 /// compaction stubs, the unchanged re-read note, the re-read tracker, the
-/// context map): `.` and `..` resolved lexically and anchored at `root`, so
-/// `example.rs`, `./example.rs`, `sub/../example.rs` and `<root>/example.rs`
-/// are the same key. A path inside `root` becomes root-relative with `/`
-/// separators (`.` for the root itself); a path outside stays absolute.
-/// No filesystem access (symlinks are not resolved). External review
-/// 2026-09-25: reading `example.rs` and then writing `sub/../example.rs`
-/// made two ledger identities, and the stale coverage survived the edit.
+/// context map): `.` and `..` resolved and symlinks canonicalized on existing
+/// files or existing parent directories when `root` exists on disk, then
+/// stripped against `canonicalize(root)` so `/var/folders/.../ws/foo.rs`,
+/// `/private/var/folders/.../ws/foo.rs`, `sub_link/foo.rs` (`sub_link -> .`),
+/// `example.rs`, `./example.rs`, and `sub/../example.rs` map to the exact same
+/// key. A path inside `root` becomes root-relative with `/` separators (`.` for
+/// the root itself); a path outside stays absolute.
+fn preserve_macos_system_link_spelling(
+    lex_input: &std::path::Path,
+    resolved: std::path::PathBuf,
+) -> std::path::PathBuf {
+    for (short_prefix, private_prefix) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if lex_input.starts_with(short_prefix) {
+            if let Ok(rel) = resolved.strip_prefix(private_prefix) {
+                return std::path::Path::new(short_prefix).join(rel);
+            }
+        }
+    }
+    resolved
+}
+
 pub(crate) fn canonical_workspace_path(path: &str, root: Option<&std::path::Path>) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let raw = std::path::Path::new(trimmed);
-    let root = root.map(lexical_normalize);
-    let resolved = match (&root, raw.is_absolute()) {
-        (Some(root), false) => lexical_normalize(&root.join(raw)),
-        _ => lexical_normalize(raw),
-    };
     let render = |p: &std::path::Path| -> String {
         p.components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/")
+    };
+    if let Some(root_raw) = root {
+        if let Ok(canon_root) = std::fs::canonicalize(root_raw) {
+            let joined = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                root_raw.join(raw)
+            };
+            let lex_joined = lexical_normalize(&joined);
+            let resolved = canonicalize_existing_or_ancestor(&joined, 0);
+            if let Ok(rel) = resolved.strip_prefix(&canon_root) {
+                let rel = render(rel);
+                return if rel.is_empty() { ".".to_string() } else { rel };
+            }
+            return preserve_macos_system_link_spelling(&lex_joined, resolved)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    let root = root.map(lexical_normalize);
+    let resolved = match (&root, raw.is_absolute()) {
+        (Some(root), false) => lexical_normalize(&root.join(raw)),
+        _ => lexical_normalize(raw),
     };
     if let Some(root) = &root {
         if let Ok(rel) = resolved.strip_prefix(root) {
@@ -1094,7 +1319,8 @@ pub(crate) fn canonical_workspace_path(path: &str, root: Option<&std::path::Path
 }
 
 /// `canonical_workspace_path` as an absolute path (`root` joined to a
-/// relative path, `.`/`..` resolved lexically): the key for internal maps
+/// relative path, symlinks on existing files/ancestors resolved when `root`
+/// exists on disk, else `.`/`..` resolved lexically): the key for internal maps
 /// that are never shown to the model. An absolute path's key does not
 /// depend on the root, so a record made under one root still matches after
 /// the root changes (worktree switch, tests sharing one process).
@@ -1108,7 +1334,29 @@ pub(crate) fn canonical_absolute_path(path: &str, root: Option<&std::path::Path>
         Some(root) if !raw.is_absolute() => root.join(raw),
         _ => raw.to_path_buf(),
     };
-    lexical_normalize(&joined).to_string_lossy().into_owned()
+    let lex_joined = lexical_normalize(&joined);
+    if let Some(root_raw) = root {
+        if let Ok(canon_root) = std::fs::canonicalize(root_raw) {
+            let resolved = canonicalize_existing_or_ancestor(&joined, 0);
+            if let Ok(rel) = resolved.strip_prefix(&canon_root) {
+                return lexical_normalize(root_raw)
+                    .join(rel)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            return preserve_macos_system_link_spelling(&lex_joined, resolved)
+                .to_string_lossy()
+                .into_owned();
+        }
+    } else if raw.is_absolute() && std::fs::symlink_metadata(raw).is_ok() {
+        return preserve_macos_system_link_spelling(
+            &lex_joined,
+            canonicalize_existing_or_ancestor(&joined, 0),
+        )
+        .to_string_lossy()
+        .into_owned();
+    }
+    lex_joined.to_string_lossy().into_owned()
 }
 
 /// The roots an agent's history-derived path keys are computed against: the
@@ -1313,6 +1561,8 @@ pub struct LedgerFileEntry {
     /// it (merged across reads of the same version; bounded). Rendered for
     /// files whose content is no longer in context.
     pub symbols: Vec<(usize, String)>,
+    /// Number of symbols dropped from `symbols` by `LEDGER_MAX_SYMBOLS`.
+    pub truncated_symbols: usize,
     seq: u64,
 }
 
@@ -1325,6 +1575,8 @@ pub struct LedgerSearch {
     /// The hits `(line, text)` when every match was in one file (see
     /// `result_compaction::single_file_grep_hits`); bounded.
     pub hits: Vec<(usize, String)>,
+    /// Number of single-file grep hits dropped by `LEDGER_MAX_SYMBOLS`.
+    pub truncated_hits: usize,
     seq: u64,
 }
 
@@ -1344,10 +1596,15 @@ pub struct WorkLedger {
     files: Vec<LedgerFileEntry>,
     searches: Vec<LedgerSearch>,
     writes: Vec<LedgerWrite>,
+    evicted_files: usize,
+    evicted_searches: usize,
+    evicted_writes: usize,
+    truncated_symbols: usize,
     seen: HashSet<u64>,
     seen_order: VecDeque<u64>,
     seq: u64,
     had_budget_eviction: bool,
+    created_files: std::collections::BTreeSet<String>,
 }
 
 /// The ledger's content hash (FNV-1a 64) of one read's `content`, shared
@@ -1474,13 +1731,29 @@ fn note_for_path(text: &str, path: &str) -> Option<String> {
 
 type RenderedFileParts<'a> = (
     String,
-    Option<(&'static str, &'a [(usize, String)])>,
+    Option<(&'static str, &'a [(usize, String)], usize)>,
     String,
 );
 
 impl WorkLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn evicted_files(&self) -> usize {
+        self.evicted_files
+    }
+
+    pub fn evicted_searches(&self) -> usize {
+        self.evicted_searches
+    }
+
+    pub fn evicted_writes(&self) -> usize {
+        self.evicted_writes
+    }
+
+    pub fn truncated_symbols(&self) -> usize {
+        self.truncated_symbols
     }
 
     /// Advance the turn counter (one per model request). Resets the ledger
@@ -1520,6 +1793,7 @@ impl WorkLedger {
 
     pub(crate) fn note_budget_eviction(&mut self) {
         self.had_budget_eviction = true;
+        self.created_files.clear();
     }
 
     fn mark_seen(&mut self, fp: u64) -> bool {
@@ -1553,6 +1827,7 @@ impl WorkLedger {
         for w in &mut self.writes {
             w.path = rebase(&w.path);
         }
+        self.created_files = self.created_files.iter().map(|p| rebase(p)).collect();
     }
 
     /// The ledger key of a path: `canonical_workspace_path`.
@@ -1767,7 +2042,11 @@ impl WorkLedger {
                     .and_then(super::result_compaction::single_file_grep_hits)
                     .map(|(_, hits)| hits)
                     .unwrap_or_default();
-                hits.truncate(LEDGER_MAX_SYMBOLS);
+                let truncated_hits = hits.len().saturating_sub(LEDGER_MAX_SYMBOLS);
+                if truncated_hits > 0 {
+                    self.truncated_symbols = self.truncated_symbols.saturating_add(truncated_hits);
+                    hits.truncate(LEDGER_MAX_SYMBOLS);
+                }
                 let seq = self.next_seq();
                 let turn = self.turn;
                 self.searches
@@ -1778,10 +2057,12 @@ impl WorkLedger {
                     matches,
                     turn,
                     hits,
+                    truncated_hits,
                     seq,
                 });
                 if self.searches.len() > LEDGER_MAX_SEARCHES {
                     self.searches.remove(0);
+                    self.evicted_searches = self.evicted_searches.saturating_add(1);
                 }
             }
             // Every file-mutating tool, with the dispatcher's own path
@@ -1834,6 +2115,7 @@ impl WorkLedger {
             });
             if self.writes.len() > LEDGER_MAX_WRITES {
                 self.writes.remove(0);
+                self.evicted_writes = self.evicted_writes.saturating_add(1);
             }
         }
     }
@@ -1950,8 +2232,13 @@ impl WorkLedger {
                 entry.total_lines = None;
                 entry.note = None;
                 entry.symbols.clear();
+                entry.truncated_symbols = 0;
             }
-            Self::merge_symbols(&mut entry.symbols, symbols);
+            let dropped = Self::merge_symbols(&mut entry.symbols, symbols);
+            if dropped > 0 {
+                entry.truncated_symbols = entry.truncated_symbols.saturating_add(dropped);
+                self.truncated_symbols = self.truncated_symbols.saturating_add(dropped);
+            }
             match range {
                 Some(r) => merge_range(&mut entry.ranges, r),
                 None => entry.whole_file = true,
@@ -1990,6 +2277,11 @@ impl WorkLedger {
             if let Some(r) = range {
                 merge_range(&mut ranges, r);
             }
+            let mut merged = Vec::new();
+            let dropped = Self::merge_symbols(&mut merged, symbols);
+            if dropped > 0 {
+                self.truncated_symbols = self.truncated_symbols.saturating_add(dropped);
+            }
             self.files.push(LedgerFileEntry {
                 path,
                 whole_file: range.is_none(),
@@ -2003,11 +2295,8 @@ impl WorkLedger {
                 modified_turn: None,
                 reread_since_modified: false,
                 read_hashes: hash.map(|h| vec![(range, h)]).unwrap_or_default(),
-                symbols: {
-                    let mut merged = Vec::new();
-                    Self::merge_symbols(&mut merged, symbols);
-                    merged
-                },
+                symbols: merged,
+                truncated_symbols: dropped,
                 seq,
             });
             if self.files.len() > LEDGER_MAX_FILES {
@@ -2020,20 +2309,24 @@ impl WorkLedger {
                     .map(|(i, _)| i)
                 {
                     self.files.remove(oldest);
+                    self.evicted_files = self.evicted_files.saturating_add(1);
                 }
             }
         }
     }
 
-    /// Merge `new` into `into` by line (sorted, deduplicated, bounded).
-    fn merge_symbols(into: &mut Vec<(usize, String)>, new: Vec<(usize, String)>) {
+    /// Merge `new` into `into` by line (sorted, deduplicated, bounded),
+    /// returning how many items were dropped past `LEDGER_MAX_SYMBOLS`.
+    fn merge_symbols(into: &mut Vec<(usize, String)>, new: Vec<(usize, String)>) -> usize {
         for (line, text) in new {
             if !into.iter().any(|(l, _)| *l == line) {
                 into.push((line, text));
             }
         }
         into.sort_by_key(|(l, _)| *l);
+        let dropped = into.len().saturating_sub(LEDGER_MAX_SYMBOLS);
         into.truncate(LEDGER_MAX_SYMBOLS);
+        dropped
     }
 
     /// The recorded finding for `path` (model note or summary line), if any.
@@ -2120,13 +2413,18 @@ impl WorkLedger {
 
     /// `symbols` as `"N: item; N: item"` within `max_tokens` (measured):
     /// full signatures, else every item by kind and name, else a prefix
-    /// with `(+N more)`.
-    fn render_digest(symbols: &[(usize, String)], max_tokens: usize) -> String {
+    /// with `(+N more)` including any `pre_truncated` count-cap omissions.
+    fn render_digest(
+        symbols: &[(usize, String)],
+        pre_truncated: usize,
+        max_tokens: usize,
+    ) -> String {
         use super::result_compaction::{fit_outline, Outline, OutlineBudgets};
         let join = |o: &Outline| -> String {
             let mut digest = o.lines.join("; ");
-            if o.omitted > 0 {
-                digest.push_str(&format!(" (+{} more)", o.omitted));
+            let total_omitted = o.omitted.saturating_add(pre_truncated);
+            if total_omitted > 0 {
+                digest.push_str(&format!(" (+{total_omitted} more)"));
             }
             digest
         };
@@ -2224,6 +2522,7 @@ impl WorkLedger {
                 symbols_part = Some((
                     "\n  symbols (index, not code; [doc] = documented): ",
                     f.symbols.as_slice(),
+                    f.truncated_symbols,
                 ));
             }
         }
@@ -2339,12 +2638,36 @@ impl WorkLedger {
 
         type LazyEntry<'a> = (
             String,
-            Option<(&'static str, &'a [(usize, String)])>,
+            Option<(&'static str, &'a [(usize, String)], usize)>,
             String,
         );
-        let sections: [(&str, Vec<LazyEntry<'_>>); 3] = [
+        let deliverables_title = if self.evicted_writes > 0 {
+            format!(
+                "Deliverables (files you wrote/edited successfully; {} older evicted at {LEDGER_MAX_WRITES} cap):",
+                self.evicted_writes
+            )
+        } else {
+            "Deliverables (files you wrote/edited successfully):".to_string()
+        };
+        let files_title = if self.evicted_files > 0 {
+            format!(
+                "Files already read (newest first; {} older evicted at {LEDGER_MAX_FILES} cap):",
+                self.evicted_files
+            )
+        } else {
+            "Files already read (newest first):".to_string()
+        };
+        let searches_title = if self.evicted_searches > 0 {
+            format!(
+                "Searches already run ({} older evicted at {LEDGER_MAX_SEARCHES} cap):",
+                self.evicted_searches
+            )
+        } else {
+            "Searches already run:".to_string()
+        };
+        let sections: [(String, Vec<LazyEntry<'_>>); 3] = [
             (
-                "Deliverables (files you wrote/edited successfully):",
+                deliverables_title,
                 writes
                     .iter()
                     .map(|w| {
@@ -2360,14 +2683,14 @@ impl WorkLedger {
                     .collect(),
             ),
             (
-                "Files already read (newest first):",
+                files_title,
                 files
                     .iter()
                     .map(|f| Self::render_file_parts(f, presence))
                     .collect(),
             ),
             (
-                "Searches already run:",
+                searches_title,
                 searches
                     .iter()
                     .map(|s| {
@@ -2379,8 +2702,11 @@ impl WorkLedger {
                             "- grep {:?} in {} → {}, turn {}",
                             s.pattern, s.path, matches, s.turn
                         );
-                        let hits_part = (!s.hits.is_empty())
-                            .then_some(("\n  hits (line: text): ", s.hits.as_slice()));
+                        let hits_part = (!s.hits.is_empty()).then_some((
+                            "\n  hits (line: text): ",
+                            s.hits.as_slice(),
+                            s.truncated_hits,
+                        ));
                         (line, hits_part, String::new())
                     })
                     .collect(),
@@ -2399,15 +2725,22 @@ impl WorkLedger {
             })
             .collect();
         let title_costs: [usize; 3] = [
-            estimate_content_tokens(sections[0].0) + 1,
-            estimate_content_tokens(sections[1].0) + 1,
-            estimate_content_tokens(sections[2].0) + 1,
+            estimate_content_tokens(&sections[0].0) + 1,
+            estimate_content_tokens(&sections[1].0) + 1,
+            estimate_content_tokens(&sections[2].0) + 1,
         ];
 
-        // Room kept for the omission footer.
+        // Room kept for the omission + cap-eviction footers.
         const FOOTER_RESERVE: usize = 16;
+        let cap_footer = self.render_cap_eviction_footer();
+        let cap_footer_cost = if cap_footer.is_empty() {
+            0
+        } else {
+            estimate_content_tokens(&cap_footer) + 2
+        };
+        let footer_reserve = FOOTER_RESERVE.saturating_add(cap_footer_cost);
         let mut used = estimate_content_tokens(&header);
-        if used + FOOTER_RESERVE > max_tokens {
+        if used + footer_reserve > max_tokens {
             return None;
         }
         let mut out = header;
@@ -2418,13 +2751,13 @@ impl WorkLedger {
             for (i, (base_head, opt_digest, suffix)) in entries.iter().enumerate() {
                 let title_extra = if section.is_empty() { title_cost } else { 0 };
                 let self_base_cost = base_costs[sec_idx][i];
-                if used + title_extra + self_base_cost + FOOTER_RESERVE > max_tokens {
+                if used + title_extra + self_base_cost + footer_reserve > max_tokens {
                     omitted += entries.len() - i;
                     break;
                 }
-                let rendered_line = if let Some((digest_label, items)) = opt_digest {
+                let rendered_line = if let Some((digest_label, items, pre_truncated)) = opt_digest {
                     let avail_after_self = max_tokens
-                        .saturating_sub(used + title_extra + self_base_cost + FOOTER_RESERVE);
+                        .saturating_sub(used + title_extra + self_base_cost + footer_reserve);
                     // Reserve base lines of subsequent entries that fit so a
                     // large earlier symbol/hit list never starves later entries.
                     let mut later_base = 0usize;
@@ -2458,10 +2791,10 @@ impl WorkLedger {
                     let label_cost = estimate_content_tokens(digest_label);
                     let item_budget = fair_share.saturating_sub(label_cost);
                     if item_budget > 0 {
-                        let digest = Self::render_digest(items, item_budget);
+                        let digest = Self::render_digest(items, *pre_truncated, item_budget);
                         let with_digest = format!("{base_head}{digest_label}{digest}{suffix}");
                         let full_cost = estimate_content_tokens(&with_digest) + 1 + title_extra;
-                        if used + full_cost + FOOTER_RESERVE <= max_tokens && !digest.is_empty() {
+                        if used + full_cost + footer_reserve <= max_tokens && !digest.is_empty() {
                             with_digest
                         } else {
                             format!("{base_head}{suffix}")
@@ -2473,7 +2806,7 @@ impl WorkLedger {
                     format!("{base_head}{suffix}")
                 };
                 let cost = estimate_content_tokens(&rendered_line) + 1 + title_extra;
-                if used + cost + FOOTER_RESERVE > max_tokens {
+                if used + cost + footer_reserve > max_tokens {
                     omitted += entries.len() - i;
                     break;
                 }
@@ -2495,7 +2828,50 @@ impl WorkLedger {
                 if omitted == 1 { "y" } else { "ies" }
             ));
         }
+        if !cap_footer.is_empty() {
+            out.push_str(&cap_footer);
+        }
         Some(out)
+    }
+
+    fn render_cap_eviction_footer(&self) -> String {
+        let mut parts = Vec::new();
+        if self.evicted_writes > 0 {
+            parts.push(format!(
+                "{} older write{}",
+                self.evicted_writes,
+                if self.evicted_writes == 1 { "" } else { "s" }
+            ));
+        }
+        if self.evicted_files > 0 {
+            parts.push(format!(
+                "{} older file{}",
+                self.evicted_files,
+                if self.evicted_files == 1 { "" } else { "s" }
+            ));
+        }
+        if self.evicted_searches > 0 {
+            parts.push(format!(
+                "{} older search{}",
+                self.evicted_searches,
+                if self.evicted_searches == 1 { "" } else { "es" }
+            ));
+        }
+        if self.truncated_symbols > 0 {
+            parts.push(format!(
+                "{} symbol/hit digest item{}",
+                self.truncated_symbols,
+                if self.truncated_symbols == 1 { "" } else { "s" }
+            ));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n(older entries evicted at ledger cap: {})",
+                parts.join(", ")
+            )
+        }
     }
 }
 

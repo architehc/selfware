@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Decision: keep std::sync::RwLock. All public methods are synchronous.
-// If async methods are added later, consider parking_lot::RwLock first (no poisoning)
-// and only move to tokio::sync::RwLock if guards must be held across await points.
+// Decision: keep std::sync::RwLock (recovering poisoned guards via into_inner).
+// All public methods are synchronous; only move to tokio::sync::RwLock if
+// async methods are added later and guards must be held across await points.
 
 /// Global limit for record vectors to prevent unbounded memory growth in long-running sessions.
 const MAX_ENTRIES: usize = 10_000;
@@ -1828,8 +1828,15 @@ impl SelfImprovementEngine {
         Ok(())
     }
 
-    /// Load engine state from a JSON file
+    /// Load engine state from a JSON file, refusing symlinked or non-directory
+    /// ancestors as well as symlinked or non-regular target files.
     pub fn load(path: &Path) -> Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        check_engine_parent_dir(parent)?;
+
         let content = crate::session::checkpoint::read_regular_checkpoint_file(
             path,
             "self-improvement engine",
@@ -1842,7 +1849,7 @@ impl SelfImprovementEngine {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            if let Some(parent) = path.parent() {
+            if !is_macos_system_root_symlink(parent) {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
@@ -1859,6 +1866,34 @@ impl SelfImprovementEngine {
             learning_enabled: snapshot.learning_enabled,
         })
     }
+
+    /// Load persisted engine state when `path` is present, returning `Ok(None)`
+    /// only when `path` (or its directory) does not yet exist and every
+    /// existing ancestor up to `/` is a real directory. Fails closed (`Err`) on
+    /// any symlinked or non-directory ancestor, dangling/live leaf symlink,
+    /// non-regular file, stat error, or corrupt JSON.
+    pub fn load_optional(path: &Path) -> Result<Option<Self>> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !check_engine_parent_dir(parent)? {
+            return Ok(None);
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    anyhow::bail!(
+                        "refusing self-improvement engine that is a symlink or non-regular file: {:?}",
+                        path
+                    );
+                }
+                Self::load(path).map(Some)
+            }
+        }
+    }
 }
 
 impl Default for SelfImprovementEngine {
@@ -1867,36 +1902,128 @@ impl Default for SelfImprovementEngine {
     }
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Walk every ancestor of `parent` up to root `/` with `symlink_metadata`,
+/// continuing past existing directories, skipping only `NotFound` components,
+/// and refusing any symlink or non-directory ancestor. Returns `Ok(true)` when
+/// `parent` itself already exists as a real directory.
+pub(crate) fn check_engine_parent_dir(parent: &Path) -> Result<bool> {
+    if !parent.is_absolute() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() || anc.as_os_str() == "." {
+                continue;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(am) => {
+                    if am.file_type().is_symlink() || !am.is_dir() {
+                        anyhow::bail!(
+                            "refusing self-improvement directory or ancestor that is a symlink or non-directory: {:?}",
+                            anc
+                        );
+                    }
+                }
+                Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(ae) => return Err(ae.into()),
+            }
+        }
+    }
+
+    let full_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+
+    let mut parent_exists = false;
+    for (idx, anc) in full_parent.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                parent_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(am) => {
+                if am.file_type().is_symlink() || !am.is_dir() {
+                    anyhow::bail!(
+                        "refusing self-improvement directory or ancestor that is a symlink or non-directory: {:?}",
+                        anc
+                    );
+                }
+                if idx == 0 {
+                    parent_exists = true;
+                }
+            }
+            Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(ae) => return Err(ae.into()),
+        }
+    }
+    Ok(parent_exists)
+}
+
 /// Write `bytes` to `path` atomically and with owner-only (0600) permissions.
 ///
 /// The learning store holds raw task prompts, so it must not be readable by
-/// other local users. We write to a temp file in the same directory, chmod
-/// it to 0600 (Unix) before it is visible under the real name, then rename
-/// over the target. The parent directory is created 0700 on Unix.
+/// other local users. We walk every ancestor of `path` with `symlink_metadata`
+/// before and after directory creation, write to a temp file in the same
+/// directory, chmod it to 0600 (Unix) before it is visible under the real name,
+/// then rename over the target. The parent directory is created 0700 on Unix.
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        match std::fs::symlink_metadata(parent) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => anyhow::bail!(
-                "refusing self-improvement directory that is a symlink or non-directory: {:?}",
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_exists = check_engine_parent_dir(parent)?;
+    if !parent_exists {
+        std::fs::create_dir_all(parent)?;
+        if !check_engine_parent_dir(parent)? {
+            anyhow::bail!(
+                "self-improvement directory missing after creation: {:?}",
                 parent
-            ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(parent)?;
-            }
-            Err(err) => return Err(err.into()),
+            );
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let dir = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(parent)?;
-            // Best-effort: tighten the dir to owner-only. Ignore errors on
-            // pre-existing system temp roots (e.g. /tmp or sandboxed TMPDIR).
-            let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(unix)]
+    if !is_macos_system_root_symlink(parent) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)?;
+        // Best-effort: tighten the dir to owner-only. Ignore errors on
+        // pre-existing system temp roots (e.g. /tmp or sandboxed TMPDIR).
+        let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o700));
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            anyhow::bail!(
+                "refusing self-improvement target that is a symlink or non-regular file: {:?}",
+                path
+            );
         }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
 
     crate::session::checkpoint::write_bytes_atomically(path, bytes, 0o600)?;
@@ -1916,3 +2043,79 @@ pub struct ImprovementStats {
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/self_improvement/self_improvement_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod ancestor_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn self_improvement_refuses_symlinked_ancestor_for_missing_and_existing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_target = dir.path().join("real_target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let home_link = dir.path().join("home_link");
+        std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+        let engine_path = home_link
+            .join("local_share")
+            .join("selfware")
+            .join("improvement_engine.json");
+
+        // 1. Parent directory does not exist inside `real_target`: both load and write
+        // must fail closed without creating directories or files inside `real_target`.
+        assert!(write_private_atomic(&engine_path, b"{}").is_err());
+        assert!(SelfImprovementEngine::new().save(&engine_path).is_err());
+        assert!(SelfImprovementEngine::load(&engine_path).is_err());
+        assert!(
+            SelfImprovementEngine::load_optional(&engine_path).is_err(),
+            "load_optional must fail closed on symlinked ancestor rather than returning Ok(None)"
+        );
+        assert!(
+            !real_target.join("local_share").exists(),
+            "write_private_atomic must not create directories through symlinked ancestor"
+        );
+
+        // 2. Parent directory already exists as a real directory inside `real_target`:
+        // neither a fresh write nor an overwrite of an existing file may proceed, and
+        // load/load_optional must still refuse the symlinked ancestor above `parent`.
+        let real_parent = real_target.join("local_share").join("selfware");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let real_engine_file = real_parent.join("improvement_engine.json");
+
+        assert!(write_private_atomic(&engine_path, b"{}").is_err());
+        assert!(SelfImprovementEngine::new().save(&engine_path).is_err());
+        assert!(SelfImprovementEngine::load(&engine_path).is_err());
+        assert!(SelfImprovementEngine::load_optional(&engine_path).is_err());
+        assert!(
+            !real_engine_file.exists(),
+            "improvement_engine.json must not be created inside symlink target"
+        );
+
+        let sentinel = "{\"sentinel\":true}";
+        std::fs::write(&real_engine_file, sentinel).unwrap();
+        assert!(write_private_atomic(&engine_path, b"{\"overwritten\":true}").is_err());
+        assert!(SelfImprovementEngine::new().save(&engine_path).is_err());
+        assert!(SelfImprovementEngine::load(&engine_path).is_err());
+        assert!(SelfImprovementEngine::load_optional(&engine_path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&real_engine_file).unwrap(),
+            sentinel,
+            "existing improvement_engine.json inside symlink target must not be overwritten"
+        );
+
+        // 3. Control: genuinely missing file under real non-symlink directories returns Ok(None)
+        // and subsequently saves/loads cleanly.
+        let clean_path = dir
+            .path()
+            .join("clean_home")
+            .join("selfware")
+            .join("improvement_engine.json");
+        assert!(SelfImprovementEngine::load_optional(&clean_path)
+            .unwrap()
+            .is_none());
+        SelfImprovementEngine::new().save(&clean_path).unwrap();
+        assert!(SelfImprovementEngine::load_optional(&clean_path)
+            .unwrap()
+            .is_some());
+    }
+}

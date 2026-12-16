@@ -12,13 +12,12 @@ use crate::tools::file::{
 use crate::tools::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tracing::instrument;
 use walkdir::WalkDir;
@@ -35,7 +34,8 @@ pub(crate) const MAX_PATTERN_LENGTH: usize = 1_000;
 const MAX_REGEX_SIZE: usize = 1 << 20; // 1 MB
 
 /// Global cache of compiled regex patterns.
-static REGEX_CACHE: Lazy<Mutex<HashMap<String, Regex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Timeout for a single grep search operation.
 const GREP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,9 +81,16 @@ const REPOSITORY_EXCLUSION_GLOBS: &[&str] = &[
     "!.gnupg/",
 ];
 
-/// Root-aware pruning for the built-in backend.
+/// Root-aware directory pruning for the grep walkers. Non-directory entries
+/// (including symlinks and hard-linked files) reach the walk loop so their
+/// omission is accounted for in `walk_errors` / `unreadable_files`.
 fn retain_grep_entry(entry: &walkdir::DirEntry) -> bool {
-    crate::evolve::graph::retain_repository_entry(entry)
+    if entry.depth() == 0 {
+        return !crate::safety::source_context::discovery_root_is_private(entry.path());
+    }
+    !entry.file_type().is_dir()
+        || (!crate::evolve::graph::is_excluded_repository_directory(entry.file_name())
+            && !entry.path().join("pyvenv.cfg").is_file())
 }
 
 fn retain_grep_entry_with_tool_results(
@@ -91,15 +98,42 @@ fn retain_grep_entry_with_tool_results(
     explicit_tool_results_root: bool,
 ) -> bool {
     if explicit_tool_results_root {
-        if entry.path_is_symlink() {
-            return false;
-        }
         if entry.depth() == 0 {
             return true;
         }
-        return !entry.file_name().to_string_lossy().starts_with('.');
+        return !entry.file_type().is_dir()
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with('.'));
     }
     retain_grep_entry(entry)
+}
+
+/// Extract a strict UTF-8 path from ripgrep `--json` `data.path`.
+/// Returns `Ok(Some(path))` for valid non-empty UTF-8 `"text"`, `Ok(None)` for
+/// empty `"text"`, or `Err(optional_base64_key)` when ripgrep encoded a
+/// non-UTF-8 path under `"bytes"`.
+pub(crate) fn extract_rg_json_match_path(
+    path_obj: &Value,
+) -> std::result::Result<Option<&str>, Option<&str>> {
+    if let Some(text) = path_obj.get("text").and_then(|t| t.as_str()) {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(text));
+    }
+    if path_obj.get("bytes").is_some() {
+        return Err(path_obj.get("bytes").and_then(|b| b.as_str()));
+    }
+    Ok(None)
+}
+
+pub(crate) fn strict_builtin_entry_utf8<'a>(
+    entry_name: &'a std::ffi::OsStr,
+    entry_path: &'a Path,
+) -> Option<(&'a str, &'a str)> {
+    Some((entry_name.to_str()?, entry_path.to_str()?))
 }
 
 /// Return a cached `Regex` for `pattern`, compiling and caching it on first use.
@@ -277,6 +311,19 @@ fn validate_exact_grep_file(path: &str, safety: Option<&SafetyConfig>) -> Result
     Ok(())
 }
 
+fn is_directory_symlink_root(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn search_root_is_private(path: &Path) -> bool {
+    crate::safety::source_context::discovery_root_is_private(path)
+        || (is_directory_symlink_root(path)
+            && std::fs::canonicalize(path).map_or(true, |c| {
+                crate::safety::source_context::discovery_root_is_private(&c)
+            }))
+}
+
 fn private_discovery_root_result() -> GrepSearchResult {
     GrepSearchResult {
         walk_errors: 1,
@@ -302,23 +349,48 @@ fn run_ripgrep(
     exclude_pattern: Option<&str>,
     safety: Option<&SafetyConfig>,
 ) -> Result<GrepSearchResult> {
-    let exact_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
-    let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(Path::new(path));
+    let search_root = Path::new(path);
+    let exact_file = std::fs::symlink_metadata(search_root).is_ok_and(|m| m.file_type().is_file());
+    let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(search_root);
     let broad_discovery = !exact_file && !explicit_tool_results_root;
     if exact_file {
         validate_exact_grep_file(path, safety)?;
-    } else if !explicit_tool_results_root
-        && crate::safety::source_context::discovery_root_is_private(Path::new(path))
-    {
+        let include_glob = include_pattern
+            .map(glob::Pattern::new)
+            .transpose()
+            .context("Invalid include pattern")?;
+        let exclude_glob = exclude_pattern
+            .map(glob::Pattern::new)
+            .transpose()
+            .context("Invalid exclude pattern")?;
+        let include_ok = match include_glob {
+            Some(ref glob) => {
+                search_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob.matches(name))
+                    || glob.matches(path)
+            }
+            None => true,
+        };
+        let exclude_hit = match exclude_glob {
+            Some(ref glob) => {
+                search_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob.matches(name))
+                    || glob.matches(path)
+            }
+            None => false,
+        };
+        if !include_ok || exclude_hit {
+            return Ok(GrepSearchResult::empty());
+        }
+    } else if !explicit_tool_results_root && search_root_is_private(search_root) {
         return Ok(private_discovery_root_result());
     }
-    let corpus_skips = scan_grep_corpus_skips(
-        Path::new(path),
-        true,
-        include_pattern,
-        exclude_pattern,
-        safety,
-    );
+    let mut corpus_skips =
+        scan_grep_corpus_skips(search_root, true, include_pattern, exclude_pattern, safety);
     let mut cmd = build_rg_command_inner(
         pattern,
         path,
@@ -341,10 +413,8 @@ fn run_ripgrep(
         anyhow::bail!("ripgrep failed: {}", stderr);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
     // ------------------------------------------------------------------
-    // Parse rg --json output
+    // Parse rg --json output strictly without lossy path decoding
     // ------------------------------------------------------------------
 
     #[derive(Debug, Default)]
@@ -355,15 +425,14 @@ fn run_ripgrep(
         content: String,
     }
 
-    let needed = skip_offset.saturating_add(max_matches).saturating_add(1);
-    let mut total_matches: usize = 0;
     let mut stored: Vec<RawMatch> = Vec::new();
+    let mut non_utf8_rg_paths: HashSet<String> = HashSet::new();
 
-    for line in stdout.lines() {
-        if line.is_empty() {
+    for raw_line in output.stdout.split(|&b| b == b'\n') {
+        if raw_line.is_empty() {
             continue;
         }
-        let json: Value = match serde_json::from_str(line) {
+        let json: Value = match serde_json::from_slice(raw_line) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -377,12 +446,24 @@ fn run_ripgrep(
             None => continue,
         };
 
-        let file = data
-            .get("path")
-            .and_then(|p| p.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
+        let Some(path_obj) = data.get("path") else {
+            continue;
+        };
+        let file = match extract_rg_json_match_path(path_obj) {
+            Ok(Some(text)) => text.to_string(),
+            Ok(None) => continue,
+            Err(bytes_key) => {
+                let key = bytes_key.unwrap_or("").to_string();
+                if non_utf8_rg_paths.insert(key) && corpus_skips.non_utf8_paths == 0 {
+                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                    if corpus_skips.first_walk_error.is_none() {
+                        corpus_skips.first_walk_error =
+                            Some("skipped non-UTF-8 match path from ripgrep".to_string());
+                    }
+                }
+                continue;
+            }
+        };
 
         // Enforce the per-file path policy: the search ROOT is validated up
         // front, but a denied subdirectory inside an allowed root must not
@@ -390,9 +471,6 @@ fn run_ripgrep(
         // whose file the policy refuses is dropped here (before it is counted
         // or read for context), keeping the results identical to what the
         // policy permits.
-        if file.is_empty() {
-            continue;
-        }
         if explicit_tool_results_root && !is_workspace_tool_results_path(Path::new(&file)) {
             continue;
         }
@@ -402,12 +480,29 @@ fn run_ripgrep(
                 continue;
             }
             let Ok(canonical) = std::fs::canonicalize(reported) else {
+                if !corpus_skips.counted_paths.contains(reported) {
+                    corpus_skips.counted_paths.insert(reported.to_path_buf());
+                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                    if corpus_skips.first_walk_error.is_none() {
+                        corpus_skips.first_walk_error = Some(format!(
+                            "failed to canonicalize ripgrep match path '{}'",
+                            reported.display()
+                        ));
+                    }
+                }
                 continue;
             };
             if crate::safety::source_context::path_contains_private_discovery_state(&canonical) {
                 continue;
             }
-            if !crate::safety::source_context::broad_discovery_file_is_safe(reported) {
+            if !crate::safety::source_context::broad_discovery_file_is_safe_in_root(
+                search_root,
+                reported,
+            ) {
+                if !corpus_skips.counted_paths.contains(reported) {
+                    corpus_skips.counted_paths.insert(reported.to_path_buf());
+                    corpus_skips.unreadable_files = corpus_skips.unreadable_files.saturating_add(1);
+                }
                 continue;
             }
         }
@@ -424,13 +519,22 @@ fn run_ripgrep(
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
 
-        let content = data
+        // Ripgrep encodes non-UTF-8 matched lines under `lines.bytes` instead of
+        // `lines.text`; treat any non-UTF-8 matched file as an unreadable corpus
+        // omission rather than substituting `""` or inflating `total_matches`.
+        let Some(raw_text) = data
             .get("lines")
             .and_then(|l| l.get("text"))
             .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim_end_matches('\n')
-            .to_string();
+        else {
+            let reported = Path::new(&file);
+            if !corpus_skips.counted_paths.contains(reported) {
+                corpus_skips.counted_paths.insert(reported.to_path_buf());
+                corpus_skips.unreadable_files = corpus_skips.unreadable_files.saturating_add(1);
+            }
+            continue;
+        };
+        let content = raw_text.trim_end_matches('\n').to_string();
 
         let column = data
             .get("submatches")
@@ -441,42 +545,38 @@ fn run_ripgrep(
             .map(|c| (c + 1) as u32)
             .unwrap_or(1);
 
-        total_matches += 1;
-        if stored.len() < needed {
-            stored.push(RawMatch {
-                file,
-                line: line_num,
-                column,
-                content,
-            });
-        }
+        stored.push(RawMatch {
+            file,
+            line: line_num,
+            column,
+            content,
+        });
     }
 
-    // Apply offset / limit.
-    let window: Vec<RawMatch> = stored
-        .into_iter()
-        .skip(skip_offset)
-        .take(max_matches)
-        .collect();
-
     // ------------------------------------------------------------------
-    // Read files to extract context lines.
+    // Verify every candidate match against a checked file descriptor before
+    // counting `total_matches` or applying `skip_offset` / `max_matches`.
     // ------------------------------------------------------------------
-    let mut matches = Vec::with_capacity(window.len());
+    let mut total_matches: usize = 0;
+    let mut matches = Vec::with_capacity(max_matches.min(stored.len()));
     let mut files_read: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
     let mut failed_files: HashSet<String> = HashSet::new();
+    let mut mismatched_files: HashSet<String> = HashSet::new();
     let mut skipped_large_files = corpus_skips.skipped_large_files;
     let mut unreadable_files = corpus_skips.unreadable_files;
+    let mut walk_errors = corpus_skips.walk_errors;
+    let mut first_walk_error = corpus_skips.first_walk_error;
 
-    for raw in window {
+    for raw in stored {
         if failed_files.contains(&raw.file) {
             continue;
         }
         if !files_read.contains_key(&raw.file) {
             let read_res: Result<String> = if broad_discovery {
-                crate::safety::source_context::read_broad_discovery_utf8_detailed(Path::new(
-                    &raw.file,
-                ))
+                crate::safety::source_context::read_broad_discovery_utf8_detailed_in_root(
+                    search_root,
+                    Path::new(&raw.file),
+                )
             } else {
                 match safety {
                     Some(s) => crate::tools::file::open_checked_regular_with_path(&raw.file, s)
@@ -494,10 +594,15 @@ fn run_ripgrep(
                 Ok(content) => content,
                 Err(err) => {
                     failed_files.insert(raw.file.clone());
-                    if !corpus_skips.counted_paths.contains(Path::new(&raw.file)) {
+                    let raw_path = Path::new(&raw.file);
+                    if !corpus_skips.counted_paths.contains(raw_path) {
+                        corpus_skips.counted_paths.insert(raw_path.to_path_buf());
+                        // Ripgrep already matched this file, so any descriptor read
+                        // failure (including `ErrorKind::InvalidData` non-UTF-8)
+                        // drops a real hit and must count in `unreadable_files`.
                         record_grep_file_read_error(
                             &err,
-                            !broad_discovery,
+                            true,
                             &mut skipped_large_files,
                             &mut unreadable_files,
                         );
@@ -518,14 +623,32 @@ fn run_ripgrep(
         };
 
         let line_idx = raw.line.saturating_sub(1) as usize;
-        let Some(current_raw_line) = raw_lines.get(line_idx) else {
-            continue;
-        };
         // Bind rg's subprocess output back to the checked descriptor. If the
-        // path changed between rg's read and ours, omit the stale result.
-        if current_raw_line != raw.content.trim_end_matches('\r') {
+        // path or line changed between rg's read and ours, omit the stale hit
+        // without inflating `total_matches` and flag `walk_errors` so
+        // `incomplete_corpus` / `truncated` reports the omission honestly.
+        if raw.line == 0
+            || raw_lines.get(line_idx).is_none_or(|current_raw_line| {
+                current_raw_line != raw.content.trim_end_matches('\r')
+            })
+        {
+            if mismatched_files.insert(raw.file.clone()) {
+                walk_errors = walk_errors.saturating_add(1);
+                if first_walk_error.is_none() {
+                    first_walk_error = Some(format!(
+                        "omitted stale or mismatched ripgrep match in '{}'",
+                        raw.file
+                    ));
+                }
+            }
             continue;
         }
+
+        total_matches += 1;
+        if total_matches <= skip_offset || matches.len() >= max_matches {
+            continue;
+        }
+
         let current_line = &lines[line_idx];
         let start = line_idx.saturating_sub(context_lines);
         let end = (line_idx + context_lines + 1).min(lines.len());
@@ -552,7 +675,11 @@ fn run_ripgrep(
         });
     }
 
-    let file_count = files_read.len();
+    let file_count = matches
+        .iter()
+        .map(|m| &m.file)
+        .collect::<HashSet<_>>()
+        .len();
 
     Ok(GrepSearchResult {
         matches,
@@ -560,8 +687,8 @@ fn run_ripgrep(
         file_count,
         skipped_large_files,
         unreadable_files,
-        walk_errors: corpus_skips.walk_errors,
-        first_walk_error: corpus_skips.first_walk_error,
+        walk_errors,
+        first_walk_error,
     })
 }
 
@@ -632,13 +759,14 @@ struct GrepCorpusSkips {
     skipped_large_files: usize,
     unreadable_files: usize,
     walk_errors: usize,
+    non_utf8_paths: usize,
     first_walk_error: Option<String>,
     counted_paths: HashSet<PathBuf>,
 }
 
 fn record_grep_file_read_error(
     err: &anyhow::Error,
-    exact_file: bool,
+    count_invalid_data: bool,
     skipped_large_files: &mut usize,
     unreadable_files: &mut usize,
 ) {
@@ -650,13 +778,12 @@ fn record_grep_file_read_error(
         return;
     }
     if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-        // Intentional broad-discovery security exclusions (`nlink > 1`, private
-        // discovery state, reparse points) and binary/non-UTF-8 files in directory
-        // walks are normal corpus filtering rather than unreadable errors.
-        if io_err.to_string().starts_with("broad discovery ") {
-            return;
-        }
-        if !exact_file && io_err.kind() == std::io::ErrorKind::InvalidData {
+        // Binary/non-UTF-8 file contents in builtin directory walks are normal
+        // binary filtering unless ripgrep already matched the file or an exact
+        // file was requested (`count_invalid_data == true`), whereas broad-discovery
+        // refusals (`nlink != 1`, symlinks/reparse points, private state) always
+        // count as corpus omissions so `incomplete_corpus` / `truncated` is set.
+        if !count_invalid_data && io_err.kind() == std::io::ErrorKind::InvalidData {
             return;
         }
     }
@@ -709,6 +836,7 @@ fn scan_grep_corpus_skips(
     }
 
     let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(path);
+    let root_is_dir_symlink = !exact_file && is_directory_symlink_root(path);
     let include_glob = include_pattern.and_then(|p| glob::Pattern::new(p).ok());
     let exclude_glob = exclude_pattern.and_then(|p| glob::Pattern::new(p).ok());
     let walker = if recursive {
@@ -717,6 +845,7 @@ fn scan_grep_corpus_skips(
         WalkDir::new(path).max_depth(1)
     };
     for entry in walker
+        .follow_root_links(root_is_dir_symlink)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| retain_grep_entry_with_tool_results(e, explicit_tool_results_root))
@@ -731,58 +860,90 @@ fn scan_grep_corpus_skips(
                 continue;
             }
         };
-        if !entry.file_type().is_file() || entry.path_is_symlink() {
+        let entry_path = entry.path();
+        let is_followed_dir_root =
+            root_is_dir_symlink && entry.depth() == 0 && entry.file_type().is_dir();
+        if !is_followed_dir_root && (entry.path_is_symlink() || entry.file_type().is_symlink()) {
+            skips.walk_errors = skips.walk_errors.saturating_add(1);
+            if skips.first_walk_error.is_none() {
+                skips.first_walk_error = Some("skipped symbolic link during discovery".to_string());
+            }
             continue;
         }
-        let file_name = entry.file_name().to_string_lossy();
-        let entry_path = entry.path();
+        if entry.file_type().is_dir() {
+            if entry_path.to_str().is_none() {
+                skips.walk_errors = skips.walk_errors.saturating_add(1);
+                skips.non_utf8_paths = skips.non_utf8_paths.saturating_add(1);
+                if skips.first_walk_error.is_none() {
+                    skips.first_walk_error = Some("skipped non-UTF-8 directory path".to_string());
+                }
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            skips.walk_errors = skips.walk_errors.saturating_add(1);
+            if skips.first_walk_error.is_none() {
+                skips.first_walk_error =
+                    Some("skipped non-regular file during discovery".to_string());
+            }
+            continue;
+        }
         if !explicit_tool_results_root
             && crate::safety::source_context::path_contains_private_discovery_state(entry_path)
         {
             continue;
         }
-        let path_str = entry_path.to_string_lossy();
         if has_relative_noise_component(path, entry_path, &["target", ".git", "node_modules"]) {
             continue;
         }
-        let rel_str = entry_path
-            .strip_prefix(path)
-            .ok()
-            .map(|r| r.to_string_lossy());
+        let Some((file_name, path_str)) = strict_builtin_entry_utf8(entry.file_name(), entry_path)
+        else {
+            skips.walk_errors = skips.walk_errors.saturating_add(1);
+            skips.non_utf8_paths = skips.non_utf8_paths.saturating_add(1);
+            if skips.first_walk_error.is_none() {
+                skips.first_walk_error = Some("skipped non-UTF-8 file path".to_string());
+            }
+            continue;
+        };
+        let rel_str = entry_path.strip_prefix(path).ok().and_then(|r| r.to_str());
         if let Some(ref glob) = include_glob {
-            let matches_name = glob.matches(&file_name);
-            let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+            let matches_name = glob.matches(file_name);
+            let matches_rel = rel_str.is_some_and(|r| glob.matches(r));
             if !matches_name && !matches_rel {
                 continue;
             }
         }
         if let Some(ref glob) = exclude_glob {
-            let matches_name = glob.matches(&file_name);
-            let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+            let matches_name = glob.matches(file_name);
+            let matches_rel = rel_str.is_some_and(|r| glob.matches(r));
             if matches_name || matches_rel {
                 continue;
             }
         }
         if let Some(s) = safety {
-            if validate_tool_path(&path_str, s).is_err() {
+            if validate_tool_path(path_str, s).is_err() {
                 continue;
             }
         }
-        match entry.metadata() {
-            Ok(meta) => {
-                if meta.len() > MAX_SOURCE_READ_SIZE {
-                    skips.skipped_large_files = skips.skipped_large_files.saturating_add(1);
-                    skips.counted_paths.insert(entry_path.to_path_buf());
-                } else if std::fs::File::open(entry_path).is_err() {
-                    skips.unreadable_files = skips.unreadable_files.saturating_add(1);
-                    skips.counted_paths.insert(entry_path.to_path_buf());
+        match crate::safety::source_context::open_broad_discovery_regular_in_root(path, entry_path)
+        {
+            Ok(file) => match file.metadata() {
+                Ok(meta) => {
+                    if meta.len() > MAX_SOURCE_READ_SIZE {
+                        skips.skipped_large_files = skips.skipped_large_files.saturating_add(1);
+                        skips.counted_paths.insert(entry_path.to_path_buf());
+                    }
                 }
-            }
-            Err(err) => {
-                skips.walk_errors = skips.walk_errors.saturating_add(1);
-                if skips.first_walk_error.is_none() {
-                    skips.first_walk_error = Some(err.to_string());
+                Err(err) => {
+                    skips.walk_errors = skips.walk_errors.saturating_add(1);
+                    if skips.first_walk_error.is_none() {
+                        skips.first_walk_error = Some(err.to_string());
+                    }
                 }
+            },
+            Err(_) => {
+                skips.unreadable_files = skips.unreadable_files.saturating_add(1);
+                skips.counted_paths.insert(entry_path.to_path_buf());
             }
         }
     }
@@ -1017,11 +1178,10 @@ fn run_builtin_grep(
     let path = Path::new(path_str);
     let exact_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
     let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(path);
+    let root_is_dir_symlink = !exact_file && is_directory_symlink_root(path);
     if exact_file {
         validate_exact_grep_file(path_str, safety)?;
-    } else if !explicit_tool_results_root
-        && crate::safety::source_context::discovery_root_is_private(path)
-    {
+    } else if !explicit_tool_results_root && search_root_is_private(path) {
         return Ok(private_discovery_root_result());
     }
     let mut matches = Vec::new();
@@ -1031,8 +1191,30 @@ fn run_builtin_grep(
     let mut walk_errors = 0usize;
     let mut first_walk_error: Option<String> = None;
 
-    let files: Vec<_> = if exact_file {
-        vec![path.to_path_buf()]
+    let files: Vec<(PathBuf, String)> = if exact_file {
+        let include_ok = match include_glob {
+            Some(ref glob) => {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob.matches(name))
+                    || glob.matches(path_str)
+            }
+            None => true,
+        };
+        let exclude_hit = match exclude_glob {
+            Some(ref glob) => {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob.matches(name))
+                    || glob.matches(path_str)
+            }
+            None => false,
+        };
+        if include_ok && !exclude_hit {
+            vec![(path.to_path_buf(), path_str.to_string())]
+        } else {
+            Vec::new()
+        }
     } else {
         let walker = if recursive {
             WalkDir::new(path)
@@ -1042,6 +1224,7 @@ fn run_builtin_grep(
 
         let mut collected = Vec::new();
         for entry_res in walker
+            .follow_root_links(root_is_dir_symlink)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| retain_grep_entry_with_tool_results(e, explicit_tool_results_root))
@@ -1056,36 +1239,66 @@ fn run_builtin_grep(
                     continue;
                 }
             };
-            if !e.file_type().is_file() || e.path_is_symlink() {
+            let entry_path = e.path();
+            let is_followed_dir_root =
+                root_is_dir_symlink && e.depth() == 0 && e.file_type().is_dir();
+            if !is_followed_dir_root && (e.path_is_symlink() || e.file_type().is_symlink()) {
+                walk_errors = walk_errors.saturating_add(1);
+                if first_walk_error.is_none() {
+                    first_walk_error = Some("skipped symbolic link during discovery".to_string());
+                }
                 continue;
             }
-            let file_name = e.file_name().to_string_lossy();
-            if file_name.starts_with('.') {
+            if e.file_type().is_dir() {
+                if entry_path.to_str().is_none() {
+                    walk_errors = walk_errors.saturating_add(1);
+                    if first_walk_error.is_none() {
+                        first_walk_error = Some("skipped non-UTF-8 directory path".to_string());
+                    }
+                }
                 continue;
             }
-            if has_relative_noise_component(path, e.path(), &["target", ".git", "node_modules"]) {
+            if !e.file_type().is_file() {
+                walk_errors = walk_errors.saturating_add(1);
+                if first_walk_error.is_none() {
+                    first_walk_error =
+                        Some("skipped non-regular file during discovery".to_string());
+                }
                 continue;
             }
-            let rel_str = e
-                .path()
-                .strip_prefix(path)
-                .ok()
-                .map(|r| r.to_string_lossy());
+            if !explicit_tool_results_root
+                && crate::safety::source_context::path_contains_private_discovery_state(entry_path)
+            {
+                continue;
+            }
+            if has_relative_noise_component(path, entry_path, &["target", ".git", "node_modules"]) {
+                continue;
+            }
+            let Some((file_name, entry_path_str)) =
+                strict_builtin_entry_utf8(e.file_name(), entry_path)
+            else {
+                walk_errors = walk_errors.saturating_add(1);
+                if first_walk_error.is_none() {
+                    first_walk_error = Some("skipped non-UTF-8 file path".to_string());
+                }
+                continue;
+            };
+            let rel_str = entry_path.strip_prefix(path).ok().and_then(|r| r.to_str());
             if let Some(ref glob) = include_glob {
-                let matches_name = glob.matches(&file_name);
-                let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+                let matches_name = glob.matches(file_name);
+                let matches_rel = rel_str.is_some_and(|r| glob.matches(r));
                 if !matches_name && !matches_rel {
                     continue;
                 }
             }
             if let Some(ref glob) = exclude_glob {
-                let matches_name = glob.matches(&file_name);
-                let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+                let matches_name = glob.matches(file_name);
+                let matches_rel = rel_str.is_some_and(|r| glob.matches(r));
                 if matches_name || matches_rel {
                     continue;
                 }
             }
-            collected.push(e.path().to_path_buf());
+            collected.push((entry_path.to_path_buf(), entry_path_str.to_string()));
         }
         collected
     };
@@ -1093,15 +1306,15 @@ fn run_builtin_grep(
     // Enforce the per-file path policy on every discovered file: a denied
     // subdirectory inside an allowed root must not be searched or read (the
     // root itself was validated before the walk).
-    let files: Vec<_> = files
+    let files: Vec<(PathBuf, String)> = files
         .into_iter()
-        .filter(|p| match safety {
-            Some(s) => validate_tool_path(&p.to_string_lossy(), s).is_ok(),
+        .filter(|(_, p_str)| match safety {
+            Some(s) => validate_tool_path(p_str, s).is_ok(),
             None => true,
         })
         .collect();
 
-    for file_path in files {
+    for (file_path, file_path_str) in files {
         if explicit_tool_results_root && !is_workspace_tool_results_path(&file_path) {
             continue;
         }
@@ -1109,10 +1322,8 @@ fn run_builtin_grep(
             if exact_file || explicit_tool_results_root {
                 match safety {
                     Some(s) => {
-                        let validated = crate::tools::file::open_checked_regular_with_path(
-                            &file_path.to_string_lossy(),
-                            s,
-                        )?;
+                        let validated =
+                            crate::tools::file::open_checked_regular_with_path(&file_path_str, s)?;
                         read_handle_to_string_capped(validated.file, MAX_SOURCE_READ_SIZE)
                     }
                     None => {
@@ -1123,7 +1334,9 @@ fn run_builtin_grep(
                     }
                 }
             } else {
-                crate::safety::source_context::read_broad_discovery_utf8_detailed(&file_path)
+                crate::safety::source_context::read_broad_discovery_utf8_detailed_in_root(
+                    path, &file_path,
+                )
             }
         }) {
             Ok(c) => c,
@@ -1166,7 +1379,7 @@ fn run_builtin_grep(
                     };
 
                     matches.push(GrepMatch {
-                        file: file_path.to_string_lossy().to_string(),
+                        file: file_path_str.clone(),
                         line: (line_num + 1) as u32,
                         column: (m.start() + 1) as u32,
                         content: redacted_lines[line_num].clone(),
@@ -1517,6 +1730,10 @@ mod private_state_walk_tests {
         .expect("builtin broad grep");
         assert_eq!(builtin.matches.len(), 1, "{:?}", builtin.matches);
         assert!(builtin.matches[0].file.ends_with("visible.txt"));
+        assert!(
+            builtin.unreadable_files >= 1,
+            "omitted hard link must mark builtin grep corpus incomplete: {builtin:?}"
+        );
 
         assert!(
             run_builtin_grep(
@@ -1550,6 +1767,10 @@ mod private_state_walk_tests {
             .expect("external broad grep");
             assert_eq!(external.matches.len(), 1, "{:?}", external.matches);
             assert!(external.matches[0].file.ends_with("visible.txt"));
+            assert!(
+                external.unreadable_files >= 1,
+                "omitted hard link must mark external grep corpus incomplete: {external:?}"
+            );
 
             assert!(
                 run_ripgrep(
@@ -1633,6 +1854,10 @@ mod private_state_walk_tests {
         )
         .expect("builtin symlink grep");
         assert!(builtin.matches.is_empty(), "{:?}", builtin.matches);
+        assert!(
+            builtin.walk_errors >= 1,
+            "skipped top-level symlink must mark builtin corpus incomplete: {builtin:?}"
+        );
 
         if rg_available() {
             let external = run_ripgrep(
@@ -1648,6 +1873,10 @@ mod private_state_walk_tests {
             )
             .expect("external symlink grep");
             assert!(external.matches.is_empty(), "{:?}", external.matches);
+            assert!(
+                external.walk_errors >= 1,
+                "skipped top-level symlink must mark external corpus incomplete: {external:?}"
+            );
         }
     }
 

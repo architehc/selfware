@@ -12,6 +12,23 @@ use std::time::Instant;
 use crate::api::{ApiClient, Message, ThinkingMode, Usage};
 use crate::config::Config;
 
+/// System schema prompt sent on every grounded review call.
+pub const REVIEW_SYSTEM_PROMPT: &str =
+    "You are a code-review engine. Use only the supplied evidence for \
+    claims. A `Workspace orientation` section may precede the question: \
+    it is a non-citeable map of the codebase's architecture and public \
+    symbols, for navigation only — never cite it, and ground every claim \
+    in a supplied evidence ID. \
+    Return one JSON object and no markdown. Schema: \
+    {\"claims\":[{\"text\":string,\"evidence_ids\":[string]}],\
+    \"recommendations\":[{\"title\":string,\"rationale\":string,\
+    \"evidence_ids\":[string],\"hops\":[{\"order\":number,\
+    \"action\":string,\"target\":string,\"evidence_ids\":[string],\
+    \"verification\":string}]}]}. Every item and hop must cite at least \
+    one supplied evidence ID. Every recommendation must contain at least \
+    two valid action hops numbered contiguously from 1. If evidence is \
+    insufficient, omit the item.";
+
 /// Repair instruction appended as a user message after one malformed reply
 /// (spec §2.1). The original system + user messages and the assistant's
 /// malformed reply are kept as context.
@@ -248,26 +265,66 @@ fn trust_classification(path: &str) -> &'static str {
     }
 }
 
+/// Redact a single evidence chunk for model-facing serialization.
+pub(crate) fn redact_chunk_for_model(chunk: &GroundingEvidence) -> GroundingEvidence {
+    use crate::safety::redact::{redact_for_model, RedactionContext};
+    let context = if chunk.path.ends_with(".rs") {
+        RedactionContext::RustSource
+    } else {
+        RedactionContext::Generic
+    };
+    let redaction = redact_for_model(&chunk.excerpt, context);
+    GroundingEvidence {
+        excerpt: redaction.content,
+        ..chunk.clone()
+    }
+}
+
 /// The evidence as the model may see it: each excerpt through the
 /// model-facing redactor (`.rs` as Rust source), secret values replaced by
 /// inline `[REDACTED:<kind>]` markers, line structure intact.
-fn redacted_for_model(evidence: &[GroundingEvidence]) -> Vec<GroundingEvidence> {
-    use crate::safety::redact::{redact_for_model, RedactionContext};
-    evidence
-        .iter()
-        .map(|chunk| {
-            let context = if chunk.path.ends_with(".rs") {
-                RedactionContext::RustSource
-            } else {
-                RedactionContext::Generic
-            };
-            let redaction = redact_for_model(&chunk.excerpt, context);
-            GroundingEvidence {
-                excerpt: redaction.content,
-                ..chunk.clone()
-            }
-        })
-        .collect()
+pub(crate) fn redacted_for_model(evidence: &[GroundingEvidence]) -> Vec<GroundingEvidence> {
+    evidence.iter().map(redact_chunk_for_model).collect()
+}
+
+/// Format the exact user prompt sent by [`GroundedAssistant::review_with_orientation`],
+/// applying model-facing secret redaction to both orientation and evidence excerpts.
+pub(crate) fn format_review_user_prompt(
+    question: &str,
+    evidence: &[GroundingEvidence],
+    orientation: Option<&str>,
+) -> Result<String> {
+    let evidence_json = serde_json::to_string_pretty(&redacted_for_model(evidence))?;
+    let redacted_orientation = orientation
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(redact_secrets);
+    Ok(match redacted_orientation.as_deref() {
+        Some(text) => format!(
+            "Workspace orientation (background, not citeable):\n{}\n\nQuestion:\n{}\n\nGrounding evidence:\n{}",
+            text,
+            question.trim(),
+            evidence_json
+        ),
+        None => format!(
+            "Question:\n{}\n\nGrounding evidence:\n{}",
+            question.trim(),
+            evidence_json
+        ),
+    })
+}
+
+/// Build the exact initial `[system, user]` messages sent by grounded review.
+pub(crate) fn build_review_messages(
+    question: &str,
+    evidence: &[GroundingEvidence],
+    orientation: Option<&str>,
+) -> Result<Vec<Message>> {
+    let user = format_review_user_prompt(question, evidence, orientation)?;
+    Ok(vec![
+        Message::system(REVIEW_SYSTEM_PROMPT),
+        Message::user(user),
+    ])
 }
 
 /// Scan what is about to reach the model. High-severity findings in content
@@ -447,7 +504,10 @@ impl GroundedAssistant {
         })
     }
 
-    fn verify_prompt_fits_window(&self, messages: &[Message]) -> Result<(), ReviewProtocolError> {
+    pub(crate) fn verify_prompt_fits_window(
+        &self,
+        messages: &[Message],
+    ) -> Result<(), ReviewProtocolError> {
         let prompt_tokens =
             crate::api::estimate_request_message_tokens(messages, ThinkingMode::Disabled);
         if prompt_tokens.saturating_add(self.effective_max_tokens) > self.context_length {
@@ -458,6 +518,26 @@ impl GroundedAssistant {
             });
         }
         Ok(())
+    }
+
+    pub fn context_length(&self) -> usize {
+        self.context_length
+    }
+
+    pub fn effective_max_tokens(&self) -> usize {
+        self.effective_max_tokens
+    }
+
+    pub(crate) fn estimate_freeform_prompt_tokens(system: &str, user: &str) -> usize {
+        let redacted_user = redact_secrets(user);
+        let messages = [Message::system(system), Message::user(redacted_user)];
+        crate::api::estimate_request_message_tokens(&messages, ThinkingMode::Disabled)
+    }
+
+    pub(crate) fn freeform_fits_window(&self, system: &str, user: &str) -> bool {
+        let redacted_user = redact_secrets(user);
+        let messages = [Message::system(system), Message::user(redacted_user)];
+        self.verify_prompt_fits_window(&messages).is_ok()
     }
 
     pub fn configured_model(&self) -> &str {
@@ -532,63 +612,28 @@ impl GroundedAssistant {
         // Trust gate: scan what is about to reach the model. High-severity
         // findings in non-trusted content refuse the send before any API call.
         let mut trust_gate = gate_evidence_trust(&evidence)?;
-        let redacted_orientation = match orientation {
-            Some(text) if !text.trim().is_empty() => {
-                let orientation_gate = gate_evidence_trust(&[GroundingEvidence {
-                    id: "ORIENTATION".to_string(),
-                    path: "workspace_orientation".to_string(),
-                    start_line: 1,
-                    end_line: text.lines().count().max(1),
-                    excerpt: text.to_string(),
-                    content_hash: String::new(),
-                    source: "workspace_snapshot".to_string(),
-                }])?;
-                trust_gate.findings += orientation_gate.findings;
-                trust_gate.worst_risk_score = trust_gate
-                    .worst_risk_score
-                    .max(orientation_gate.worst_risk_score);
-                Some(redact_secrets(text.trim()))
-            }
-            _ => None,
-        };
+        if let Some(text) = orientation.filter(|text| !text.trim().is_empty()) {
+            let orientation_gate = gate_evidence_trust(&[GroundingEvidence {
+                id: "ORIENTATION".to_string(),
+                path: "workspace_orientation".to_string(),
+                start_line: 1,
+                end_line: text.lines().count().max(1),
+                excerpt: text.to_string(),
+                content_hash: String::new(),
+                source: "workspace_snapshot".to_string(),
+            }])?;
+            trust_gate.findings += orientation_gate.findings;
+            trust_gate.worst_risk_score = trust_gate
+                .worst_risk_score
+                .max(orientation_gate.worst_risk_score);
+        }
 
         // Secret values never reach the model (0.9.5 Rule 5 sweep: this path
         // sent workspace excerpts unredacted). Model-facing redaction keeps
         // every line, so cited line numbers stay valid; the stored evidence
         // (hashes, citation checks) is untouched.
-        let evidence_json = serde_json::to_string_pretty(&redacted_for_model(&evidence))?;
-        let system = Message::system(
-            "You are a code-review engine. Use only the supplied evidence for \
-             claims. A `Workspace orientation` section may precede the question: \
-             it is a non-citeable map of the codebase's architecture and public \
-             symbols, for navigation only — never cite it, and ground every claim \
-             in a supplied evidence ID. \
-             Return one JSON object and no markdown. Schema: \
-             {\"claims\":[{\"text\":string,\"evidence_ids\":[string]}],\
-             \"recommendations\":[{\"title\":string,\"rationale\":string,\
-             \"evidence_ids\":[string],\"hops\":[{\"order\":number,\
-             \"action\":string,\"target\":string,\"evidence_ids\":[string],\
-             \"verification\":string}]}]}. Every item and hop must cite at least \
-             one supplied evidence ID. Every recommendation must contain at least \
-             two valid action hops numbered contiguously from 1. If evidence is \
-             insufficient, omit the item.",
-        );
-        let user = Message::user(match redacted_orientation.as_deref() {
-            Some(text) => format!(
-                "Workspace orientation (background, not citeable):\n{}\n\nQuestion:\n{}\n\nGrounding evidence:\n{}",
-                text,
-                question.trim(),
-                evidence_json
-            ),
-            None => format!(
-                "Question:\n{}\n\nGrounding evidence:\n{}",
-                question.trim(),
-                evidence_json
-            ),
-        });
-
         let started = Instant::now();
-        let mut messages = vec![system, user];
+        let mut messages = build_review_messages(question, &evidence, orientation)?;
         // One budgeted repair, no loops: attempt 0 is the original call;
         // attempt 1 reuses the same token budget with the malformed reply and
         // the repair instruction appended. A second parse failure is final.
@@ -614,23 +659,22 @@ impl GroundedAssistant {
                 )
                 .await
                 .context("grounded model review failed")?;
-            if chat_meta.prompt_floor_verified == Some(false) {
+            let expected_floor = crate::api::types::expected_prompt_floor_for(sent_prompt_tokens);
+            if chat_meta.prompt_floor_verified == Some(false)
+                || (expected_floor.is_some() && chat_meta.prompt_floor_verified != Some(true))
+            {
                 prompt_floor_verified = false;
             }
-            if response.usage.effective_prompt_tokens_for_floor() > 0 {
-                if let Some(floor) =
-                    crate::api::types::expected_prompt_floor_for(sent_prompt_tokens)
-                {
-                    if !response.usage.verifies_prompt_floor(floor) {
-                        prompt_floor_verified = false;
-                        tracing::warn!(
-                            model = %response.model,
-                            reported_prompt_tokens = response.usage.prompt_tokens,
-                            effective_prompt_tokens = response.usage.effective_prompt_tokens_for_floor(),
-                            expected_prompt_floor = floor,
-                            "Grounded review response failed prompt-floor verification"
-                        );
-                    }
+            if let Some(floor) = expected_floor {
+                if !response.usage.verifies_prompt_floor(floor) {
+                    prompt_floor_verified = false;
+                    tracing::warn!(
+                        model = %response.model,
+                        reported_prompt_tokens = response.usage.prompt_tokens,
+                        effective_prompt_tokens = response.usage.effective_prompt_tokens_for_floor(),
+                        expected_prompt_floor = floor,
+                        "Grounded review response failed prompt-floor verification"
+                    );
                 }
             }
             {

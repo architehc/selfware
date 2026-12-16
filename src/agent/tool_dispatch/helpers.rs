@@ -403,15 +403,14 @@ pub(crate) fn extract_explicit_requested_tools<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    use parking_lot::Mutex;
     use std::collections::HashMap;
-    use std::sync::LazyLock;
+    use std::sync::{LazyLock, Mutex};
 
     static CACHE: LazyLock<Mutex<HashMap<String, Vec<regex::Regex>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     let mut required = std::collections::BTreeSet::new();
-    let mut cache = CACHE.lock();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
 
     for tool_name in tool_names {
         let regexes = cache.entry(tool_name.to_string()).or_insert_with(|| {
@@ -781,10 +780,263 @@ pub(crate) fn contains_shell_command_marker(haystack: &str, marker: &str) -> boo
     false
 }
 
+/// Fold POSIX `\` + `<LF>` (`0x5c 0x0a`) line continuations everywhere outside
+/// single quotes (`'...'`), ANSI-C quotes (`$'...'`), and `#` comments.
+///
+/// In POSIX `sh` and `bash`, `\` immediately followed by `\n` is removed before
+/// token recognition, operator splitting, or substitution parsing (`"$\n(cmd)"`
+/// with a backslash before `\n` joins into `"$(cmd)"`, `find . \<LF>-delete`
+/// joins into `find . -delete`), whereas `\` followed by `\r\n` escapes only
+/// `\r` and leaves `\n` as a command separator.
+pub(crate) fn fold_posix_backslash_lf_continuations(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.contains("\\\n") {
+        return std::borrow::Cow::Borrowed(command);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FoldContext {
+        SingleQuote,
+        AnsiCQuote,
+        DoubleQuote,
+        CommandSub { paren_depth: usize },
+    }
+
+    fn skip_bs_lf(chars: &[char], mut idx: usize) -> usize {
+        while chars.get(idx) == Some(&'\\') && chars.get(idx + 1) == Some(&'\n') {
+            idx += 2;
+        }
+        idx
+    }
+
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut stack: Vec<FoldContext> = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        match stack.last().copied() {
+            Some(FoldContext::SingleQuote) => {
+                if c == '\'' {
+                    stack.pop();
+                }
+                out.push(c);
+                i += 1;
+            }
+            Some(FoldContext::AnsiCQuote) => {
+                if c == '\\' {
+                    out.push('\\');
+                    if let Some(&next) = chars.get(i + 1) {
+                        out.push(next);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    if c == '\'' {
+                        stack.pop();
+                    }
+                    out.push(c);
+                    i += 1;
+                }
+            }
+            Some(FoldContext::DoubleQuote) => {
+                if c == '\\' {
+                    if chars.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                    } else if let Some(&next) = chars.get(i + 1) {
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                    } else {
+                        out.push('\\');
+                        i += 1;
+                    }
+                } else if c == '"' {
+                    stack.pop();
+                    out.push('"');
+                    i += 1;
+                } else if c == '$' {
+                    let next_idx = skip_bs_lf(&chars, i + 1);
+                    if chars.get(next_idx) == Some(&'(') {
+                        stack.push(FoldContext::CommandSub { paren_depth: 1 });
+                        out.push('$');
+                        out.push('(');
+                        i = next_idx + 1;
+                    } else {
+                        out.push('$');
+                        i += 1;
+                    }
+                } else {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+            Some(FoldContext::CommandSub { paren_depth }) => {
+                if c == '#'
+                    && (out.is_empty()
+                        || out.ends_with([' ', '\t', '\n', '\r', ';', '|', '&', '(']))
+                {
+                    while i < chars.len() && chars[i] != '\n' {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == '\\' {
+                    if chars.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                    } else if let Some(&next) = chars.get(i + 1) {
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                    } else {
+                        out.push('\\');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == '$' {
+                    let next_idx = skip_bs_lf(&chars, i + 1);
+                    match chars.get(next_idx).copied() {
+                        Some('\'') => {
+                            stack.push(FoldContext::AnsiCQuote);
+                            out.push('$');
+                            out.push('\'');
+                            i = next_idx + 1;
+                            continue;
+                        }
+                        Some('"') => {
+                            stack.push(FoldContext::DoubleQuote);
+                            out.push('$');
+                            out.push('"');
+                            i = next_idx + 1;
+                            continue;
+                        }
+                        Some('(') => {
+                            stack.push(FoldContext::CommandSub { paren_depth: 1 });
+                            out.push('$');
+                            out.push('(');
+                            i = next_idx + 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                match c {
+                    '\'' => {
+                        stack.push(FoldContext::SingleQuote);
+                        out.push('\'');
+                        i += 1;
+                    }
+                    '"' => {
+                        stack.push(FoldContext::DoubleQuote);
+                        out.push('"');
+                        i += 1;
+                    }
+                    '(' => {
+                        if let Some(FoldContext::CommandSub { paren_depth: d }) = stack.last_mut() {
+                            *d += 1;
+                        }
+                        out.push('(');
+                        i += 1;
+                    }
+                    ')' => {
+                        if paren_depth <= 1 {
+                            stack.pop();
+                        } else if let Some(FoldContext::CommandSub { paren_depth: d }) =
+                            stack.last_mut()
+                        {
+                            *d -= 1;
+                        }
+                        out.push(')');
+                        i += 1;
+                    }
+                    _ => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            None => {
+                if c == '#'
+                    && (out.is_empty()
+                        || out.ends_with([' ', '\t', '\n', '\r', ';', '|', '&', '(']))
+                {
+                    while i < chars.len() && chars[i] != '\n' {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == '\\' {
+                    if chars.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                    } else if let Some(&next) = chars.get(i + 1) {
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                    } else {
+                        out.push('\\');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == '$' {
+                    let next_idx = skip_bs_lf(&chars, i + 1);
+                    match chars.get(next_idx).copied() {
+                        Some('\'') => {
+                            stack.push(FoldContext::AnsiCQuote);
+                            out.push('$');
+                            out.push('\'');
+                            i = next_idx + 1;
+                            continue;
+                        }
+                        Some('"') => {
+                            stack.push(FoldContext::DoubleQuote);
+                            out.push('$');
+                            out.push('"');
+                            i = next_idx + 1;
+                            continue;
+                        }
+                        Some('(') => {
+                            stack.push(FoldContext::CommandSub { paren_depth: 1 });
+                            out.push('$');
+                            out.push('(');
+                            i = next_idx + 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                match c {
+                    '\'' => {
+                        stack.push(FoldContext::SingleQuote);
+                        out.push('\'');
+                        i += 1;
+                    }
+                    '"' => {
+                        stack.push(FoldContext::DoubleQuote);
+                        out.push('"');
+                        i += 1;
+                    }
+                    _ => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    std::borrow::Cow::Owned(out)
+}
+
 pub(crate) fn has_file_redirect(command: &str) -> bool {
     let stripped =
         crate::safety::checker::validation::strip_non_shell_redirect_heredoc_bodies(command);
-    let chars: Vec<char> = stripped.chars().collect();
+    let folded = fold_posix_backslash_lf_continuations(&stripped);
+    let chars: Vec<char> = folded.chars().collect();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -834,7 +1086,795 @@ pub(crate) fn has_file_redirect(command: &str) -> bool {
     false
 }
 
-/// Split a command on shell operators, ignoring operators inside quotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellScanContext {
+    SingleQuote,
+    DoubleQuote,
+    CommandSub { paren_depth: usize },
+    Backtick,
+}
+
+/// Copy a backslash and at most one escaped character into `out`.
+///
+/// In POSIX sh and bash, ONLY `\` immediately followed by `\n` continues a
+/// line. When `\` precedes `\r\n`, it escapes only `\r`, leaving `\n` as an
+/// unquoted newline command separator for the outer scanner.
+fn push_escaped_shell_char(chars: &[char], i: &mut usize, out: &mut String) {
+    out.push('\\');
+    if let Some(&next) = chars.get(*i + 1) {
+        out.push(next);
+        *i += 2;
+    } else {
+        *i += 1;
+    }
+}
+
+fn trim_unescaped_shell_whitespace(s: &str) -> &str {
+    let s = s.trim_start();
+    let mut end = s.len();
+    while end > 0 {
+        let Some(ch) = s[..end].chars().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        let ch_start = end - ch.len_utf8();
+        let backslashes = s[..ch_start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if !backslashes.is_multiple_of(2) {
+            break;
+        }
+        end = ch_start;
+    }
+    &s[..end]
+}
+
+/// Consume one character (or escape / `$(` / `<(` / `>(` opener) when inside
+/// quotes, command/process substitutions, or backticks, or when entering one at
+/// top level. Returns `false` only when `stack` is empty and `chars[*i]` is an
+/// unquoted top-level character that the caller may treat as a command
+/// separator.
+fn consume_nested_shell_context(
+    chars: &[char],
+    i: &mut usize,
+    stack: &mut Vec<ShellScanContext>,
+    out: &mut String,
+) -> bool {
+    let c = chars[*i];
+    match stack.last().copied() {
+        Some(ShellScanContext::SingleQuote) => {
+            if c == '\'' {
+                stack.pop();
+            }
+            out.push(c);
+            *i += 1;
+            true
+        }
+        Some(ShellScanContext::Backtick) => {
+            if c == '\\' {
+                push_escaped_shell_char(chars, i, out);
+                return true;
+            }
+            if c == '`' {
+                stack.pop();
+            }
+            out.push(c);
+            *i += 1;
+            true
+        }
+        Some(ShellScanContext::DoubleQuote) => {
+            if c == '\\' {
+                push_escaped_shell_char(chars, i, out);
+                return true;
+            }
+            if c == '"' {
+                stack.pop();
+                out.push(c);
+                *i += 1;
+                return true;
+            }
+            if c == '$' && chars.get(*i + 1) == Some(&'(') {
+                stack.push(ShellScanContext::CommandSub { paren_depth: 1 });
+                out.push('$');
+                out.push('(');
+                *i += 2;
+                return true;
+            }
+            if c == '`' {
+                stack.push(ShellScanContext::Backtick);
+                out.push(c);
+                *i += 1;
+                return true;
+            }
+            out.push(c);
+            *i += 1;
+            true
+        }
+        Some(ShellScanContext::CommandSub { paren_depth }) => {
+            if c == '\\' {
+                push_escaped_shell_char(chars, i, out);
+                return true;
+            }
+            match c {
+                '\'' => {
+                    stack.push(ShellScanContext::SingleQuote);
+                    out.push(c);
+                    *i += 1;
+                }
+                '"' => {
+                    stack.push(ShellScanContext::DoubleQuote);
+                    out.push(c);
+                    *i += 1;
+                }
+                '`' => {
+                    stack.push(ShellScanContext::Backtick);
+                    out.push(c);
+                    *i += 1;
+                }
+                '$' | '<' | '>' if chars.get(*i + 1) == Some(&'(') => {
+                    stack.push(ShellScanContext::CommandSub { paren_depth: 1 });
+                    out.push(c);
+                    out.push('(');
+                    *i += 2;
+                }
+                '(' => {
+                    if let Some(ShellScanContext::CommandSub { paren_depth: d }) = stack.last_mut()
+                    {
+                        *d += 1;
+                    }
+                    out.push(c);
+                    *i += 1;
+                }
+                ')' => {
+                    if paren_depth <= 1 {
+                        stack.pop();
+                    } else if let Some(ShellScanContext::CommandSub { paren_depth: d }) =
+                        stack.last_mut()
+                    {
+                        *d -= 1;
+                    }
+                    out.push(c);
+                    *i += 1;
+                }
+                _ => {
+                    out.push(c);
+                    *i += 1;
+                }
+            }
+            true
+        }
+        None => match c {
+            '\\' => {
+                push_escaped_shell_char(chars, i, out);
+                true
+            }
+            '\'' => {
+                stack.push(ShellScanContext::SingleQuote);
+                out.push(c);
+                *i += 1;
+                true
+            }
+            '"' => {
+                stack.push(ShellScanContext::DoubleQuote);
+                out.push(c);
+                *i += 1;
+                true
+            }
+            '`' => {
+                stack.push(ShellScanContext::Backtick);
+                out.push(c);
+                *i += 1;
+                true
+            }
+            '$' | '<' | '>' if chars.get(*i + 1) == Some(&'(') => {
+                stack.push(ShellScanContext::CommandSub { paren_depth: 1 });
+                out.push(c);
+                out.push('(');
+                *i += 2;
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// True when `segment` contains an unescaped Bourne-shell command substitution
+/// (`$(` or backtick `` ` ``) outside single quotes, or an unquoted process
+/// substitution (`<(` or `>(`) outside both single and double quotes.
+/// Double quotes do NOT suppress `$(...)` or `` `...` `` in Bourne shell
+/// (`echo "$(python3 fix.py)"` still executes `python3 fix.py`), whereas
+/// process substitution is only expanded when `<(` / `>(` is unquoted, and
+/// single quotes (`'$(...)'`, `'<(...)'`) make all of them literal text.
+pub(crate) fn segment_has_command_substitution(segment: &str) -> bool {
+    let folded = fold_posix_backslash_lf_continuations(segment);
+    let chars: Vec<char> = folded.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            '\\' if !in_single => {
+                i += 2;
+            }
+            '`' if !in_single => return true,
+            '$' if !in_single && chars.get(i + 1) == Some(&'(') => return true,
+            '<' | '>' if !in_single && !in_double && chars.get(i + 1) == Some(&'(') => {
+                return true;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn tokenize_shell_words_unquoted(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if c == '\\' {
+                if let Some(&next) = chars.get(i + 1) {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => {
+                in_word = true;
+                if let Some(&next) = chars.get(i + 1) {
+                    cur.push(next);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                in_single = true;
+                i += 1;
+            }
+            '"' => {
+                in_word = true;
+                in_double = true;
+                i += 1;
+            }
+            '(' | ')' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                words.push(c.to_string());
+                i += 1;
+            }
+            '#' if !in_word => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ws if ws.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                i += 1;
+            }
+            other => {
+                in_word = true;
+                cur.push(other);
+                i += 1;
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+fn has_short_option_char(args: &[String], flag: char) -> bool {
+    args.iter()
+        .map(String::as_str)
+        .take_while(|t| *t != "--")
+        .filter(|t| t.starts_with('-') && !t.starts_with("--") && t.len() > 1)
+        .flat_map(|t| t[1..].chars())
+        .any(|c| c == flag)
+}
+
+fn has_long_option_or_abbrev(args: &[String], name: &str) -> bool {
+    args.iter()
+        .map(String::as_str)
+        .take_while(|t| *t != "--")
+        .filter_map(|t| t.strip_prefix("--"))
+        .map(|t| t.split('=').next().unwrap_or(t))
+        .any(|opt| {
+            let opt_lower = opt.to_ascii_lowercase();
+            opt_lower == name || (opt_lower.len() >= 3 && name.starts_with(&opt_lower))
+        })
+}
+
+fn uniq_non_option_operands(args: &[String]) -> usize {
+    let mut count = 0usize;
+    let mut after_dd = false;
+    let mut idx = 0usize;
+    while let Some(tok) = args.get(idx).map(String::as_str) {
+        if after_dd {
+            count += 1;
+            idx += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_dd = true;
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            if !tok.starts_with("--") {
+                let chars: Vec<char> = tok[1..].chars().collect();
+                if chars
+                    .iter()
+                    .position(|c| matches!(*c, 'f' | 's' | 'w'))
+                    .is_some_and(|pos| pos + 1 == chars.len())
+                {
+                    idx += 2;
+                    continue;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        count += 1;
+        idx += 1;
+    }
+    count
+}
+
+fn consume_sed_delimited(chars: &[char], mut idx: usize, delim: char) -> Option<usize> {
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ch == '\\' {
+            idx += 2;
+            continue;
+        }
+        if ch == delim {
+            return Some(idx + 1);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn consume_sed_address(chars: &[char], mut idx: usize) -> Option<usize> {
+    while idx < chars.len() && matches!(chars[idx], ' ' | '\t') {
+        idx += 1;
+    }
+    let ch = *chars.get(idx)?;
+    if ch == '$' {
+        return Some(idx + 1);
+    }
+    if ch.is_ascii_digit() || matches!(ch, '+' | '~') {
+        idx += 1;
+        while idx < chars.len() && (chars[idx].is_ascii_digit() || chars[idx] == '~') {
+            idx += 1;
+        }
+        return Some(idx);
+    }
+    if ch == '/' {
+        return consume_sed_delimited(chars, idx + 1, '/');
+    }
+    if ch == '\\' {
+        let delim = *chars.get(idx + 1)?;
+        return consume_sed_delimited(chars, idx + 2, delim);
+    }
+    None
+}
+
+/// Fail-closed parser for `sed -n` scripts: allows read-only inspection/pattern
+/// commands (`p`, `P`, `=`, `l`, `q`, `Q`, `d`, `D`, `n`, `N`, `h`, `H`, `g`,
+/// `G`, `x`, `y`, `:`, `b`, `t`, `T`, `#`, `{`, `}`, and `s///` without `w`/`W`/`e`
+/// flags) while rejecting any file-write or shell-exec command (`w`, `W`, `e`,
+/// `r`, `R`, `a`, `i`, `c`, `v`, `s///w`, `s///e`, …).
+fn sed_script_is_observational(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && matches!(chars[i], ' ' | '\t' | ';' | '\n' | '\r' | '{' | '}') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(after_first) = consume_sed_address(&chars, i) {
+            i = after_first;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            if chars.get(i) == Some(&',') {
+                let Some(after_second) = consume_sed_address(&chars, i + 1) else {
+                    return false;
+                };
+                i = after_second;
+            }
+        } else if matches!(chars.get(i), Some('/' | '\\' | ',')) {
+            return false;
+        }
+        while i < chars.len() && matches!(chars[i], ' ' | '\t' | '!') {
+            i += 1;
+        }
+        let Some(&cmd) = chars.get(i) else {
+            return false;
+        };
+        i += 1;
+        match cmd {
+            '{' | '}' => {}
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            'p' | 'P' | '=' | 'd' | 'D' | 'n' | 'N' | 'h' | 'H' | 'g' | 'G' | 'x' => {}
+            'l' | 'q' | 'Q' => {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            ':' | 'b' | 't' | 'T' => {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '\r' | '}') {
+                    i += 1;
+                }
+            }
+            'y' => {
+                let Some(&delim) = chars.get(i) else {
+                    return false;
+                };
+                let Some(after_src) = consume_sed_delimited(&chars, i + 1, delim) else {
+                    return false;
+                };
+                let Some(after_dst) = consume_sed_delimited(&chars, after_src, delim) else {
+                    return false;
+                };
+                i = after_dst;
+            }
+            's' => {
+                let Some(&delim) = chars.get(i) else {
+                    return false;
+                };
+                let Some(after_pat) = consume_sed_delimited(&chars, i + 1, delim) else {
+                    return false;
+                };
+                let Some(after_rep) = consume_sed_delimited(&chars, after_pat, delim) else {
+                    return false;
+                };
+                i = after_rep;
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '\r' | '}') {
+                    let flag = chars[i];
+                    if matches!(flag, ' ' | '\t') {
+                        i += 1;
+                        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                            i += 1;
+                        }
+                        if i < chars.len() && !matches!(chars[i], ';' | '\n' | '\r' | '}') {
+                            return false;
+                        }
+                        break;
+                    }
+                    if !(flag.is_ascii_digit()
+                        || matches!(flag, 'p' | 'P' | 'g' | 'i' | 'I' | 'm' | 'M'))
+                    {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            // Reject `w`, `W`, `e`, `r`, `R`, `a`, `i`, `c`, `v`, and any unknown command.
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn sed_args_are_observational(raw_args: &[String]) -> bool {
+    if has_short_option_char(raw_args, 'i')
+        || has_short_option_char(raw_args, 'f')
+        || has_long_option_or_abbrev(raw_args, "in-place")
+        || has_long_option_or_abbrev(raw_args, "file")
+    {
+        return false;
+    }
+    let mut saw_quiet = false;
+    let mut explicit_script = false;
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut after_dd = false;
+    let mut idx = 0usize;
+
+    while let Some(tok) = raw_args.get(idx).map(String::as_str) {
+        if after_dd {
+            if !explicit_script && scripts.is_empty() {
+                scripts.push(tok);
+            }
+            idx += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_dd = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(long) = tok.strip_prefix("--") {
+            let (opt, val) = match long.split_once('=') {
+                Some((o, v)) => (o.to_ascii_lowercase(), Some(v)),
+                None => (long.to_ascii_lowercase(), None),
+            };
+            if opt == "quiet"
+                || opt == "silent"
+                || (opt.len() >= 3 && ("quiet".starts_with(&opt) || "silent".starts_with(&opt)))
+            {
+                saw_quiet = true;
+                idx += 1;
+                continue;
+            }
+            if opt == "expression" || (opt.len() >= 3 && "expression".starts_with(&opt)) {
+                explicit_script = true;
+                if let Some(s) = val {
+                    scripts.push(s);
+                    idx += 1;
+                } else {
+                    let Some(next) = raw_args.get(idx + 1).map(String::as_str) else {
+                        return false;
+                    };
+                    scripts.push(next);
+                    idx += 2;
+                }
+                continue;
+            }
+            if matches!(
+                opt.as_str(),
+                "regexp-extended" | "posix" | "sandbox" | "null-data" | "unbuffered" | "separate"
+            ) {
+                idx += 1;
+                continue;
+            }
+            if opt.starts_with("line-length") {
+                idx += if val.is_some() { 1 } else { 2 };
+                continue;
+            }
+            return false;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            let mut consumed_next = false;
+            for (byte_pos, ch) in tok[1..].char_indices() {
+                match ch {
+                    'n' => saw_quiet = true,
+                    'E' | 'r' | 'u' | 'z' | 's' | 'b' => {}
+                    'l' => {
+                        let rest = &tok[1 + byte_pos + ch.len_utf8()..];
+                        if rest.chars().all(|c| c.is_ascii_digit()) {
+                            break;
+                        }
+                    }
+                    'e' => {
+                        explicit_script = true;
+                        let rest = &tok[1 + byte_pos + ch.len_utf8()..];
+                        if !rest.is_empty() {
+                            scripts.push(rest);
+                        } else {
+                            let Some(next) = raw_args.get(idx + 1).map(String::as_str) else {
+                                return false;
+                            };
+                            scripts.push(next);
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            idx += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        if !explicit_script && scripts.is_empty() {
+            scripts.push(tok);
+        }
+        idx += 1;
+    }
+
+    saw_quiet && !scripts.is_empty() && scripts.into_iter().all(sed_script_is_observational)
+}
+
+fn git_invocation_has_write_or_exec_option(raw_args: &[String]) -> bool {
+    const GIT_DANGEROUS_LONG: &[&str] = &[
+        "output",
+        "output-directory",
+        "ext-diff",
+        "textconv",
+        "open-files-in-pager",
+        "exec",
+        "exec-path",
+        "upload-pack",
+        "receive-pack",
+        "filters",
+    ];
+
+    let mut idx = 0usize;
+    while let Some(tok) = raw_args.get(idx).map(String::as_str) {
+        let lower = tok.to_ascii_lowercase();
+        if tok == "-c"
+            || (tok.starts_with("-c") && !tok.starts_with("--"))
+            || lower == "--config-env"
+            || lower.starts_with("--config-env=")
+            || lower == "--exec-path"
+            || lower.starts_with("--exec-path=")
+        {
+            return true;
+        }
+        if matches!(
+            tok,
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let Some(sub_raw) = raw_args.get(idx) else {
+        return false;
+    };
+    let sub = sub_raw.to_ascii_lowercase();
+    let rest = &raw_args[idx + 1..];
+
+    let has_dangerous_long = rest
+        .iter()
+        .map(String::as_str)
+        .take_while(|t| *t != "--")
+        .filter_map(|t| t.strip_prefix("--"))
+        .map(|t| t.split('=').next().unwrap_or(t))
+        .any(|opt| {
+            let opt_lower = opt.to_ascii_lowercase();
+            opt_lower != "text"
+                && GIT_DANGEROUS_LONG
+                    .iter()
+                    .any(|d| opt_lower == *d || (opt_lower.len() >= 3 && d.starts_with(&opt_lower)))
+        });
+    if has_dangerous_long {
+        return true;
+    }
+
+    if sub != "ls-files" && has_short_option_char(rest, 'o') {
+        return true;
+    }
+    if sub == "grep" && has_short_option_char(rest, 'O') {
+        return true;
+    }
+    if sub == "branch" {
+        let destructive_short = rest
+            .iter()
+            .map(String::as_str)
+            .take_while(|t| *t != "--")
+            .filter(|t| t.starts_with('-') && !t.starts_with("--") && t.len() > 1)
+            .flat_map(|t| t[1..].chars())
+            .any(|c| "dDmMcCfut".contains(c));
+        let destructive_long = [
+            "delete",
+            "move",
+            "copy",
+            "force",
+            "set-upstream-to",
+            "unset-upstream",
+            "edit-description",
+            "track",
+            "create-reflog",
+        ]
+        .iter()
+        .any(|o| has_long_option_or_abbrev(rest, o));
+        if destructive_short || destructive_long {
+            return true;
+        }
+        let lists = has_short_option_char(rest, 'l')
+            || has_short_option_char(rest, 'a')
+            || has_short_option_char(rest, 'r')
+            || [
+                "list",
+                "all",
+                "remotes",
+                "contains",
+                "no-contains",
+                "merged",
+                "no-merged",
+                "points-at",
+            ]
+            .iter()
+            .any(|o| has_long_option_or_abbrev(rest, o));
+        let mut non_opt = 0usize;
+        let mut after_dd = false;
+        for t in rest.iter().map(String::as_str) {
+            if after_dd {
+                non_opt += 1;
+            } else if t == "--" {
+                after_dd = true;
+            } else if !t.starts_with('-') || t == "-" {
+                non_opt += 1;
+            }
+        }
+        if !lists && non_opt > 0 {
+            return true;
+        }
+    }
+    if sub == "reflog"
+        && rest.first().is_some_and(|w| {
+            let wl = w.to_ascii_lowercase();
+            wl != "show" && !wl.starts_with('-')
+        })
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Split a command on shell operators (including unquoted newlines), ignoring
+/// operators inside quotes, `$(...)` command substitutions, `<(...)` / `>(...)`
+/// process substitutions, and backticks.
 ///
 /// Quote-awareness is not a nicety: `jq '.nodes | length' file` contains a pipe
 /// that is part of an argument, and treating it as a separator turns one
@@ -845,35 +1885,19 @@ pub(crate) fn has_file_redirect(command: &str) -> bool {
 /// `split('|')` reintroduced the very bug this function was written to fix.
 pub(crate) fn split_shell_segments(command: &str) -> Vec<String> {
     let (stripped, _) = crate::safety::checker::validation::strip_non_shell_heredoc_bodies(command);
-    let command = stripped.as_ref();
+    let folded = fold_posix_backslash_lf_continuations(stripped.as_ref());
+    let command = folded.as_ref();
     let mut segments = Vec::new();
     let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+    let mut stack = Vec::new();
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
-        if escaped {
-            current.push(c);
-            escaped = false;
-            i += 1;
+        if consume_nested_shell_context(&chars, &mut i, &mut stack, &mut current) {
             continue;
         }
+        let c = chars[i];
         match c {
-            '\\' => {
-                current.push(c);
-                escaped = true;
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                current.push(c);
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                current.push(c);
-            }
             // `&` is three different things, and an earlier revision treated
             // only the first as a separator:
             //   `&&`   — connector, separates
@@ -883,27 +1907,38 @@ pub(crate) fn split_shell_segments(command: &str) -> Vec<String> {
             // whatever followed it: `ls & python3 fix.py` stayed one segment,
             // matched the `ls` prefix, and an arbitrary script ran without
             // advancing the mutation sequence.
-            '&' if !in_single && !in_double && chars.get(i + 1) == Some(&'&') => {
-                i += 1;
+            '&' if chars.get(i + 1) == Some(&'&') => {
+                i += 2;
                 segments.push(std::mem::take(&mut current));
+                continue;
             }
-            '&' if !in_single
-                && !in_double
-                && !current.trim_end().ends_with('>')
+            '&' if !current.trim_end().ends_with('>')
                 && !current.trim_end().ends_with('<')
                 && chars.get(i + 1) != Some(&'>') =>
             {
                 // Backgrounding. The job still runs; it just runs detached.
                 segments.push(std::mem::take(&mut current));
             }
-            '|' if !in_single && !in_double => {
+            '|' => {
                 if chars.get(i + 1) == Some(&'|') {
+                    i += 2;
+                } else {
                     i += 1;
                 }
                 segments.push(std::mem::take(&mut current));
+                continue;
             }
-            ';' if !in_single && !in_double => {
+            ';' | '\n' => {
                 segments.push(std::mem::take(&mut current));
+            }
+            '\r' => {
+                if chars.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                segments.push(std::mem::take(&mut current));
+                continue;
             }
             _ => current.push(c),
         }
@@ -912,18 +1947,19 @@ pub(crate) fn split_shell_segments(command: &str) -> Vec<String> {
     segments.push(current);
     segments
         .into_iter()
-        .map(|segment| segment.trim().to_string())
+        .map(|segment| trim_unescaped_shell_whitespace(&segment).to_string())
         .filter(|segment| !segment.is_empty())
         .collect()
 }
 
 pub(crate) fn shell_command_is_observational(command: &str) -> bool {
-    let normalized = command.trim().to_lowercase();
-    if normalized.is_empty() {
+    let folded = fold_posix_backslash_lf_continuations(command);
+    let raw_trimmed = trim_unescaped_shell_whitespace(folded.as_ref());
+    if raw_trimmed.is_empty() {
         return false;
     }
 
-    if has_file_redirect(&normalized) {
+    if has_file_redirect(raw_trimmed) {
         return false;
     }
 
@@ -934,12 +1970,18 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
     // whole thing read as read-only — an arbitrary script could run without
     // advancing the mutation sequence, and a later edit would not invalidate
     // the verification that followed it. One segment cannot speak for another.
-    let segments = split_shell_segments(&normalized);
+    let segments = split_shell_segments(raw_trimmed);
     if segments.len() > 1 {
         return segments
             .iter()
             .all(|segment| shell_command_is_observational(segment));
     }
+
+    if segment_has_command_substitution(raw_trimmed) {
+        return false;
+    }
+
+    let normalized = raw_trimmed.to_lowercase();
 
     // Classification keys off the program actually run: leading `VAR=value`
     // assignments, `sudo`/`env` wrappers, and any path prefix on the runner
@@ -949,6 +1991,7 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
     // iterations re-verifying state its own test runs had "dirtied".
     // Mutating-marker scanning below still sees the raw text, so a wrapper
     // cannot launder a write.
+    let raw_run_command = strip_leading_wrappers(raw_trimmed);
     let run_command = strip_leading_wrappers(&normalized);
 
     // A plain formatter check does not write. Limit this special case to
@@ -975,7 +2018,10 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
         " -exec",
         " -execdir",
         " -ok",
+        " -okdir",
         " -fprint",
+        " -fprint0",
+        " -fprintf",
         " -fls",
         "| tee",
         " tee ",
@@ -1016,16 +2062,142 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
         return false;
     }
 
+    let raw_unquoted = tokenize_shell_words_unquoted(raw_run_command);
+    let lower_unquoted: Vec<String> = raw_unquoted
+        .iter()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let prog_lower = lower_unquoted
+        .first()
+        .map(|p| p.rsplit('/').next().unwrap_or(p.as_str()))
+        .unwrap_or("");
+    let raw_prog_args = if raw_unquoted.len() > 1 {
+        &raw_unquoted[1..]
+    } else {
+        &[]
+    };
+    let lower_prog_args = if lower_unquoted.len() > 1 {
+        &lower_unquoted[1..]
+    } else {
+        &[]
+    };
+
     // Autofix / write-in-place flags turn a read-only checker into a writer:
     // `cargo clippy --fix` matched the `cargo clippy` read-only prefix below
     // and never advanced the mutation sequence (same for `eslint --fix`,
     // `ruff check --fix`, `prettier --write`). Word-exact so
     // `grep --fixed-strings` stays read-only.
-    if words.iter().any(|word| {
-        matches!(*word, "--fix" | "--fix-only" | "--write" | "--in-place")
-            || word.starts_with("--fix=")
-    }) {
+    if words
+        .iter()
+        .copied()
+        .chain(lower_unquoted.iter().map(String::as_str))
+        .any(|word| {
+            matches!(word, "--fix" | "--fix-only" | "--write" | "--in-place")
+                || word.starts_with("--fix=")
+        })
+    {
         return false;
+    }
+
+    // Token-level mutating / external-exec flag checks on read-only prefixes so
+    // non-space whitespace (`\t`), quotes, or line continuations (`find . \<LF>-delete`,
+    // `git diff --output=out`, `git diff --ext-diff`, `tree -o out`) never slip
+    // past the prefix allowlist below.
+    match prog_lower {
+        "find" => {
+            if lower_prog_args.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                        | "-fls"
+                )
+            }) {
+                return false;
+            }
+        }
+        "git" => {
+            if git_invocation_has_write_or_exec_option(raw_prog_args) {
+                return false;
+            }
+        }
+        "tree" => {
+            if has_short_option_char(raw_prog_args, 'o')
+                || has_short_option_char(raw_prog_args, 'R')
+                || has_long_option_or_abbrev(raw_prog_args, "output")
+            {
+                return false;
+            }
+        }
+        "rg" => {
+            if lower_prog_args
+                .iter()
+                .take_while(|t| t.as_str() != "--")
+                .any(|t| t == "--pre" || t.starts_with("--pre=") || t.starts_with("--pre-glob"))
+                || has_long_option_or_abbrev(raw_prog_args, "hostname-bin")
+            {
+                return false;
+            }
+        }
+        "file" => {
+            if has_short_option_char(raw_prog_args, 'C')
+                || has_long_option_or_abbrev(raw_prog_args, "compile")
+            {
+                return false;
+            }
+        }
+        "date" => {
+            if has_short_option_char(raw_prog_args, 's')
+                || has_long_option_or_abbrev(raw_prog_args, "set")
+            {
+                return false;
+            }
+        }
+        "sed" => {
+            return sed_args_are_observational(raw_prog_args);
+        }
+        "uniq" => {
+            if uniq_non_option_operands(raw_prog_args) >= 2 {
+                return false;
+            }
+        }
+        "less" | "more" => {
+            if has_short_option_char(raw_prog_args, 'o')
+                || has_short_option_char(raw_prog_args, 'O')
+                || has_long_option_or_abbrev(raw_prog_args, "log-file")
+                || has_long_option_or_abbrev(raw_prog_args, "force-log-file")
+                || raw_prog_args
+                    .iter()
+                    .map(String::as_str)
+                    .take_while(|t| *t != "--")
+                    .any(|t| t.starts_with('+'))
+            {
+                return false;
+            }
+        }
+        "xdotool" => {
+            let Some(sub) = lower_prog_args.first().map(String::as_str) else {
+                return false;
+            };
+            let is_query = sub.starts_with("get") || sub == "search";
+            let has_chained_action = lower_prog_args[1..].iter().any(|w| {
+                let t = w.as_str();
+                t.starts_with("window")
+                    || t.starts_with("key")
+                    || t.starts_with("mouse")
+                    || t.starts_with("set_")
+                    || t.starts_with("behave")
+                    || matches!(t, "type" | "click" | "exec" | "sleep" | "selectwindow")
+            });
+            return is_query && !has_chained_action;
+        }
+        _ => {}
     }
 
     // `tsc --noEmit` type-checks without writing. Plain `tsc` emits JS, so
@@ -1049,22 +2221,17 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
         }
     }
 
-    if words.first().copied() == Some("wmctrl") {
-        let has_mutating = words[1..].iter().any(|word| {
-            word.starts_with("-r")
-                || word.starts_with("-c")
-                || word.starts_with("-s")
-                || word.starts_with("-k")
-                || word.starts_with("-a")
-                || word.starts_with("-e")
-                || word.starts_with("-b")
-                || word.starts_with("-o")
-                || word.starts_with("-n")
-                || word.starts_with("-R")
-        });
-        let has_query = words[1..]
+    if prog_lower == "wmctrl" || words.first().copied() == Some("wmctrl") {
+        let has_mutating = raw_prog_args.iter().any(|word| {
+            [
+                "-r", "-c", "-s", "-k", "-a", "-e", "-b", "-o", "-n", "-R", "-t", "-T", "-N", "-I",
+            ]
             .iter()
-            .any(|word| word.starts_with("-l") || *word == "-d" || *word == "-m");
+            .any(|f| word.starts_with(f))
+        });
+        let has_query = raw_prog_args
+            .iter()
+            .any(|word| word.starts_with("-l") || word == "-d" || word == "-m");
         return has_query && !has_mutating;
     }
 
@@ -1159,8 +2326,11 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
         "npx vitest",
         "npx ava",
         "go test",
+        "go vet",
         "mvn test",
         "mvn verify",
+        "./mvnw test",
+        "./mvnw verify",
         "gradle test",
         "./gradlew test",
         "dotnet test",
@@ -1189,7 +2359,10 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
     read_only_prefixes.iter().any(|prefix| {
         run_command == *prefix
             || (run_command.starts_with(prefix)
-                && (run_command[prefix.len()..].starts_with(' ')
+                && (run_command[prefix.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
                     || run_command[prefix.len()..].starts_with("--")))
     }) || shell_command_runs_test_script(&normalized)
 }
@@ -1309,6 +2482,10 @@ pub(crate) fn tool_call_is_opaque_mutation(name: &str, args: &serde_json::Value)
             .get("action")
             .and_then(Value::as_str)
             .is_some_and(|a| matches!(a.trim(), "list" | "status" | "logs")),
+        "schedule_run_due" => !args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -1330,6 +2507,7 @@ pub(crate) fn tool_call_is_mutating(name: &str, args: &serde_json::Value) -> boo
             | "computer_keyboard"
             | "page_control"
             | "subagent"
+            | "schedule_run_due"
     ) {
         return tool_call_is_opaque_mutation(name, args);
     }
@@ -1412,13 +2590,20 @@ const COMPILE_OR_LINT_PREFIXES: &[&str] = &[
     "npx tsc",
     "tsc ",
     "go build",
+    "go vet",
     "javac",
     "dotnet build",
     "cmake --build",
     "swift build",
     "sqlfluff lint",
     "lake build",
+    "coqc",
 ];
+
+/// Runner prefixes that launch a project executable without running a test
+/// suite (`lake exe <target>`), earning [`VerificationKind::SmokeRun`] credit
+/// rather than [`VerificationKind::TestExecution`].
+const SMOKE_RUN_PREFIXES: &[&str] = &["lake exe"];
 
 /// Every verification-runner prefix (superset of [`COMPILE_OR_LINT_PREFIXES`];
 /// the two lists are documented to drift only via that comment). Hoisted so
@@ -1451,9 +2636,12 @@ const VERIFICATION_PREFIXES: &[&str] = &[
     "tsc ",
     "go test",
     "go build",
+    "go vet",
     "javac",
     "mvn test",
     "mvn verify",
+    "./mvnw test",
+    "./mvnw verify",
     "gradle test",
     "./gradlew test",
     "dotnet build",
@@ -1567,25 +2755,78 @@ fn strip_leading_wrappers(segment: &str) -> &str {
     rest
 }
 
+fn run_command_matches_compile_prefix(run_command: &str, prefix: &str) -> bool {
+    if prefix.ends_with(' ') {
+        run_command.starts_with(prefix) || run_command == prefix.trim_end()
+    } else {
+        run_command == prefix
+            || (run_command.starts_with(prefix)
+                && run_command[prefix.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '-')))
+    }
+}
+
+fn segment_has_noop_with_exports(prior_exports: &[&str], raw_segment: &str) -> bool {
+    if segment_has_noop_verification_flag(raw_segment) {
+        return true;
+    }
+    if prior_exports.is_empty() {
+        return false;
+    }
+    let combined = format!("{} && {}", prior_exports.join(" && "), raw_segment);
+    let check_id = crate::agent::verification_scope::check_id_for("shell_exec", &combined);
+    crate::agent::verification_scope::check_id_skips_requested_tests(&check_id)
+}
+
 /// Classify a verification command by kind. `None` when it is not verification
 /// at all.
 pub(crate) fn shell_command_verification_kind(command: &str) -> Option<VerificationKind> {
     if !shell_command_is_verification(command) {
         return None;
     }
-    let normalized = command.trim().to_lowercase();
-    // A compound command is judged by its LAST runner-prefix verification
-    // segment: in `cargo check && cargo test` the tests did run. Segments
-    // that only qualify through the script-interpreter / deliverable-script
-    // FALLBACKS are not classified per segment — their tier is decided as a
-    // whole command below (a `bash deploy.sh` smoke segment must never flip
-    // a compound command to TestExecution on its own).
-    let mut kind = VerificationKind::CompileOrLint;
-    let mut saw_any = false;
-    let segments = split_shell_segments(&normalized);
-    for segment in &segments {
-        let segment = segment.trim();
-        if segment.is_empty() || !shell_command_is_verification(segment) {
+    let folded = fold_posix_backslash_lf_continuations(command);
+    let raw_trimmed = folded.trim();
+    let normalized = raw_trimmed.to_lowercase();
+    // Resolve across authoritative non-noop runner-prefix segments using the
+    // same skip/noop set and rank hierarchy as `verification_scope::check_id_for`:
+    // skip/noop segments (`go test -c`, `mvn test -DskipTests`, `--collect-only`,
+    // `--no-run`, `--dry-run`, …) are dropped so a later compile/lint runner
+    // (`go test -c && go vet ./...`, `mvn test -DskipTests && cargo clippy`)
+    // classifies as `CompileOrLint`, while a real test-suite runner (`cargo check
+    // && cargo test`, `cargo test && cargo check`) outranks compile prechecks
+    // and classifies as `TestExecution`. Segments that only qualify through the
+    // script-interpreter / deliverable-script FALLBACKS are decided as a whole
+    // command below (a `bash deploy.sh` smoke segment must never flip a compound
+    // command to TestExecution on its own).
+    let raw_op_segments = shell_segments_with_operators(raw_trimmed);
+    let lower_op_segments: Vec<(String, String)> = raw_op_segments
+        .iter()
+        .map(|(op, seg)| (op.clone(), seg.to_lowercase()))
+        .collect();
+    let mut prior_exports: Vec<&str> = Vec::new();
+    let mut saw_compile = false;
+    let mut saw_smoke_run = false;
+    let mut saw_test_execution = false;
+
+    for (i, (_, raw_seg)) in raw_op_segments.iter().enumerate() {
+        let raw_seg_trimmed = raw_seg.trim();
+        if raw_seg_trimmed.is_empty() {
+            continue;
+        }
+        let lower_seg = lower_op_segments[i].1.trim();
+        if matches!(first_shell_word(lower_seg), Some("export" | "unset")) {
+            prior_exports.push(raw_seg_trimmed);
+            continue;
+        }
+        let Some(prefix) = segment_verification_prefix(lower_seg, VERIFICATION_PREFIXES) else {
+            continue;
+        };
+        if segment_is_info_only_invocation(lower_seg, prefix)
+            || segment_has_noop_with_exports(&prior_exports, raw_seg_trimmed)
+            || !runner_status_is_authoritative(&lower_op_segments, i)
+        {
             continue;
         }
         // Match against the program actually run, wrappers stripped:
@@ -1593,35 +2834,40 @@ pub(crate) fn shell_command_verification_kind(command: &str) -> Option<Verificat
         // classify exactly like `cargo check`. starts_with on the raw
         // segment let env-wrapped compiles fall through to the runner branch
         // below and earn TestExecution credit (review finding #1).
-        let run_command = strip_leading_wrappers(segment);
+        let run_command = strip_leading_wrappers(lower_seg);
         if COMPILE_OR_LINT_PREFIXES
             .iter()
-            .any(|prefix| run_command.starts_with(prefix))
+            .any(|cp| run_command_matches_compile_prefix(run_command, cp))
         {
-            saw_any = true;
-            kind = VerificationKind::CompileOrLint;
-        } else if segment_verification_prefix(segment, VERIFICATION_PREFIXES).is_some() {
-            // A genuine test-runner prefix in command position.
-            return Some(VerificationKind::TestExecution);
+            saw_compile = true;
+        } else if SMOKE_RUN_PREFIXES
+            .iter()
+            .any(|sp| run_command_matches_compile_prefix(run_command, sp))
+        {
+            saw_smoke_run = true;
+        } else {
+            saw_test_execution = true;
         }
         // Fallback-only segments (test scripts, inline asserts, deliverable
         // smoke runs) are handled by the whole-command classifier below.
     }
-    if saw_any {
-        Some(kind)
-    } else if COMPILE_OR_LINT_PREFIXES
-        .iter()
-        .any(|prefix| strip_leading_wrappers(&normalized).starts_with(prefix))
+    if saw_test_execution {
+        Some(VerificationKind::TestExecution)
+    } else if saw_compile
+        || COMPILE_OR_LINT_PREFIXES.iter().any(|prefix| {
+            run_command_matches_compile_prefix(strip_leading_wrappers(&normalized), prefix)
+        })
     {
         Some(VerificationKind::CompileOrLint)
+    } else if saw_smoke_run {
+        Some(VerificationKind::SmokeRun)
     } else {
         // No runner prefix matched; the command qualified through the
         // script-interpreter / deliverable-script fallbacks. Tests and
         // explicit-result deliverable checks are TestExecution; a bare
         // exit-0 deliverable run is only a SmokeRun (P1 review finding).
-        let op_segments = shell_segments_with_operators(&normalized);
-        if script_runner_status_is_authoritative(&op_segments)
-            || deliverable_check_status_is_authoritative(&op_segments)
+        if script_runner_status_is_authoritative(&lower_op_segments)
+            || deliverable_check_status_is_authoritative(&lower_op_segments)
         {
             Some(VerificationKind::TestExecution)
         } else {
@@ -1631,11 +2877,9 @@ pub(crate) fn shell_command_verification_kind(command: &str) -> Option<Verificat
 }
 
 pub(crate) fn shell_command_is_verification(command: &str) -> bool {
-    let normalized = command.trim().to_lowercase();
-    if normalized.is_empty() {
-        return false;
-    }
-    if command_is_noop_verification(&normalized) {
+    let folded = fold_posix_backslash_lf_continuations(command);
+    let raw_trimmed = folded.trim();
+    if raw_trimmed.is_empty() {
         return false;
     }
 
@@ -1650,18 +2894,35 @@ pub(crate) fn shell_command_is_verification(command: &str) -> bool {
     // `cargo test; true`, `cargo test || echo done`, and `true || cargo test`
     // earned credit while failing or never executing). The command may still
     // EXECUTE — this gate only decides what the ledger may trust.
-    let segments = shell_segments_with_operators(&normalized);
-    segments.iter().enumerate().any(|(i, (_op, segment))| {
-        match segment_verification_prefix(segment, VERIFICATION_PREFIXES) {
-            Some(prefix) => {
-                !segment_is_info_only_invocation(segment, prefix)
-                    && runner_status_is_authoritative(&segments, i)
-            }
-            None => false,
+    let raw_segments = shell_segments_with_operators(raw_trimmed);
+    let lower_segments: Vec<(String, String)> = raw_segments
+        .iter()
+        .map(|(op, seg)| (op.clone(), seg.to_lowercase()))
+        .collect();
+    let mut prior_exports: Vec<&str> = Vec::new();
+    let mut has_authoritative_runner = false;
+    for (i, (_, raw_seg)) in raw_segments.iter().enumerate() {
+        let raw_seg_trimmed = raw_seg.trim();
+        let lower_seg = lower_segments[i].1.as_str();
+        if matches!(first_shell_word(lower_seg.trim()), Some("export" | "unset")) {
+            prior_exports.push(raw_seg_trimmed);
+            continue;
         }
-    }) || script_runner_status_is_authoritative(&segments)
-        || deliverable_check_status_is_authoritative(&segments)
-        || deliverable_smoke_status_is_authoritative(&segments)
+        if let Some(prefix) = segment_verification_prefix(lower_seg, VERIFICATION_PREFIXES) {
+            if !segment_is_info_only_invocation(lower_seg, prefix)
+                && !segment_has_noop_with_exports(&prior_exports, raw_seg_trimmed)
+                && runner_status_is_authoritative(&lower_segments, i)
+            {
+                has_authoritative_runner = true;
+                break;
+            }
+        }
+    }
+
+    has_authoritative_runner
+        || script_runner_status_is_authoritative(&lower_segments)
+        || deliverable_check_status_is_authoritative(&lower_segments)
+        || deliverable_smoke_status_is_authoritative(&lower_segments)
 }
 
 /// A recognized verification runner IS invoked in command position, but the
@@ -1675,28 +2936,47 @@ pub(crate) fn shell_command_is_verification(command: &str) -> bool {
 /// take the ordinary credit path), for info-only invocations (`cargo test
 /// --help`), and for no-op runs (`--no-run`, `--collect-only`, …).
 pub(crate) fn shell_command_is_masked_verification(command: &str) -> bool {
-    let normalized = command.trim().to_lowercase();
-    if normalized.is_empty() || command_is_noop_verification(&normalized) {
+    let folded = fold_posix_backslash_lf_continuations(command);
+    let raw_trimmed = folded.trim();
+    if raw_trimmed.is_empty() {
         return false;
     }
-    if shell_command_is_verification(&normalized) {
+    if shell_command_is_verification(raw_trimmed) {
         return false;
     }
-    let segments = shell_segments_with_operators(&normalized);
-    segments.iter().any(|(_op, segment)| {
-        match segment_verification_prefix(segment, VERIFICATION_PREFIXES) {
-            Some(prefix) => !segment_is_info_only_invocation(segment, prefix),
-            None => false,
+    let raw_segments = shell_segments_with_operators(raw_trimmed);
+    let mut prior_exports: Vec<&str> = Vec::new();
+    for (_, raw_seg) in &raw_segments {
+        let raw_seg_trimmed = raw_seg.trim();
+        let lower_seg = raw_seg_trimmed.to_lowercase();
+        if matches!(first_shell_word(&lower_seg), Some("export" | "unset")) {
+            prior_exports.push(raw_seg_trimmed);
+            continue;
         }
-    })
+        if let Some(prefix) = segment_verification_prefix(&lower_seg, VERIFICATION_PREFIXES) {
+            if !segment_is_info_only_invocation(&lower_seg, prefix)
+                && !segment_has_noop_with_exports(&prior_exports, raw_seg_trimmed)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Is this segment a (non-info-only) verification runner whose OUTPUT may be
 /// read as evidence — a runner prefix in command position, or a test script?
-fn segment_is_output_runner(segment: &str) -> bool {
-    match segment_verification_prefix(segment, VERIFICATION_PREFIXES) {
-        Some(prefix) => !segment_is_info_only_invocation(segment, prefix),
-        None => segment_runs_test_script(segment),
+fn segment_is_output_runner(
+    prior_exports: &[&str],
+    raw_segment: &str,
+    lower_segment: &str,
+) -> bool {
+    if segment_has_noop_with_exports(prior_exports, raw_segment) {
+        return false;
+    }
+    match segment_verification_prefix(lower_segment, VERIFICATION_PREFIXES) {
+        Some(prefix) => !segment_is_info_only_invocation(lower_segment, prefix),
+        None => segment_runs_test_script(lower_segment),
     }
 }
 
@@ -1802,17 +3082,29 @@ fn segment_is_output_neutral(segment: &str) -> bool {
 ///   ok' o` / `cat o` / `echo '3 passed'` cannot contribute success-shaped
 ///   text that the runner never printed to the result.
 pub(crate) fn runner_output_reaches_result_unfiltered(command: &str) -> bool {
-    let normalized = command.trim().to_lowercase();
-    if normalized.is_empty() {
+    let folded = fold_posix_backslash_lf_continuations(command);
+    let raw_trimmed = folded.trim();
+    if raw_trimmed.is_empty() {
         return false;
     }
-    let segments = shell_segments_with_operators(&normalized);
-    let runners: Vec<usize> = segments
+    let raw_segments = shell_segments_with_operators(raw_trimmed);
+    let segments: Vec<(String, String)> = raw_segments
         .iter()
-        .enumerate()
-        .filter(|(_, (_, segment))| segment_is_output_runner(segment))
-        .map(|(i, _)| i)
+        .map(|(op, seg)| (op.clone(), seg.to_lowercase()))
         .collect();
+    let mut prior_exports: Vec<&str> = Vec::new();
+    let mut runners: Vec<usize> = Vec::new();
+    for (i, (_, raw_seg)) in raw_segments.iter().enumerate() {
+        let raw_seg_trimmed = raw_seg.trim();
+        let lower_seg = segments[i].1.as_str();
+        if matches!(first_shell_word(lower_seg.trim()), Some("export" | "unset")) {
+            prior_exports.push(raw_seg_trimmed);
+            continue;
+        }
+        if segment_is_output_runner(&prior_exports, raw_seg_trimmed, lower_seg) {
+            runners.push(i);
+        }
+    }
     let [runner_idx] = runners.as_slice() else {
         return false;
     };
@@ -2350,17 +3642,31 @@ pub(crate) fn masked_run_uncredited_reason(command: &str, result: &str) -> Optio
 /// `python3 -m unittest discover -s tests 2>&1`.
 pub(crate) fn unmasked_test_runner_command(command: &str) -> Option<String> {
     let segments = shell_segments_with_operators(command);
-    let runner_idx = segments.iter().rposition(|(_, segment)| {
-        let lower = segment.trim().to_lowercase();
-        match segment_verification_prefix(&lower, VERIFICATION_PREFIXES) {
-            Some(prefix) => {
-                !segment_is_info_only_invocation(&lower, prefix)
-                    && shell_command_verification_kind(&lower)
-                        == Some(VerificationKind::TestExecution)
-            }
-            None => false,
+    let mut export_prefixes_by_idx: Vec<Vec<&str>> = Vec::with_capacity(segments.len());
+    let mut prior_exports: Vec<&str> = Vec::new();
+    for (_, seg) in &segments {
+        export_prefixes_by_idx.push(prior_exports.clone());
+        let lower = seg.trim().to_lowercase();
+        if matches!(first_shell_word(&lower), Some("export" | "unset")) {
+            prior_exports.push(seg.trim());
         }
-    })?;
+    }
+    let runner_idx = segments
+        .iter()
+        .enumerate()
+        .rposition(|(idx, (_, segment))| {
+            let raw_trimmed = segment.trim();
+            let lower = raw_trimmed.to_lowercase();
+            match segment_verification_prefix(&lower, VERIFICATION_PREFIXES) {
+                Some(prefix) => {
+                    !segment_is_info_only_invocation(&lower, prefix)
+                        && !segment_has_noop_with_exports(&export_prefixes_by_idx[idx], raw_trimmed)
+                        && shell_command_verification_kind(raw_trimmed)
+                            == Some(VerificationKind::TestExecution)
+                }
+                None => false,
+            }
+        })?;
     let runner = strip_output_redirections(segments[runner_idx].1.trim());
     if runner.is_empty() {
         return None;
@@ -2487,7 +3793,7 @@ fn segment_runs_test_script(segment: &str) -> bool {
     let Some(word) = first_shell_word(segment) else {
         return false;
     };
-    if segment_has_info_flag(segment, true) {
+    if segment_has_info_flag(segment, true) || segment_has_noop_verification_flag(segment) {
         return false;
     }
     let basename = word.rsplit('/').next().unwrap_or(word);
@@ -2626,6 +3932,9 @@ fn segment_is_expected_result_checker(segment: &str) -> bool {
 /// with a script-file argument, or a direct `./script` — whose path is not
 /// test*/spec* (those are the test-script predicate's job)?
 fn segment_runs_deliverable_script(segment: &str) -> bool {
+    if segment_has_noop_verification_flag(segment) {
+        return false;
+    }
     let Some(word) = first_shell_word(segment) else {
         return false;
     };
@@ -2703,35 +4012,27 @@ fn shell_command_runs_deliverable_script(command: &str) -> bool {
 /// first segment's operator is empty. Parens and subshells are left in the
 /// segment text — only the status-connecting operators matter here.
 fn shell_segments_with_operators(command: &str) -> Vec<(String, String)> {
+    let folded = fold_posix_backslash_lf_continuations(command);
     let mut segments: Vec<(String, String)> = Vec::new();
     let mut cur = String::new();
     let mut pending_op = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut stack = Vec::new();
+    let chars: Vec<char> = folded.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if consume_nested_shell_context(&chars, &mut i, &mut stack, &mut cur) {
+            continue;
+        }
+        let c = chars[i];
         match c {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                cur.push(c);
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                cur.push(c);
-            }
-            '\\' if in_double || !in_single => {
-                cur.push(c);
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            '&' if !in_single && !in_double => {
-                if chars.peek() == Some(&'&') {
-                    chars.next();
+            '&' => {
+                if chars.get(i + 1) == Some(&'&') {
+                    i += 2;
                     segments.push((std::mem::take(&mut pending_op), std::mem::take(&mut cur)));
                     pending_op = "&&".to_string();
+                    continue;
                 } else if (cur.ends_with('>') && !cur.ends_with("\\>"))
-                    || chars.peek() == Some(&'>')
+                    || chars.get(i + 1) == Some(&'>')
                 {
                     // Redirection, not background: `2>&1` / `>&2` duplicate a
                     // descriptor and `&>file` / `&>>file` redirect both
@@ -2749,22 +4050,35 @@ fn shell_segments_with_operators(command: &str) -> Vec<(String, String)> {
                     pending_op = ";".to_string();
                 }
             }
-            '|' if !in_single && !in_double => {
-                let op = if chars.peek() == Some(&'|') {
-                    chars.next();
+            '|' => {
+                let op = if chars.get(i + 1) == Some(&'|') {
+                    i += 2;
                     "||"
                 } else {
+                    i += 1;
                     "|"
                 };
                 segments.push((std::mem::take(&mut pending_op), std::mem::take(&mut cur)));
                 pending_op = op.to_string();
+                continue;
             }
-            ';' | '\n' if !in_single && !in_double => {
+            ';' | '\n' => {
                 segments.push((std::mem::take(&mut pending_op), std::mem::take(&mut cur)));
                 pending_op = ";".to_string();
             }
+            '\r' => {
+                if chars.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                segments.push((std::mem::take(&mut pending_op), std::mem::take(&mut cur)));
+                pending_op = ";".to_string();
+                continue;
+            }
             _ => cur.push(c),
         }
+        i += 1;
     }
     segments.push((pending_op, cur));
     segments
@@ -3003,19 +4317,192 @@ pub(crate) fn command_contains_at_boundary(command: &str, prefix: &str) -> bool 
     false
 }
 
-pub(crate) fn command_is_noop_verification(text: &str) -> bool {
-    let c = text.to_lowercase();
-    [
+fn ctest_tokens_have_show_only_flag(raw_tokens: &[String]) -> bool {
+    let Some(first) = raw_tokens.first() else {
+        return false;
+    };
+    let prog = first.rsplit('/').next().unwrap_or(first.as_str());
+    if !prog.eq_ignore_ascii_case("ctest") {
+        return false;
+    }
+    let mut idx = 1usize;
+    while let Some(tok) = raw_tokens.get(idx).map(String::as_str) {
+        if tok == "--" {
+            break;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if lower == "--show-only" || lower.starts_with("--show-only=") {
+            return true;
+        }
+        // Value-taking ctest options whose next word is an argument, not a flag.
+        if matches!(
+            tok,
+            "-C" | "-R"
+                | "-E"
+                | "-L"
+                | "-LE"
+                | "-I"
+                | "-D"
+                | "-M"
+                | "-T"
+                | "-S"
+                | "-SP"
+                | "-O"
+                | "-A"
+                | "-j"
+        ) || matches!(
+            lower.as_str(),
+            "--build-config"
+                | "--tests-regex"
+                | "--exclude-regex"
+                | "--label-regex"
+                | "--label-exclude"
+                | "--output-log"
+                | "--parallel"
+                | "--timeout"
+                | "--test-dir"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok == "-N"
+            || (tok.starts_with('-')
+                && !tok.starts_with("--")
+                && tok.len() > 1
+                && tok[1..].chars().all(|ch| matches!(ch, 'N' | 'V' | 'Q'))
+                && tok[1..].contains('N'))
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn segment_has_noop_verification_flag(segment: &str) -> bool {
+    let folded = fold_posix_backslash_lf_continuations(segment);
+    let raw_trimmed = folded.trim();
+    if raw_trimmed.is_empty() {
+        return false;
+    }
+    let raw_unquoted = tokenize_shell_words_unquoted(strip_leading_wrappers(raw_trimmed));
+    if ctest_tokens_have_show_only_flag(&raw_unquoted) {
+        return true;
+    }
+    let c = raw_trimmed.to_lowercase();
+    if [
         "--no-run",
         "--collect-only",
         "--collectonly",
         "--dry-run",
+        "--show-only",
         "-run=^$",
+        "-run='^$'",
+        "-run=\"^$\"",
         "-run '^$'",
         "-run \"^$\"",
     ]
     .iter()
     .any(|flag| c.contains(flag))
+    {
+        return true;
+    }
+    let words: Vec<&str> = c.split_whitespace().collect();
+    for (idx, &w) in words.iter().enumerate() {
+        let unquoted = w.trim_matches(|ch| ch == '\'' || ch == '"');
+        if matches!(
+            unquoted,
+            "--no-run"
+                | "--collect-only"
+                | "--collectonly"
+                | "--co"
+                | "--dry-run"
+                | "--show-only"
+                | "-run=^$"
+        ) || unquoted.starts_with("--show-only=")
+            || unquoted.ends_with("=--co")
+        {
+            return true;
+        }
+        if unquoted == "-run"
+            && words
+                .get(idx + 1)
+                .is_some_and(|next| next.trim_matches(|ch| ch == '\'' || ch == '"') == "^$")
+        {
+            return true;
+        }
+    }
+    if raw_trimmed.starts_with('{') {
+        let cargo_id = crate::agent::verification_scope::check_id_for("cargo_test", raw_trimmed);
+        return crate::agent::verification_scope::check_id_skips_requested_tests(&cargo_id);
+    }
+    let check_id = crate::agent::verification_scope::check_id_for("shell_exec", raw_trimmed);
+    crate::agent::verification_scope::check_id_skips_requested_tests(&check_id)
+}
+
+fn segment_invokes_candidate_script(segment: &str) -> bool {
+    let Some(word) = first_shell_word(segment) else {
+        return false;
+    };
+    let basename = word.rsplit('/').next().unwrap_or(word);
+    let is_interpreter = basename.starts_with("python")
+        || basename.starts_with("pypy")
+        || matches!(
+            basename,
+            "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php" | "bash" | "sh"
+        );
+    if is_interpreter {
+        return shell_command_runs_test_script(segment)
+            || segment_runs_inline_assert(segment, basename)
+            || shell_command_runs_deliverable_script(segment);
+    }
+    (word.starts_with("./") || word.starts_with('/'))
+        && (path_is_test_or_verify_script(word) || shell_path_is_deliverable_script(word))
+}
+
+pub(crate) fn command_is_noop_verification(text: &str) -> bool {
+    let folded = fold_posix_backslash_lf_continuations(text);
+    let trimmed = folded.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Structured JSON arguments for `cargo_test` / `cargo_check` / `cargo_clippy`.
+    if trimmed.starts_with('{') {
+        return segment_has_noop_verification_flag(trimmed);
+    }
+    let raw_segments = split_shell_segments(trimmed);
+    let mut prior_exports: Vec<&str> = Vec::new();
+    let mut saw_noop_runner = false;
+    let mut saw_real_runner = false;
+    for raw_segment in &raw_segments {
+        let raw_seg = raw_segment.trim();
+        if raw_seg.is_empty() {
+            continue;
+        }
+        let lower_seg = raw_seg.to_lowercase();
+        if matches!(first_shell_word(&lower_seg), Some("export" | "unset")) {
+            prior_exports.push(raw_seg);
+            continue;
+        }
+        let matched_prefix = segment_verification_prefix(&lower_seg, VERIFICATION_PREFIXES);
+        let invokes_script =
+            matched_prefix.is_none() && segment_invokes_candidate_script(&lower_seg);
+        if matched_prefix.is_none() && !invokes_script {
+            continue;
+        }
+        if segment_has_noop_with_exports(&prior_exports, raw_seg) {
+            saw_noop_runner = true;
+            continue;
+        }
+        let is_info_only = match matched_prefix {
+            Some(prefix) => segment_is_info_only_invocation(&lower_seg, prefix),
+            None => segment_has_info_flag(&lower_seg, true),
+        };
+        if !is_info_only {
+            saw_real_runner = true;
+        }
+    }
+    saw_noop_runner && !saw_real_runner
 }
 
 pub(crate) fn tool_call_is_verification(name: &str, args_str: &str) -> bool {
@@ -3054,6 +4541,9 @@ pub(crate) fn tool_call_is_observational(name: &str, args_str: &str) -> bool {
         | "tool_search"
         | "mobile_capability_matrix"
         | "mobile_app_compat_audit"
+        | "access_check"
+        | "schedule_list"
+        | "schedule_check"
         | "cargo_check"
         | "cargo_test"
         | crate::tools::context::CONTEXT_BULK_READ
@@ -3078,6 +4568,10 @@ pub(crate) fn tool_call_is_observational(name: &str, args_str: &str) -> bool {
                     .and_then(|value| value.as_str())
                     .map(|a| matches!(a.trim(), "list" | "status" | "logs"))
             })
+            .unwrap_or(false),
+        "schedule_run_due" => serde_json::from_str::<Value>(args_str)
+            .ok()
+            .and_then(|args| args.get("dry_run").and_then(Value::as_bool))
             .unwrap_or(false),
         _ => false,
     }

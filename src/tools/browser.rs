@@ -353,7 +353,16 @@ async fn finalize_chrome_output_path(
     let requested_output = PathBuf::from(requested_output);
 
     if let Some(staged_output) = staged_output {
-        if tokio::fs::metadata(staged_output).await.is_ok() {
+        if tokio::fs::symlink_metadata(staged_output).await.is_ok() {
+            let staged_owned = staged_output.to_path_buf();
+            let staged_bytes = crate::tools::workspace_root::spawn_blocking(move || {
+                crate::tools::file::read_regular_single_link_bytes_capped(
+                    &staged_owned,
+                    crate::tools::file::MAX_READ_SIZE,
+                )
+            })
+            .await??;
+
             if let Some(parent) = requested_output
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -363,11 +372,11 @@ async fn finalize_chrome_output_path(
                 })?;
             }
 
-            tokio::fs::copy(staged_output, &requested_output)
+            tokio::fs::write(&requested_output, &staged_bytes)
                 .await
                 .with_context(|| {
                     format!(
-                        "Failed to copy staged browser output from {} to {}",
+                        "Failed to write staged browser output from {} to {}",
                         staged_output.display(),
                         requested_output.display()
                     )
@@ -377,17 +386,87 @@ async fn finalize_chrome_output_path(
         }
     }
 
-    let file_exists = tokio::fs::metadata(&requested_output).await.is_ok();
-    let file_size = if file_exists {
-        tokio::fs::metadata(&requested_output)
-            .await
-            .ok()
-            .map(|m| m.len())
-    } else {
-        None
-    };
+    let meta = tokio::fs::symlink_metadata(&requested_output).await.ok();
+    let file_exists = meta.is_some();
+    let file_size = meta.map(|m| m.len());
 
     Ok((file_exists, file_size))
+}
+
+/// Verify that a captured screenshot file on disk is a non-empty, single-link,
+/// non-symlink regular file with valid image magic bytes.
+pub(crate) fn verify_captured_screenshot_file(output_path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let file =
+        crate::tools::file::open_regular_single_link_nofollow(output_path).with_context(|| {
+            format!(
+                "Screenshot output file missing or unsafe: {}",
+                output_path.display()
+            )
+        })?;
+    let size = file
+        .metadata()
+        .with_context(|| {
+            format!(
+                "Failed to inspect screenshot output file: {}",
+                output_path.display()
+            )
+        })?
+        .len();
+    if size == 0 {
+        anyhow::bail!(
+            "Screenshot capture produced an empty 0-byte file: {}",
+            output_path.display()
+        );
+    }
+    let mut header = [0u8; 16];
+    let n = (&file).read(&mut header).with_context(|| {
+        format!(
+            "Failed to read screenshot header: {}",
+            output_path.display()
+        )
+    })?;
+    crate::tools::vision::validate_image_magic(&header[..n], &output_path.to_string_lossy())?;
+    Ok(size)
+}
+
+/// Verify that a captured PDF file on disk is a non-empty, single-link,
+/// non-symlink regular file with a `%PDF-` header.
+pub(crate) fn verify_captured_pdf_file(output_path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let file =
+        crate::tools::file::open_regular_single_link_nofollow(output_path).with_context(|| {
+            format!(
+                "PDF output file missing or unsafe: {}",
+                output_path.display()
+            )
+        })?;
+    let size = file
+        .metadata()
+        .with_context(|| {
+            format!(
+                "Failed to inspect PDF output file: {}",
+                output_path.display()
+            )
+        })?
+        .len();
+    if size == 0 {
+        anyhow::bail!(
+            "PDF capture produced an empty 0-byte file: {}",
+            output_path.display()
+        );
+    }
+    let mut header = [0u8; 5];
+    let n = (&file)
+        .read(&mut header)
+        .with_context(|| format!("Failed to read PDF header: {}", output_path.display()))?;
+    if n < 5 || &header[..5] != b"%PDF-" {
+        anyhow::bail!(
+            "Captured PDF output does not have valid %PDF- magic bytes: {}",
+            output_path.display()
+        );
+    }
+    Ok(size)
 }
 
 pub(crate) struct RawFetchResult {
@@ -1004,11 +1083,20 @@ impl Tool for BrowserScreenshot {
                 let stderr_meta =
                     crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
 
-                let (file_exists, file_size) =
+                let (file_exists, raw_file_size) =
                     finalize_chrome_output_path(output_path, staged_output_path.as_deref()).await?;
+                let verify_path = PathBuf::from(output_path);
+                let verified = crate::tools::workspace_root::spawn_blocking(move || {
+                    verify_captured_screenshot_file(&verify_path)
+                })
+                .await?;
+                let (captured_ok, file_size, verify_error) = match verified {
+                    Ok(sz) => (true, Some(sz), None),
+                    Err(e) => (false, raw_file_size, Some(e.to_string())),
+                };
 
-                Ok(json!({
-                    "success": output.status.success() && file_exists,
+                let mut resp = json!({
+                    "success": output.status.success() && captured_ok,
                     "browser": "chrome",
                     "url": pinned_target.url,
                     "resolved_ip": pinned_target.ip.to_string(),
@@ -1021,7 +1109,11 @@ impl Tool for BrowserScreenshot {
                     "stderr_total_bytes": stderr_meta.total_bytes,
                     "stderr_omitted_bytes": stderr_meta.omitted_bytes,
                     "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
-                }))
+                });
+                if let Some(err_msg) = verify_error {
+                    resp["error"] = json!(err_msg);
+                }
+                Ok(resp)
             }
             BrowserType::Playwright => {
                 let safe_url = escape_js_string(&pinned_target.url);
@@ -1080,15 +1172,21 @@ impl Tool for BrowserScreenshot {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let stderr_meta =
                     crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
-                let file_exists = tokio::fs::metadata(output_path).await.is_ok();
-                let file_size = if file_exists {
-                    tokio::fs::metadata(output_path).await.ok().map(|m| m.len())
-                } else {
-                    None
+                let raw_meta = tokio::fs::symlink_metadata(output_path).await.ok();
+                let file_exists = raw_meta.is_some();
+                let raw_file_size = raw_meta.map(|m| m.len());
+                let verify_path = PathBuf::from(output_path);
+                let verified = crate::tools::workspace_root::spawn_blocking(move || {
+                    verify_captured_screenshot_file(&verify_path)
+                })
+                .await?;
+                let (captured_ok, file_size, verify_error) = match verified {
+                    Ok(sz) => (true, Some(sz), None),
+                    Err(e) => (false, raw_file_size, Some(e.to_string())),
                 };
 
-                Ok(json!({
-                    "success": output.status.success() && file_exists,
+                let mut resp = json!({
+                    "success": output.status.success() && captured_ok,
                     "browser": "playwright",
                     "url": pinned_target.url,
                     "resolved_ip": pinned_target.ip.to_string(),
@@ -1101,7 +1199,11 @@ impl Tool for BrowserScreenshot {
                     "stderr_total_bytes": stderr_meta.total_bytes,
                     "stderr_omitted_bytes": stderr_meta.omitted_bytes,
                     "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
-                }))
+                });
+                if let Some(err_msg) = verify_error {
+                    resp["error"] = json!(err_msg);
+                }
+                Ok(resp)
             }
             BrowserType::Curl | BrowserType::NativeHttp => Err(anyhow::anyhow!(
                 "browser automation unavailable: no Playwright/Chrome backend found; \
@@ -1216,11 +1318,20 @@ impl Tool for BrowserPdf {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let stderr_meta =
                     crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
-                let (file_exists, file_size) =
+                let (file_exists, raw_file_size) =
                     finalize_chrome_output_path(output_path, staged_output_path.as_deref()).await?;
+                let verify_path = PathBuf::from(output_path);
+                let verified = crate::tools::workspace_root::spawn_blocking(move || {
+                    verify_captured_pdf_file(&verify_path)
+                })
+                .await?;
+                let (captured_ok, file_size, verify_error) = match verified {
+                    Ok(sz) => (true, Some(sz), None),
+                    Err(e) => (false, raw_file_size, Some(e.to_string())),
+                };
 
-                Ok(json!({
-                    "success": output.status.success() && file_exists,
+                let mut resp = json!({
+                    "success": output.status.success() && captured_ok,
                     "browser": "chrome",
                     "url": pinned_target.url,
                     "resolved_ip": pinned_target.ip.to_string(),
@@ -1232,7 +1343,11 @@ impl Tool for BrowserPdf {
                     "stderr_total_bytes": stderr_meta.total_bytes,
                     "stderr_omitted_bytes": stderr_meta.omitted_bytes,
                     "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
-                }))
+                });
+                if let Some(err_msg) = verify_error {
+                    resp["error"] = json!(err_msg);
+                }
+                Ok(resp)
             }
             BrowserType::Playwright => {
                 let safe_url = escape_js_string(&pinned_target.url);
@@ -1284,15 +1399,21 @@ impl Tool for BrowserPdf {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let stderr_meta =
                     crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
-                let file_exists = tokio::fs::metadata(output_path).await.is_ok();
-                let file_size = if file_exists {
-                    tokio::fs::metadata(output_path).await.ok().map(|m| m.len())
-                } else {
-                    None
+                let raw_meta = tokio::fs::symlink_metadata(output_path).await.ok();
+                let file_exists = raw_meta.is_some();
+                let raw_file_size = raw_meta.map(|m| m.len());
+                let verify_path = PathBuf::from(output_path);
+                let verified = crate::tools::workspace_root::spawn_blocking(move || {
+                    verify_captured_pdf_file(&verify_path)
+                })
+                .await?;
+                let (captured_ok, file_size, verify_error) = match verified {
+                    Ok(sz) => (true, Some(sz), None),
+                    Err(e) => (false, raw_file_size, Some(e.to_string())),
                 };
 
-                Ok(json!({
-                    "success": output.status.success() && file_exists,
+                let mut resp = json!({
+                    "success": output.status.success() && captured_ok,
                     "browser": "playwright",
                     "url": pinned_target.url,
                     "resolved_ip": pinned_target.ip.to_string(),
@@ -1304,7 +1425,11 @@ impl Tool for BrowserPdf {
                     "stderr_total_bytes": stderr_meta.total_bytes,
                     "stderr_omitted_bytes": stderr_meta.omitted_bytes,
                     "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
-                }))
+                });
+                if let Some(err_msg) = verify_error {
+                    resp["error"] = json!(err_msg);
+                }
+                Ok(resp)
             }
             BrowserType::Curl | BrowserType::NativeHttp => Err(anyhow::anyhow!(
                 "browser automation unavailable: no Playwright/Chrome backend found; \
@@ -1564,11 +1689,15 @@ fn resolve_and_pin_target(url: &str) -> Result<PinnedTarget> {
         .to_string();
     let resolver_host = host_for_socket_resolution(&host);
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let host_is_ip = resolver_host.parse::<IpAddr>().is_ok();
+    let parsed_ip = crate::tools::net_policy::parse_host_ip_with_zone(&host);
+    let host_is_ip = parsed_ip.is_some();
     let allow_private = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
     let allow_localhost = is_local_endpoint(url) || is_trusted_local_browser_host(&host);
 
-    let ip = if let Ok(ip) = resolver_host.parse::<IpAddr>() {
+    let ip = if let Some((ip, has_zone)) = parsed_ip {
+        if has_zone {
+            anyhow::bail!("Blocked IPv6 zone-ID literal in URL host: {}", host);
+        }
         ip
     } else {
         let addrs: Vec<_> = (resolver_host, port)

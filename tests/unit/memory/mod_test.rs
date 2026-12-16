@@ -603,3 +603,134 @@ fn test_total_estimated_tokens_after_clear() {
     memory.clear();
     assert_eq!(memory.total_estimated_tokens(), 0);
 }
+
+#[test]
+fn test_oversized_single_message_and_raw_entry_never_exceed_max_memory_tokens() {
+    // 1. `add_message` with a single oversized message (and UTF-8 multi-byte characters)
+    //    truncates to fit `max_memory_tokens` with an honest marker measured inside the cap.
+    let mut config = Config::default();
+    config.context_length = 200; // max_memory_tokens = 190
+    let mut memory = AgentMemory::new(&config).unwrap();
+    assert_eq!(memory.max_memory_tokens(), 190);
+
+    memory.add_message(&Message::user("prior small note"));
+    let huge_utf8 = "🦀αβγdelta ".repeat(800);
+    memory.add_message(&Message::user(&huge_utf8));
+
+    assert_eq!(memory.len(), 1);
+    assert!(
+        memory.total_tokens() <= memory.max_memory_tokens(),
+        "total_tokens ({}) must never exceed max_memory_tokens ({})",
+        memory.total_tokens(),
+        memory.max_memory_tokens()
+    );
+    let stored = memory.recent(1)[0];
+    assert!(
+        stored.content.contains("truncated"),
+        "truncated entry must carry an honest truncation marker: {}",
+        stored.content
+    );
+    assert_eq!(stored.token_estimate, memory.total_tokens());
+    assert!(estimate_tokens(&stored.content) <= memory.max_memory_tokens());
+
+    // 2. `add_raw_entry` with oversized `token_estimate` or oversized `content` also stays <= cap.
+    memory.add_raw_entry(
+        "2026-12-10T00:00:00Z".to_string(),
+        "assistant".to_string(),
+        "raw ".repeat(2000),
+        99_999,
+    );
+    assert_eq!(memory.len(), 1);
+    assert!(
+        memory.total_tokens() <= memory.max_memory_tokens(),
+        "raw entry total_tokens ({}) must never exceed max_memory_tokens ({})",
+        memory.total_tokens(),
+        memory.max_memory_tokens()
+    );
+    assert!(memory.recent(1)[0].content.contains("truncated"));
+
+    // Understated raw `token_estimate` with oversized `content` is also caught and truncated.
+    memory.add_raw_entry(
+        "2026-12-10T00:00:01Z".to_string(),
+        "user".to_string(),
+        "sneaky ".repeat(2000),
+        1,
+    );
+    assert!(memory.total_tokens() <= memory.max_memory_tokens());
+    assert!(memory.recent(1)[0].content.contains("truncated"));
+
+    // 3. `max_memory_tokens == 0` refuses/drops both `add_message` and `add_raw_entry`.
+    let mut zero_cfg = Config::default();
+    zero_cfg.context_length = 0;
+    let mut zero_mem = AgentMemory::new(&zero_cfg).unwrap();
+    assert_eq!(zero_mem.max_memory_tokens(), 0);
+    zero_mem.add_message(&Message::user("hello"));
+    zero_mem.add_raw_entry("t0".into(), "user".into(), "hello".into(), 10);
+    assert!(zero_mem.is_empty());
+    assert_eq!(zero_mem.total_tokens(), 0);
+
+    // 4. Tiny non-zero `max_memory_tokens` (< 10-token minimum entry overhead) drops entries
+    //    rather than violating `total_tokens <= max_memory_tokens`.
+    let mut tiny_cfg = Config::default();
+    tiny_cfg.context_length = 8; // max_memory_tokens = 7
+    let mut tiny_mem = AgentMemory::new(&tiny_cfg).unwrap();
+    assert_eq!(tiny_mem.max_memory_tokens(), 7);
+    tiny_mem.add_message(&Message::user("cannot fit 10-token overhead"));
+    tiny_mem.add_raw_entry("t1".into(), "user".into(), "oversized".into(), 50);
+    assert!(tiny_mem.total_tokens() <= tiny_mem.max_memory_tokens());
+    assert!(tiny_mem.is_empty());
+}
+
+#[test]
+fn test_add_raw_entry_enforces_measured_floor_across_entries_and_set_total_tokens_clamps() {
+    let mut config = Config::default();
+    config.context_length = 200; // max_memory_tokens = 190
+    let mut memory = AgentMemory::new(&config).unwrap();
+    let cap = memory.max_memory_tokens();
+    assert_eq!(cap, 190);
+
+    // 1. Multiple raw entries whose `token_estimate` is understated (e.g. `1`) while
+    //    their measured content is ~90 tokens (< cap individually) must use the measured
+    //    floor so `total_tokens` and measured entry sum never exceed `max_memory_tokens`.
+    let chunk = "alpha beta gamma delta epsilon ".repeat(14);
+    let measured_single = estimate_tokens(&chunk);
+    assert!(
+        measured_single > 60 && measured_single <= cap,
+        "chunk must fit individually ({measured_single} <= {cap}) while overflowing across 4 entries"
+    );
+
+    for idx in 0..5 {
+        memory.add_raw_entry(
+            format!("2026-12-10T00:00:0{idx}Z"),
+            "user".to_string(),
+            chunk.clone(),
+            1, // deliberately understated
+        );
+    }
+
+    let measured_sum: usize = memory
+        .recent(memory.len())
+        .iter()
+        .map(|e| estimate_tokens(&e.content))
+        .sum();
+    assert!(
+        measured_sum <= cap,
+        "measured token sum ({measured_sum}) across retained raw entries must not exceed cap ({cap})"
+    );
+    assert_eq!(memory.total_tokens(), measured_sum);
+    assert!(memory.total_tokens() <= cap);
+
+    // 2. `set_total_tokens` clamps to `[measured_entries_sum, max_memory_tokens]` on both
+    //    populated and empty memories.
+    memory.set_total_tokens(999_999);
+    assert_eq!(memory.total_tokens(), cap);
+    memory.set_total_tokens(1);
+    assert_eq!(memory.total_tokens(), measured_sum);
+
+    memory.clear();
+    assert!(memory.is_empty());
+    memory.set_total_tokens(999_999);
+    assert_eq!(memory.total_tokens(), cap);
+    memory.set_total_tokens(120);
+    assert_eq!(memory.total_tokens(), 120);
+}

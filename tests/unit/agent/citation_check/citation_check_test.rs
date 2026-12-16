@@ -1412,9 +1412,15 @@ fn quote_outcomes_are_verified_location_only_or_wrong() {
             .expect("one citation");
         r.check(&c)
     };
-    // Within the ± tolerance, whitespace ignored.
+    // Nearby ±3 tolerance hit (line 795 quoted at cited line 797) is NOT on the
+    // cited line, so it stays location-only rather than Verified (`R2-3`).
     assert!(matches!(
         check(&mut r, "src/lib.rs:797 `let first=self.line_buf[ 0 ];`"),
+        CitationVerdict::LocationVerified { .. }
+    ));
+    // Exact cited line verifies, whitespace ignored.
+    assert!(matches!(
+        check(&mut r, "src/lib.rs:795 `let first=self.line_buf[ 0 ];`"),
         CitationVerdict::Verified { .. }
     ));
     // `...` / `…` split fragments that must appear in order.
@@ -1492,6 +1498,63 @@ fn quote_outcomes_are_verified_location_only_or_wrong() {
     assert!(matches!(
         check(&mut r, "src/lib.rs:900 `self.line_buf[0]`"),
         CitationVerdict::OutOfRange { .. }
+    ));
+}
+
+#[test]
+fn combined_symbol_and_quote_requires_exact_cited_range_for_verified() {
+    let ws = hexyl_workspace();
+    let mut r = CitationResolver::new(ws.path());
+
+    // Combined symbol + quote where the quote is at line 795 (±3 nearby of 797)
+    // must NOT short-circuit to Verified via the ±3 symbol window (`E2-2`).
+    let nearby = parse_citations("`line_buf` (src/lib.rs:797) `let first=self.line_buf[ 0 ];`")
+        .into_iter()
+        .next()
+        .expect("combined citation");
+    assert_eq!(nearby.symbol.as_deref(), Some("line_buf"));
+    assert_eq!(
+        nearby.quote.as_deref(),
+        Some("let first=self.line_buf[ 0 ];")
+    );
+    assert!(matches!(
+        r.check(&nearby),
+        CitationVerdict::LocationVerified { .. }
+    ));
+
+    // Exact cited line 795 with both symbol and quote verifies.
+    let exact = parse_citations("`line_buf` (src/lib.rs:795) `let first=self.line_buf[ 0 ];`")
+        .into_iter()
+        .next()
+        .expect("exact combined citation");
+    assert_eq!(exact.symbol.as_deref(), Some("line_buf"));
+    assert!(matches!(r.check(&exact), CitationVerdict::Verified { .. }));
+
+    // Symbol-only citation with NO quote still keeps the ±LINE_TOLERANCE window.
+    let sym_only = parse_citations("`line_buf` (src/lib.rs:797)")
+        .into_iter()
+        .next()
+        .expect("symbol-only citation");
+    assert_eq!(sym_only.symbol.as_deref(), Some("line_buf"));
+    assert!(sym_only.quote.is_none());
+    assert!(matches!(
+        r.check(&sym_only),
+        CitationVerdict::Verified { .. }
+    ));
+
+    // Combined symbol + `..` gap-line quote (lines 14 and 18 matched, line 16
+    // unmatched gap line, `upper_dict` within ±3 of 16) stays LocationVerified.
+    let slug_ws = slugify_workspace();
+    let mut slug_r = CitationResolver::new(slug_ws.path());
+    let gapped = parse_citations(
+        "`upper_dict` (slugify/special.py:16) `insertions.append(upper_dict) .. char_list.insert(0, upper_dict)`",
+    )
+    .remove(0);
+    assert_eq!(gapped.symbol.as_deref(), Some("upper_dict"));
+    assert!(gapped.quote.is_some());
+    assert!(matches!(
+        slug_r.check(&gapped),
+        CitationVerdict::LocationVerified { .. }
     ));
 }
 
@@ -1747,23 +1810,32 @@ async fn fenced_block_below_a_citation_is_its_quote_and_verifies() {
     );
 
     let ws = slugify_workspace();
-    for fixture in [
-        include_str!("fixtures/slugify_review_2391.md"),
-        include_str!("fixtures/slugify_review_6de8.md"),
+    for (fixture, want_verified, want_location_only) in [
+        // In 2391, `__main__.py:53` quotes line 55 (±3 nearby tolerance, not on
+        // line 53), so per `R2-3` it is location-only (`2` verified, `1` location-only).
+        (
+            include_str!("fixtures/slugify_review_2391.md"),
+            2usize,
+            1usize,
+        ),
+        (
+            include_str!("fixtures/slugify_review_6de8.md"),
+            2usize,
+            0usize,
+        ),
     ] {
         let mut agent = gate_agent(ws.path()).await;
         answer(&mut agent, 1, fixture);
         assert_eq!(agent.citation_gate(true), None);
         let status = agent.grounding_status().expect("status recorded");
         assert_eq!(status.problem_count(), 0, "{status:?}");
-        // Each fenced-block citation is content-verified (2391: 3 blocks,
-        // 6de8: 2), none location-only.
         let blocks = parse_citations(fixture)
             .iter()
             .filter(|c| c.quote.is_some())
             .count();
-        assert!(blocks >= 2, "{blocks}");
-        assert_eq!(status.verified, blocks, "{status:?}");
+        assert_eq!(blocks, want_verified + want_location_only, "{blocks}");
+        assert_eq!(status.verified, want_verified, "{status:?}");
+        assert_eq!(status.location_verified, want_location_only, "{status:?}");
         assert_eq!(status.total, blocks, "{status:?}");
         assert_eq!(status.shard_verified, 0);
     }
@@ -1884,6 +1956,18 @@ fn multi_line_fenced_quote_spans_the_cited_line() {
             file: "slugify/special.py".into(),
             actual_line: 12
         }
+    );
+
+    // An unmatched gap line strictly between two wildcard fragments (`14` and
+    // `18` in `slugify/special.py`, with line `16` empty/filler in between)
+    // must NOT verify as `CitationVerdict::Verified` (`R2-3`).
+    let gapped = parse_citations(
+        "slugify/special.py:16 `insertions.append(upper_dict) .. char_list.insert(0, upper_dict)`",
+    )
+    .remove(0);
+    assert!(
+        matches!(r.check(&gapped), CitationVerdict::LocationVerified { .. }),
+        "unmatched gap line between fragments must be LocationVerified, not Verified"
     );
 }
 
@@ -2149,4 +2233,85 @@ async fn truncated_citations_and_oversized_deliverables_warn_and_withhold_clean_
     assert!(deliv_note.contains("REVIEW.md"), "{deliv_note}");
     let deliv_fm = crate::agent::failure_mode::with_citation_status(base, Some(&deliv_status));
     assert!(!deliv_fm.is_clean_success(), "{}", deliv_fm.cli_banner());
+}
+
+#[test]
+fn capped_bare_name_index_reports_unverifiable_instead_of_missing_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sub = dir.path().join("src/nested");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a_first.rs"), "pub fn first_sym() {}\n").unwrap();
+    fs::write(sub.join("b_second.rs"), "pub fn second_sym() {}\n").unwrap();
+    fs::write(sub.join("c_third.rs"), "pub fn third_sym() {}\n").unwrap();
+
+    // Exact cap (3 files, cap 3) completes cleanly: missing bare name is still MissingFile.
+    let mut complete = CitationResolver::new(dir.path()).with_max_index_entries(3);
+    assert_eq!(
+        complete.check(&cite("absent.rs", 1, 1, Some("nope"))),
+        CitationVerdict::MissingFile
+    );
+
+    // Overflowing cap (3 files, cap 1) marks the bare-name index incomplete:
+    // whichever bare name fell past the 1-entry cap must be Unverifiable, never MissingFile,
+    // while its exact relative path still resolves via `confine` -> `Verified`.
+    let mut capped = CitationResolver::new(dir.path()).with_max_index_entries(1);
+    let indexed = capped.index().to_vec();
+    assert_eq!(indexed.len(), 1);
+    let unindexed_name = ["a_first.rs", "b_second.rs", "c_third.rs"]
+        .into_iter()
+        .find(|name| !indexed[0].ends_with(name))
+        .expect("two files excluded by cap 1");
+    let expected_sym = match unindexed_name {
+        "a_first.rs" => "first_sym",
+        "b_second.rs" => "second_sym",
+        _ => "third_sym",
+    };
+
+    let bare_verdict = capped.check(&cite(unindexed_name, 1, 1, Some(expected_sym)));
+    assert!(
+        matches!(bare_verdict, CitationVerdict::Unverifiable { .. }),
+        "bare name excluded by capped index must be Unverifiable, not MissingFile: {bare_verdict:?}"
+    );
+
+    let full_path = format!("src/nested/{unindexed_name}");
+    assert_eq!(
+        capped.check(&cite(&full_path, 1, 1, Some(expected_sym))),
+        CitationVerdict::Verified { file: full_path }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_error_in_bare_name_index_reports_unverifiable_instead_of_missing_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let readable = dir.path().join("src/open");
+    let locked = dir.path().join("src/locked");
+    fs::create_dir_all(&readable).unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(readable.join("visible.rs"), "pub fn visible_fn() {}\n").unwrap();
+    fs::write(locked.join("hidden.rs"), "pub fn hidden_fn() {}\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut resolver = CitationResolver::new(dir.path());
+    let hidden_verdict = resolver.check(&cite("hidden.rs", 1, 1, Some("hidden_fn")));
+    let visible_verdict = resolver.check(&cite("visible.rs", 1, 1, Some("visible_fn")));
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        matches!(hidden_verdict, CitationVerdict::Unverifiable { .. }),
+        "bare name behind unreadable directory must be Unverifiable, not MissingFile: {hidden_verdict:?}"
+    );
+    assert_eq!(
+        visible_verdict,
+        CitationVerdict::Verified {
+            file: "src/open/visible.rs".to_string()
+        }
+    );
 }

@@ -14,7 +14,22 @@ fn test_keyword_evaluator_partial() {
     let eval = KeywordEvaluator::new(vec!["hello".into(), "missing".into()]);
     let result = eval.evaluate("Hello!");
     assert!((result.score - 0.5).abs() < f64::EPSILON);
-    assert!(result.passed); // 0.5 >= default threshold 0.5
+    assert!(!result.passed); // default threshold 1.0 requires all keywords
+
+    let opt_in = eval.with_threshold(0.5);
+    let opt_in_res = opt_in.evaluate("Hello!");
+    assert!((opt_in_res.score - 0.5).abs() < f64::EPSILON);
+    assert!(opt_in_res.passed);
+}
+
+#[test]
+fn test_keyword_evaluator_empty_keywords_fails_closed() {
+    let eval = KeywordEvaluator::new(vec![]);
+    let result = eval.evaluate("anything");
+    assert_eq!(result.score, 0.0);
+    assert!(!result.passed);
+    assert_eq!(result.details.len(), 1);
+    assert!(result.details[0].message.contains("no keywords configured"));
 }
 
 #[test]

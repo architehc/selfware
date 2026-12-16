@@ -714,3 +714,228 @@ async fn test_default_worktree_base_is_searchable_and_exit_validates_path() {
     assert!(!wt_path.exists());
     assert!(!root.is_in_worktree());
 }
+
+#[test]
+fn worktree_free_disk_guard_blocks_below_safety_reserve() {
+    let p = std::path::Path::new("/tmp/repo");
+    let err = check_worktree_free_disk_budget(128, true, DEFAULT_MIN_WORKTREE_FREE_DISK_MB, p)
+        .expect_err("128 MiB free must fail 512 MiB reserve");
+    assert!(err.to_string().contains("512 MiB safety reserve"));
+
+    // Sufficient measured space passes; unmeasured fails closed (R2-7).
+    check_worktree_free_disk_budget(1024, true, DEFAULT_MIN_WORKTREE_FREE_DISK_MB, p).unwrap();
+    let unmeasured_err =
+        check_worktree_free_disk_budget(0, false, DEFAULT_MIN_WORKTREE_FREE_DISK_MB, p)
+            .expect_err("unmeasured disk budget must fail closed");
+    assert!(
+        unmeasured_err.to_string().contains("could not be measured"),
+        "{unmeasured_err}"
+    );
+    assert!(
+        check_worktree_free_disk_budget(2048, false, DEFAULT_MIN_WORKTREE_FREE_DISK_MB, p).is_err(),
+        "measured=false must fail closed regardless of free_mb"
+    );
+}
+
+#[tokio::test]
+async fn enter_and_exit_worktree_report_honest_prune_status_on_skip_and_failure() {
+    crate::tools::file::reset_safety_config_for_tests();
+    let (_dir, base, root) = isolated_git_repo();
+    let enter = EnterWorktreeTool::with_safety_config(SafetyConfig::default());
+    let exit = ExitWorktreeTool::new();
+
+    // 1. Clean repo -> `prune_status: "nothing_stale"`.
+    let clean_enter = workspace_root::scope(
+        root.clone(),
+        enter.execute(serde_json::json!({ "path": "wt_clean" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_enter["prune_status"], "nothing_stale");
+    assert_eq!(clean_enter["pruned_stale_worktrees"], serde_json::json!([]));
+    assert!(clean_enter.get("prune_warning").is_none());
+    assert!(clean_enter.get("prune_error").is_none());
+    workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({ "remove": true })),
+    )
+    .await
+    .unwrap();
+
+    // 2. Stale selfware + stale foreign worktrees -> `prune_status: "skipped_foreign"` + `prune_warning`.
+    let foreign_wt = base.join("foreign_user_wt");
+    let ours_wt = base.join(".worktrees/crashed_selfware");
+    git_in(
+        &base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &foreign_wt.to_string_lossy(),
+        ],
+    );
+    git_in(
+        &base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &ours_wt.to_string_lossy(),
+        ],
+    );
+    std::fs::remove_dir_all(&foreign_wt).unwrap();
+    std::fs::remove_dir_all(&ours_wt).unwrap();
+
+    let skipped_enter = workspace_root::scope(
+        root.clone(),
+        enter.execute(serde_json::json!({ "path": "wt_skipped" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(skipped_enter["prune_status"], "skipped_foreign");
+    assert!(
+        skipped_enter["prune_warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("foreign stale worktree"),
+        "{skipped_enter}"
+    );
+    assert!(skipped_enter.get("prune_error").is_none());
+    let skipped_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({ "remove": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(skipped_exit["prune_status"], "skipped_foreign");
+
+    // 3. Corrupted/unreadable ledger (replaced with a directory) -> `prune_status: "failed"`
+    //    with `prune_error` and `prune_warning`, never `"nothing_stale"`.
+    let ledger_path = base.join(".git").join(CREATED_LEDGER);
+    let _ = std::fs::remove_file(&ledger_path);
+    std::fs::create_dir_all(&ledger_path).unwrap();
+
+    let failed_enter = workspace_root::scope(
+        root.clone(),
+        enter.execute(serde_json::json!({ "path": "wt_ledger_fail" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_enter["prune_status"], "failed",
+        "ledger read error must be reported as failed, not nothing_stale: {failed_enter}"
+    );
+    assert!(
+        failed_enter["prune_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("selfware-created-worktrees ledger"),
+        "{failed_enter}"
+    );
+    assert!(failed_enter["prune_warning"].is_string(), "{failed_enter}");
+
+    let failed_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({ "remove": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed_exit["prune_status"], "failed");
+}
+
+#[tokio::test]
+async fn exit_worktree_reports_failure_and_remove_error_when_dirty_removal_fails() {
+    crate::tools::file::reset_safety_config_for_tests();
+    let (_dir, base, root) = isolated_git_repo();
+    let enter = EnterWorktreeTool::with_safety_config(SafetyConfig::default());
+    let exit = ExitWorktreeTool::new();
+
+    // 1. Entering a dirty worktree and exiting with `remove: true, force: false` fails
+    //    `git worktree remove` (untracked/modified files present): workspace root is
+    //    restored, `removed` is false, `success` MUST be false, and `remove_error` is non-empty.
+    let entered = workspace_root::scope(
+        root.clone(),
+        enter.execute(serde_json::json!({ "path": "wt_dirty" })),
+    )
+    .await
+    .unwrap();
+    let wt_path = PathBuf::from(entered["worktree_path"].as_str().unwrap());
+    std::fs::write(
+        wt_path.join("dirty_uncommitted.txt"),
+        "dirty worktree with ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
+    )
+    .unwrap();
+
+    let dirty_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({
+            "remove": true,
+            "force": false
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dirty_exit["success"], false,
+        "failed git worktree remove must report success=false: {dirty_exit}"
+    );
+    assert_eq!(dirty_exit["removed"], false, "{dirty_exit}");
+    let remove_err = dirty_exit["remove_error"]
+        .as_str()
+        .expect("failed remove must populate remove_error string");
+    assert!(
+        !remove_err.trim().is_empty(),
+        "remove_error must be non-empty: {dirty_exit}"
+    );
+    assert!(
+        !remove_err.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"),
+        "remove_error must redact any secrets echoed in git stderr: {remove_err}"
+    );
+    assert!(
+        !root.is_in_worktree(),
+        "workspace root must still be restored to base repo"
+    );
+    assert_eq!(root.path(), base);
+    assert!(
+        wt_path.exists(),
+        "dirty worktree directory must remain on disk when removal failed"
+    );
+
+    // 2. Exiting with `remove: false` keeps `success: true` and `removed: false` with no `remove_error`.
+    workspace_root::scope(
+        root.clone(),
+        enter.execute(serde_json::json!({ "path": "wt_keep" })),
+    )
+    .await
+    .unwrap();
+    let keep_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({ "remove": false })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(keep_exit["success"], true, "{keep_exit}");
+    assert_eq!(keep_exit["removed"], false, "{keep_exit}");
+    assert!(keep_exit.get("remove_error").is_none(), "{keep_exit}");
+
+    // 3. Clean `remove: true` succeeds (`success: true`, `removed: true`, no `remove_error`).
+    let clean_entered = workspace_root::scope(
+        root.clone(),
+        enter.execute(serde_json::json!({ "path": "wt_clean_remove" })),
+    )
+    .await
+    .unwrap();
+    let clean_wt_path = PathBuf::from(clean_entered["worktree_path"].as_str().unwrap());
+    let clean_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({ "remove": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_exit["success"], true, "{clean_exit}");
+    assert_eq!(clean_exit["removed"], true, "{clean_exit}");
+    assert!(clean_exit.get("remove_error").is_none(), "{clean_exit}");
+    assert!(!clean_wt_path.exists());
+}

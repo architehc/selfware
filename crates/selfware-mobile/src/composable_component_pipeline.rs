@@ -2787,7 +2787,7 @@ mod tests {
             KaleidoEditionMode::ArchivalDay,
         );
         assert!(matches!(
-            compose_resolved_specs(&req, &[spec.clone()], 4),
+            compose_resolved_specs(&req, std::slice::from_ref(&spec), 4),
             Err(ComposablePipelineError::CornerRadiusExceeded {
                 radius_px: 4,
                 max_px: 2

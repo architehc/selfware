@@ -141,6 +141,18 @@ pub(crate) fn cargo_found_no_manifest(result: &str) -> bool {
     refused && !ran_something
 }
 
+/// Pre-execution snapshot of the agent's verification ledger state so a
+/// passing verification tool call that is subsequently vetoed by a
+/// `PostToolUse` hook can restore any prior unresolved failures its raw pass
+/// cleared (`G3-2`).
+struct PreCallVerificationSnapshot {
+    verification_failures: super::verification_scope::VerificationLedger,
+    last_successful_verification_mutation_sequence: usize,
+    last_failed_verification_mutation_sequence: usize,
+    last_failed_verification_summary: Option<String>,
+    probe_command_counts: std::collections::HashMap<u64, usize>,
+}
+
 impl Agent {
     /// The exit status a shell-style tool result reports, when it reports one.
     ///
@@ -785,9 +797,9 @@ impl Agent {
                 "<selfware_system_directive>\n\
                  Read-only and verification tools are blocked until you make a real change.\n\
                  Your NEXT response must do one of these:\n\
-                 - use `file_edit`, `file_write`, or `file_delete`\n\
+                 - use `file_edit` (for existing files), `file_write` (only for new files or files already read in full), or `file_delete`\n\
                  - use `shell_exec` with a mutating command\n\
-                 - if you already know the exact code change, output the replacement code as text and include the target path; Selfware will write it automatically\n\
+                 - for a brand-new file that does not yet exist on disk, you may output the full file code as text and include the target path\n\
                  Do NOT call more file reads, directory listings, grep searches, cargo test, or cargo check right now.\n\
                  </selfware_system_directive>",
             )));
@@ -859,7 +871,7 @@ impl Agent {
             )
         };
         let partial_read_warning = if target_whole {
-            "If you already know the exact change, you may also output the replacement code as plain text with the target path; Selfware will write it automatically.\n\n\
+            "Because the full file is in context, you may apply a targeted `file_edit` / `file_multi_edit` / `patch_apply`, or use `file_write` with the complete updated file content.\n\n\
              Rules:\n\
              - Do NOT call file_read, directory_tree, glob_find, grep_search, git_diff, cargo_check, cargo_test, pytest, npm test, or go test BEFORE making an edit.\n"
         } else {
@@ -1431,13 +1443,58 @@ impl Agent {
         Some(format!("{path}\u{1f}{range}{mode}"))
     }
 
-    /// Load a successful `file_read` result into the context map. The map
-    /// holds file text (token costs, skeletons), so the tool's line-number
-    /// prefixes are removed first.
+    /// Load a successful whole-file `file_read` result into the context map.
+    /// Partial/ranged reads only touch an existing entry's LRU timestamp and
+    /// never mark a slice `ContextMode::Full` or overwrite a full body.
+    #[cfg(test)]
     pub(super) async fn track_file_read_result_in_context_map(&mut self, path: &str, result: &str) {
-        if let Some(content) = Self::file_read_result_content(result) {
+        self.track_file_read_call_in_context_map(path, None, result)
+            .await;
+    }
+
+    pub(super) async fn track_file_read_call_in_context_map(
+        &mut self,
+        path: &str,
+        args: Option<&Value>,
+        result: &str,
+    ) {
+        if let Some(content) = Self::whole_file_read_result_content(args, result) {
             self.track_file_read_in_context_map(path, &content).await;
+        } else if Self::file_read_result_content(result).is_some() {
+            self.touch_file_read_in_context_map(path);
         }
+    }
+
+    /// Whole-file text of a successful `file_read` result (`None` when `args`
+    /// requested a `line_range` or `result` reports `truncated`, `has_more`,
+    /// `line_range`, `shown_line_range`, compaction, or partial line counts).
+    fn whole_file_read_result_content(args: Option<&Value>, result: &str) -> Option<String> {
+        if args
+            .and_then(|a| a.get("line_range"))
+            .is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        let v: Value = serde_json::from_str(result).ok()?;
+        if v.get("error").is_some()
+            || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
+            || v.get(super::result_compaction::COMPACTED_RESULT_KEY)
+                .is_some()
+            || v.get("truncated").and_then(Value::as_bool) == Some(true)
+            || v.get("has_more").and_then(Value::as_bool) == Some(true)
+            || v.get("line_range").is_some_and(|r| !r.is_null())
+            || v.get("shown_line_range").is_some_and(|r| !r.is_null())
+        {
+            return None;
+        }
+        if let Some(lines_returned) = v.get("lines_returned").and_then(Value::as_u64) {
+            match v.get("total_lines") {
+                Some(Value::Null) => return None,
+                Some(tot) if tot.as_u64().is_some_and(|t| lines_returned < t) => return None,
+                _ => {}
+            }
+        }
+        crate::tools::line_numbers::raw_file_read_content(&v)
     }
 
     /// The file text of a successful `file_read` result: `content` without
@@ -1844,7 +1901,150 @@ impl Agent {
         if let Err(error) = self.best_snapshot.after_mutation(&owned) {
             warn!(%error, "Could not re-observe files after hooks; rollback may refuse them");
         }
+        for p in &owned {
+            if let Ok(text) =
+                crate::tools::file::read_to_string_capped(p, crate::tools::file::MAX_READ_SIZE)
+            {
+                crate::tools::file::record_file_snapshot(&p.to_string_lossy(), &text);
+            }
+        }
         action
+    }
+
+    /// Fold a `PostToolUse` hook outcome into the tool call's effective
+    /// success and model-facing payload so a failing linter/formatter/test
+    /// hook (e.g. `cargo clippy -- -D warnings`) never disappears as green.
+    fn apply_post_tool_hook_outcome(
+        &mut self,
+        tool_name: &str,
+        args_str: &str,
+        raw_success: bool,
+        raw_result: &str,
+        action: crate::hooks::HookAction,
+    ) -> (bool, String, Option<String>) {
+        let hook_err = match action {
+            crate::hooks::HookAction::Continue => {
+                return (raw_success, raw_result.to_string(), None);
+            }
+            crate::hooks::HookAction::Error { message }
+            | crate::hooks::HookAction::Skip {
+                reason: message, ..
+            } => message,
+        };
+        warn!(
+            tool = tool_name,
+            error = %hook_err,
+            "PostToolUse hook failed; marking tool turn outcome as failed"
+        );
+        self.last_green_verification = None;
+        if self.last_successful_verification_mutation_sequence >= self.mutation_sequence {
+            self.mutation_sequence += 1;
+        }
+        self.record_failed_tool_attempt(tool_name, args_str, "post_tool_hook", &hook_err);
+        self.cognitive_state
+            .episodic_memory
+            .what_failed(tool_name, &hook_err);
+        let merged = if let Ok(serde_json::Value::Object(mut obj)) =
+            serde_json::from_str::<serde_json::Value>(raw_result)
+        {
+            obj.insert("success".to_string(), serde_json::Value::Bool(false));
+            obj.insert(
+                "error".to_string(),
+                serde_json::Value::String(format!("PostToolUse hook failed: {hook_err}")),
+            );
+            obj.insert(
+                "post_tool_hook_error".to_string(),
+                serde_json::Value::String(hook_err.clone()),
+            );
+            serde_json::to_string(&obj).unwrap_or_else(|_| {
+                format!("{raw_result}\n\n[PostToolUse hook failed]: {hook_err}")
+            })
+        } else {
+            format!("{raw_result}\n\n[PostToolUse hook failed]: {hook_err}")
+        };
+        (false, merged, Some(hook_err))
+    }
+
+    fn snapshot_pre_call_verification(&self) -> PreCallVerificationSnapshot {
+        PreCallVerificationSnapshot {
+            verification_failures: self.verification_failures.clone(),
+            last_successful_verification_mutation_sequence: self
+                .last_successful_verification_mutation_sequence,
+            last_failed_verification_mutation_sequence: self
+                .last_failed_verification_mutation_sequence,
+            last_failed_verification_summary: self.last_failed_verification_summary.clone(),
+            probe_command_counts: self.probe_command_counts.clone(),
+        }
+    }
+
+    /// Restore any prior unresolved verification failures that a raw pass
+    /// cleared before a `PostToolUse` hook vetoed the call, and record the
+    /// vetoed verification check itself as failed (`G3-2`).
+    fn restore_verification_after_post_hook_veto(
+        &mut self,
+        tool_name: &str,
+        args_str: &str,
+        effective_result: &str,
+        snapshot: PreCallVerificationSnapshot,
+    ) {
+        self.verification_failures = snapshot.verification_failures;
+        self.last_successful_verification_mutation_sequence =
+            snapshot.last_successful_verification_mutation_sequence;
+        self.last_failed_verification_mutation_sequence =
+            snapshot.last_failed_verification_mutation_sequence;
+        self.last_failed_verification_summary = snapshot.last_failed_verification_summary;
+        self.probe_command_counts = snapshot.probe_command_counts;
+        self.last_green_verification = None;
+        let _ = self.note_verification_outcome(tool_name, args_str, false, effective_result);
+    }
+
+    fn summarize_failed_tool_audit_reason(result_str: &str) -> String {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(result_str) {
+            if let Some(err) = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return err.chars().take(240).collect();
+            }
+            if let Some(stderr) = val
+                .get("stderr")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return stderr.trim().chars().take(240).collect();
+            }
+            if let Some(code) = val.get("exit_code").and_then(|v| v.as_i64()) {
+                return format!("exit_code={code}");
+            }
+        }
+        let trimmed = result_str.trim();
+        if trimmed.is_empty() {
+            "tool execution failed".to_string()
+        } else {
+            trimmed.chars().take(240).collect()
+        }
+    }
+
+    fn record_completed_yolo_auto_approved(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        effective_success: bool,
+        effective_result: &str,
+        hook_err: Option<&str>,
+        duration_ms: u64,
+    ) {
+        let audit_result = if effective_success {
+            crate::safety::yolo::AuditResult::Success
+        } else {
+            let reason = hook_err
+                .map(str::to_string)
+                .unwrap_or_else(|| Self::summarize_failed_tool_audit_reason(effective_result));
+            crate::safety::yolo::AuditResult::Failed(reason)
+        };
+        self.yolo_manager
+            .complete_reserved_operation(tool_name, args, audit_result, duration_ms);
     }
 
     /// Dependency-firewall accounting: count consecutive install failures.
@@ -2643,6 +2843,51 @@ impl Agent {
         result
     }
 
+    /// Dispatch an automatic `file_write` extracted from a prose code fence.
+    ///
+    /// Always refuses when `path` already exists on disk (after honoring
+    /// cancellation and safety checks), because an extracted fence from model
+    /// prose is a snippet rather than a verified full-file image.
+    pub(super) async fn execute_fence_auto_write_batch(
+        &mut self,
+        path: &str,
+        content: &str,
+    ) -> Result<std::result::Result<(), String>> {
+        if !self.is_cancelled() {
+            let args_str = serde_json::json!({"path": path, "content": content}).to_string();
+            let (_call_id, _use_native_fc, fake_call) =
+                self.build_tool_call_context("file_write", &args_str, None);
+            if self.safety.check_tool_call(&fake_call).is_ok() {
+                let anchored = self.tools.workspace_root().anchor_str(path);
+                if tokio::fs::symlink_metadata(&anchored).await.is_ok() {
+                    return Ok(Err(format!(
+                        "refusing automatic fence overwrite of existing file `{path}` because an extracted code fence is a snippet; use `file_edit` (or `file_read` the missing line range first)"
+                    )));
+                }
+            }
+        }
+        self.execute_auto_write_batch(path, content).await
+    }
+
+    /// Whether an already-existing file on disk may be overwritten by a
+    /// whole-file `file_write`.
+    pub(super) fn is_existing_file_overwrite_allowed(
+        &self,
+        raw_path: &str,
+        anchored: &str,
+    ) -> bool {
+        if crate::tools::file::is_file_stale(anchored) == Some(true)
+            || crate::tools::file::is_file_stale(raw_path) == Some(true)
+        {
+            return false;
+        }
+        self.compressor
+            .can_overwrite_existing_file(raw_path, &self.messages)
+            || self
+                .compressor
+                .can_overwrite_existing_file(anchored, &self.messages)
+    }
+
     /// Dispatch a single synthetic `file_write` batch (auto-write / scaffold)
     /// and report whether `file_write` genuinely executed and succeeded
     /// (`Ok(Ok(()))`), vs was cancelled/skipped/failed (`Ok(Err(reason))`), vs
@@ -2994,6 +3239,7 @@ impl Agent {
             use_native_fc: bool,
             start_time: std::time::Instant,
             activation_schema: Option<Value>,
+            yolo_auto_approved: bool,
         }
 
         let mut validated: Vec<ValidatedTool> = Vec::with_capacity(tool_calls.len());
@@ -3191,16 +3437,19 @@ impl Agent {
             // silently exempt from the YOLO gate entirely -- e.g. a file_read of a
             // YOLO-protected path would be Block-ed in the sequential path but ran
             // unchecked here just because it happened to land in a >=2-tool batch.
-            if !self
-                .confirm_tool_execution(&name, &args_str, &call_id, use_native_fc)
-                .await?
-            {
+            let (approved, yolo_auto_approved) = self
+                .confirm_tool_execution_with_audit(&name, &args_str, &call_id, use_native_fc, true)
+                .await?;
+            if !approved {
                 continue;
             }
 
             // Fire PreToolUse hooks (may skip execution)
             let pre_ctx = HookContext::pre_tool(&name, &args_str);
             if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
+                if yolo_auto_approved {
+                    self.yolo_manager.release_reserved_operation();
+                }
                 let (skip_msg, audit_reason, failure_kind) =
                     crate::hooks::pre_tool_skip_message(&name, &reason, kind);
                 info!("{}", skip_msg);
@@ -3233,10 +3482,16 @@ impl Agent {
                 use_native_fc,
                 start_time,
                 activation_schema,
+                yolo_auto_approved,
             });
         }
 
         if validated.is_empty() || self.is_cancelled() {
+            for vt in &validated {
+                if vt.yolo_auto_approved {
+                    self.yolo_manager.release_reserved_operation();
+                }
+            }
             return Ok(());
         }
 
@@ -3253,7 +3508,14 @@ impl Agent {
             .map(|vt| self.snapshot_mutation_paths(&vt.name, &vt.args))
             .collect();
         let all_snapshot_paths: Vec<_> = snapshot_paths.iter().flatten().cloned().collect();
-        self.best_snapshot.before_mutation(&all_snapshot_paths)?;
+        if let Err(err) = self.best_snapshot.before_mutation(&all_snapshot_paths) {
+            for vt in &validated {
+                if vt.yolo_auto_approved {
+                    self.yolo_manager.release_reserved_operation();
+                }
+            }
+            return Err(err.into());
+        }
 
         // Execute all validated tools concurrently using the tool registry
         let mut results: Vec<(usize, (bool, String, String))> = Vec::with_capacity(validated.len());
@@ -3365,25 +3627,61 @@ impl Agent {
                 warn!(%error, "Could not record parallel post-mutation state for rollback");
             }
 
+            let pre_call_verification = self.snapshot_pre_call_verification();
+            self.note_tool_call_lifecycle(&vt.name, &vt.args, &vt.args_str, success, &result_str);
+
+            // Fire PostToolUse hooks BEFORE recording DispatchEvent::Executed,
+            // Outcome::Success, or promoting `best_snapshot` via `note_green_verification`
+            // so a failing compiler/linter/test hook prevents snapshot overwrite and
+            // records `ok: false`.
+            let post_ctx = HookContext::post_tool(&vt.name, &vt.args_str, success, &result_str);
+            let post_action = self.fire_hooks_attributed(&post_ctx).await;
+            let (effective_success, effective_result, hook_err) = self
+                .apply_post_tool_hook_outcome(
+                    &vt.name,
+                    &vt.args_str,
+                    success,
+                    &result_str,
+                    post_action,
+                );
+            if !effective_success && success {
+                self.restore_verification_after_post_hook_veto(
+                    &vt.name,
+                    &vt.args_str,
+                    &effective_result,
+                    pre_call_verification,
+                );
+            }
+
             let duration_ms = vt.start_time.elapsed().as_millis() as u64;
+            if vt.yolo_auto_approved {
+                self.record_completed_yolo_auto_approved(
+                    &vt.name,
+                    &vt.args,
+                    effective_success,
+                    &effective_result,
+                    hook_err.as_deref(),
+                    duration_ms,
+                );
+            }
             if self.tools.get(&vt.name).is_some() {
                 self.record_dispatch_event(crate::agent::turn_artifacts::DispatchEvent::Executed {
                     name: vt.name.clone(),
-                    ok: success,
+                    ok: effective_success,
                 });
             }
             self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
                 tool: vt.name.clone(),
-                ok: success,
+                ok: effective_success,
                 elapsed_ms: duration_ms,
             });
             self.emit_event(AgentEvent::ToolCompleted {
                 name: vt.name.clone(),
-                success,
+                success: effective_success,
                 duration_ms,
             });
 
-            if success {
+            if effective_success {
                 cli_println!("  {} {}", "✔".bright_green(), summary);
             } else {
                 cli_println!("  {} {}", "✗".bright_red(), summary);
@@ -3391,26 +3689,26 @@ impl Agent {
 
             // Store for progressive disclosure via /last
             {
-                let exit_code = serde_json::from_str::<serde_json::Value>(&result_str)
+                let exit_code = serde_json::from_str::<serde_json::Value>(&effective_result)
                     .ok()
                     .and_then(|v| v.get("exit_code").and_then(|c| c.as_i64()))
                     .map(|c| c as i32);
                 self.store_last_tool_output(crate::agent::last_tool::LastToolOutput {
                     tool_name: vt.name.clone(),
                     summary: summary.clone(),
-                    full_output: result_str.clone(),
-                    success,
+                    full_output: effective_result.clone(),
+                    success: effective_success,
                     exit_code,
                     duration_ms,
                 });
             }
 
-            let tool_outcome = if success {
+            let tool_outcome = if effective_success {
                 Outcome::Success
             } else {
                 Outcome::Failure
             };
-            let tool_error = (!success).then(|| result_str.clone());
+            let tool_error = (!effective_success).then(|| effective_result.clone());
             self.self_improvement.record_tool(
                 &vt.name,
                 self.learning_context(),
@@ -3427,28 +3725,39 @@ impl Agent {
                     None,
                 );
             }
-            if success {
+            if effective_success {
                 // Only forgive failures for the tool that actually succeeded.
                 // Clearing the entire history on any success would mask unrelated
                 // failures in the same parallel batch.
                 self.clear_failed_tool_attempts_for_tool(&vt.name);
-            } else {
+            } else if !success {
                 self.record_failed_tool_attempt(&vt.name, &vt.args_str, "execution", &result_str);
             }
 
             // Dependency-firewall accounting (loop 9).
             if matches!(vt.name.as_str(), "shell_exec" | "pty_shell") {
                 if let Some(cmd) = vt.args.get("command").and_then(|c| c.as_str()) {
-                    self.note_shell_outcome(cmd, success);
+                    self.note_shell_outcome(cmd, effective_success);
                 }
             }
             // Stagnation accounting (loop 13d).
-            self.note_workspace_state(&vt.name, &vt.args_str, success)?;
+            if let Err(err) = self.note_workspace_state(&vt.name, &vt.args_str, effective_success) {
+                for rem in validated.iter().skip(idx + 1) {
+                    if rem.yolo_auto_approved {
+                        self.yolo_manager.release_reserved_operation();
+                    }
+                }
+                return Err(err);
+            }
 
-            self.track_task_state_after_tool(&vt.name, &vt.args, &result_str, success)
-                .await;
+            self.track_task_state_after_tool(
+                &vt.name,
+                &vt.args,
+                &effective_result,
+                effective_success,
+            )
+            .await;
 
-            self.note_tool_call_lifecycle(&vt.name, &vt.args, &vt.args_str, success, &result_str);
             // Best-snapshot capture on green verification. A check that ran
             // concurrently with another mutation in this batch may have seen
             // the tree before that edit, so it never promotes the snapshot.
@@ -3459,8 +3768,11 @@ impl Agent {
             self.note_green_verification(batch_covers);
 
             // Track file operations for context management
-            if success {
-                if let Some(path) = vt.args.get("path").and_then(|v| v.as_str()) {
+            if effective_success {
+                if let Some(path) = ["path", "file_path", "file", "filepath"]
+                    .iter()
+                    .find_map(|k| vt.args.get(*k).and_then(|v| v.as_str()))
+                {
                     let path_str = path.to_string();
                     if vt.name == "file_read" {
                         if self.file_tracker.context_files.len() < super::MAX_TRACKED_CONTEXT_FILES
@@ -3469,8 +3781,12 @@ impl Agent {
                             self.file_tracker.context_files.push(path_str.clone());
                         }
                         self.last_read_file = Some(path_str.clone());
-                        self.track_file_read_result_in_context_map(&path_str, &result_str)
-                            .await;
+                        self.track_file_read_call_in_context_map(
+                            &path_str,
+                            Some(&vt.args),
+                            &result_str,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3480,29 +3796,32 @@ impl Agent {
                 &vt.call_id,
                 &vt.name,
                 &vt.args_str,
-                success,
+                effective_success,
                 &Self::activation_envelope(
                     &vt.name,
                     activations.get(&idx).cloned(),
-                    result_str.clone(),
+                    effective_result.clone(),
                 ),
             )
             .await;
 
             self.reset_no_action_prompt_state();
 
-            // Fire PostToolUse hooks
-            let post_ctx = HookContext::post_tool(&vt.name, &vt.args_str, success, &result_str);
-            self.fire_hooks_attributed(&post_ctx).await;
-
-            // Shadow-mode evidence ledger. Observational only.
+            // Shadow-mode evidence ledger: mutating tools that ran still record
+            // their change obligation even when a PostToolUse hook failed;
+            // non-mutating verification tools withhold discharge on hook failure.
+            let observe_success = if tool_call_is_mutating(&vt.name, &vt.args) {
+                success
+            } else {
+                effective_success
+            };
             self.observe_tool_call(
                 &vt.name,
                 &vt.args_str,
-                success,
+                observe_success,
                 ledger_snapshot,
                 Some(vt.call_id.as_str()),
-                &result_str,
+                &effective_result,
             );
 
             // Audit log
@@ -3510,14 +3829,20 @@ impl Agent {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 vt.args_str.hash(&mut hasher);
                 let args_hash = format!("{:x}", hasher.finish());
-                logger.log_tool_execution(&vt.name, &args_hash, success, duration_ms, None);
+                logger.log_tool_execution(
+                    &vt.name,
+                    &args_hash,
+                    effective_success,
+                    duration_ms,
+                    hook_err.as_deref(),
+                );
             }
 
             self.log_tool_call(
                 &vt.name,
                 &vt.args_str,
-                &result_str,
-                success,
+                &effective_result,
+                effective_success,
                 vt.start_time,
                 true,
             );
@@ -3715,16 +4040,19 @@ impl Agent {
             return Ok(());
         }
 
-        if !self
-            .confirm_tool_execution(&name, &args_str, &call_id, use_native_fc)
-            .await?
-        {
+        let (approved, yolo_auto_approved) = self
+            .confirm_tool_execution_with_audit(&name, &args_str, &call_id, use_native_fc, true)
+            .await?;
+        if !approved {
             return Ok(());
         }
 
         // Fire PreToolUse hooks (may skip execution)
         let pre_ctx = HookContext::pre_tool(&name, &args_str);
         if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
+            if yolo_auto_approved {
+                self.yolo_manager.release_reserved_operation();
+            }
             let (skip_msg, audit_reason, failure_kind) =
                 crate::hooks::pre_tool_skip_message(&name, &reason, kind);
             info!("{}", skip_msg);
@@ -3746,18 +4074,143 @@ impl Agent {
 
         let activity = crate::output::tool_activity_message(&name, &args);
         let spinner = crate::ui::spinner::TerminalSpinner::start(&activity);
-        let (success, result, summary) = self
-            .execute_single_tool(&name, &args_str, &args, start_time)
-            .await?;
+        let pre_call_verification = self.snapshot_pre_call_verification();
+        let mut deferred_session_log: Option<(String, bool)> = None;
+        let (success, result, summary) = match self
+            .execute_single_tool_with_completion(
+                &name,
+                &args_str,
+                &args,
+                start_time,
+                false,
+                Some(&mut deferred_session_log),
+            )
+            .await
+        {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                let duration_ms = start_time.elapsed().as_millis() as u64;
+                let err_text = err.to_string();
+                if let Some((_, truncate_result)) = deferred_session_log {
+                    let redacted_err = crate::safety::redact::redact_for_model(
+                        &err_text,
+                        crate::safety::redact::RedactionContext::Generic,
+                    );
+                    if let Some(last_logged) = self
+                        .current_checkpoint
+                        .as_mut()
+                        .and_then(|cp| cp.tool_calls.last_mut())
+                        .filter(|row| row.tool_name == name)
+                    {
+                        last_logged.success = false;
+                        last_logged.result = Some(if truncate_result {
+                            redacted_err.content.chars().take(1000).collect()
+                        } else {
+                            redacted_err.content.clone()
+                        });
+                        last_logged.duration_ms = Some(duration_ms);
+                    }
+                    self.log_session_tool_call_event(
+                        &name,
+                        &args_str,
+                        redacted_err.content.as_str(),
+                        false,
+                        duration_ms,
+                        truncate_result,
+                    );
+                }
+                if yolo_auto_approved {
+                    self.record_completed_yolo_auto_approved(
+                        &name,
+                        &args,
+                        false,
+                        &err_text,
+                        None,
+                        duration_ms,
+                    );
+                }
+                return Err(err);
+            }
+        };
 
+        // Fire PostToolUse hooks (e.g., auto-format, lint, auto-commit) BEFORE
+        // emitting `DispatchEvent::Executed`, `Outcome::Success`, session-log
+        // `ToolCall`, or promoting `best_snapshot` via `note_green_verification`.
+        let post_ctx = HookContext::post_tool(&name, &args_str, success, &result);
+        let post_action = self.fire_hooks_attributed(&post_ctx).await;
+        let (effective_success, effective_result, hook_err) =
+            self.apply_post_tool_hook_outcome(&name, &args_str, success, &result, post_action);
         let duration_ms = start_time.elapsed().as_millis() as u64;
+        let (deferred_result, deferred_truncate) =
+            deferred_session_log.unwrap_or_else(|| (effective_result.clone(), true));
+        let final_session_result = if !effective_success && (success || hook_err.is_some()) {
+            let redacted_effective = crate::safety::redact::redact_for_model(
+                &effective_result,
+                crate::safety::redact::RedactionContext::Generic,
+            )
+            .content;
+            if success {
+                self.restore_verification_after_post_hook_veto(
+                    &name,
+                    &args_str,
+                    &effective_result,
+                    pre_call_verification,
+                );
+            }
+            if let Some(last_logged) = self
+                .current_checkpoint
+                .as_mut()
+                .and_then(|cp| cp.tool_calls.last_mut())
+                .filter(|row| row.tool_name == name)
+            {
+                last_logged.success = false;
+                last_logged.result = Some(if deferred_truncate {
+                    redacted_effective.chars().take(1000).collect()
+                } else {
+                    redacted_effective.clone()
+                });
+                last_logged.duration_ms = Some(duration_ms);
+            }
+            redacted_effective
+        } else {
+            deferred_result
+        };
+        self.log_session_tool_call_event(
+            &name,
+            &args_str,
+            &final_session_result,
+            effective_success,
+            duration_ms,
+            deferred_truncate,
+        );
+        if yolo_auto_approved {
+            self.record_completed_yolo_auto_approved(
+                &name,
+                &args,
+                effective_success,
+                &effective_result,
+                hook_err.as_deref(),
+                duration_ms,
+            );
+        }
+        if self.tool_is_dispatchable(&name) {
+            self.record_dispatch_event(crate::agent::turn_artifacts::DispatchEvent::Executed {
+                name: name.clone(),
+                ok: effective_success,
+            });
+        }
+        self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
+            tool: name.clone(),
+            ok: effective_success,
+            elapsed_ms: duration_ms,
+        });
         self.emit_event(AgentEvent::ToolCompleted {
             name: name.clone(),
-            success,
+            success: effective_success,
             duration_ms,
         });
 
-        if success {
+        if effective_success {
             spinner.stop_success(&summary);
         } else {
             spinner.stop_error(&summary);
@@ -3765,26 +4218,26 @@ impl Agent {
 
         // Store for progressive disclosure via /last
         {
-            let exit_code = serde_json::from_str::<serde_json::Value>(&result)
+            let exit_code = serde_json::from_str::<serde_json::Value>(&effective_result)
                 .ok()
                 .and_then(|v| v.get("exit_code").and_then(|c| c.as_i64()))
                 .map(|c| c as i32);
             self.store_last_tool_output(crate::agent::last_tool::LastToolOutput {
                 tool_name: name.clone(),
                 summary: summary.clone(),
-                full_output: result.clone(),
-                success,
+                full_output: effective_result.clone(),
+                success: effective_success,
                 exit_code,
                 duration_ms,
             });
         }
 
-        let tool_outcome = if success {
+        let tool_outcome = if effective_success {
             Outcome::Success
         } else {
             Outcome::Failure
         };
-        let tool_error = (!success).then(|| result.clone());
+        let tool_error = (!effective_success).then(|| effective_result.clone());
         self.self_improvement.record_tool(
             &name,
             self.learning_context(),
@@ -3801,16 +4254,16 @@ impl Agent {
                 None,
             );
         }
-        if success {
+        if effective_success {
             self.clear_failed_tool_attempts();
-        } else {
+        } else if !success {
             self.record_failed_tool_attempt(&name, &args_str, "execution", &result);
         }
 
         // Dependency-firewall accounting (loop 9).
         if matches!(name.as_str(), "shell_exec" | "pty_shell") {
             if let Some(cmd) = args.get("command").and_then(|c| c.as_str()) {
-                self.note_shell_outcome(cmd, success);
+                self.note_shell_outcome(cmd, effective_success);
             }
         }
 
@@ -3819,24 +4272,27 @@ impl Agent {
         self.note_green_verification(true);
 
         // Stagnation accounting (loop 13d).
-        self.note_workspace_state(&name, &args_str, success)?;
+        self.note_workspace_state(&name, &args_str, effective_success)?;
 
-        self.track_task_state_after_tool(&name, &args, &result, success)
+        self.track_task_state_after_tool(&name, &args, &effective_result, effective_success)
             .await;
 
         // Track file operations for context management
         if success {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+            if let Some(path) = ["path", "file_path", "file", "filepath"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+            {
                 let path_str = path.to_string();
                 match name.as_str() {
-                    "file_read" => {
+                    "file_read" if effective_success => {
                         self.last_read_file = Some(path_str.clone());
                         if self.file_tracker.context_files.len() < super::MAX_TRACKED_CONTEXT_FILES
                             && !self.file_tracker.context_files.contains(&path_str)
                         {
                             self.file_tracker.context_files.push(path_str.clone());
                         }
-                        self.track_file_read_result_in_context_map(&path_str, &result)
+                        self.track_file_read_call_in_context_map(&path_str, Some(&args), &result)
                             .await;
                     }
                     "file_delete" => {
@@ -3850,27 +4306,35 @@ impl Agent {
             }
         }
 
-        self.push_tool_result_message(use_native_fc, &call_id, &name, &args_str, success, &result)
-            .await;
+        self.push_tool_result_message(
+            use_native_fc,
+            &call_id,
+            &name,
+            &args_str,
+            effective_success,
+            &effective_result,
+        )
+        .await;
 
         // Reset no-action counter - the model attempted to use a tool
         // (even if it failed, this counts as taking action)
         self.reset_no_action_prompt_state();
 
-        // Fire PostToolUse hooks (e.g., auto-format, lint, auto-commit)
-        let post_ctx = HookContext::post_tool(&name, &args_str, success, &result);
-        self.fire_hooks_attributed(&post_ctx).await;
-
         // Shadow-mode evidence ledger: MUST run BEFORE `persist_checkpoint_after_mutation`
         // (matching `execute_parallel_tools`) so obligations and discharges from
         // this sequential call are recorded in `checkpoint.evidence_ledger`.
+        let observe_success = if tool_call_is_mutating(&name, &args) {
+            success
+        } else {
+            effective_success
+        };
         self.observe_tool_call(
             &name,
             &args_str,
-            success,
+            observe_success,
             ledger_snapshot,
             observed_call_id.as_deref(),
-            &result,
+            &effective_result,
         );
 
         // Persist the checkpoint AFTER `push_tool_result_message`, PostToolUse
@@ -3883,14 +4347,20 @@ impl Agent {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             args_str.hash(&mut hasher);
             let args_hash = format!("{:x}", hasher.finish());
-            logger.log_tool_execution(&name, &args_hash, success, duration_ms, None);
+            logger.log_tool_execution(
+                &name,
+                &args_hash,
+                effective_success,
+                duration_ms,
+                hook_err.as_deref(),
+            );
         }
 
         Ok(())
     }
 
     /// Execute context management, validating filesystem reads like direct tools.
-    async fn execute_context_tool_async(
+    pub(super) async fn execute_context_tool_async(
         &mut self,
         name: &str,
         args: &serde_json::Value,
@@ -3963,16 +4433,25 @@ impl Agent {
                 let max_files =
                     args.get("max_files").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
 
-                let to_promote = self.context_map.focus_on_query(query, max_files).await;
+                // Rank candidates non-destructively first: never evict resident
+                // Full/Lite entries from stale cached `costs.l3` before validating,
+                // reading, sanitizing, and measuring the actual file bytes.
+                let candidates = self.context_map.find_relevant_files(query);
 
-                // Actually load the files that need promoting.
                 let root = super::current_project_root();
                 let mut loaded = Vec::new();
-                for path in &to_promote {
-                    if self.validate_context_path(path).is_err() {
+                let mut pinned = Vec::new();
+                for (path, _score) in candidates.into_iter().take(max_files) {
+                    if self.validate_context_path(&path).is_err() {
                         continue;
                     }
-                    let full_path = root.join(path);
+                    let already_full =
+                        self.context_map.level_of(&path) == Some(crate::evolve::ContextMode::Full);
+                    if already_full {
+                        self.context_map.touch(&path);
+                        pinned.push(path.clone());
+                    }
+                    let full_path = root.join(&path);
                     // Focus promotes files the context map already discovered.
                     // Read the checked descriptor, not a second pathname open.
                     let loaded_content =
@@ -3999,8 +4478,19 @@ impl Agent {
                             .flatten()
                         };
                     if let Some(content) = loaded_content {
-                        let content = self.sanitize_context_data(path, &content);
-                        self.context_map.load_full(path, content);
+                        let content = self.sanitize_context_data(&path, &content);
+                        let token_cost = crate::token_count::estimate_content_tokens(&content);
+                        if !self.context_map.fits_replacement(&path, token_cost)
+                            && !self
+                                .context_map
+                                .ensure_room_for_excluding(&path, token_cost, &pinned)
+                        {
+                            continue;
+                        }
+                        self.context_map.load_full(&path, content);
+                        if !already_full {
+                            pinned.push(path.clone());
+                        }
                         loaded.push(path.to_string_lossy().to_string());
                     }
                 }
@@ -4063,12 +4553,17 @@ impl Agent {
                         let skeleton = super::context_map::extract_rust_skeleton(path, &content);
                         let rendered = skeleton.render();
                         let token_count = skeleton.token_count;
-                        self.context_map.load_skeleton(path, skeleton);
+                        let level = if self.context_map.ensure_room_for(path, token_count) {
+                            self.context_map.load_skeleton(path, skeleton);
+                            "L2"
+                        } else {
+                            "uncached_over_budget"
+                        };
                         serde_json::json!({
                             "path": path_str,
                             "skeleton": rendered,
                             "token_count": token_count,
-                            "level": "L2",
+                            "level": level,
                         })
                     }
                     Err(e) => {
@@ -4219,6 +4714,7 @@ impl Agent {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn confirm_tool_execution(
         &mut self,
         name: &str,
@@ -4226,6 +4722,20 @@ impl Agent {
         call_id: &str,
         use_native_fc: bool,
     ) -> Result<bool> {
+        self.confirm_tool_execution_with_audit(name, args_str, call_id, use_native_fc, false)
+            .await
+            .map(|(approved, _)| approved)
+    }
+
+    async fn confirm_tool_execution_with_audit(
+        &mut self,
+        name: &str,
+        args_str: &str,
+        call_id: &str,
+        use_native_fc: bool,
+        reserve_in_flight: bool,
+    ) -> Result<(bool, bool)> {
+        let mut yolo_auto_approved = false;
         // In Yolo/Daemon mode `needs_confirmation()` below always says "no
         // need to ask" -- but the YoloManager still enforces a hard floor:
         // forbidden operations, protected paths, dangerous container mounts,
@@ -4242,13 +4752,10 @@ impl Agent {
             use crate::safety::yolo::YoloDecision;
             match decision {
                 YoloDecision::AutoApprove => {
-                    self.yolo_manager.record_operation(
-                        name,
-                        &args_value,
-                        true,
-                        crate::safety::yolo::AuditResult::Success,
-                        0,
-                    );
+                    // Defer `record_operation` until after execution (+ PostToolUse
+                    // hooks) so failed or timed-out calls record `AuditResult::Failed`
+                    // with their real `duration_ms` instead of `Success` at 0ms (`G3-4`).
+                    yolo_auto_approved = true;
                 }
                 YoloDecision::Block(reason) => {
                     self.yolo_manager.record_operation(
@@ -4264,7 +4771,7 @@ impl Agent {
                         use_native_fc,
                         &format!("Blocked by YOLO safety gate: {}", reason),
                     );
-                    return Ok(false);
+                    return Ok((false, false));
                 }
                 YoloDecision::RequireConfirmation(reason) => {
                     // No operator to ask in a headless, `--daemon`, `--unattended`,
@@ -4290,12 +4797,12 @@ impl Agent {
                                 reason
                             ),
                         );
-                        return Ok(false);
+                        return Ok((false, false));
                     }
                     // An operator is present (CLI or TUI): fall through to
                     // the normal interactive prompt below instead of the
                     // usual YOLO auto-approve.
-                    return self
+                    let confirmed = self
                         .prompt_tool_confirmation(
                             name,
                             args_str,
@@ -4303,7 +4810,8 @@ impl Agent {
                             use_native_fc,
                             Some(&reason),
                         )
-                        .await;
+                        .await?;
+                    return Ok((confirmed, false));
                 }
             }
         }
@@ -4328,7 +4836,7 @@ impl Agent {
             let args_value: serde_json::Value =
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if self.headless_auto_edit_auto_approve(name, &args_value) == Some(true) {
-                return Ok(true);
+                return Ok((true, false));
             }
         }
 
@@ -4367,10 +4875,16 @@ impl Agent {
         if matches!(name, "http_request" | "browser_fetch" | "browser_links")
             && self.headless_network_read_allowed(name, &args_for_policy()) == Some(true)
         {
-            return Ok(true);
+            if yolo_auto_approved && reserve_in_flight {
+                self.yolo_manager.reserve_operation();
+            }
+            return Ok((true, yolo_auto_approved));
         }
         if headless && self.headless_normal_auto_approve(name, &args_for_policy()) == Some(true) {
-            return Ok(true);
+            if yolo_auto_approved && reserve_in_flight {
+                self.yolo_manager.reserve_operation();
+            }
+            return Ok((true, yolo_auto_approved));
         }
         // Headless Normal / AutoEdit: a READ refused only because a
         // recursive reader's root holds a denied/sensitive path (`grep -r x
@@ -4382,7 +4896,7 @@ impl Agent {
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if let Some(msg) = self.headless_recursive_read_refusal(name, &args_value) {
                 self.push_tool_skip_message(name, call_id, use_native_fc, &msg);
-                return Ok(false);
+                return Ok((false, false));
             }
         }
 
@@ -4426,11 +4940,16 @@ impl Agent {
             _ => self.needs_confirmation(name),
         };
         if !confirmation_needed {
-            return Ok(true);
+            if yolo_auto_approved && reserve_in_flight {
+                self.yolo_manager.reserve_operation();
+            }
+            return Ok((true, yolo_auto_approved));
         }
 
-        self.prompt_tool_confirmation(name, args_str, call_id, use_native_fc, None)
-            .await
+        let confirmed = self
+            .prompt_tool_confirmation(name, args_str, call_id, use_native_fc, None)
+            .await?;
+        Ok((confirmed, false))
     }
 
     /// Interactive (CLI or TUI) confirmation prompt for a single tool call.
@@ -4878,12 +5397,27 @@ impl Agent {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn execute_single_tool(
         &mut self,
         name: &str,
         args_str: &str,
         args: &Value,
         start_time: std::time::Instant,
+    ) -> Result<(bool, String, String)> {
+        self.execute_single_tool_with_completion(name, args_str, args, start_time, true, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_tool_with_completion(
+        &mut self,
+        name: &str,
+        args_str: &str,
+        args: &Value,
+        start_time: std::time::Instant,
+        emit_completion_and_learning: bool,
+        mut deferred_session_log: Option<&mut Option<(String, bool)>>,
     ) -> Result<(bool, String, String)> {
         // Track every dispatched tool call for FailureMode classification.
         self.note_total_tool_call();
@@ -4900,13 +5434,104 @@ impl Agent {
 
         let written_paths = self.snapshot_mutation_paths(name, args);
         self.stale_citations_before_mutation(name, args);
+        if let Err(error) = self
+            .best_snapshot
+            .verify_existing_observations(&written_paths)
+        {
+            return Err(error.into());
+        }
+
+        let file_write_target: Option<(String, String, bool)> = if name == "file_write" {
+            if let Some(raw_path) = args
+                .get("path")
+                .or_else(|| args.get("file_path"))
+                .and_then(|v| v.as_str())
+            {
+                let anchored = self.tools.workspace_root().anchor_str(raw_path);
+                let meta = tokio::fs::symlink_metadata(&anchored).await;
+                let existed_any = meta.is_ok();
+                let existed_non_dir = meta.is_ok_and(|m| !m.is_dir());
+                if existed_non_dir && !self.is_existing_file_overwrite_allowed(raw_path, &anchored)
+                {
+                    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                    let err_msg = format!(
+                        "Refusing whole-file `file_write` overwrite of existing file `{}` because its full contents are not in context. Use `file_edit` (or `file_multi_edit` / `patch_apply`) for targeted changes, or call `file_read` on the missing line range / full file first.",
+                        raw_path
+                    );
+                    let summary = crate::output::semantic_summary(
+                        name,
+                        args,
+                        Some(&err_msg),
+                        false,
+                        elapsed_ms,
+                    );
+                    self.log_tool_call_with_deferred_session(
+                        name,
+                        args_str,
+                        &err_msg,
+                        false,
+                        start_time,
+                        false,
+                        deferred_session_log.as_deref_mut(),
+                    );
+                    self.cognitive_state
+                        .episodic_memory
+                        .what_failed(name, &err_msg);
+                    if emit_completion_and_learning {
+                        self.self_improvement.record_tool(
+                            name,
+                            self.learning_context(),
+                            Outcome::Failure,
+                            elapsed_ms,
+                            Some(err_msg.clone()),
+                        );
+                        if self.tool_is_dispatchable(name) {
+                            self.record_dispatch_event(
+                                crate::agent::turn_artifacts::DispatchEvent::Executed {
+                                    name: name.to_string(),
+                                    ok: false,
+                                },
+                            );
+                        }
+                        self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
+                            tool: name.to_string(),
+                            ok: false,
+                            elapsed_ms,
+                        });
+                    }
+                    return Ok((false, err_msg, summary));
+                }
+                Some((raw_path.to_string(), anchored, existed_any))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let owned_before_tool = self.best_snapshot.unchanged_tracked_paths();
         let result = match self.best_snapshot.before_mutation(&written_paths) {
             Ok(()) => {
                 let result = self
-                    .execute_single_tool_inner(name, args_str, args, start_time)
+                    .execute_single_tool_inner(
+                        name,
+                        args_str,
+                        args,
+                        start_time,
+                        emit_completion_and_learning,
+                        deferred_session_log,
+                    )
                     .await;
                 if let Err(error) = self.best_snapshot.after_mutation(&written_paths) {
                     warn!(%error, "Could not record post-mutation state for rollback");
+                }
+                for p in written_paths.iter().chain(owned_before_tool.iter()) {
+                    if let Ok(text) = crate::tools::file::read_to_string_capped(
+                        p,
+                        crate::tools::file::MAX_READ_SIZE,
+                    ) {
+                        crate::tools::file::record_file_snapshot(&p.to_string_lossy(), &text);
+                    }
                 }
                 result
             }
@@ -4914,19 +5539,37 @@ impl Agent {
         };
         let elapsed_ms = start_time.elapsed().as_millis() as u64;
         let ok = matches!(&result, Ok((true, _, _)));
+        if ok {
+            if let Some((ref raw_path, ref anchored, false)) = file_write_target {
+                self.compressor.note_session_created_file(raw_path);
+                self.compressor.note_session_created_file(anchored);
+            } else if name == "file_delete" {
+                if let Some(raw_path) = args
+                    .get("path")
+                    .or_else(|| args.get("file_path"))
+                    .and_then(|v| v.as_str())
+                {
+                    let anchored = self.tools.workspace_root().anchor_str(raw_path);
+                    self.compressor.clear_session_created_file(raw_path);
+                    self.compressor.clear_session_created_file(&anchored);
+                }
+            }
+        }
         // An unregistered name is answered "Unknown tool" by the inner body
         // without anything running: that is a refusal, not an execution.
-        if self.tool_is_dispatchable(name) {
-            self.record_dispatch_event(crate::agent::turn_artifacts::DispatchEvent::Executed {
-                name: name.to_string(),
+        if emit_completion_and_learning || result.is_err() {
+            if self.tool_is_dispatchable(name) {
+                self.record_dispatch_event(crate::agent::turn_artifacts::DispatchEvent::Executed {
+                    name: name.to_string(),
+                    ok,
+                });
+            }
+            self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
+                tool: name.to_string(),
                 ok,
+                elapsed_ms,
             });
         }
-        self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
-            tool: name.to_string(),
-            ok,
-            elapsed_ms,
-        });
         result
     }
 
@@ -4941,12 +5584,15 @@ impl Agent {
     /// Inner body of [`execute_single_tool`] — kept as a separate method so the
     /// outer wrapper can emit `ToolCallStarted` / `ToolCallCompleted` progress
     /// events around it without threading them through every early return.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_single_tool_inner(
         &mut self,
         name: &str,
         args_str: &str,
         args: &Value,
         start_time: std::time::Instant,
+        record_learning: bool,
+        deferred_session_log: Option<&mut Option<(String, bool)>>,
     ) -> Result<(bool, String, String)> {
         // Intercept context management tools — they operate on agent state,
         // not the filesystem, so they bypass the normal tool registry.
@@ -4960,7 +5606,15 @@ impl Agent {
             let ok = tool_result_value_indicates_success(&result);
             let summary =
                 crate::output::semantic_summary(name, args, Some(&result_str), ok, elapsed);
-            self.log_tool_call(name, args_str, &result_str, ok, start_time, true);
+            self.log_tool_call_with_deferred_session(
+                name,
+                args_str,
+                &result_str,
+                ok,
+                start_time,
+                true,
+                deferred_session_log,
+            );
             return Ok((ok, result_str, summary));
         }
 
@@ -4969,10 +5623,32 @@ impl Agent {
             let result = self.execute_tool_search(args).await;
             let elapsed = start_time.elapsed().as_millis() as u64;
             let result_str = serde_json::to_string(&result)?;
+            let ok = tool_result_value_indicates_success(&result);
             let summary =
-                crate::output::semantic_summary(name, args, Some(&result_str), true, elapsed);
-            self.log_tool_call(name, args_str, &result_str, true, start_time, true);
-            return Ok((true, result_str, summary));
+                crate::output::semantic_summary(name, args, Some(&result_str), ok, elapsed);
+            self.log_tool_call_with_deferred_session(
+                name,
+                args_str,
+                &result_str,
+                ok,
+                start_time,
+                true,
+                deferred_session_log,
+            );
+            if record_learning {
+                self.self_improvement.record_tool(
+                    name,
+                    self.learning_context(),
+                    if ok {
+                        Outcome::Success
+                    } else {
+                        Outcome::Failure
+                    },
+                    elapsed,
+                    (!ok).then(|| result_str.clone()),
+                );
+            }
+            return Ok((ok, result_str, summary));
         }
 
         // Implicit activation (capstone): a deferred tool called by its
@@ -4981,7 +5657,15 @@ impl Agent {
         let activation_schema = self.implicit_activation_schema(name);
         let Some(tool) = self.tools.get(name) else {
             let err = format!("Unknown tool: {}", name);
-            self.log_tool_call(name, args_str, &err, false, start_time, false);
+            self.log_tool_call_with_deferred_session(
+                name,
+                args_str,
+                &err,
+                false,
+                start_time,
+                false,
+                deferred_session_log,
+            );
             return Ok((false, err.clone(), err));
         };
 
@@ -4995,7 +5679,15 @@ impl Agent {
                 let result_str = serde_json::to_string(&cached_value)?;
                 let summary =
                     crate::output::semantic_summary(name, args, Some(&result_str), true, elapsed);
-                self.log_tool_call(name, args_str, &result_str, true, start_time, true);
+                self.log_tool_call_with_deferred_session(
+                    name,
+                    args_str,
+                    &result_str,
+                    true,
+                    start_time,
+                    true,
+                    deferred_session_log,
+                );
                 debug!("Cache hit for tool '{}' ({}ms)", name, elapsed);
                 return Ok((true, result_str, summary));
             }
@@ -5166,7 +5858,15 @@ impl Agent {
                     tool_success,
                     elapsed,
                 );
-                self.log_tool_call(name, args_str, &result_str, tool_success, start_time, true);
+                self.log_tool_call_with_deferred_session(
+                    name,
+                    args_str,
+                    &result_str,
+                    tool_success,
+                    start_time,
+                    true,
+                    deferred_session_log,
+                );
 
                 // Store successful cacheable results in ToolCache and LocalFirstCoordinator
                 if is_cacheable && tool_success {
@@ -5215,18 +5915,20 @@ impl Agent {
                 // mutating counter.
                 self.note_tool_call_lifecycle(name, args, args_str, tool_success, &result_str);
 
-                // Record successful tool usage for learning
-                self.self_improvement.record_tool(
-                    name,
-                    self.learning_context(),
-                    if tool_success {
-                        Outcome::Success
-                    } else {
-                        Outcome::Failure
-                    },
-                    elapsed,
-                    (!tool_success).then(|| result_str.clone()),
-                );
+                // Record successful tool usage for learning when not deferred to post-hook handling
+                if record_learning {
+                    self.self_improvement.record_tool(
+                        name,
+                        self.learning_context(),
+                        if tool_success {
+                            Outcome::Success
+                        } else {
+                            Outcome::Failure
+                        },
+                        elapsed,
+                        (!tool_success).then(|| result_str.clone()),
+                    );
+                }
 
                 let verification_result = if tool_success {
                     self.maybe_verify_file_change(name, args).await
@@ -5296,28 +5998,34 @@ impl Agent {
             }
             Ok(Err(e)) => {
                 let elapsed = start_time.elapsed().as_millis() as u64;
-                let summary = crate::output::semantic_summary(
+                let err_str = e.to_string();
+                let summary =
+                    crate::output::semantic_summary(name, args, Some(&err_str), false, elapsed);
+                self.log_tool_call_with_deferred_session(
                     name,
-                    args,
-                    Some(&e.to_string()),
+                    args_str,
+                    &err_str,
                     false,
-                    elapsed,
+                    start_time,
+                    false,
+                    deferred_session_log,
                 );
-                self.log_tool_call(name, args_str, &e.to_string(), false, start_time, false);
                 self.cognitive_state
                     .episodic_memory
-                    .what_failed(name, &e.to_string());
+                    .what_failed(name, &err_str);
 
-                // Record failed tool usage for learning
-                self.self_improvement.record_tool(
-                    name,
-                    self.learning_context(),
-                    Outcome::Failure,
-                    elapsed,
-                    Some(e.to_string()),
-                );
+                // Record failed tool usage for learning when not deferred to post-hook handling
+                if record_learning {
+                    self.self_improvement.record_tool(
+                        name,
+                        self.learning_context(),
+                        Outcome::Failure,
+                        elapsed,
+                        Some(err_str.clone()),
+                    );
+                }
 
-                Ok((false, e.to_string(), summary))
+                Ok((false, err_str, summary))
             }
             Err(ToolHalt::TimedOut) => {
                 let elapsed = start_time.elapsed().as_millis() as u64;
@@ -5329,15 +6037,25 @@ impl Agent {
                 );
                 let summary =
                     crate::output::semantic_summary(name, args, Some(&err), false, elapsed);
-                self.log_tool_call(name, args_str, &err, false, start_time, false);
-                self.cognitive_state.episodic_memory.what_failed(name, &err);
-                self.self_improvement.record_tool(
+                self.log_tool_call_with_deferred_session(
                     name,
-                    self.learning_context(),
-                    Outcome::Failure,
-                    elapsed,
-                    Some(err.clone()),
+                    args_str,
+                    &err,
+                    false,
+                    start_time,
+                    false,
+                    deferred_session_log,
                 );
+                self.cognitive_state.episodic_memory.what_failed(name, &err);
+                if record_learning {
+                    self.self_improvement.record_tool(
+                        name,
+                        self.learning_context(),
+                        Outcome::Failure,
+                        elapsed,
+                        Some(err.clone()),
+                    );
+                }
                 Ok((false, err, summary))
             }
             Err(ToolHalt::Cancelled) => {
@@ -5345,7 +6063,15 @@ impl Agent {
                 let err = format!("Tool '{}' cancelled{}", name, halt_side_effect_note(name));
                 let summary =
                     crate::output::semantic_summary(name, args, Some(&err), false, elapsed);
-                self.log_tool_call(name, args_str, &err, false, start_time, false);
+                self.log_tool_call_with_deferred_session(
+                    name,
+                    args_str,
+                    &err,
+                    false,
+                    start_time,
+                    false,
+                    deferred_session_log,
+                );
                 Ok((false, err, summary))
             }
         }
@@ -5759,6 +6485,28 @@ impl Agent {
         start_time: std::time::Instant,
         truncate_result: bool,
     ) {
+        self.log_tool_call_with_deferred_session(
+            tool_name,
+            arguments,
+            result,
+            success,
+            start_time,
+            truncate_result,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_tool_call_with_deferred_session(
+        &mut self,
+        tool_name: &str,
+        arguments: &str,
+        result: &str,
+        success: bool,
+        start_time: std::time::Instant,
+        truncate_result: bool,
+        deferred_session_log: Option<&mut Option<(String, bool)>>,
+    ) {
         let duration_ms = start_time.elapsed().as_millis() as u64;
         // Redact BEFORE the result is persisted, while it is still the tool's
         // own JSON: the session log and the checkpoint each redact again at
@@ -5772,14 +6520,18 @@ impl Agent {
             crate::safety::redact::RedactionContext::Generic,
         );
         let result: &str = redacted.content.as_str();
-        self.log_session_tool_call_event(
-            tool_name,
-            arguments,
-            result,
-            success,
-            duration_ms,
-            truncate_result,
-        );
+        if let Some(slot) = deferred_session_log {
+            *slot = Some((result.to_string(), truncate_result));
+        } else {
+            self.log_session_tool_call_event(
+                tool_name,
+                arguments,
+                result,
+                success,
+                duration_ms,
+                truncate_result,
+            );
+        }
 
         if let Some(ref mut checkpoint) = self.current_checkpoint {
             let logged_result = if truncate_result {

@@ -193,7 +193,10 @@ impl LongRunningReport {
 
     /// Write the report to a directory.
     pub fn write_to_dir(&self, dir: &Path) -> std::io::Result<()> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
         std::fs::create_dir_all(dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
+        let canonical_dir = std::fs::canonicalize(dir)?;
 
         // Write main report
         let report_path = dir.join("report.md");
@@ -235,6 +238,41 @@ impl LongRunningReport {
         let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(std::io::Error::other)?;
         crate::session::checkpoint::write_bytes_atomically(&json_path, &summary_bytes, 0o644)?;
 
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
+        let post_canonical_dir = std::fs::canonicalize(dir)?;
+        if post_canonical_dir != canonical_dir {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "output directory {} canonical path shifted during write",
+                    dir.display()
+                ),
+            ));
+        }
+        for written_path in [&report_path, &json_path] {
+            let meta = std::fs::symlink_metadata(written_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "report output {} is not a regular file",
+                        written_path.display()
+                    ),
+                ));
+            }
+            let canonical_report = std::fs::canonicalize(written_path)?;
+            if canonical_report.parent() != Some(post_canonical_dir.as_path()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "report output {} escaped canonical output directory {}",
+                        written_path.display(),
+                        post_canonical_dir.display()
+                    ),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
@@ -248,3 +286,44 @@ impl Default for LongRunningReport {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/long_running/report/report_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn write_to_dir_rejects_symlink_ancestors_and_planted_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let existing_sub = outside_dir.join("existing_sub");
+        std::fs::create_dir(&existing_sub).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+        let report = LongRunningReport::new();
+        let sym_out = tmp.path().join("sym_out");
+        symlink(&outside_dir, &sym_out).unwrap();
+
+        assert!(report.write_to_dir(&sym_out).is_err());
+        assert!(!outside_dir.join("report.md").exists());
+
+        assert!(report.write_to_dir(&sym_out.join("nested")).is_err());
+        assert!(!outside_dir.join("nested").exists());
+
+        assert!(report.write_to_dir(&sym_out.join("existing_sub")).is_err());
+        assert!(!existing_sub.join("report.md").exists());
+
+        let real_with_sym = tmp.path().join("real_with_sym");
+        std::fs::create_dir(&real_with_sym).unwrap();
+        symlink(&outside_file, real_with_sym.join("report.md")).unwrap();
+        assert!(report.write_to_dir(&real_with_sym).is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+
+        let real_out = tmp.path().join("real_out");
+        report.write_to_dir(&real_out).unwrap();
+        assert!(real_out.join("report.md").is_file());
+        assert!(real_out.join("summary.json").is_file());
+    }
+}

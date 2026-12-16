@@ -7,14 +7,13 @@
 // Feature-gated module
 
 use chrono::{DateTime, Utc};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{LazyLock, Mutex, RwLock};
 
 /// YOLO mode configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,9 +152,9 @@ impl YoloConfig {
     /// Uses regex word-boundary matching with whitespace normalization to prevent
     /// bypass via extra whitespace, backslash escapes, or other trivial variations.
     pub fn is_forbidden(&self, operation: &str) -> bool {
-        static FORBIDDEN_RE_CACHE: std::sync::LazyLock<
-            parking_lot::Mutex<std::collections::HashMap<String, Option<Regex>>>,
-        > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+        static FORBIDDEN_RE_CACHE: LazyLock<
+            Mutex<std::collections::HashMap<String, Option<Regex>>>,
+        > = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
         let normalized = normalize_input(operation);
         let decoded_forms: Vec<String> =
@@ -171,7 +170,7 @@ impl YoloConfig {
                 }
                 Err(_) => Vec::new(),
             };
-        let mut cache = FORBIDDEN_RE_CACHE.lock();
+        let mut cache = FORBIDDEN_RE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         self.forbidden_operations.iter().any(|f| {
             cache
                 .entry(f.clone())
@@ -312,7 +311,7 @@ impl YoloConfig {
 /// Collapses multiple whitespace characters into a single space and trims
 /// leading/trailing whitespace. This prevents bypass via extra spacing.
 fn normalize_input(input: &str) -> String {
-    static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
+    static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
     WS_RE.replace_all(input.trim(), " ").to_lowercase()
 }
 
@@ -373,7 +372,7 @@ pub struct AuditEntry {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditResult {
     Success,
     Failed(String),
@@ -387,6 +386,7 @@ pub struct YoloManager {
     allow_destructive_shell: AtomicBool,
     allow_sandbox_destructive: AtomicBool,
     operation_count: AtomicUsize,
+    reserved_operations: AtomicUsize,
     start_time: RwLock<Option<std::time::Instant>>,
     audit_log: RwLock<Vec<AuditEntry>>,
 }
@@ -403,6 +403,7 @@ impl YoloManager {
             allow_destructive_shell: AtomicBool::new(allow_destructive_shell),
             allow_sandbox_destructive: AtomicBool::new(allow_sandbox_destructive),
             operation_count: AtomicUsize::new(0),
+            reserved_operations: AtomicUsize::new(0),
             start_time: RwLock::new(if enabled {
                 Some(std::time::Instant::now())
             } else {
@@ -439,10 +440,12 @@ impl YoloManager {
             return false;
         }
 
-        // Check operation limit
-        if self.config.max_operations > 0
-            && self.operation_count.load(Ordering::SeqCst) >= self.config.max_operations
-        {
+        // Check operation limit (committed + in-flight reserved auto-approvals)
+        let committed_plus_reserved = self
+            .operation_count
+            .load(Ordering::SeqCst)
+            .saturating_add(self.reserved_operations.load(Ordering::SeqCst));
+        if self.config.max_operations > 0 && committed_plus_reserved >= self.config.max_operations {
             return false;
         }
 
@@ -468,6 +471,7 @@ impl YoloManager {
             *start = Some(std::time::Instant::now());
         }
         self.operation_count.store(0, Ordering::SeqCst);
+        self.reserved_operations.store(0, Ordering::SeqCst);
     }
 
     /// Disable YOLO mode
@@ -724,6 +728,44 @@ impl YoloManager {
         }
 
         YoloDecision::AutoApprove
+    }
+
+    /// Reserve an operation slot at auto-approval time so `max_operations` is
+    /// respected across concurrent batch validations without prematurely writing
+    /// `AuditResult::Success` before the tool has executed (`G3-4`).
+    pub fn reserve_operation(&self) {
+        self.reserved_operations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Release a previously reserved operation slot when the tool never ran
+    /// (e.g. skipped by a `PreToolUse` hook or cancelled before execution).
+    pub fn release_reserved_operation(&self) {
+        let _ = self
+            .reserved_operations
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    /// Commit a reserved auto-approved operation with its real post-execution
+    /// `AuditResult` and `duration_ms`.
+    pub fn complete_reserved_operation(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: AuditResult,
+        duration_ms: u64,
+    ) {
+        self.release_reserved_operation();
+        self.record_operation(tool_name, args, true, result, duration_ms);
+    }
+
+    /// Return a snapshot of recorded audit entries.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.audit_log
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Record an operation in the audit log
@@ -1235,19 +1277,13 @@ fn volume_host_path_is_dangerous(
     })
 }
 
-/// Pre-compiled regexes for destructive command detection.
+/// Pre-compiled regexes for non-shell-verb destructive patterns (SQL and raw device/dd).
 ///
-/// Each pattern uses word-boundary matching and flexible whitespace to prevent
-/// bypass via extra spacing, backslash insertion, or other trivial variations.
-static DESTRUCTIVE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
+/// Shell command verbs (`rm`, `rmdir`, `git reset`, `git clean`, `git push`, `find`) are
+/// evaluated token-aware via `matches_shell_class_across_forms` so quoted prose like
+/// `git commit -m "rm -rf"` or `grep -n "git reset --hard" tracked.txt` is never misclassified.
+static DESTRUCTIVE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let patterns = [
-        "rm -rf",
-        "rm -r",
-        "rmdir",
-        "git push -f",
-        "git push --force",
-        "git reset --hard",
-        "git clean -f",
         "DROP TABLE",
         "DROP DATABASE",
         "DELETE FROM",
@@ -1264,8 +1300,949 @@ static DESTRUCTIVE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         .collect()
 });
 
+const MAX_SHELL_INSPECT_DEPTH: usize = 8;
+
+/// Quote-aware split on `;`, `|`, `||`, `&&`, `&`, and unquoted `\n`.
+/// Keeps single/double-quoted segments, backslash line continuations, and
+/// `${...}` parameter expansions intact so quoted prose (`git commit -m "..."`)
+/// is never split across separators.
+fn split_shell_segments_with_newlines(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            i += 2;
+            let mut depth = 1usize;
+            let mut b_single = false;
+            let mut b_double = false;
+            while i < bytes.len() && depth > 0 {
+                let c = bytes[i];
+                if !b_single && c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'\'' && !b_double {
+                    b_single = !b_single;
+                } else if c == b'"' && !b_single {
+                    b_double = !b_double;
+                } else if !b_single && !b_double {
+                    if c == b'{' {
+                        depth += 1;
+                    } else if c == b'}' {
+                        depth -= 1;
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_double && matches!(b, b';' | b'\n' | b'|' | b'&') {
+            let is_double_op = matches!(b, b'|' | b'&') && i + 1 < bytes.len() && bytes[i + 1] == b;
+            if start < i {
+                parts.push(&cmd[start..i]);
+            }
+            start = i + if is_double_op { 2 } else { 1 };
+            if is_double_op {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+
+    if start < cmd.len() {
+        parts.push(&cmd[start..]);
+    }
+    parts
+}
+
+/// Strip unmatched outer subshell/brace grouping (`(...)`, `{ ... }`) from a
+/// single segment so `(git -C . reset --hard)` tokenizes cleanly.
+fn strip_outer_grouping(raw_seg: &str) -> &str {
+    let mut seg = raw_seg.trim();
+    let mut stripped_open_parens = 0usize;
+    loop {
+        let trimmed = seg.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('(') {
+            stripped_open_parens += 1;
+            seg = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('{') {
+            if rest.starts_with(char::is_whitespace) {
+                seg = rest;
+            } else {
+                seg = trimmed;
+                break;
+            }
+        } else {
+            seg = trimmed;
+            break;
+        }
+    }
+    seg = seg.trim_end();
+    while stripped_open_parens > 0 {
+        if let Some(rest) = seg.strip_suffix(')') {
+            seg = rest.trim_end();
+            stripped_open_parens -= 1;
+        } else {
+            break;
+        }
+    }
+    while let Some(rest) = seg.strip_suffix('}') {
+        if rest.is_empty() || rest.ends_with(char::is_whitespace) {
+            seg = rest.trim_end();
+        } else {
+            break;
+        }
+    }
+    seg
+}
+
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    if let Some(tokens) = shlex::split(seg) {
+        return tokens;
+    }
+    // Fallback for segments with unclosed quotes or exotic expansions: split on
+    // whitespace and strip quote chars/backslashes so unbalanced quotes cannot
+    // hide destructive commands.
+    seg.split_whitespace()
+        .map(|w| {
+            let mut out = String::with_capacity(w.len());
+            let chars: Vec<char> = w.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c != '\'' && c != '"' {
+                    out.push(c);
+                }
+                i += 1;
+            }
+            out
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_shell_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_standalone_redirect_op(tok: &str) -> bool {
+    let mut s = tok;
+    if let Some(rest) = s.strip_prefix('&') {
+        s = rest;
+    } else {
+        s = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    matches!(
+        s,
+        ">" | ">>" | "<" | "<<" | "<<<" | "<>" | ">|" | ">&" | "<&"
+    )
+}
+
+fn is_inline_redirect_token(tok: &str) -> bool {
+    let s = if let Some(rest) = tok.strip_prefix('&') {
+        rest
+    } else {
+        tok.trim_start_matches(|c: char| c.is_ascii_digit())
+    };
+    (s.starts_with('>') || s.starts_with('<')) && s.len() > 1
+}
+
+/// Unquote whitespace-free `'word'` / `"word"` literals and drop unquoted
+/// intra-word backslash escapes while keeping multi-word quoted prose intact.
+fn dequote_words_only(cmd: &str) -> String {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '/' | '=' | '.') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+            out.push(c);
+            out.push(next);
+            i += 2;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() {
+                if quote == '"' && chars[j] == '\\' && j + 1 < chars.len() {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == quote {
+                    break;
+                }
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[start..j].iter().collect();
+                let is_single_word = !inner.is_empty()
+                    && !inner.chars().any(|ch| {
+                        ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                    })
+                    && (quote == '\'' || !inner.contains(['$', '`', '\\']));
+                if is_single_word {
+                    out.push_str(&inner);
+                } else {
+                    out.push(quote);
+                    out.push_str(&inner);
+                    out.push(quote);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn expand_ifs_tokens(cmd: &str) -> String {
+    cmd.replace("${IFS}", " ")
+        .replace("$IFS", " ")
+        .replace("${ifs}", " ")
+        .replace("$ifs", " ")
+}
+
+enum GitInspectResult<'a> {
+    Dangerous,
+    Subcommand(String, &'a [String]),
+    None,
+}
+
+fn git_kv_triggers_class(
+    kv: &str,
+    aliases: &mut Vec<(String, String)>,
+    depth: usize,
+    target: ShellSegmentClass,
+) -> bool {
+    let Some((key, val)) = kv.split_once('=') else {
+        return false;
+    };
+    let trimmed_val = val.trim_start();
+    if let Some(shell_cmd) = trimmed_val.strip_prefix('!') {
+        return inspect_shell_string_class(shell_cmd, depth + 1, target);
+    }
+    let key_lower = key.trim().to_ascii_lowercase();
+    if let Some(alias_name) = key_lower.strip_prefix("alias.") {
+        if !alias_name.is_empty() {
+            aliases.push((alias_name.to_string(), trimmed_val.to_string()));
+        }
+    }
+    false
+}
+
+fn alias_body_is_dangerous(
+    aliases: &[(String, String)],
+    sub: &str,
+    sub_args: &[String],
+    depth: usize,
+    target: ShellSegmentClass,
+) -> bool {
+    let Some((_, body)) = aliases.iter().rev().find(|(name, _)| name == sub) else {
+        return false;
+    };
+    let mut expanded = vec!["git".to_string()];
+    expanded.extend(tokenize_shell_segment(body));
+    expanded.extend(sub_args.iter().cloned());
+    classify_segment_tokens(&expanded, depth + 1, target)
+}
+
+/// Resolve a `git` invocation past any valid global options (`-C <dir>`, `-c k=v`,
+/// `--git-dir[= ]<dir>`, `--work-tree[= ]<dir>`, `--namespace[= ]<ns>`,
+/// `--super-prefix[= ]<p>`, `--exec-path[= ]<p>`, `--config-env[= ]<k=e>`,
+/// `--no-pager`, `-p`, `-P`, `--bare`, etc.) to `(subcommand, remaining_args)`,
+/// while inspecting `-c <k=v>` / `-c<k=v>` for `!` shell hooks and `alias.*` definitions.
+fn inspect_git_config_and_resolve<'a>(
+    args: &'a [String],
+    depth: usize,
+    target: ShellSegmentClass,
+) -> GitInspectResult<'a> {
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let lower = arg.to_ascii_lowercase();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            let sub = lower;
+            let sub_args = &args[i + 1..];
+            if alias_body_is_dangerous(&aliases, &sub, sub_args, depth, target) {
+                return GitInspectResult::Dangerous;
+            }
+            return GitInspectResult::Subcommand(sub, sub_args);
+        }
+        if arg == "-c" {
+            if let Some(kv) = args.get(i + 1) {
+                if git_kv_triggers_class(kv, &mut aliases, depth, target) {
+                    return GitInspectResult::Dangerous;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-c") && arg.len() > 2 {
+            if git_kv_triggers_class(&arg[2..], &mut aliases, depth, target) {
+                return GitInspectResult::Dangerous;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "-c" // matches uppercase `-C` (lowercase `-c` handled above)
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--exec-path"
+                | "--config-env"
+                | "--attr-source"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if i < args.len() {
+        let sub = args[i].to_ascii_lowercase();
+        let sub_args = &args[i + 1..];
+        if alias_body_is_dangerous(&aliases, &sub, sub_args, depth, target) {
+            return GitInspectResult::Dangerous;
+        }
+        return GitInspectResult::Subcommand(sub, sub_args);
+    }
+    GitInspectResult::None
+}
+
+fn git_push_args_are_force(sub_args: &[String]) -> bool {
+    let mut after_double_dash = false;
+    let mut skip_next = false;
+    for arg in sub_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash {
+            if matches!(
+                lower.as_str(),
+                "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
+            ) {
+                skip_next = true;
+                continue;
+            }
+            if lower == "--force"
+                || lower == "--force-with-lease"
+                || lower.starts_with("--force-with-lease=")
+                || lower == "--force-if-includes"
+            {
+                return true;
+            }
+            if arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..].to_ascii_lowercase().contains('f')
+            {
+                return true;
+            }
+        }
+        if (!arg.starts_with('-') || after_double_dash) && arg.starts_with('+') && arg.len() > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_reset_args_are_destructive(sub_args: &[String]) -> bool {
+    for arg in sub_args {
+        if arg == "--" {
+            break;
+        }
+        if arg.eq_ignore_ascii_case("--hard") || arg.eq_ignore_ascii_case("--merge") {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_clean_args_are_destructive(sub_args: &[String]) -> bool {
+    let mut skip_next = false;
+    for arg in sub_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg.eq_ignore_ascii_case("-e") || arg.eq_ignore_ascii_case("--exclude") {
+            skip_next = true;
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("--force") {
+            return true;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg[1..].to_ascii_lowercase().contains('f')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_find_predicate_with_arg(lower: &str) -> bool {
+    matches!(
+        lower,
+        "-name"
+            | "-iname"
+            | "-path"
+            | "-ipath"
+            | "-wholename"
+            | "-iwholename"
+            | "-regex"
+            | "-iregex"
+            | "-lname"
+            | "-ilname"
+            | "-type"
+            | "-xtype"
+            | "-user"
+            | "-group"
+            | "-uid"
+            | "-gid"
+            | "-perm"
+            | "-size"
+            | "-mtime"
+            | "-atime"
+            | "-ctime"
+            | "-mmin"
+            | "-amin"
+            | "-cmin"
+            | "-maxdepth"
+            | "-mindepth"
+            | "-newer"
+            | "-anewer"
+            | "-cnewer"
+            | "-printf"
+            | "-fprintf"
+            | "-fprint"
+            | "-fprint0"
+            | "-fls"
+            | "-fstype"
+            | "-inum"
+            | "-links"
+            | "-samefile"
+            | "-context"
+            | "-used"
+            | "-regextype"
+    ) || lower.starts_with("-newer")
+}
+
+fn find_args_are_destructive(args: &[String], depth: usize, target: ShellSegmentClass) -> bool {
+    let exec_target = if matches!(target, ShellSegmentClass::DestructiveOther) {
+        ShellSegmentClass::FindExecDestructive
+    } else {
+        target
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let lower = args[i].to_ascii_lowercase();
+        if lower == "-delete" {
+            if matches!(
+                target,
+                ShellSegmentClass::DestructiveOther | ShellSegmentClass::FindExecDestructive
+            ) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(lower.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = i + 1;
+            let mut end = start;
+            while end < args.len() && args[end] != ";" && args[end] != "\\;" && args[end] != "+" {
+                end += 1;
+            }
+            if start < end {
+                let exec_slice: Vec<String> = args[start..end]
+                    .iter()
+                    .map(|tok| {
+                        if tok == "{}" {
+                            "_".to_string()
+                        } else {
+                            tok.replace("{}", "_")
+                        }
+                    })
+                    .collect();
+                if classify_segment_tokens(&exec_slice, depth + 1, exec_target) {
+                    return true;
+                }
+            }
+            i = if end < args.len() {
+                end + 1
+            } else {
+                args.len()
+            };
+            continue;
+        }
+        if is_find_predicate_with_arg(&lower) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn rm_args_are_destructive(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg.eq_ignore_ascii_case("--recursive") || arg.eq_ignore_ascii_case("--dir") {
+            return true;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].chars().any(|c| matches!(c, 'r' | 'R' | 'd'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellSegmentClass {
+    ForceGitPush,
+    DestructiveOther,
+    FindExecDestructive,
+    #[cfg_attr(not(feature = "execution-modes"), allow(dead_code))]
+    Mkfs,
+    GitMutating,
+}
+
+fn classify_segment_tokens(tokens: &[String], depth: usize, target: ShellSegmentClass) -> bool {
+    if depth >= MAX_SHELL_INSPECT_DEPTH {
+        return true;
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let mut idx = 0usize;
+    loop {
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            if is_shell_env_assignment(tok) || is_inline_redirect_token(tok) {
+                idx += 1;
+            } else if is_standalone_redirect_op(tok) {
+                idx += 2;
+            } else {
+                break;
+            }
+        }
+        let Some(tok) = tokens.get(idx) else {
+            return false;
+        };
+        let base = crate::safety::checker::validation::normalized_command_basename(tok);
+        match base.as_str() {
+            "sudo" | "doas" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    let take_arg = matches!(
+                        t.as_str(),
+                        "-u" | "--user"
+                            | "-g"
+                            | "--group"
+                            | "-h"
+                            | "--host"
+                            | "-p"
+                            | "--prompt"
+                            | "-C"
+                            | "-D"
+                            | "--chdir"
+                            | "-R"
+                            | "-U"
+                    );
+                    idx += if take_arg { 2 } else { 1 };
+                }
+            }
+            "env" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if is_shell_env_assignment(t) {
+                        idx += 1;
+                        continue;
+                    }
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if t == "-" {
+                        idx += 1;
+                        continue;
+                    }
+                    if !t.starts_with('-') {
+                        break;
+                    }
+                    if t == "-S" || t == "--split-string" {
+                        if let Some(payload) = tokens.get(idx + 1) {
+                            if inspect_shell_string_class(payload, depth + 1, target) {
+                                return true;
+                            }
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(rhs) = t
+                        .strip_prefix("--split-string=")
+                        .or_else(|| (t.starts_with("-S") && t.len() > 2).then(|| &t[2..]))
+                    {
+                        if inspect_shell_string_class(rhs, depth + 1, target) {
+                            return true;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    let take_arg = matches!(t.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-P");
+                    idx += if take_arg { 2 } else { 1 };
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    let take_arg = matches!(t.as_str(), "-n" | "--adjustment");
+                    idx += if take_arg { 2 } else { 1 };
+                }
+            }
+            "nohup" | "command" | "time" | "builtin" | "setsid" | "ionice" | "taskset" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    let take_arg = matches!(base.as_str(), "ionice" | "taskset") && t == "-c";
+                    idx += if take_arg { 2 } else { 1 };
+                }
+            }
+            "exec" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if is_shell_env_assignment(t) {
+                        idx += 1;
+                        continue;
+                    }
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    idx += if t == "-a" { 2 } else { 1 };
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    let take_arg = matches!(
+                        t.as_str(),
+                        "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                    );
+                    idx += if take_arg { 2 } else { 1 };
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    let take_arg = matches!(t.as_str(), "-k" | "--kill-after" | "-s" | "--signal");
+                    idx += if take_arg { 2 } else { 1 };
+                }
+                if idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            "xargs" => {
+                idx += 1;
+                while let Some(t) = tokens.get(idx) {
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if !t.starts_with('-') || t == "-" {
+                        break;
+                    }
+                    let take_arg = matches!(
+                        t.as_str(),
+                        "-I" | "-J"
+                            | "-L"
+                            | "-n"
+                            | "-P"
+                            | "-s"
+                            | "-d"
+                            | "-E"
+                            | "-a"
+                            | "--replace"
+                            | "--max-lines"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-chars"
+                            | "--delimiter"
+                            | "--eof"
+                            | "--arg-file"
+                    );
+                    idx += if take_arg { 2 } else { 1 };
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let Some(verb_tok) = tokens.get(idx) else {
+        return false;
+    };
+    let verb = crate::safety::checker::validation::normalized_command_basename(verb_tok);
+    let rest = &tokens[idx + 1..];
+
+    if matches!(
+        verb.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "csh" | "tcsh"
+    ) {
+        if let Some(c_pos) = rest
+            .iter()
+            .position(|t| crate::safety::checker::validation::is_shell_command_flag(t))
+        {
+            let nested =
+                crate::safety::checker::validation::extract_nested_shell_command(rest, c_pos)
+                    .unwrap_or_else(|| rest[c_pos + 1..].join(" "));
+            if inspect_shell_string_class(&nested, depth + 1, target) {
+                return true;
+            }
+        }
+    } else if verb == "eval" && !rest.is_empty() {
+        let nested = rest.join(" ");
+        if inspect_shell_string_class(&nested, depth + 1, target) {
+            return true;
+        }
+    }
+
+    match target {
+        ShellSegmentClass::ForceGitPush => {
+            if verb == "git" {
+                match inspect_git_config_and_resolve(rest, depth, target) {
+                    GitInspectResult::Dangerous => return true,
+                    GitInspectResult::Subcommand(sub, sub_args) => {
+                        return sub == "push" && git_push_args_are_force(sub_args);
+                    }
+                    GitInspectResult::None => return false,
+                }
+            } else if verb == "find" {
+                return find_args_are_destructive(rest, depth, target);
+            }
+            false
+        }
+        ShellSegmentClass::DestructiveOther | ShellSegmentClass::FindExecDestructive => {
+            match verb.as_str() {
+                "git" => match inspect_git_config_and_resolve(rest, depth, target) {
+                    GitInspectResult::Dangerous => true,
+                    GitInspectResult::Subcommand(sub, sub_args) => match sub.as_str() {
+                        "reset" => git_reset_args_are_destructive(sub_args),
+                        "clean" => git_clean_args_are_destructive(sub_args),
+                        "push" => git_push_args_are_force(sub_args),
+                        _ => false,
+                    },
+                    GitInspectResult::None => false,
+                },
+                "find" => find_args_are_destructive(rest, depth, target),
+                "rm" => {
+                    matches!(target, ShellSegmentClass::FindExecDestructive)
+                        || rm_args_are_destructive(rest)
+                }
+                "rmdir" => true,
+                "unlink" | "shred" | "mkfs" => {
+                    matches!(target, ShellSegmentClass::FindExecDestructive)
+                }
+                _ => {
+                    matches!(target, ShellSegmentClass::FindExecDestructive)
+                        && verb.starts_with("mkfs.")
+                }
+            }
+        }
+        ShellSegmentClass::Mkfs => {
+            if verb == "mkfs" || verb.starts_with("mkfs.") {
+                true
+            } else if verb == "find" {
+                find_args_are_destructive(rest, depth, target)
+            } else if verb == "git" {
+                matches!(
+                    inspect_git_config_and_resolve(rest, depth, target),
+                    GitInspectResult::Dangerous
+                )
+            } else {
+                false
+            }
+        }
+        ShellSegmentClass::GitMutating => {
+            if verb == "git" {
+                match inspect_git_config_and_resolve(rest, depth, target) {
+                    GitInspectResult::Dangerous => return true,
+                    GitInspectResult::Subcommand(sub, _) => {
+                        return matches!(
+                            sub.as_str(),
+                            "checkout" | "restore" | "clean" | "rm" | "mv"
+                        );
+                    }
+                    GitInspectResult::None => return false,
+                }
+            }
+            false
+        }
+    }
+}
+
+fn inspect_shell_string_class(cmd: &str, depth: usize, target: ShellSegmentClass) -> bool {
+    if depth >= MAX_SHELL_INSPECT_DEPTH {
+        return true;
+    }
+    for subcmd in crate::safety::checker::validation::extract_command_substitutions(cmd) {
+        if inspect_shell_string_class(&subcmd, depth + 1, target) {
+            return true;
+        }
+    }
+    for raw_seg in split_shell_segments_with_newlines(cmd) {
+        let seg = strip_outer_grouping(raw_seg);
+        if seg.is_empty() {
+            continue;
+        }
+        let tokens = tokenize_shell_segment(seg);
+        if classify_segment_tokens(&tokens, depth, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_shell_class_across_forms(cmd: &str, target: ShellSegmentClass) -> bool {
+    let Ok(decoded) = crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) else {
+        return true;
+    };
+    let shell_norm = crate::safety::checker::validation::normalize_shell_command(&decoded);
+    let ifs_expanded = expand_ifs_tokens(&decoded);
+    let dequoted_words = dequote_words_only(&decoded);
+    let normalized = normalize_input(cmd);
+    let decoded_norm = normalize_input(&decoded);
+
+    inspect_shell_string_class(cmd, 0, target)
+        || inspect_shell_string_class(&decoded, 0, target)
+        || inspect_shell_string_class(&shell_norm, 0, target)
+        || inspect_shell_string_class(&ifs_expanded, 0, target)
+        || inspect_shell_string_class(&dequoted_words, 0, target)
+        || inspect_shell_string_class(&normalized, 0, target)
+        || inspect_shell_string_class(&decoded_norm, 0, target)
+}
+
+/// Check if a shell command invokes `mkfs` / `mkfs.*` as a command verb.
+#[cfg_attr(not(feature = "execution-modes"), allow(dead_code))]
+pub(crate) fn command_invokes_mkfs(cmd: &str) -> bool {
+    matches_shell_class_across_forms(cmd, ShellSegmentClass::Mkfs)
+}
+
+fn has_git_mutating_subcommand(cmd: &str) -> bool {
+    matches_shell_class_across_forms(cmd, ShellSegmentClass::GitMutating)
+}
+
 /// Check if a shell command is destructive
-fn is_destructive_command(cmd: &str) -> bool {
+pub(crate) fn is_destructive_command(cmd: &str) -> bool {
     let Ok(decoded) = crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) else {
         // Fail closed on malformed ANSI-C / locale quoting.
         return true;
@@ -1287,45 +2264,15 @@ fn is_destructive_command(cmd: &str) -> bool {
     let dequoted = normalize_input(&crate::safety::checker::validation::dequote_and_lowercase(
         &crate::safety::checker::validation::normalize_shell_command(&decoded),
     ));
-    DESTRUCTIVE_PATTERNS.iter().any(|re| re.is_match(&dequoted))
+    if DESTRUCTIVE_PATTERNS.iter().any(|re| re.is_match(&dequoted)) {
+        return true;
+    }
+    matches_shell_class_across_forms(cmd, ShellSegmentClass::DestructiveOther)
 }
-
-static FORCE_GIT_PUSH_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
-        "git push -f",
-        "git push --force",
-        "git push --force-with-lease",
-    ]
-    .iter()
-    .filter_map(|p| Regex::new(&build_boundary_pattern(p)).ok())
-    .collect()
-});
 
 /// Check if a shell command performs a remote `git push --force` / `git push -f`.
 fn is_force_git_push(cmd: &str) -> bool {
-    let Ok(decoded) = crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) else {
-        return true;
-    };
-    let normalized = normalize_input(cmd);
-    if FORCE_GIT_PUSH_PATTERNS
-        .iter()
-        .any(|re| re.is_match(&normalized))
-    {
-        return true;
-    }
-    let decoded_norm = normalize_input(&decoded);
-    if FORCE_GIT_PUSH_PATTERNS
-        .iter()
-        .any(|re| re.is_match(&decoded_norm))
-    {
-        return true;
-    }
-    let dequoted = normalize_input(&crate::safety::checker::validation::dequote_and_lowercase(
-        &crate::safety::checker::validation::normalize_shell_command(&decoded),
-    ));
-    FORCE_GIT_PUSH_PATTERNS
-        .iter()
-        .any(|re| re.is_match(&dequoted))
+    matches_shell_class_across_forms(cmd, ShellSegmentClass::ForceGitPush)
 }
 
 /// High-signal sensitive path tokens (SSH/private keys, cloud/git
@@ -1569,6 +2516,7 @@ fn targets_protected_path(cmd: &str, protected_paths: &[String]) -> Option<Strin
     let tokens = shell_path_tokens(cmd);
     let has_mutating_verb = tokens.iter().any(|t| MUTATING_COMMANDS.contains(t))
         || is_destructive_command(cmd)
+        || has_git_mutating_subcommand(cmd)
         || cmd.contains("git checkout")
         || cmd.contains("git restore")
         || cmd.contains("git clean");
@@ -1934,3 +2882,52 @@ static AUDIT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 #[path = "../../tests/unit/safety/yolo/yolo_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod g3_4_reserved_audit_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_operations_enforce_max_operations_and_commit_actual_outcome_and_duration() {
+        let mut config = YoloConfig::fully_autonomous();
+        config.max_operations = 2;
+        let manager = YoloManager::new(config);
+
+        assert!(manager.is_active());
+        manager.reserve_operation();
+        assert!(manager.is_active());
+        assert_eq!(manager.audit_summary().total_operations, 0);
+
+        manager.reserve_operation();
+        assert!(
+            !manager.is_active(),
+            "in-flight reserved auto-approvals must count toward max_operations"
+        );
+
+        manager.complete_reserved_operation(
+            "shell_exec",
+            &serde_json::json!({"command": "exit 1"}),
+            AuditResult::Failed("exit_code=1".to_string()),
+            42,
+        );
+        manager.complete_reserved_operation(
+            "file_read",
+            &serde_json::json!({"path": "Cargo.toml"}),
+            AuditResult::Success,
+            15,
+        );
+
+        let summary = manager.audit_summary();
+        assert_eq!(summary.total_operations, 2);
+        assert_eq!(summary.success, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.total_duration_ms, 57);
+        let entries = manager.audit_entries();
+        assert_eq!(
+            entries[0].result,
+            AuditResult::Failed("exit_code=1".to_string())
+        );
+        assert_eq!(entries[0].duration_ms, 42);
+        assert!(entries[0].auto_approved);
+    }
+}

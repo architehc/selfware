@@ -1800,6 +1800,33 @@ impl super::Agent {
             )));
             return DoneResolution::Continue;
         }
+        let push_directive = trigger != DoneTrigger::AtCap;
+        if let Some(hook_err) = self
+            .check_stop_hooks_before_completion(push_directive)
+            .await
+        {
+            if self.is_cancelled() {
+                return DoneResolution::Unavailable("cancelled".to_string());
+            }
+            let detail = format!("Stop hook failed: {hook_err}");
+            crate::output::gate_blocked(&detail);
+            self.emit_progress(super::progress::ProgressEvent::TurnDecision {
+                decision: "done_check_stop_hook_refused".to_string(),
+                detail: crate::output::gate_blocked_line(&detail),
+            });
+            self.done_check
+                .note_gate_refusal(&crate::output::gate_blocked_line(&detail));
+            if trigger == DoneTrigger::AtCap {
+                return DoneResolution::Unavailable(format!(
+                    "verified DONE, but a Stop hook refused completion: {}",
+                    crate::output::gate_blocked_line(&detail)
+                ));
+            }
+            return DoneResolution::Continue;
+        }
+        if self.is_cancelled() {
+            return DoneResolution::Unavailable("cancelled".to_string());
+        }
         crate::output::final_answer(&answer);
         self.done_check.mark_completed(turn, synthesized);
         self.emit_progress(super::progress::ProgressEvent::TurnDecision {

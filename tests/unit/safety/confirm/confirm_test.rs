@@ -279,3 +279,60 @@ fn test_destructive_operation_git_force_push_description() {
     assert!(desc.contains("Force push"));
     assert!(desc.contains("main"));
 }
+
+#[test]
+fn test_detect_destructive_shell_m2_r4_bypasses_and_benign_controls() {
+    for destructive in [
+        "git -C . reset --hard",
+        "git -C . clean -fd",
+        "git -c color.ui=false clean -f",
+        "git -C . push --force",
+        "git -C . push origin +main",
+        "find . -name 'victim.txt' -delete",
+        "rm --recursive --force ./target",
+        "rm --dir ./empty_dir",
+        "rm -d ./empty_dir",
+        "mkfs.ext4 /dev/sda1",
+    ] {
+        assert!(
+            detect_destructive_shell_command(destructive).is_some(),
+            "confirm must flag `{destructive}`"
+        );
+    }
+
+    for benign in [
+        "find . -name '*.rs'",
+        "git clean -n",
+        "git -C . clean --dry-run",
+        "rm -f *.tmp",
+        "rm *.log",
+        "grep -rn mkfs.ext4 docs/",
+        r#"git commit -m "rm -rf""#,
+        r#"git commit -m "git reset --hard""#,
+        r#"git commit -m "rmdir old""#,
+        r#"echo "rm -rf""#,
+        r#"grep -n "git reset --hard" tracked.txt"#,
+        r"git -c alias.st='!git status' st",
+    ] {
+        assert!(
+            detect_destructive_shell_command(benign).is_none(),
+            "confirm must allow benign `{benign}`"
+        );
+    }
+
+    for r4_bypass in [
+        r#"sh -c -- "git -C . reset --hard""#,
+        r#"sh -c -- "rm -d ./empty_dir""#,
+        r#"sh -c -- "find src -delete""#,
+        r#"sh -c 'git -C . "$@"' _ reset --hard"#,
+        r"find src -maxdepth 0 -exec env rm -d ./empty_dir \;",
+        r"find src -maxdepth 0 -exec git -C . reset --hard \;",
+        r"git -c alias.x='!rm -d ./empty_dir' x",
+        r"git -c alias.x='!git -C . reset --hard' x",
+    ] {
+        assert!(
+            detect_destructive_shell_command(r4_bypass).is_some(),
+            "confirm must flag `{r4_bypass}`"
+        );
+    }
+}

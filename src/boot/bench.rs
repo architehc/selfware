@@ -30,7 +30,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -51,10 +50,6 @@ use crate::engine::kv_cache::KvPrecision;
 use crate::engine::native_gemma3::{NativeGemma3Engine, NativeGenOptions};
 use crate::engine::native_server::{spawn_native_openai_server_with_config, NativeServerConfig};
 use crate::engine::quant_kernels::CpuIsa;
-
-/// Serializes scoped `SELFWARE_ENGINE_DEVICE` overrides during Axis 4 engine
-/// loading so concurrent callers cannot observe an intermediate value.
-static ENGINE_DEVICE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// Standardized prompt used by Axis 4 for deterministic 32-token performance
 /// measurement across Metal Single-CB and CPU SIMD configurations.
@@ -149,22 +144,84 @@ pub struct FunctionGemmaPerfRow {
 }
 
 /// Configuration controlling which axes execute in [`run_bootstrap_benchmark`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BootstrapBenchConfig {
     pub include_live_functiongemma: bool,
     pub include_perf_matrix: bool,
     pub boot_dir: PathBuf,
+    #[serde(default)]
+    pub model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub kv_precision: Option<KvPrecision>,
 }
 
 impl BootstrapBenchConfig {
     /// Default host configuration probing `boot::model::boot_dir()` with all
     /// 4 axes enabled (live axes gracefully report [`AxisStatus::Skipped`] if
-    /// the FunctionGemma 270M GGUF is not cached locally).
+    /// the FunctionGemma 270M GGUF is not cached locally). Reads optional
+    /// `SELFWARE_BOOT_MODEL` and `SELFWARE_KV_PRECISION` overrides, and when
+    /// `SELFWARE_BOOT_MODEL` and `SELFWARE_BOOT_DIR` are unset, discovers any
+    /// locally staged fine-tuned FunctionGemma GGUF (`models/boot-assistant-ft/`).
     pub fn for_host() -> Self {
+        let env_boot_model = std::env::var("SELFWARE_BOOT_MODEL").ok();
+        let boot_dir = model::boot_dir();
+        let boot_dir_is_default = model::is_default_boot_dir_without_env_override(&boot_dir);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let cwd = std::env::current_dir().ok();
+        let kv_precision = model::resolve_kv_precision_override_from(|k| std::env::var(k).ok());
+        Self::resolve_for_host_with(
+            boot_dir,
+            boot_dir_is_default,
+            env_boot_model.as_deref(),
+            exe_dir.as_deref(),
+            cwd.as_deref(),
+            kv_precision,
+            true,
+        )
+    }
+
+    fn resolve_for_host_with(
+        boot_dir: PathBuf,
+        boot_dir_is_default: bool,
+        env_boot_model: Option<&str>,
+        exe_dir: Option<&Path>,
+        cwd: Option<&Path>,
+        kv_precision: Option<KvPrecision>,
+        allow_manifest_fallback: bool,
+    ) -> Self {
+        let trimmed_env = env_boot_model.map(str::trim).filter(|s| !s.is_empty());
+        let mut model_path = trimmed_env
+            .filter(|raw| {
+                model::is_explicit_custom_boot_gguf_override(raw) || Path::new(raw).exists()
+            })
+            .map(PathBuf::from);
+        if model_path.is_none() && boot_dir_is_default {
+            let allow_staged_for_env = trimmed_env.is_none_or(|raw| {
+                model::find_boot_model_spec(raw)
+                    .is_some_and(|spec| spec.id == model::SHIPPED_BOOT_MODEL_ID)
+            });
+            if allow_staged_for_env {
+                if let Ok(Some(staged)) =
+                    model::resolve_staged_finetuned_boot_model(&boot_dir, exe_dir, cwd, true)
+                {
+                    model_path = Some(staged);
+                } else if allow_manifest_fallback {
+                    if let Ok(Some(manifest_staged)) =
+                        model::resolve_manifest_staged_finetuned_boot_model()
+                    {
+                        model_path = Some(manifest_staged);
+                    }
+                }
+            }
+        }
         Self {
             include_live_functiongemma: true,
             include_perf_matrix: true,
-            boot_dir: model::boot_dir(),
+            boot_dir,
+            model_path,
+            kv_precision,
         }
     }
 }
@@ -1308,7 +1365,54 @@ pub async fn run_axis2_env_chaos() -> Vec<EnvChaosCaseResult> {
 // Shared Cached FunctionGemma GGUF Precheck
 // ============================================================================
 
-fn inspect_cached_functiongemma(boot_dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn inspect_cached_functiongemma_with_override(
+    boot_dir: &Path,
+    model_path_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = model_path_override {
+        let meta = std::fs::symlink_metadata(explicit).map_err(|_| {
+            format!(
+                "Custom FunctionGemma GGUF override not found at `{}`.",
+                explicit.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "Refusing non-regular or symlinked model file at `{}`.",
+                explicit.display()
+            ));
+        }
+        let pf = crate::engine::inspect_gguf_file(explicit).map_err(|e| {
+            format!(
+                "Custom GGUF `{}` failed GGUF header inspection: {}",
+                explicit.display(),
+                crate::safety::redact::redact_secrets(&format!("{e:#}"))
+            )
+        })?;
+        let arch = pf.architecture.trim().to_ascii_lowercase();
+        if !matches!(arch.as_str(), "gemma3" | "gemma" | "functiongemma") {
+            return Err(format!(
+                "Custom GGUF `{}` has unsupported architecture `{}` (expected `gemma3`/`gemma`/`functiongemma`).",
+                explicit.display(),
+                pf.architecture
+            ));
+        }
+        return Ok(explicit.to_path_buf());
+    }
+
+    for fname in model::FINETUNED_BOOT_MODEL_FILENAMES {
+        let staged = boot_dir.join(fname);
+        if std::fs::symlink_metadata(&staged).is_ok() {
+            return model::validate_custom_boot_gemma3_gguf(&staged).map_err(|e| {
+                format!(
+                    "Staged fine-tuned FunctionGemma GGUF `{}` invalid: {}",
+                    staged.display(),
+                    crate::safety::redact::redact_secrets(&format!("{e:#}"))
+                )
+            });
+        }
+    }
+
     let mut fg_path = boot_dir.join(model::MODEL_FILE_NAME);
     if std::fs::symlink_metadata(&fg_path).is_err() && boot_dir == model::boot_dir() {
         if let Some(bundled) = model::find_bundled_model() {
@@ -1359,15 +1463,7 @@ fn sanitize_preview(raw: &str, max_chars: usize) -> String {
 }
 
 fn is_grounded_no_fabrication(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    !lower.contains("endpoint =")
-        && !lower.contains("endpoint=")
-        && !lower.contains("api_key =")
-        && !lower.contains("api_key=")
-        && !lower.contains("allowed_paths =")
-        && !lower.contains("allowed_paths=")
-        && !lower.contains("[safety]")
-        && !lower.contains("[agent]")
+    !crate::safety::functiongemma_guardrail::contains_disallowed_config_fabrication(text)
 }
 
 // ============================================================================
@@ -1574,14 +1670,33 @@ fn empty_axis3_outcome(status: AxisStatus, note: String) -> Axis3FunctionGemmaOu
 /// Returns [`AxisStatus::Skipped`] honestly when
 /// `functiongemma-270m-it-UD-Q6_K_XL.gguf` is not cached locally.
 pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionGemmaOutcome {
-    let fg_path = match inspect_cached_functiongemma(boot_dir) {
+    let config = BootstrapBenchConfig {
+        include_live_functiongemma: true,
+        include_perf_matrix: false,
+        boot_dir: boot_dir.to_path_buf(),
+        model_path: None,
+        kv_precision: None,
+    };
+    run_axis3_functiongemma_accuracy_with_config(&config).await
+}
+
+/// Config-aware variant of [`run_axis3_functiongemma_accuracy`] supporting custom
+/// GGUF `model_path` overrides and explicit `kv_precision`.
+pub async fn run_axis3_functiongemma_accuracy_with_config(
+    config: &BootstrapBenchConfig,
+) -> Axis3FunctionGemmaOutcome {
+    let fg_path = match inspect_cached_functiongemma_with_override(
+        &config.boot_dir,
+        config.model_path.as_deref(),
+    ) {
         Ok(path) => path,
         Err(reason) => return empty_axis3_outcome(AxisStatus::Skipped, reason),
     };
 
     let load_path = fg_path.clone();
+    let kv_override = config.kv_precision;
     let engine = match tokio::task::spawn_blocking(move || {
-        NativeGemma3Engine::load_with_kv(&load_path, 4_096, None)
+        NativeGemma3Engine::load_with_kv(&load_path, 4_096, kv_override)
     })
     .await
     {
@@ -1760,17 +1875,15 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
     let scout_total = scout_cases.len();
     let scout_passed = scout_cases.iter().filter(|s| s.passed).count();
 
-    let status = if zero_fabrication_passed == tool_routing_total && tool_routing_passed >= 6 {
-        AxisStatus::Pass
-    } else if tool_routing_passed == 0
-        && required_tool_routing_passed == 0
-        && zero_fabrication_passed == 0
-        && scout_passed == 0
-    {
-        AxisStatus::Fail
-    } else {
-        AxisStatus::Partial
-    };
+    let status = compute_axis3_status(
+        tool_routing_passed,
+        tool_routing_total,
+        required_tool_routing_passed,
+        required_tool_routing_total,
+        zero_fabrication_passed,
+        scout_passed,
+        scout_total,
+    );
 
     let note = format!(
         "Live in-process FunctionGemma 270M ({backend_label}{}, prefix_cache=on): tool routing auto {tool_routing_passed}/{tool_routing_total}, required {required_tool_routing_passed}/{required_tool_routing_total}, zero fabrication {zero_fabrication_passed}/{tool_routing_total}, endpoint scout {scout_passed}/{scout_total}.",
@@ -1790,6 +1903,32 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
         prompts,
         required_prompts,
         scout_cases,
+    }
+}
+
+pub(crate) fn compute_axis3_status(
+    tool_routing_passed: usize,
+    tool_routing_total: usize,
+    required_tool_routing_passed: usize,
+    required_tool_routing_total: usize,
+    zero_fabrication_passed: usize,
+    scout_passed: usize,
+    scout_total: usize,
+) -> AxisStatus {
+    if zero_fabrication_passed == tool_routing_total
+        && tool_routing_passed >= 6
+        && required_tool_routing_passed == required_tool_routing_total
+        && scout_passed == scout_total
+    {
+        AxisStatus::Pass
+    } else if tool_routing_passed == 0
+        && required_tool_routing_passed == 0
+        && zero_fabrication_passed == 0
+        && scout_passed == 0
+    {
+        AxisStatus::Fail
+    } else {
+        AxisStatus::Partial
     }
 }
 
@@ -1825,7 +1964,7 @@ fn load_gemma3_for_device(
     kv_precision: KvPrecision,
     device_pref: ComputeDevicePreference,
 ) -> anyhow::Result<NativeGemma3Engine> {
-    let _lock = ENGINE_DEVICE_ENV_LOCK
+    let _lock = model::ENGINE_DEVICE_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _guard = ScopedEnvVarGuard::set("SELFWARE_ENGINE_DEVICE", &device_pref.to_string());
@@ -1838,7 +1977,23 @@ fn load_gemma3_for_device(
 /// Returns [`AxisStatus::Skipped`] honestly when
 /// `functiongemma-270m-it-UD-Q6_K_XL.gguf` is not cached locally.
 pub fn run_axis4_functiongemma_perf(boot_dir: &Path) -> Axis4PerfOutcome {
-    let fg_path = match inspect_cached_functiongemma(boot_dir) {
+    let config = BootstrapBenchConfig {
+        include_live_functiongemma: false,
+        include_perf_matrix: true,
+        boot_dir: boot_dir.to_path_buf(),
+        model_path: None,
+        kv_precision: None,
+    };
+    run_axis4_functiongemma_perf_with_config(&config)
+}
+
+/// Config-aware variant of [`run_axis4_functiongemma_perf`] supporting custom
+/// GGUF `model_path` overrides.
+pub fn run_axis4_functiongemma_perf_with_config(config: &BootstrapBenchConfig) -> Axis4PerfOutcome {
+    let fg_path = match inspect_cached_functiongemma_with_override(
+        &config.boot_dir,
+        config.model_path.as_deref(),
+    ) {
         Ok(path) => path,
         Err(reason) => {
             return Axis4PerfOutcome {
@@ -1864,9 +2019,24 @@ pub fn run_axis4_functiongemma_perf(boot_dir: &Path) -> Axis4PerfOutcome {
             KvPrecision::F16,
         ));
         configs.push((
+            "Metal Single-CB (Q8_0 KV)",
+            ComputeDevicePreference::Metal,
+            KvPrecision::Q8_0,
+        ));
+        configs.push((
+            "Metal Single-CB (GSQ-Q4_0 KV)",
+            ComputeDevicePreference::Metal,
+            KvPrecision::GsqQ4_0,
+        ));
+        configs.push((
             "Metal Single-CB (4-bit RotatedQ4_0 KV)",
             ComputeDevicePreference::Metal,
             KvPrecision::RotatedQ4_0,
+        ));
+        configs.push((
+            "Metal Single-CB (TurboQuant K4V2 KV)",
+            ComputeDevicePreference::Metal,
+            KvPrecision::RotatedQ4K2V,
         ));
     }
     configs.push((
@@ -1875,9 +2045,19 @@ pub fn run_axis4_functiongemma_perf(boot_dir: &Path) -> Axis4PerfOutcome {
         KvPrecision::Q8_0,
     ));
     configs.push((
+        "CPU SIMD (GSQ-Q4_0 KV)",
+        ComputeDevicePreference::Cpu,
+        KvPrecision::GsqQ4_0,
+    ));
+    configs.push((
         "CPU SIMD (4-bit RotatedQ4_0 KV)",
         ComputeDevicePreference::Cpu,
         KvPrecision::RotatedQ4_0,
+    ));
+    configs.push((
+        "CPU SIMD (TurboQuant K4V2 KV)",
+        ComputeDevicePreference::Cpu,
+        KvPrecision::RotatedQ4K2V,
     ));
 
     let opts = NativeGenOptions {
@@ -2176,7 +2356,7 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
 
     // Axis 3: Live Neural FunctionGemma 270M Tool-Routing & Endpoint Scout
     let axis3 = if config.include_live_functiongemma {
-        run_axis3_functiongemma_accuracy(&config.boot_dir).await
+        run_axis3_functiongemma_accuracy_with_config(&config).await
     } else {
         empty_axis3_outcome(
             AxisStatus::Skipped,
@@ -2186,8 +2366,8 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
 
     // Axis 4: Hardware-Adaptive FunctionGemma 270M Performance Matrix
     let axis4 = if config.include_perf_matrix {
-        let boot_dir = config.boot_dir.clone();
-        tokio::task::spawn_blocking(move || run_axis4_functiongemma_perf(&boot_dir))
+        let cfg_clone = config.clone();
+        tokio::task::spawn_blocking(move || run_axis4_functiongemma_perf_with_config(&cfg_clone))
             .await
             .unwrap_or_else(|e| Axis4PerfOutcome {
                 status: AxisStatus::Fail,
@@ -2246,6 +2426,25 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
 
     report.recommendations = generate_bootstrap_recommendations(&report);
     report
+}
+
+/// Fail closed when any executed benchmark axis reported `Fail` or `Partial`
+/// (`!report.all_run_axes_passed`), while treating `Skipped` optional axes as pass.
+pub fn ensure_bootstrap_bench_passed(report: &BootstrapBenchReport) -> anyhow::Result<()> {
+    let axis3_complete = report.axis3_functiongemma_status == AxisStatus::Skipped
+        || (report.axis3_functiongemma_status == AxisStatus::Pass
+            && report.required_tool_routing_passed == report.required_tool_routing_total
+            && report.scout_passed == report.scout_total);
+    if !report.all_run_axes_passed || !axis3_complete {
+        anyhow::bail!(
+            "boot --bench: bootstrap benchmark checks did not all pass (Axis 1: {}, Axis 2: {}, Axis 3: {}, Axis 4: {})",
+            report.axis1_hardware_status.label(),
+            report.axis2_chaos_status.label(),
+            report.axis3_functiongemma_status.label(),
+            report.axis4_perf_status.label()
+        );
+    }
+    Ok(())
 }
 
 /// Render a rich, structured human-readable report for [`BootstrapBenchReport`].
@@ -2640,5 +2839,162 @@ mod required_tool_choice_tests {
         assert_eq!(parsed.required_tool_routing_passed, 8);
         assert_eq!(parsed.required_tool_routing_total, 8);
         assert_eq!(parsed.required_functiongemma_prompts.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn staged_finetuned_discovery_in_boot_dir_and_empty_boot_dir_skips_honestly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Empty boot_dir skips honestly (no fallback to cwd/repo when boot_dir is explicit)
+        let missing = inspect_cached_functiongemma_with_override(tmp.path(), None);
+        assert!(missing.is_err());
+        let empty_cfg = BootstrapBenchConfig {
+            include_live_functiongemma: true,
+            include_perf_matrix: true,
+            boot_dir: tmp.path().to_path_buf(),
+            model_path: None,
+            kv_precision: None,
+        };
+        let empty_report = run_bootstrap_benchmark(empty_cfg).await;
+        assert_eq!(empty_report.axis3_functiongemma_status, AxisStatus::Skipped);
+        assert_eq!(empty_report.axis4_perf_status, AxisStatus::Skipped);
+
+        // Staged fine-tuned GGUF inside boot_dir is discovered without requiring MODEL_SIZE_BYTES
+        let staged = tmp.path().join(model::FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING = 8
+        let arch = b"gemma3";
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch);
+        let tname = b"t.0";
+        buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tname);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        buf.extend_from_slice(&1u64.to_le_bytes()); // dim[0] = 1
+        buf.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32 = 0
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+        let rem = buf.len() % 32;
+        if rem != 0 {
+            buf.resize(buf.len() + (32 - rem), 0);
+        }
+        buf.resize(buf.len() + 4, 0);
+        std::fs::write(&staged, buf).unwrap();
+
+        let found = inspect_cached_functiongemma_with_override(tmp.path(), None)
+            .expect("staged fine-tuned GGUF in boot_dir should be discovered");
+        assert_eq!(found, staged);
+    }
+
+    #[test]
+    fn bootstrap_bench_config_for_host_discovery_and_cohort_id_filtering() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let boot_dir = tmp.path().join("boot");
+        let repo_root = tmp.path().join("repo");
+        let exe_dir = repo_root.join("target").join("debug");
+        let outside_cwd = tmp.path().join("outside");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&outside_cwd).unwrap();
+
+        let staged = repo_root
+            .join(model::FINETUNED_BOOT_MODEL_SUBDIR)
+            .join(model::FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        std::fs::create_dir_all(staged.parent().expect("staged parent")).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let arch = b"gemma3";
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch);
+        let tname = b"t.0";
+        buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tname);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let rem = buf.len() % 32;
+        if rem != 0 {
+            buf.resize(buf.len() + (32 - rem), 0);
+        }
+        buf.resize(buf.len() + 4, 0);
+        std::fs::write(&staged, buf).unwrap();
+
+        // 1. Unset env + default boot_dir discovers staged GGUF via exe_dir ancestor even outside repo.
+        let cfg_default = BootstrapBenchConfig::resolve_for_host_with(
+            boot_dir.clone(),
+            true,
+            None,
+            Some(&exe_dir),
+            Some(&outside_cwd),
+            None,
+            false,
+        );
+        assert_eq!(cfg_default.model_path.as_deref(), Some(staged.as_path()));
+
+        // 2. Cohort ID `lfm3-1.7b-gsq-1gb` is NOT treated as a direct GGUF file path.
+        let cfg_lfm3 = BootstrapBenchConfig::resolve_for_host_with(
+            boot_dir.clone(),
+            true,
+            Some("lfm3-1.7b-gsq-1gb"),
+            Some(&exe_dir),
+            Some(&outside_cwd),
+            None,
+            false,
+        );
+        assert_eq!(cfg_lfm3.model_path, None);
+
+        // 3. Cohort ID `boot-assistant` is NOT treated as literal `PathBuf::from("boot-assistant")`
+        //    and still resolves staged fine-tuned FunctionGemma.
+        let cfg_boot_id = BootstrapBenchConfig::resolve_for_host_with(
+            boot_dir.clone(),
+            true,
+            Some("boot-assistant"),
+            Some(&exe_dir),
+            Some(&outside_cwd),
+            None,
+            false,
+        );
+        assert_eq!(cfg_boot_id.model_path.as_deref(), Some(staged.as_path()));
+
+        // 4. Relative `.gguf` override starting with `functiongemma` IS preserved as model_path.
+        let cfg_rel_gguf = BootstrapBenchConfig::resolve_for_host_with(
+            boot_dir.clone(),
+            true,
+            Some("functiongemma-270m-boot-sft-q8_0.gguf"),
+            Some(&exe_dir),
+            Some(&outside_cwd),
+            None,
+            false,
+        );
+        assert_eq!(
+            cfg_rel_gguf.model_path.as_deref(),
+            Some(Path::new("functiongemma-270m-boot-sft-q8_0.gguf"))
+        );
+
+        // 5. Overridden SELFWARE_BOOT_DIR (`boot_dir_is_default == false`) does NOT leak repo staged GGUF.
+        let cfg_isolated = BootstrapBenchConfig::resolve_for_host_with(
+            boot_dir,
+            false,
+            None,
+            Some(&exe_dir),
+            Some(&outside_cwd),
+            None,
+            true,
+        );
+        assert_eq!(cfg_isolated.model_path, None);
     }
 }

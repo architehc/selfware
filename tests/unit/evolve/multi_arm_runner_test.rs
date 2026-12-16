@@ -348,12 +348,53 @@ fn truncated_or_summaryless_test_output_sets_error_and_blocks_consensus_gate() {
     let missing_summary = mk_out("running 10 tests\n...head only...", false, false);
     assert!(interpret_test_run_output(&missing_summary).is_err());
 
+    // S6-1: Exit 0 with both truncation flags clear and non-numeric `test result: truncated`
+    // must be rejected (never accepted as `Ok((0, 0))`).
+    let non_numeric_summary = mk_out("test result: truncated\n", false, false);
+    let non_numeric_err = interpret_test_run_output(&non_numeric_summary)
+        .expect_err("non-numeric `test result: truncated` must return Err");
+    assert!(
+        non_numeric_err.contains("numeric") || non_numeric_err.contains("test result:"),
+        "{non_numeric_err}"
+    );
+
+    let mixed_malformed = mk_out(
+        "test result: ok. 10 passed; 0 failed;\ntest result: truncated\n",
+        false,
+        false,
+    );
+    assert!(interpret_test_run_output(&mixed_malformed).is_err());
+
+    // Genuine numeric `0 passed; 0 failed` summary line stays `(0, 0)`.
+    let genuine_zero = mk_out(
+        "test result: ok. 0 passed; 0 failed; 0 ignored\n",
+        false,
+        false,
+    );
+    assert_eq!(interpret_test_run_output(&genuine_zero).unwrap(), (0, 0));
+
     let clean = mk_out(
         "running 10 tests\ntest result: ok. 10 passed; 0 failed;\n",
         false,
         false,
     );
     assert_eq!(interpret_test_run_output(&clean).unwrap(), (10, 0));
+
+    let malformed_baseline = ArmMeasurement {
+        compiled: true,
+        tests_passed: 0,
+        tests_failed: 0,
+        bench_samples_ns: vec![100, 105, 110],
+        error: Some(non_numeric_err),
+        ..Default::default()
+    };
+    let malformed_report = runner(1).evaluate_arms(
+        &malformed_baseline,
+        &[arm("fast-arm", "Fast candidate", VALID)],
+        |_| Ok(measured(0, 0, &[50, 55, 60])),
+    );
+    assert!(!malformed_report.evaluations[0].passes_consensus_gate);
+    assert!(!malformed_report.consensus_met && malformed_report.winning_arm.is_none());
 
     // A baseline whose test output was truncated carries error=Some(...) and 0/0 counts:
     // no candidate arm may pass consensus gate or win against it.

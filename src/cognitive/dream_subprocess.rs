@@ -21,6 +21,7 @@
 //! ```
 
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -248,7 +249,8 @@ pub async fn run_dream_consolidation(
         project_key
     );
 
-    let pre_state = DreamState::load(&dream_config.state_path()).ok();
+    let state_dir = dream_config.state_path();
+    let pre_state = load_validated_dream_state(&state_dir).ok();
     let since_ts = pre_state
         .as_ref()
         .map(|s| s.last_dream_timestamp)
@@ -330,6 +332,18 @@ pub async fn run_dream_consolidation(
         }
     };
 
+    // Pre-validate `dream_state.json` and `state_dir` BEFORE Phase 4 publishes
+    // `MEMORY.md`, so durable memory is never rewritten or pruned when the dream
+    // clock cannot be loaded or advanced.
+    let loaded_state = match load_validated_dream_state(&state_dir) {
+        Ok(state) => Some(state),
+        Err(e) => {
+            error!("Dream state load failed: {}", e);
+            errors.push(format!("State load: {}", e));
+            None
+        }
+    };
+
     // Honest success (Lean PA5): when gather found memories and consolidation
     // failed, both counters MUST be zero (`consolidate_failure_zeros_counters`)
     // and any error in `errors` withholds success (`nonzero_errors_never_green`).
@@ -344,11 +358,11 @@ pub async fn run_dream_consolidation(
     };
 
     // Phase 4: Prune & Index - merge consolidated output, cap size, re-index.
-    // Skipped (and zeroed) whenever consolidation failed OR orient/gather had
-    // errors so stale entries are never pruned when session files were skipped,
-    // oversized, or unrecognized.
+    // Skipped (and zeroed) whenever consolidation failed, orient/gather had
+    // errors, or dream state failed to load so durable `MEMORY.md` is never
+    // rewritten when session files were skipped or the dream clock cannot advance.
     let pruned_count = if consolidate_failed || !errors.is_empty() {
-        debug!("Skipping Prune & Index phase due to consolidation/gather/orient failure");
+        debug!("Skipping Prune & Index phase due to state/consolidation/gather/orient failure");
         0
     } else {
         info!("Dream Phase 4: Prune & Index");
@@ -367,33 +381,25 @@ pub async fn run_dream_consolidation(
     };
 
     let duration = start_time.elapsed().as_secs();
-    let mut success = !consolidate_failed && errors.is_empty();
+    let mut success = !consolidate_failed && errors.is_empty() && loaded_state.is_some();
 
     // Update persisted state ONLY when the dream run succeeded with zero errors.
     // Never advance `last_dream_timestamp`, `sessions_since_last_dream`, or
     // `dream_count` when `!success` (e.g. skipped > 10 MiB session file, LLM
-    // error, or prune error). Lock ownership belongs to `DreamLockGuard`.
-    let state_dir = dream_config.state_path();
-    match DreamState::load(&state_dir) {
-        Ok(mut state) => {
-            if success {
-                state.last_dream_timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                state.sessions_since_last_dream = 0;
-                state.dream_count += 1;
-                if let Err(e) = state.save(&state_dir) {
-                    error!("Dream state save failed: {}", e);
-                    errors.push(format!("State save: {}", e));
-                    success = false;
-                }
+    // error, state load error, or prune error). Lock ownership belongs to `DreamLockGuard`.
+    if let Some(mut state) = loaded_state {
+        if success {
+            state.last_dream_timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            state.sessions_since_last_dream = 0;
+            state.dream_count += 1;
+            if let Err(e) = state.save(&state_dir) {
+                error!("Dream state save failed: {}", e);
+                errors.push(format!("State save: {}", e));
+                success = false;
             }
-        }
-        Err(e) => {
-            error!("Dream state load failed: {}", e);
-            errors.push(format!("State load: {}", e));
-            success = false;
         }
     }
 
@@ -486,7 +492,20 @@ async fn orient_phase_detailed(
                 }
             }
         }
-        _ => {}
+        Ok(_) => {
+            orient_errors.push(format!(
+                "Orient: expected directory at {}, found non-directory",
+                selfware_dir.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            orient_errors.push(format!(
+                "Orient: failed to inspect {}: {}",
+                selfware_dir.display(),
+                e
+            ));
+        }
     }
 
     if let Some(log_dir) = session_logs_dir {
@@ -533,7 +552,20 @@ async fn orient_phase_detailed(
                     }
                 }
             }
-            _ => {}
+            Ok(_) => {
+                orient_errors.push(format!(
+                    "Orient: expected directory at {}, found non-directory",
+                    log_dir.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                orient_errors.push(format!(
+                    "Orient: failed to inspect {}: {}",
+                    log_dir.display(),
+                    e
+                ));
+            }
         }
     }
 
@@ -1017,8 +1049,10 @@ pub async fn check_and_spawn_autodream(
     auto_config: &AutoDreamConfig,
     dream_config: &DreamConfig,
 ) -> Result<Option<AutoDreamHandle>> {
-    // Load or create dream state
-    let mut state = DreamState::load(&dream_config.state_path())?;
+    // Load or create dream state (verifying state_dir is not a symlink or non-directory)
+    let state_dir = dream_config.state_path();
+    check_dream_state_dir(&state_dir)?;
+    let mut state = DreamState::load(&state_dir)?;
 
     // Record that a session ended
     state.record_session_end();
@@ -1065,22 +1099,178 @@ pub async fn check_and_spawn_autodream(
     Ok(Some(handle))
 }
 
-/// Get dream status for display
-pub async fn get_dream_status(dream_config: &DreamConfig) -> crate::cognitive::dream::DreamStatus {
-    let state = DreamState::load(&dream_config.state_path()).unwrap_or_default();
-    let trigger = &dream_config.trigger;
+/// Dream status for UI and JSON display, distinguishing genuine `NotFound`
+/// ("never dreamed") from corrupt, symlinked, or unreadable `dream_state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamStatus {
+    pub last_dream_timestamp: Option<u64>,
+    pub sessions_since_last_dream: usize,
+    pub dream_count: usize,
+    pub hours_until_next: u64,
+    pub sessions_until_next: usize,
+    pub is_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
+}
 
-    crate::cognitive::dream::DreamStatus {
-        last_dream_timestamp: if state.last_dream_timestamp > 0 {
-            Some(state.last_dream_timestamp)
-        } else {
-            None
+impl DreamStatus {
+    /// Human-readable status summary that explicitly surfaces `load_error`
+    /// rather than reporting "never dreamed" when `dream_state.json` failed to load.
+    pub fn summary_text(&self) -> String {
+        if let Some(ref err) = self.load_error {
+            return format!("Dream state error (warning: failed to load dream_state.json): {err}");
+        }
+        if self.is_running {
+            return "Consolidation in progress".to_string();
+        }
+        match self.last_dream_timestamp {
+            Some(ts) => format!(
+                "Last dream at unix={ts} (dreams={}, sessions_since_last={})",
+                self.dream_count, self.sessions_since_last_dream
+            ),
+            None => format!(
+                "Never dreamed (sessions_since_last={})",
+                self.sessions_since_last_dream
+            ),
+        }
+    }
+
+    /// Structured JSON representation including `load_error` / `warning` when present.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "last_dream_timestamp": self.last_dream_timestamp,
+            "sessions_since_last_dream": self.sessions_since_last_dream,
+            "dream_count": self.dream_count,
+            "hours_until_next": self.hours_until_next,
+            "sessions_until_next": self.sessions_until_next,
+            "is_running": self.is_running,
+            "load_error": self.load_error,
+            "warning": self.load_error.as_ref().map(|e| format!("failed to load dream_state.json: {e}")),
+        })
+    }
+}
+
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn check_dream_state_dir(state_dir: &Path) -> Result<bool> {
+    let mut dir_exists = false;
+    for (idx, anc) in state_dir.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                dir_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(anyhow!(
+                        "Refusing symlink or non-directory dream state path {}",
+                        anc.display()
+                    ));
+                }
+                if idx == 0 {
+                    dir_exists = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dir_exists)
+}
+
+fn load_validated_dream_state(state_dir: &Path) -> Result<DreamState> {
+    let dir_exists = check_dream_state_dir(state_dir)?;
+    if !dir_exists {
+        return Ok(DreamState::default());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if unsafe { libc::geteuid() } != 0 {
+            if let Ok(c_dir) = CString::new(state_dir.as_os_str().as_bytes()) {
+                if unsafe { libc::access(c_dir.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+                    return Err(anyhow!(
+                        "Dream state directory {} is not writable: {}",
+                        state_dir.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+        }
+    }
+    DreamState::load(state_dir)
+}
+
+/// Get dream status for display, surfacing any `dream_state.json` load error
+/// on `DreamStatus::load_error` instead of substituting `DreamState::default()`.
+pub async fn get_dream_status(dream_config: &DreamConfig) -> DreamStatus {
+    let state_dir = dream_config.state_path();
+    let trigger = &dream_config.trigger;
+    let lock_active = crate::cognitive::dream::is_dream_lock_active(&state_dir.join("dream.lock"));
+
+    let fail_status = |err_msg: String| DreamStatus {
+        last_dream_timestamp: None,
+        sessions_since_last_dream: 0,
+        dream_count: 0,
+        hours_until_next: trigger.min_hours_since_last.max(1),
+        sessions_until_next: trigger.min_sessions_since_last.max(1),
+        is_running: lock_active,
+        load_error: Some(err_msg),
+    };
+
+    match check_dream_state_dir(&state_dir) {
+        Ok(false) => {
+            let fresh = DreamState::default();
+            return DreamStatus {
+                last_dream_timestamp: None,
+                sessions_since_last_dream: 0,
+                dream_count: 0,
+                hours_until_next: fresh.hours_until_next(trigger),
+                sessions_until_next: fresh.sessions_until_next(trigger),
+                is_running: false,
+                load_error: None,
+            };
+        }
+        Ok(true) => {}
+        Err(err) => return fail_status(err.to_string()),
+    }
+
+    match DreamState::load(&state_dir) {
+        Ok(state) => DreamStatus {
+            last_dream_timestamp: if state.last_dream_timestamp > 0 {
+                Some(state.last_dream_timestamp)
+            } else {
+                None
+            },
+            sessions_since_last_dream: state.sessions_since_last_dream,
+            dream_count: state.dream_count,
+            hours_until_next: state.hours_until_next(trigger),
+            sessions_until_next: state.sessions_until_next(trigger),
+            is_running: state.consolidation_lock,
+            load_error: None,
         },
-        sessions_since_last_dream: state.sessions_since_last_dream,
-        dream_count: state.dream_count,
-        hours_until_next: state.hours_until_next(trigger),
-        sessions_until_next: state.sessions_until_next(trigger),
-        is_running: state.consolidation_lock,
+        Err(err) => fail_status(err.to_string()),
     }
 }
 

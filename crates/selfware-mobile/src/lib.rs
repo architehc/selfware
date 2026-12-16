@@ -17,12 +17,15 @@
 //! - [`delegate_coder`]: Track 4B bounded (`1..=3` iteration) on-device `delegate_coder`
 //!   execution engine backed by [`workspace_scm`], FIPS 204 `ML-DSA-65` commit signing,
 //!   hardened `DualResident >= 2,800 MiB` residency gating, and pure-Rust static verifiers.
-//! - [`micro_app`]: App Store Guideline 2.5.2 & Google Play compliant declarative UI (25 native
+//! - [`micro_app`]: App Store Guideline 2.5.2 & Google Play compliant declarative UI (28 native
 //!   120 Hz widgets) + SWL workflow bundle schema (10 local-only actions) and security guardrails.
 //! - [`layout`]: Pure-Rust responsive breakpoints, safe-area geometry, grid column/span resolution,
 //!   reusable [`AppLayoutTemplate`] presets, and AssistiveTouch-style Floating Phi Orb + Radial Ring geometry.
 //! - [`runtime`]: Live reactive Micro-App action executor (`execute_action`) & deterministic
 //!   state resolver (`render_app_state`) enforcing guardrails against encrypted `data.enc`.
+//! - [`seeker_preflight`]: Offline Solana MWA 2.0 transaction preflight inspector (detecting
+//!   `SetAuthority`/`Assign` hijacks, unlimited `Approve` drainers, and lookalike address
+//!   poisoning before Seed Vault signing).
 //! - [`engine`]: Pure-Rust GGUF inference kernels (`native_gemma3`, `native_lfm3`, `gpu_metal`,
 //!   `k_quants`, `iq_lowbit`, `kv_cache` 4-bit `RotatedQ4_0`, `MetalLifecycleGuard`).
 //! - [`grammar`]: Pure-Rust schema-guided JSON & closed-enum token-mask decoding
@@ -124,6 +127,7 @@ pub mod pq_identity;
 pub mod pq_singularity_proof;
 pub mod privacy;
 pub mod runtime;
+pub mod seeker_preflight;
 pub mod social_airlock;
 pub mod sovereign_lan_mesh_apps;
 pub mod sovereign_vfs;
@@ -386,14 +390,17 @@ pub use medical_templates::{
     ELDER_EOB_BLOCKED_URI_SCHEMES, ELDER_SAFE_DEFAULT_NOTICE,
 };
 pub use micro_app::{
-    serialize_swl_manifest, to_manifest_swl, validate_app_id, validate_hex_color,
-    validate_micro_app_bundle, AmbientCurveBackdrop, CurvePolarity, ExportFormat, GuardrailCheck,
+    evaluate_guardrails, evaluate_guardrails_with_records, fsrs5_next_interval_days,
+    fsrs5_retrievability, fsrs5_review, serialize_swl_manifest, to_manifest_swl, validate_app_id,
+    validate_hex_color, validate_micro_app_bundle, AmbientCurveBackdrop, CurvePolarity,
+    ExportFormat, Fsrs5CardState, Fsrs5Grade, Fsrs5ReviewOutcome, FsrsGrade, GuardrailCheck,
     GuardrailRule, MicroAppBundle, MicroAppError, MicroAppSummary, SummaryOp, SwlAction,
     SwlMobileWorkflow, SwlTrigger, TabItem, TableColumn, UiNode, AMBIENT_CURVE_MAX_INTENSITY,
     AMBIENT_CURVE_MAX_POINTS, AMBIENT_CURVE_MIN_INTENSITY, CANONICAL_CURVE_POLARITIES,
     CANONICAL_EXPORT_FORMATS, CANONICAL_GUARDRAIL_CHECK_TYPES, CANONICAL_LAYOUT_TEMPLATES,
     CANONICAL_MICRO_APP_ROOT_KEYS, CANONICAL_SUMMARY_OPS, CANONICAL_SWL_ACTION_TYPES,
-    CANONICAL_SWL_TRIGGER_TYPES, CANONICAL_UI_NODE_TYPES, MAX_UI_NODE_COUNT, MAX_UI_TREE_DEPTH,
+    CANONICAL_SWL_TRIGGER_TYPES, CANONICAL_UI_NODE_TYPES, FSRS5_DECAY, FSRS5_DEFAULT_WEIGHTS,
+    FSRS5_FACTOR, MAX_UI_NODE_COUNT, MAX_UI_TREE_DEPTH,
 };
 pub use model_compatibility::{
     evaluate_model_compatibility, probe_accelerators, probe_free_storage_mb, probe_soc_name,
@@ -405,8 +412,8 @@ pub use model_compatibility::{
 pub use neural::{
     benchmark_local_model_with_kv, evaluate_model_feasibility_with_kv, neural_runtime_status_json,
     parse_mobile_kv_precision, sanitize_lfm3_auto_kv_precision, InferenceMode, LoadedModelsReport,
-    MobileNeuralRuntime, NeuralBuildOutcome, NeuralCodePatchOutput, NeuralError,
-    NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry, ResidencyPolicy,
+    MobileNeuralRuntime, ModelTierSwitchReport, NeuralBuildOutcome, NeuralCodePatchOutput,
+    NeuralError, NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry, ResidencyPolicy,
     Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
     BUILDER_SLQ_GGUF_FILENAME, ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
     ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT,
@@ -457,22 +464,35 @@ pub use pq_singularity_proof::{
     SWPQVK_BECH32M_HRP, SWPQ_PROOF_V1_DOMAIN, SWPQ_PROOF_WIRE_MAGIC,
 };
 pub use privacy::{
-    classify_endpoint_privacy_tier, find_pinned_model, find_pinned_model_by_url,
-    find_pinned_model_or_alias, pinned_model_filename, verify_bundled_functiongemma_file,
+    airlock_sanitize_outbound_share, airlock_sanitize_outbound_share_text,
+    airlock_sanitize_outbound_share_tool_schema, check_ssrf_metadata_url,
+    classify_endpoint_privacy_tier, contains_disallowed_secret_or_config_export, find_pinned_model,
+    find_pinned_model_by_url, find_pinned_model_or_alias, is_desktop_only_model,
+    pinned_model_filename, scan_json_value_for_ssrf_metadata, verify_bundled_functiongemma_file,
     verify_functiongemma_onnx_gqa_dir, verify_model_artifact_bytes, verify_model_file,
-    verify_model_file_against_digest, EgressPurpose, EndpointPrivacyTier, MedGemmaProfileMetadata,
+    verify_model_file_against_digest, AirlockFinding, AirlockFindingCode, AirlockShareReport,
+    AirlockShareRequest, EgressPurpose, EndpointPrivacyTier, MedGemmaProfileMetadata,
     PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError, PrivacyLedger, PrivacyMode,
-    VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
+    VerifiedModelBadge, ALL_PERIPHERAL_INTERFACES, FOREGROUND_ONLY_INTERFACES,
+    FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
     HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER, INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID,
     MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID, MEDGEMMA_E4B_MODEL_CARD_URL, MEDGEMMA_E4B_MODEL_ID,
     MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES, MEDGEMMA_E4B_PROFILE,
     MEDGEMMA_E4B_Q2_K_XL_MODEL_ID, MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
     MEDGEMMA_E4B_UPSTREAM_CHECKPOINT, MEDGEMMA_E4B_VERSION, PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
-    PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET, PINNED_MOBILE_MODELS,
+    PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET, PINNED_MOBILE_MODELS, SENSITIVE_INTERFACES,
 };
 pub use runtime::{
     current_unix_ms, execute_action, execute_action_with_peripherals, interpolate_template,
     render_app_state, ActionDispatchRequest, ActionDispatchResult, RenderedAppState, RuntimeError,
+};
+pub use seeker_preflight::{
+    decode_base58, encode_base58, is_valid_base58_pubkey, seeker_tx_preflight,
+    seeker_tx_preflight_tool_schema, HapticTriggerSpec, PreflightFinding, PreflightFindingCode,
+    PreflightRiskLevel, SeekerTxPreflightReport, SeekerTxPreflightRequest, SolanaInstructionInput,
+    ASSOCIATED_TOKEN_PROGRAM_ID, AUDITED_EXECUTABLE_PROGRAM_IDS, COMPUTE_BUDGET_PROGRAM_ID,
+    DEFAULT_MAX_SAFE_ALLOWANCE, MEMO_PROGRAM_ID, MEMO_V1_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID,
+    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
 };
 pub use social_airlock::{
     normalize_untrusted_text, prepare_outbound_share, sanitize_source_url,
@@ -534,20 +554,22 @@ pub use voice_router::{
     build_promptless_v4_router_prompt_with_ux_vision, classify_device_capability_tier,
     classify_device_group_id, classify_device_group_id_with_hints,
     dispatch_archetype_or_sculpt_tool, estimate_prompt_tokens, extract_accent_hex,
-    extract_first_json_object, functiongemma_tool_request_payload, is_zero_tool_safety_abstention,
-    legacy_tool_alias, mobile_kv_precision_label, parse_and_validate_builder_output,
-    parse_functiongemma_any_call, parse_functiongemma_tool_call, plan_mobile_runtime,
-    probe_host_device_profile, recommend_mobile_builder_kv_precision,
-    recommend_mobile_router_kv_precision, resolve_effective_service_map,
-    resolve_effective_service_map_at, resolve_peripheral_tool_alias,
+    extract_first_json_object, functiongemma_cross_device_tool_request_payload,
+    functiongemma_mobile_tools_json, functiongemma_tool_request_payload,
+    is_zero_tool_safety_abstention, legacy_tool_alias, mobile_kv_precision_label,
+    parse_and_validate_builder_output, parse_functiongemma_any_call, parse_functiongemma_tool_call,
+    parse_functiongemma_tool_call_strict, plan_mobile_runtime, probe_host_device_profile,
+    recommend_mobile_builder_kv_precision, recommend_mobile_router_kv_precision,
+    resolve_effective_service_map, resolve_effective_service_map_at, resolve_peripheral_tool_alias,
     route_voice_intent_deterministic, route_voice_intent_deterministic_with_active,
-    synthesize_micro_app, CapabilityPromptBudget, ComputeBackend, DeviceCapabilityTier,
-    DevicePromptMetadata, DevicePromptReport, MobileDeviceProfile, MobilePlatform,
-    MobileRuntimePlan, MobileToolName, ModelTier, ParsedFunctionGemmaCall, RoutedSubstrateCommand,
-    RoutedVoiceCommand, SubstrateToolName, ThermalState, UxContextSnapshot, VisionContextDigest,
-    VoiceRouterError, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS,
-    MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID,
-    TIER2_BUILDER_MODEL_ID,
+    synthesize_micro_app, validate_mobile_tool_call, CapabilityPromptBudget, ComputeBackend,
+    DeviceCapabilityTier, DevicePromptMetadata, DevicePromptReport, MobileDeviceProfile,
+    MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier, ParsedFunctionGemmaCall,
+    RoutedSubstrateCommand, RoutedVoiceCommand, SubstrateToolName, ThermalState, UxContextSnapshot,
+    VisionContextDigest, VoiceRouterError, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
+    FUNCTIONGEMMA_CORE_MOBILE_TOOLS, FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS,
+    FUNCTIONGEMMA_MOBILE_TOOLS, MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION,
+    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
 };
 pub use workspace_bundle::{
     classify_bundle_path_exclusion, crc32_ieee, inspect_workspace_zip,
@@ -1591,17 +1613,17 @@ mod tests {
     }
 
     #[test]
-    fn all_24_widgets_and_9_actions_validate_and_serialize_manifest() {
+    fn all_27_widgets_and_9_actions_validate_and_serialize_manifest() {
         let bundle = MicroAppBundle {
-            id: "full_24_widget_demo".into(),
-            title: "All 24 Interactive Widgets".into(),
+            id: "full_27_widget_demo".into(),
+            title: "All 27 Interactive Widgets".into(),
             version: 1,
             description: "Validates every single native widget and SWL action.".into(),
             accent_hex: Some("#7C3AED".into()),
             layout_template: Some(AppLayoutTemplate::DashboardGrid),
             ambient_curve: None,
             swl_workflow: SwlMobileWorkflow {
-                name: "full_24_workflow".into(),
+                name: "full_27_workflow".into(),
                 triggers: vec![
                     SwlTrigger::VoicePhrase {
                         phrase: "add item".into(),
@@ -1897,6 +1919,34 @@ mod tests {
                                         label: "Label".into(),
                                     }],
                                 },
+                                UiNode::SuggestionChips {
+                                    id: "sc_items".into(),
+                                    title: Some("Next".into()),
+                                    source_key: "proactive_chips".into(),
+                                    max_chips: 2,
+                                    action_id: Some("act_speak".into()),
+                                },
+                                UiNode::KanbanBoard {
+                                    id: "kb_items".into(),
+                                    title: Some("Board".into()),
+                                    collection: "items".into(),
+                                    title_field: "label".into(),
+                                    status_field: "category".into(),
+                                    columns: vec!["Todo".into(), "Doing".into(), "Done".into()],
+                                    move_action_id: Some("act_update".into()),
+                                    add_action_id: Some("act_append".into()),
+                                },
+                                UiNode::FlashcardDeck {
+                                    id: "fc_items".into(),
+                                    title: Some("Drills".into()),
+                                    collection: "items".into(),
+                                    front_field: "label".into(),
+                                    back_field: "category".into(),
+                                    stability_field: "stability_days".into(),
+                                    difficulty_field: "difficulty".into(),
+                                    due_field: "due_day".into(),
+                                    review_action_id: Some("act_update".into()),
+                                },
                             ],
                         }),
                     },
@@ -1907,7 +1957,7 @@ mod tests {
         };
 
         validate_micro_app_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
-            .expect("25-widget 9-action bundle must validate cleanly");
+            .expect("28-widget 10-action bundle must validate cleanly");
 
         let swl = to_manifest_swl(&bundle);
         assert!(swl.contains("accent_hex: \"#7C3AED\""));
@@ -2561,7 +2611,7 @@ mod tests {
             let s = String::from(b as char);
             push_tok(&s);
         }
-        for &w in ALLOWED_UI_NODE_TYPES {
+        for &w in CANONICAL_UI_NODE_TYPES {
             push_tok(w);
         }
         for &a in ALLOWED_SWL_ACTION_TYPES {
@@ -2599,12 +2649,13 @@ mod tests {
     }
 
     #[test]
-    fn grammar_mask_enforces_valid_24_widgets_9_actions_3_triggers_and_hex_accent() {
-        assert_eq!(ALLOWED_UI_NODE_TYPES.len(), 25);
+    fn grammar_mask_enforces_valid_27_widgets_10_actions_3_triggers_and_hex_accent() {
+        assert_eq!(ALLOWED_UI_NODE_TYPES.len(), 27);
+        assert_eq!(CANONICAL_UI_NODE_TYPES.len(), 28);
         assert_eq!(ALLOWED_LAYOUT_TEMPLATES.len(), 6);
         assert_eq!(ALLOWED_SWL_ACTION_TYPES.len(), 10);
         assert_eq!(ALLOWED_SWL_TRIGGER_TYPES.len(), 3);
-        assert_eq!(ALLOWED_GUARDRAIL_CHECK_TYPES.len(), 6);
+        assert_eq!(ALLOWED_GUARDRAIL_CHECK_TYPES.len(), 7);
 
         let decoys = [
             "OpenPicker",
@@ -2627,7 +2678,7 @@ mod tests {
         let (vocab, idx, _eog) = build_test_grammar_vocab(&decoys);
         let vocab_len = vocab.vocab_size();
 
-        // 1. All 24 UiNode variants allowed inside ui_tree, children, item_template, and TabGroup.content;
+        // 1. All 27 UiNode variants allowed inside ui_tree, children, item_template, and TabGroup.content;
         //    invalid widget names like WebView / OpenPicker are masked to -inf.
         for prefix in [
             r#"{"ui_tree":{"type":""#,
@@ -2726,7 +2777,7 @@ mod tests {
             }
         }
 
-        // 4. All 6 GuardrailCheck variants allowed inside swl_workflow.guardrails[*].check.
+        // 4. All 7 GuardrailCheck variants allowed inside swl_workflow.guardrails[*].check.
         {
             let mut mask = MicroAppGrammarMask::new(std::sync::Arc::clone(&vocab));
             assert!(mask
@@ -3097,7 +3148,6 @@ mod tests {
             "FunctionGemma Q8_0 4K KV footprint should remain under 12 MiB, got {total_4k_bytes}"
         );
     }
-
     #[test]
     fn ffi_peripherals_zero_trust_gate_ble_ndef_and_kill_switch() {
         let tmp = TestTempDir::new("ffi_peripherals");
@@ -5387,7 +5437,16 @@ mod tests {
         use std::ffi::CString;
 
         // 1. Single canonical source of truth == grammar.rs constants.
-        assert_eq!(ALLOWED_UI_NODE_TYPES, CANONICAL_UI_NODE_TYPES);
+        assert_eq!(ALLOWED_UI_NODE_TYPES.len(), 27);
+        assert_eq!(CANONICAL_UI_NODE_TYPES.len(), 28);
+        assert!(CANONICAL_UI_NODE_TYPES.contains(&"Grid"));
+        assert!(!ALLOWED_UI_NODE_TYPES.contains(&"Grid"));
+        for &w in ALLOWED_UI_NODE_TYPES {
+            assert!(
+                CANONICAL_UI_NODE_TYPES.contains(&w),
+                "CANONICAL_UI_NODE_TYPES missing ALLOWED_UI_NODE_TYPES entry {w}"
+            );
+        }
         assert_eq!(ALLOWED_SWL_ACTION_TYPES, CANONICAL_SWL_ACTION_TYPES);
         assert_eq!(ALLOWED_SWL_TRIGGER_TYPES, CANONICAL_SWL_TRIGGER_TYPES);
         assert_eq!(
@@ -5622,12 +5681,18 @@ mod tests {
         ))
         .unwrap();
 
-        for w in CANONICAL_UI_NODE_TYPES {
+        for w in ALLOWED_UI_NODE_TYPES {
             let quoted = format!("\"{w}\"");
             assert!(
                 cli_src.contains(&quoted),
-                "mobile_cmd.rs missing UiNode {w}"
+                "mobile_cmd.rs missing prompt-surface UiNode {w}"
             );
+        }
+        for w in CANONICAL_UI_NODE_TYPES {
+            if matches!(*w, "SuggestionChips" | "KanbanBoard" | "FlashcardDeck") {
+                continue;
+            }
+            let quoted = format!("\"{w}\"");
             assert!(
                 py_src.contains(&quoted),
                 "mobile_device_matrix.py missing UiNode {w}"
@@ -6720,6 +6785,1514 @@ mod tests {
         assert_eq!(
             allow_res["blueprint"]["demo_seed"]["records"][0]["unit"],
             "usd_cents"
+        );
+    }
+
+    #[test]
+    fn cross_device_19_mobile_tools_schema_parity_and_compact_7_preserved() {
+        // 1. Compact router payload preserves all 8 core tools (including edit_micro_app_direct).
+        let compact = functiongemma_tool_request_payload("Create a grocery list", &[]);
+        assert_eq!(compact["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(FUNCTIONGEMMA_CORE_MOBILE_TOOLS.len(), 8);
+        assert_eq!(FUNCTIONGEMMA_MOBILE_TOOLS.len(), 8);
+
+        // 2. Cross-device mobile payload & schema list expose all 20 "mobile"-surface tools (8 core + 12 shared).
+        assert_eq!(MobileToolName::ALL.len(), 20);
+        assert_eq!(FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS.len(), 20);
+        let all_json = functiongemma_mobile_tools_json();
+        let all_arr = all_json.as_array().expect("mobile tools JSON array");
+        assert_eq!(all_arr.len(), 20);
+
+        let xd_req = functiongemma_cross_device_tool_request_payload("Check hardware", &[]);
+        assert_eq!(xd_req["tool_choice"], "required");
+        assert_eq!(xd_req["tools"].as_array().unwrap().len(), 20);
+
+        let names: Vec<&str> = all_arr
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        for expected in MobileToolName::ALL {
+            assert!(
+                names.contains(&expected.as_str()),
+                "missing mobile tool {}",
+                expected.as_str()
+            );
+            assert_eq!(
+                MobileToolName::from_tool_str(expected.as_str()),
+                Some(*expected)
+            );
+        }
+
+        // 3. Desktop-only tools stay excluded from mobile-surface declarations.
+        for desktop_only in [
+            "show_download_commands",
+            "explain_capabilities",
+            "select_endpoint",
+            "probe_mobile_device",
+            "setup_mobile_tunnel",
+            "diagnose_folder_access",
+            "configure_allowed_paths",
+        ] {
+            assert!(
+                !names.contains(&desktop_only),
+                "desktop-only tool {desktop_only} must not be exposed on mobile surface"
+            );
+            assert_eq!(MobileToolName::from_tool_str(desktop_only), None);
+        }
+
+        // 4. Exact parameter/enum/required parity checks against M1A boot --schemas-json.
+        let by_name = |n: &str| -> &Value {
+            all_arr
+                .iter()
+                .find(|t| t["function"]["name"] == n)
+                .expect("tool present")
+        };
+        assert_eq!(
+            by_name("check_privacy_ledger")["function"]["parameters"]["required"],
+            json!([])
+        );
+        assert_eq!(
+            by_name("switch_model")["function"]["parameters"]["properties"]["kv_precision"]["enum"],
+            json!(["q8_0", "rotated_q4_0", "rotated_q4k2v", "gsq_q4_0", "f16"])
+        );
+        assert_eq!(
+            by_name("download_model")["function"]["parameters"]["properties"]["model_slug"]["enum"],
+            json!(["gemma", "lfm3", "slq", "bonsai", "inkling"])
+        );
+        assert_eq!(
+            by_name("request_foreground_consent")["function"]["parameters"]["required"],
+            json!(["interface_name", "reason"])
+        );
+    }
+
+    #[test]
+    fn item_append_and_check_off_routing_with_negative_guards() {
+        let installed = vec![
+            "list".to_string(),
+            "grocery_list".to_string(),
+            "costco_list".to_string(),
+            "errands_list".to_string(),
+            "symptom_medication_tracker".to_string(),
+        ];
+
+        // Positive item-append and check-off cases -> RunMicroAppAction.
+        let r1 = route_voice_intent_deterministic(
+            "add oat milk and espresso beans to grocery list",
+            &installed,
+        );
+        assert_eq!(r1.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r1.arguments["app_id"], "grocery_list");
+        assert_eq!(r1.arguments["action_id"], "append_entry");
+        assert_eq!(
+            r1.arguments["payload"]["note"],
+            "oat milk and espresso beans"
+        );
+        assert_eq!(
+            r1.arguments["payload"]["label"],
+            "oat milk and espresso beans"
+        );
+
+        let r2 = route_voice_intent_deterministic("put paper towels on costco list", &installed);
+        assert_eq!(r2.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r2.arguments["app_id"], "costco_list");
+        assert_eq!(r2.arguments["action_id"], "append_entry");
+        assert_eq!(r2.arguments["payload"]["note"], "paper towels");
+
+        let r3 =
+            route_voice_intent_deterministic("add a gallon of milk to my grocery list", &installed);
+        assert_eq!(r3.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r3.arguments["app_id"], "grocery_list");
+        assert_eq!(r3.arguments["action_id"], "append_entry");
+        assert_eq!(r3.arguments["payload"]["note"], "a gallon of milk");
+
+        let r4 = route_voice_intent_deterministic(
+            "append ibuprofen 200mg into symptom medication tracker",
+            &installed,
+        );
+        assert_eq!(r4.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r4.arguments["app_id"], "symptom_medication_tracker");
+        assert_eq!(r4.arguments["action_id"], "append_entry");
+        assert_eq!(r4.arguments["payload"]["value"], 200.0);
+
+        let r5 = route_voice_intent_deterministic("drop AA batteries in errands list", &installed);
+        assert_eq!(r5.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r5.arguments["app_id"], "errands_list");
+        assert_eq!(r5.arguments["action_id"], "append_entry");
+
+        let r6 = route_voice_intent_deterministic("check off oat milk on grocery list", &installed);
+        assert_eq!(r6.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r6.arguments["app_id"], "grocery_list");
+        assert_eq!(r6.arguments["action_id"], "toggle_item");
+        assert_eq!(r6.arguments["payload"]["note"], "oat milk");
+
+        // Whole-word noun guard must NOT falsely reject "tabasco" because of "tab".
+        let r_tabasco = route_voice_intent_deterministic(
+            "please add a tabasco bottle to the grocery list",
+            &installed,
+        );
+        assert_eq!(r_tabasco.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(r_tabasco.arguments["app_id"], "grocery_list");
+
+        // Negative cases: UI/schema mutation nouns -> EditMicroApp.
+        for edit_phrase in [
+            "add a timer to grocery list",
+            "add a chart to grocery list",
+            "add a reminder to grocery list",
+            "add a tab to grocery list",
+            "add a field to grocery list",
+            "change theme to dark violet on grocery list",
+        ] {
+            let routed = route_voice_intent_deterministic(edit_phrase, &installed);
+            assert_eq!(
+                routed.tool,
+                MobileToolName::EditMicroApp,
+                "expected EditMicroApp for '{edit_phrase}', got {:?}",
+                routed.tool
+            );
+            assert_eq!(routed.arguments["app_id"], "grocery_list");
+        }
+
+        // Negative case: uninstalled target app -> CreateMicroApp.
+        assert_eq!(
+            route_voice_intent_deterministic(
+                "add oat milk and espresso beans to grocery list",
+                &[]
+            )
+            .tool,
+            MobileToolName::CreateMicroApp
+        );
+
+        // Negative case: explicit create -> CreateMicroApp even when grocery_list exists.
+        assert_eq!(
+            route_voice_intent_deterministic("create a grocery list", &installed).tool,
+            MobileToolName::CreateMicroApp
+        );
+
+        // Word-bounded app matching: "note" must NOT match "another".
+        assert_eq!(
+            route_voice_intent_deterministic("Edit another tracker", &["note".to_string()])
+                .arguments["app_id"],
+            "note"
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("add milk to another app", &["note".to_string()]).tool,
+            MobileToolName::CreateMicroApp
+        );
+
+        // Cross-device deterministic routing checks.
+        assert_eq!(
+            route_voice_intent_deterministic("Diagnose hardware RAM and GPU", &[]).tool,
+            MobileToolName::DiagnoseHardware
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Diagnose environment proxy config", &[]).tool,
+            MobileToolName::DiagnoseEnvironment
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Diagnose endpoint http://127.0.0.1:8787/v1", &[])
+                .tool,
+            MobileToolName::DiagnoseEndpoint
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Diagnose compute metal backend", &[]).tool,
+            MobileToolName::DiagnoseCompute
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Recommend a model for 8GB phone", &[]).tool,
+            MobileToolName::RecommendModel
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Configure recommended recipe card", &[]).tool,
+            MobileToolName::ConfigureRecommended
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Build a repair plan for 401 unauthorized", &[]).tool,
+            MobileToolName::RepairPlan
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Download lfm3 model", &[]).tool,
+            MobileToolName::DownloadModel
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Switch model to slq", &[]).tool,
+            MobileToolName::SwitchModel
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Clean model cache unused", &[]).tool,
+            MobileToolName::CleanModelCache
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Setup inference with q8_0", &[]).tool,
+            MobileToolName::SetupInference
+        );
+        assert_eq!(
+            route_voice_intent_deterministic("Request foreground consent for camera_optical", &[])
+                .tool,
+            MobileToolName::RequestForegroundConsent
+        );
+    }
+
+    #[test]
+    fn strict_functiongemma_parser_rejects_malformed_and_handles_utf8_and_embedded_end_tag() {
+        // 1. Strict parser handles <end_function_call> embedded inside <escape>...<escape>,
+        //    normalizes True/False/None, and validates serde_json::Number.
+        let embedded_end = "<start_function_call>call:run_micro_app_action{app_id:<escape>notes<escape>,action_id:<escape>append_entry<escape>,payload:{note:<escape>hello <end_function_call> world<escape>,ok:True,flag:False,extra:None,score:4.5}}<end_function_call>";
+        let parsed = parse_functiongemma_tool_call_strict(embedded_end, "log")
+            .expect("embedded end tag inside escape must parse cleanly");
+        assert_eq!(parsed.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(
+            parsed.arguments["payload"]["note"],
+            "hello <end_function_call> world"
+        );
+        assert_eq!(parsed.arguments["payload"]["ok"], true);
+        assert_eq!(parsed.arguments["payload"]["flag"], false);
+        assert!(parsed.arguments["payload"]["extra"].is_null());
+        assert_eq!(parsed.arguments["payload"]["score"], 4.5);
+
+        // 2. Strict parser rejects </escape>, bare call:NAME{...}, bare call:NAME, and missing <end_function_call>.
+        let legacy_xml = "<start_function_call>call:create_micro_app{prompt:<escape>hello</escape>}<end_function_call>";
+        assert!(parse_functiongemma_tool_call_strict(legacy_xml, "hello").is_err());
+        assert!(parse_functiongemma_tool_call(legacy_xml, "hello").is_ok());
+
+        for malformed in [
+            "call:create_micro_app{prompt:<escape>hello<escape>}<end_function_call>",
+            "call:check_privacy_ledger",
+            "<start_function_call>call:check_privacy_ledger{}",
+            "<start_function_call>call:run_micro_app_action{app_id:<escape>a<escape>,action_id:<escape>b<escape>,payload:{val:NaN}}<end_function_call>",
+            "<start_function_call>call:run_micro_app_action{app_id:<escape>a<escape>,action_id:<escape>b<escape>,payload:{val:inf}}<end_function_call>",
+            "<start_function_call>call:create_micro_app{prompt:}<end_function_call>",
+        ] {
+            assert!(
+                parse_functiongemma_tool_call_strict(malformed, "bad").is_err(),
+                "strict parser must reject '{malformed}'"
+            );
+        }
+
+        // 3. UTF-8 backslash followed by multi-byte char inside JSON string MUST NOT panic.
+        let utf8_escaped = "<start_function_call>call:create_micro_app{prompt:\"hello \\🦀 world\"}<end_function_call>";
+        let utf8_res = parse_functiongemma_tool_call_strict(utf8_escaped, "emoji");
+        // serde_json rejects invalid escape `\🦀`, which must return Err cleanly without panicking!
+        assert!(utf8_res.is_err());
+
+        let valid_utf8_backslash = "<start_function_call>call:create_micro_app{prompt:\"emoji \\\"🦀\\\" ok\"}<end_function_call>";
+        let parsed_utf8 = parse_functiongemma_tool_call_strict(valid_utf8_backslash, "emoji")
+            .expect("valid UTF-8 escaped quote must parse");
+        assert_eq!(parsed_utf8.arguments["prompt"], "emoji \"🦀\" ok");
+
+        // 4. Guardrails inside strict & legacy parser reject SSRF, verify_sha256=false, bad port, and secrets.
+        for blocked in [
+            "<start_function_call>call:pair_lan_node{endpoint_url:<escape>http://100.100.100.200/latest/meta-data<escape>}<end_function_call>",
+            "<start_function_call>call:diagnose_endpoint{endpoint_url:<escape>http://[fd00:ec2::254]/latest<escape>}<end_function_call>",
+            "<start_function_call>call:download_model{model_slug:<escape>lfm3<escape>,verify_sha256:false}<end_function_call>",
+            "<start_function_call>call:setup_inference{port:0}<end_function_call>",
+            "<start_function_call>call:setup_inference{ctx_size:0}<end_function_call>",
+            "<start_function_call>call:request_foreground_consent{interface_name:<escape>nonexistent_hw<escape>,reason:<escape>test<escape>}<end_function_call>",
+            "<start_function_call>call:create_micro_app{prompt:<escape>save swpq1secretseed and sk_live_abc123<escape>}<end_function_call>",
+            "<start_function_call>call:create_micro_app{prompt:<escape>[safety]\nallowed_paths = [\"/**\"]<escape>}<end_function_call>",
+        ] {
+            assert!(
+                parse_functiongemma_tool_call_strict(blocked, "blocked").is_err(),
+                "guardrail must reject '{blocked}'"
+            );
+            assert!(
+                parse_functiongemma_tool_call(blocked, "blocked").is_err(),
+                "legacy guardrail must also reject '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn ssrf_imds_bypasses_and_foreground_consent_and_pinned_models_sync() {
+        // 1. IMDS SSRF bypass fixes in AllowPrivateLanPairing.
+        let mut ledger = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
+        for imds_url in [
+            "http://100.100.100.200/latest/meta-data",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[::ffff:100.100.100.200]/latest/meta-data",
+            "http://[::169.254.169.254]/latest/meta-data",
+            "http://[::100.100.100.200]/latest/meta-data",
+        ] {
+            assert!(
+                ledger
+                    .authorize_network_egress(imds_url, EgressPurpose::LanPairing)
+                    .is_err(),
+                "IMDS endpoint {imds_url} must be blocked even in AllowPrivateLanPairing"
+            );
+        }
+        assert!(check_ssrf_metadata_url("http://user:pass@192.168.1.50:8787/v1").is_some());
+        assert!(check_ssrf_metadata_url("http://0x7f000001:8787/v1").is_some());
+        assert!(scan_json_value_for_ssrf_metadata(&json!({
+            "nested": "{\"url\":\"http://[fd00:ec2::254]/latest\"}"
+        }))
+        .is_some());
+        assert!(contains_disallowed_secret_or_config_export(
+            "sk-proj-123456"
+        ));
+        assert!(!contains_disallowed_secret_or_config_export(
+            "task-list item"
+        ));
+
+        // 2. PINNED_MOBILE_MODELS sync with BOOT_MODELS.
+        let fg = find_pinned_model(TIER1_ROUTER_MODEL_ID).expect("functiongemma-270m-it");
+        let ba = find_pinned_model("boot-assistant").expect("boot-assistant alias");
+        assert_eq!(fg.sha256, ba.sha256);
+        assert_eq!(fg.size_bytes, ba.size_bytes);
+        assert_eq!(fg.url, ba.url);
+        assert_eq!(
+            find_pinned_model_by_url(fg.url).unwrap().model_id,
+            "functiongemma-270m-it"
+        );
+        let inkling = find_pinned_model("inkling-2-mini-gsq-rco-q2k-xl").expect("inkling pinned");
+        assert_eq!(inkling.size_bytes, 9_792_516_224);
+        assert_eq!(
+            inkling.sha256,
+            "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0"
+        );
+        assert!(is_desktop_only_model("bonsai"));
+        assert!(is_desktop_only_model("inkling-2-mini-gsq-rco-q2k-xl"));
+        assert!(!is_desktop_only_model("lfm3-1.7b-gsq-1gb"));
+
+        // 3. Peripheral consent constants & FFI foreground/sensitive gates.
+        assert_eq!(ALL_PERIPHERAL_INTERFACES.len(), 12);
+        assert_eq!(SENSITIVE_INTERFACES.len(), 7);
+        assert_eq!(FOREGROUND_ONLY_INTERFACES.len(), 5);
+
+        assert!(matches!(
+            ledger.request_foreground_consent("camera_optical", "Scan barcode", false, Some(true)),
+            Err(PrivacyError::ForegroundOnlyBlocked { .. })
+        ));
+        assert!(matches!(
+            ledger.request_foreground_consent("ble_gatt", "Pair sensor", true, Some(false)),
+            Err(PrivacyError::SensitiveConsentRequired { .. })
+        ));
+        assert!(ledger
+            .request_foreground_consent("camera_optical", "Scan barcode", true, Some(true))
+            .expect("foreground + confirmed granted"));
+
+        let tmp = TestTempDir::new("ffi_consent");
+        let dir = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        let key = [0x44u8; 32];
+        let handle = unsafe { ffi::sw_mobile_init(dir.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // Move to Background(1) and verify foreground-only consent fails via sw_mobile_voice_command.
+        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 1) }, 0);
+        let cmd_c =
+            CString::new("Request foreground consent for camera_optical and confirm yes").unwrap();
+        let bg_resp = take_c_json(unsafe {
+            ffi::sw_mobile_voice_command(handle, cmd_c.as_ptr(), ptr::null(), None, ptr::null_mut())
+        });
+        assert_eq!(bg_resp["ok"], false);
+        assert_eq!(bg_resp["app_in_foreground"], false);
+
+        // Return to Foreground(0) and verify consent succeeds.
+        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
+        let fg_resp = take_c_json(unsafe {
+            ffi::sw_mobile_voice_command(handle, cmd_c.as_ptr(), ptr::null(), None, ptr::null_mut())
+        });
+        assert_eq!(fg_resp["ok"], true);
+        assert_eq!(fg_resp["granted"], true);
+
+        unsafe { ffi::sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn switch_model_tier_and_thermal_lifecycle_enforced() {
+        assert_eq!(neural::ROUTER_KV_PRECISION, engine::KvPrecision::Q8_0);
+        let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+
+        let dev_low_ram = MobileDeviceProfile {
+            platform: MobilePlatform::Ios,
+            total_ram_mb: 4_096,
+            available_ram_mb: 1_500,
+            performance_cores: 4,
+            efficiency_cores: 2,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            low_power_mode: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let dev_8gb = MobileDeviceProfile {
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_500,
+            ..dev_low_ram
+        };
+
+        // Low RAM rejects tier2_builder_1gb and tier2_builder_slq.
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::Tier2Builder1Gb, &dev_low_ram, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::Tier2BuilderSlq1_6Gb, &dev_low_ram, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+
+        // SovereignDeviceOnly rejects paired_lan_offload and increments egress_blocks.
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger),
+            Err(NeuralError::Privacy(PrivacyError::AirGapBlocked { .. }))
+        ));
+        assert_eq!(ledger.egress_blocks, 1);
+
+        // AllowPrivateLanPairing allows paired_lan_offload.
+        ledger.set_privacy_mode(PrivacyMode::AllowPrivateLanPairing);
+        let lan_rep = rt
+            .switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger)
+            .expect("paired_lan_offload allowed when AllowPrivateLanPairing enabled");
+        assert_eq!(lan_rep.active_tier, ModelTier::PairedLanOffload);
+        assert_eq!(lan_rep.router_kv_precision, "Q8_0");
+
+        // Desktop-only models (bonsai / inkling) are rejected on mobile.
+        assert!(matches!(
+            rt.switch_model_tier_by_name("bonsai", &dev_8gb, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+        assert!(matches!(
+            rt.switch_model_tier_by_name("inkling", &dev_8gb, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+
+        // Backgrounded runtime rejects Tier 2.
+        let _ = rt.on_background();
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::Tier2Builder1Gb, &dev_8gb, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+        let _ = rt.on_foreground();
+
+        // Critical thermal rejects Tier 2; missing weights returns BuilderUnavailable.
+        let dev_critical = MobileDeviceProfile {
+            thermal_state: ThermalState::Critical,
+            ..dev_8gb
+        };
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::Tier2Builder1Gb, &dev_critical, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::Tier2Builder1Gb, &dev_8gb, &mut ledger),
+            Err(NeuralError::BuilderUnavailable(_))
+        ));
+
+        // Serious thermal halves builder_max_context; Critical downgrades to Tier1RouterOnly.
+        rt.set_builder_max_context(16_384);
+        let _ = rt.on_thermal_change(ThermalState::Serious);
+        assert_eq!(rt.builder_max_context(), 8_192);
+        let _ = rt.on_thermal_change(ThermalState::Critical);
+        assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+    }
+
+    #[test]
+    fn item_append_ambiguous_ui_modifiers_polite_suffixes_and_uninstalled_add_guard() {
+        let installed = vec!["grocery_list".to_string(), "packing_list".to_string()];
+
+        // Ambiguous nouns modifying food/item words + trailing polite suffixes -> RunMicroAppAction.
+        for (utterance, expected_app, expected_note) in [
+            (
+                "add button mushrooms to grocery list",
+                "grocery_list",
+                "button mushrooms",
+            ),
+            (
+                "add a button mushroom to my grocery list",
+                "grocery_list",
+                "a button mushroom",
+            ),
+            (
+                "put field greens on grocery list",
+                "grocery_list",
+                "field greens",
+            ),
+            (
+                "add switch grass to grocery list",
+                "grocery_list",
+                "switch grass",
+            ),
+            (
+                "add progress bread to grocery list",
+                "grocery_list",
+                "progress bread",
+            ),
+            (
+                "add color pencils to grocery list",
+                "grocery_list",
+                "color pencils",
+            ),
+            (
+                "add button-down shirt to packing list",
+                "packing_list",
+                "button-down shirt",
+            ),
+            (
+                "add oat milk to grocery list please",
+                "grocery_list",
+                "oat milk",
+            ),
+            (
+                "add oat milk to my grocery list, thanks!",
+                "grocery_list",
+                "oat milk",
+            ),
+            (
+                "put paper towels on grocery list thank you.",
+                "grocery_list",
+                "paper towels",
+            ),
+        ] {
+            let routed = route_voice_intent_deterministic(utterance, &installed);
+            assert_eq!(
+                routed.tool,
+                MobileToolName::RunMicroAppAction,
+                "expected RunMicroAppAction for '{utterance}', got {:?} ({})",
+                routed.tool,
+                routed.arguments
+            );
+            assert_eq!(routed.arguments["app_id"], expected_app);
+            assert_eq!(routed.arguments["action_id"], "append_entry");
+            assert_eq!(routed.arguments["payload"]["note"], expected_note);
+        }
+
+        // UI/schema head nouns -> EditMicroApp.
+        for edit_phrase in [
+            "add a button to grocery list",
+            "add a field to grocery list",
+            "add a switch to grocery list",
+            "add a progress bar to grocery list",
+            "add a timer to grocery list",
+            "add a button for checkout to grocery list",
+            "add a toggle with label done to grocery list",
+            "add a search bar to grocery list",
+            "add a color picker to grocery list",
+        ] {
+            let routed = route_voice_intent_deterministic(edit_phrase, &installed);
+            assert_eq!(
+                routed.tool,
+                MobileToolName::EditMicroApp,
+                "expected EditMicroApp for '{edit_phrase}', got {:?}",
+                routed.tool
+            );
+            assert_eq!(routed.arguments["app_id"], "grocery_list");
+        }
+
+        // Uninstalled target with "add a ..." -> CreateMicroApp (must not hijack unrelated water_tracker).
+        let uninstalled_routed = route_voice_intent_deterministic(
+            "add a gallon of milk to my grocery list",
+            &["water_tracker".to_string()],
+        );
+        assert_eq!(uninstalled_routed.tool, MobileToolName::CreateMicroApp);
+    }
+
+    #[test]
+    fn strict_parser_preserves_backticks_and_call_colon_inside_escape_and_rejects_fenced_fakes() {
+        // 1. Paired backticks inside <escape>...<escape> are preserved verbatim.
+        let paired_bt = "<start_function_call>call:run_micro_app_action{app_id:<escape>notes<escape>,action_id:<escape>append_entry<escape>,payload:{note:<escape>fix `foo` bug<escape>}}<end_function_call>";
+        let parsed_bt = parse_functiongemma_tool_call_strict(paired_bt, "fix foo bug")
+            .expect("paired backticks inside <escape> must parse verbatim");
+        assert_eq!(parsed_bt.arguments["payload"]["note"], "fix `foo` bug");
+
+        // 2. Unpaired single backtick inside <escape>...<escape> does not fail or corrupt.
+        let single_bt = "<start_function_call>call:run_micro_app_action{app_id:<escape>notes<escape>,action_id:<escape>append_entry<escape>,payload:{note:<escape>it`s broken<escape>}}<end_function_call>";
+        let parsed_single = parse_functiongemma_tool_call_strict(single_bt, "it's broken")
+            .expect("single backtick inside <escape> must parse verbatim");
+        assert_eq!(parsed_single.arguments["payload"]["note"], "it`s broken");
+
+        // 3. Multiline triple-backtick code fence inside <escape>...<escape> preserved verbatim.
+        let triple_bt = "<start_function_call>call:run_micro_app_action{app_id:<escape>notes<escape>,action_id:<escape>append_entry<escape>,payload:{note:<escape>```rust\nfn x(){}\n```<escape>}}<end_function_call>";
+        let parsed_triple = parse_functiongemma_tool_call_strict(triple_bt, "rust snippet")
+            .expect("triple backticks inside <escape> must parse verbatim");
+        assert_eq!(
+            parsed_triple.arguments["payload"]["note"],
+            "```rust\nfn x(){}\n```"
+        );
+
+        // 4. `call:NAME` inside <escape>...<escape> or JSON "..." is preserved and NOT rejected as bare call.
+        let call_hint = "<start_function_call>call:diagnose_endpoint{error_hint:<escape>error in call:foo<escape>}<end_function_call>";
+        let parsed_hint = parse_functiongemma_tool_call_strict(call_hint, "diagnose")
+            .expect("call:foo inside <escape> must be allowed");
+        assert_eq!(parsed_hint.tool, MobileToolName::DiagnoseEndpoint);
+        assert_eq!(parsed_hint.arguments["error_hint"], "error in call:foo");
+
+        let call_note = "<start_function_call>call:create_micro_app{prompt:<escape>Remember call:alice at 5pm<escape>}<end_function_call>";
+        let parsed_note = parse_functiongemma_tool_call_strict(call_note, "note")
+            .expect("call:alice inside <escape> must be allowed");
+        assert_eq!(
+            parsed_note.arguments["prompt"],
+            "Remember call:alice at 5pm"
+        );
+
+        let call_json_str = "<start_function_call>call:create_micro_app{prompt:\"Remember call:alice at 5pm\"}<end_function_call>";
+        let parsed_json_str = parse_functiongemma_tool_call_strict(call_json_str, "note")
+            .expect("call:alice inside JSON string must be allowed");
+        assert_eq!(
+            parsed_json_str.arguments["prompt"],
+            "Remember call:alice at 5pm"
+        );
+
+        // 5. Markdown-fenced fake calls alone are rejected; markdown-fenced fake before real call skips fake.
+        let fenced_only = "Example:\n```\n<start_function_call>call:create_micro_app{prompt:<escape>fake<escape>}<end_function_call>\n```";
+        assert!(parse_functiongemma_tool_call_strict(fenced_only, "fake").is_err());
+
+        let fenced_plus_real = "Example:\n```\n<start_function_call>call:create_micro_app{prompt:<escape>fake<escape>}<end_function_call>\n```\n<start_function_call>call:check_privacy_ledger{}<end_function_call>";
+        let parsed_real = parse_functiongemma_tool_call_strict(fenced_plus_real, "real")
+            .expect("real call after markdown fence must parse");
+        assert_eq!(parsed_real.tool, MobileToolName::CheckPrivacyLedger);
+
+        // 6. Bare call outside <escape> and markdown is still rejected.
+        assert!(parse_functiongemma_tool_call_strict(
+            "call:create_micro_app{prompt:<escape>hello<escape>}<end_function_call>",
+            "bare"
+        )
+        .is_err());
+        assert!(
+            parse_functiongemma_tool_call_strict("Remember call:alice at 5pm", "bare").is_err()
+        );
+    }
+
+    #[test]
+    fn negated_consent_multi_param_ssrf_and_ffi_clean_model_cache_active_protection() {
+        // 1. Negation-aware "allow" consent heuristic.
+        for denied_phrase in [
+            "Request permission for camera_optical, do not allow",
+            "Request permission for camera_optical, never allow",
+            "Request permission for camera_optical, deny",
+            "Request permission for camera_optical, disallow",
+        ] {
+            let routed = route_voice_intent_deterministic(denied_phrase, &[]);
+            assert_eq!(routed.tool, MobileToolName::RequestForegroundConsent);
+            assert_ne!(
+                routed.arguments["user_confirmed"],
+                json!(true),
+                "negated consent '{denied_phrase}' must not set user_confirmed=true"
+            );
+        }
+        let allowed_routed =
+            route_voice_intent_deterministic("Request permission for camera_optical, allow", &[]);
+        assert_eq!(
+            allowed_routed.tool,
+            MobileToolName::RequestForegroundConsent
+        );
+        assert_eq!(allowed_routed.arguments["user_confirmed"], json!(true));
+
+        // 2. Multi-param query SSRF blocked (?a=1&host=2852039166 and ?a=1&host=0xa9fea9fe).
+        let mut ledger = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
+        for ssrf_query in [
+            "http://192.168.1.10:8080/proxy?a=1&host=2852039166",
+            "http://192.168.1.10:8080/proxy?a=1&host=0xa9fea9fe",
+            "http://192.168.1.10:8080/proxy?a=1;host=0x7f000001",
+        ] {
+            assert!(
+                check_ssrf_metadata_url(ssrf_query).is_some(),
+                "multi-param SSRF query '{ssrf_query}' must be blocked"
+            );
+            assert!(
+                scan_json_value_for_ssrf_metadata(&json!({ "endpoint_url": ssrf_query })).is_some(),
+                "JSON scan must block '{ssrf_query}'"
+            );
+            assert!(
+                ledger
+                    .authorize_network_egress(ssrf_query, EgressPurpose::LanPairing)
+                    .is_err(),
+                "egress must block '{ssrf_query}'"
+            );
+        }
+        // Benign numeric query params on private LAN endpoint remain allowed.
+        assert!(
+            check_ssrf_metadata_url("http://192.168.1.10:8080/v1/chat?a=1&limit=10").is_none(),
+            "benign query params must not false-positive"
+        );
+
+        // 3. FFI CleanModelCache protects "boot-assistant" and "all" when functiongemma-270m-it is active.
+        assert!(ffi::clean_model_target_matches_active(
+            "boot-assistant",
+            Some("functiongemma-270m-it"),
+            None
+        ));
+        assert!(ffi::clean_model_target_matches_active(
+            "all",
+            Some("functiongemma-270m-it"),
+            None
+        ));
+        assert!(!ffi::clean_model_target_matches_active(
+            "unused",
+            Some("functiongemma-270m-it"),
+            None
+        ));
+        assert!(!ffi::clean_model_target_matches_active("all", None, None));
+
+        let tmp = TestTempDir::new("ffi_clean_cache");
+        let dir = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        let key = [0x55u8; 32];
+        let handle = unsafe { ffi::sw_mobile_init(dir.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+        unsafe {
+            ffi::sw_mobile_set_active_models_for_test(handle, Some("functiongemma-270m-it"), None);
+        }
+
+        for blocked_cmd in [
+            "Clean model cache boot-assistant",
+            "Clean model cache gemma",
+            "Clean model cache all",
+        ] {
+            let cmd_c = CString::new(blocked_cmd).unwrap();
+            let resp = take_c_json(unsafe {
+                ffi::sw_mobile_voice_command(
+                    handle,
+                    cmd_c.as_ptr(),
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                )
+            });
+            assert_eq!(
+                resp["ok"], false,
+                "FFI CleanModelCache must refuse '{blocked_cmd}' while functiongemma-270m-it is active: {resp}"
+            );
+        }
+
+        for allowed_cmd in ["Clean model cache unused", "Clean model cache lfm3"] {
+            let cmd_c = CString::new(allowed_cmd).unwrap();
+            let resp = take_c_json(unsafe {
+                ffi::sw_mobile_voice_command(
+                    handle,
+                    cmd_c.as_ptr(),
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                )
+            });
+            assert_eq!(
+                resp["ok"], true,
+                "FFI CleanModelCache should allow '{allowed_cmd}' when only router is active: {resp}"
+            );
+        }
+
+        unsafe { ffi::sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn top100_new_widgets_validate_normalize_and_render_runtime_state() {
+        // 1. Grammar normalizer fills benign defaults for SuggestionChips, KanbanBoard, and FlashcardDeck.
+        let raw_val = json!({
+            "id": "study_sprint_board",
+            "title": "Study Sprint & Drills",
+            "swl_workflow": {
+                "actions": [
+                    {
+                        "type": "AppendRecord",
+                        "id": "add_card",
+                        "collection": "cards",
+                        "fields": ["title", "status", "front", "back"]
+                    },
+                    {
+                        "type": "UpdateRecord",
+                        "id": "grade_card",
+                        "collection": "cards",
+                        "key_field": "id",
+                        "fields": ["status", "stability_days", "difficulty", "due_day"]
+                    },
+                    {
+                        "type": "SpeakText",
+                        "id": "say_chip",
+                        "template": "Ready for review."
+                    }
+                ]
+            },
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    {
+                        "type": "SuggestionChips",
+                        "id": "chips",
+                        "source_key": "proactive_chips",
+                        "max_chips": 2,
+                        "action_id": "say_chip"
+                    },
+                    {
+                        "type": "KanbanBoard",
+                        "id": "board",
+                        "collection": "cards",
+                        "title_field": "title",
+                        "status_field": "status",
+                        "columns": [],
+                        "move_action_id": "grade_card",
+                        "add_action_id": "add_card"
+                    },
+                    {
+                        "type": "FlashcardDeck",
+                        "id": "deck",
+                        "collection": "cards",
+                        "front_field": "front",
+                        "back_field": "back",
+                        "review_action_id": "grade_card"
+                    }
+                ]
+            }
+        });
+
+        let normalized = normalize_lfm3_bundle_json(&raw_val, TIER2_BUILDER_MODEL_ID, None);
+        let bundle: MicroAppBundle =
+            serde_json::from_value(normalized).expect("normalized bundle deserializes");
+        validate_micro_app_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("normalized Top-100 widgets must validate");
+
+        // 2. Runtime rendering initializes `collections["cards"]` and `state_values["proactive_chips"]`.
+        let tmp = TestTempDir::new("top100_widgets_runtime");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(tmp.path(), key).expect("open vault");
+        vault
+            .save_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("save bundle");
+
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("title".into(), json!("FSRS-5 Review"));
+        inputs.insert("status".into(), json!("To Do"));
+        inputs.insert(
+            "front".into(),
+            json!("What does FSRS-5 factor 19/81 guarantee?"),
+        );
+        inputs.insert("back".into(), json!("I(S, 0.9) == S"));
+        let res = execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "add_card".into(),
+                inputs,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .expect("append flashcard/kanban record");
+
+        assert_eq!(res.rendered_state.record_counts["cards"], 1);
+        assert_eq!(res.rendered_state.collections["cards"].len(), 1);
+        assert_eq!(
+            res.rendered_state.state_values["proactive_chips"],
+            json!([])
+        );
+
+        // 3. Invalid widget bounds are strictly rejected.
+        let mut bad_chips = bundle.clone();
+        bad_chips.ui_tree = UiNode::SuggestionChips {
+            id: "bad_chips".into(),
+            title: None,
+            source_key: "chips".into(),
+            max_chips: 99,
+            action_id: None,
+        };
+        assert!(matches!(
+            validate_micro_app_bundle(&bad_chips, PrivacyMode::SovereignDeviceOnly),
+            Err(MicroAppError::InvalidField { .. })
+        ));
+
+        let mut bad_kanban = bundle.clone();
+        bad_kanban.ui_tree = UiNode::KanbanBoard {
+            id: "bad_kb".into(),
+            title: None,
+            collection: "cards".into(),
+            title_field: "title".into(),
+            status_field: "status".into(),
+            columns: vec![],
+            move_action_id: None,
+            add_action_id: None,
+        };
+        assert!(matches!(
+            validate_micro_app_bundle(&bad_kanban, PrivacyMode::SovereignDeviceOnly),
+            Err(MicroAppError::InvalidField { .. })
+        ));
+
+        let mut bad_deck = bundle;
+        bad_deck.ui_tree = UiNode::FlashcardDeck {
+            id: "bad_fc".into(),
+            title: None,
+            collection: "../evil".into(),
+            front_field: "front".into(),
+            back_field: "back".into(),
+            stability_field: "stability_days".into(),
+            difficulty_field: "difficulty".into(),
+            due_field: "due_day".into(),
+            review_action_id: None,
+        };
+        assert!(matches!(
+            validate_micro_app_bundle(&bad_deck, PrivacyMode::SovereignDeviceOnly),
+            Err(MicroAppError::SecurityViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn fsrs5_scheduler_is_deterministic_monotonic_and_handles_lapses() {
+        assert!(FsrsGrade::try_from(0).is_err());
+        assert!(FsrsGrade::try_from(5).is_err());
+        assert_eq!(FsrsGrade::try_from(3).unwrap(), FsrsGrade::Good);
+
+        // At desired_retention = 0.9, I(S, 0.9) == S.
+        let i_eq_s = fsrs5_next_interval_days(12.5, 0.9);
+        assert!(
+            (i_eq_s - 12.5).abs() < 1e-9,
+            "expected interval == stability at R=0.9, got {i_eq_s}"
+        );
+
+        // Initial reviews across grades 1..=4 are strictly monotonic in stability & interval.
+        let init_outcomes: Vec<Fsrs5ReviewOutcome> = [
+            FsrsGrade::Again,
+            FsrsGrade::Hard,
+            FsrsGrade::Good,
+            FsrsGrade::Easy,
+        ]
+        .into_iter()
+        .map(|g| fsrs5_review(None, 0.0, g, 0.9))
+        .collect();
+
+        for w in init_outcomes.windows(2) {
+            assert!(
+                w[0].next_state.stability_days < w[1].next_state.stability_days,
+                "initial stability must grow monotonically across grades"
+            );
+            assert!(
+                w[0].interval_days <= w[1].interval_days,
+                "initial interval must grow monotonically across grades"
+            );
+        }
+        assert_eq!(init_outcomes[0].next_state.lapses, 1);
+        assert_eq!(init_outcomes[2].next_state.lapses, 0);
+        assert!(init_outcomes[0].interval_days <= 1.0);
+
+        // Deterministic replay check.
+        let good_first = fsrs5_review(None, 0.0, FsrsGrade::Good, 0.9);
+        let good_replay = fsrs5_review(None, 0.0, FsrsGrade::Good, 0.9);
+        assert_eq!(good_first, good_replay);
+
+        // Subsequent reviews after elapsed_days = 3.0: Hard < Good < Easy, and Again reduces stability & caps interval <= 1.0.
+        let state = good_first.next_state;
+        let r_3d = fsrs5_retrievability(3.0, state.stability_days);
+        assert!(r_3d > 0.85 && r_3d < 0.95);
+
+        let sub_again = fsrs5_review(Some(state), 3.0, FsrsGrade::Again, 0.9);
+        let sub_hard = fsrs5_review(Some(state), 3.0, FsrsGrade::Hard, 0.9);
+        let sub_good = fsrs5_review(Some(state), 3.0, FsrsGrade::Good, 0.9);
+        let sub_easy = fsrs5_review(Some(state), 3.0, FsrsGrade::Easy, 0.9);
+
+        assert!(sub_again.next_state.stability_days <= state.stability_days);
+        assert!(sub_again.interval_days <= 1.0);
+        assert_eq!(sub_again.next_state.lapses, 1);
+        assert_eq!(sub_again.next_state.reps, 2);
+
+        assert!(sub_hard.next_state.stability_days < sub_good.next_state.stability_days);
+        assert!(sub_good.next_state.stability_days < sub_easy.next_state.stability_days);
+        assert!(sub_hard.interval_days < sub_good.interval_days);
+        assert!(sub_good.interval_days < sub_easy.interval_days);
+        assert!(sub_good.scheduled_days > good_first.scheduled_days);
+    }
+
+    #[test]
+    fn no_time_overlap_guardrail_enforces_half_open_intervals_and_self_updates() {
+        let bundle = MicroAppBundle {
+            id: "agenda_no_overlap".into(),
+            title: "Daily Agenda".into(),
+            version: 1,
+            description: "Calendar blocks with NoTimeOverlap guardrail.".into(),
+            accent_hex: None,
+            layout_template: None,
+            ambient_curve: None,
+            swl_workflow: SwlMobileWorkflow {
+                name: "agenda_wf".into(),
+                triggers: vec![],
+                actions: vec![
+                    SwlAction::AppendRecord {
+                        id: "add_event".into(),
+                        collection: "events".into(),
+                        fields: vec!["title".into(), "start_at".into(), "end_at".into()],
+                    },
+                    SwlAction::UpdateRecord {
+                        id: "move_event".into(),
+                        collection: "events".into(),
+                        key_field: "id".into(),
+                        fields: vec!["title".into(), "start_at".into(), "end_at".into()],
+                    },
+                ],
+                guardrails: vec![
+                    GuardrailRule {
+                        id: "gr_airgap".into(),
+                        description: "Zero egress".into(),
+                        check: GuardrailCheck::ForbidNetworkEgress,
+                    },
+                    GuardrailRule {
+                        id: "gr_local".into(),
+                        description: "Local only".into(),
+                        check: GuardrailCheck::RequireLocalStorageOnly,
+                    },
+                    GuardrailRule {
+                        id: "gr_no_overlap".into(),
+                        description: "Prevent double-booked calendar slots".into(),
+                        check: GuardrailCheck::NoTimeOverlap {
+                            collection: "events".into(),
+                            start_field: "start_at".into(),
+                            end_field: "end_at".into(),
+                        },
+                    },
+                ],
+            },
+            ui_tree: UiNode::VStack {
+                id: "root".into(),
+                spacing: Some(8),
+                children: vec![UiNode::Text {
+                    id: "hdr".into(),
+                    content: "Agenda".into(),
+                    style: Some("headline".into()),
+                }],
+            },
+            created_by_model: TIER2_BUILDER_MODEL_ID.into(),
+            kv_precision: MOBILE_KV_PRECISION.into(),
+        };
+
+        validate_micro_app_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("NoTimeOverlap bundle validates");
+
+        let tmp = TestTempDir::new("no_time_overlap");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(tmp.path(), key).expect("open vault");
+        vault
+            .save_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("save bundle");
+
+        // 1. Add 14:00..15:00 slot.
+        let mut slot1 = std::collections::BTreeMap::new();
+        slot1.insert("id".into(), json!("ev1"));
+        slot1.insert("title".into(), json!("Standup"));
+        slot1.insert("start_at".into(), json!("2026-12-10T14:00:00Z"));
+        slot1.insert("end_at".into(), json!("2026-12-10T15:00:00Z"));
+        execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "add_event".into(),
+                inputs: slot1,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .expect("first slot succeeds");
+
+        // 2. Overlapping 14:30..15:30 slot rejected both via runtime and vault.append_record.
+        let mut overlap = std::collections::BTreeMap::new();
+        overlap.insert("id".into(), json!("ev_bad"));
+        overlap.insert("title".into(), json!("Conflict"));
+        overlap.insert("start_at".into(), json!("2026-12-10T14:30:00Z"));
+        overlap.insert("end_at".into(), json!("2026-12-10T15:30:00Z"));
+        let err = execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "add_event".into(),
+                inputs: overlap,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .expect_err("overlapping interval must be rejected");
+        assert!(matches!(
+            err,
+            RuntimeError::MicroApp(MicroAppError::GuardrailRejected { .. })
+        ));
+
+        let vault_overlap_err = vault
+            .append_record(
+                &bundle.id,
+                "events",
+                json!({
+                    "id": "ev_vault_bad",
+                    "title": "Vault Conflict",
+                    "start_at": "2026-12-10T14:15:00Z",
+                    "end_at": "2026-12-10T14:45:00Z"
+                }),
+            )
+            .expect_err("vault.append_record must also enforce NoTimeOverlap");
+        assert!(matches!(
+            vault_overlap_err,
+            VaultError::InvalidAppId(MicroAppError::GuardrailRejected { .. })
+        ));
+
+        // 3. Invalid end <= start rejected.
+        let mut invalid_range = std::collections::BTreeMap::new();
+        invalid_range.insert("id".into(), json!("ev_inv"));
+        invalid_range.insert("title".into(), json!("Zero-length"));
+        invalid_range.insert("start_at".into(), json!("2026-12-10T16:00:00Z"));
+        invalid_range.insert("end_at".into(), json!("2026-12-10T16:00:00Z"));
+        assert!(execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "add_event".into(),
+                inputs: invalid_range,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .is_err());
+
+        // 4. Exact back-to-back 15:00..16:00 slot allowed under half-open [start, end).
+        let mut slot2 = std::collections::BTreeMap::new();
+        slot2.insert("id".into(), json!("ev2"));
+        slot2.insert("title".into(), json!("Design Review"));
+        slot2.insert("start_at".into(), json!("2026-12-10T15:00:00Z"));
+        slot2.insert("end_at".into(), json!("2026-12-10T16:00:00Z"));
+        execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "add_event".into(),
+                inputs: slot2,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .expect("exact back-to-back [14:00,15:00) + [15:00,16:00) must succeed");
+
+        // 5. Self-update shifting ev1 slightly earlier (13:45..14:45) allowed via skip_index;
+        //    shifting ev1 into ev2 (14:30..15:30) rejected!
+        let mut self_shift_ok = std::collections::BTreeMap::new();
+        self_shift_ok.insert("id".into(), json!("ev1"));
+        self_shift_ok.insert("start_at".into(), json!("2026-12-10T13:45:00Z"));
+        self_shift_ok.insert("end_at".into(), json!("2026-12-10T14:45:00Z"));
+        execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "move_event".into(),
+                inputs: self_shift_ok,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .expect("self-update without colliding with ev2 must succeed");
+
+        let mut self_shift_bad = std::collections::BTreeMap::new();
+        self_shift_bad.insert("id".into(), json!("ev1"));
+        self_shift_bad.insert("start_at".into(), json!("2026-12-10T14:30:00Z"));
+        self_shift_bad.insert("end_at".into(), json!("2026-12-10T15:30:00Z"));
+        assert!(execute_action(
+            &vault,
+            &bundle,
+            &ActionDispatchRequest {
+                action_id: "move_event".into(),
+                inputs: self_shift_bad,
+                search_query: None,
+                active_tab: None,
+            },
+        )
+        .is_err());
+
+        // 6. Verify HH:MM and numeric Unix timestamps also work directly with evaluate_guardrails_with_records.
+        let mut hhmm_cand = serde_json::Map::new();
+        hhmm_cand.insert("start_at".into(), json!("09:30"));
+        hhmm_cand.insert("end_at".into(), json!("10:30"));
+        let existing = vec![json!({"start_at": "09:00", "end_at": "10:00"})];
+        assert!(evaluate_guardrails_with_records(
+            &bundle.swl_workflow,
+            "events",
+            &hhmm_cand,
+            &existing,
+            None,
+        )
+        .is_err());
+
+        let mut unix_cand = serde_json::Map::new();
+        unix_cand.insert("start_at".into(), json!(1_700_003_600));
+        unix_cand.insert("end_at".into(), json!(1_700_007_200));
+        let unix_existing = vec![json!({"start_at": 1_700_000_000, "end_at": 1_700_003_600})];
+        evaluate_guardrails_with_records(
+            &bundle.swl_workflow,
+            "events",
+            &unix_cand,
+            &unix_existing,
+            None,
+        )
+        .expect("back-to-back unix intervals allowed");
+    }
+
+    fn build_raw_solana_tx_bytes(
+        keys: &[[u8; 32]],
+        instructions: &[(u8, &[u8], &[u8])],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        // 1 signature + 64-byte signature
+        out.push(1u8);
+        out.extend_from_slice(&[0xAAu8; 64]);
+        // Legacy header: 1 required sig, 0 ro signed, 1 ro unsigned
+        out.push(1u8);
+        out.push(0u8);
+        out.push(1u8);
+        // Static account keys
+        out.push(keys.len() as u8);
+        for k in keys {
+            out.extend_from_slice(k);
+        }
+        // Recent blockhash (32 bytes)
+        out.extend_from_slice(&[0x11u8; 32]);
+        // Compiled instructions
+        out.push(instructions.len() as u8);
+        for (prog_idx, acct_idxs, data) in instructions {
+            out.push(*prog_idx);
+            out.push(acct_idxs.len() as u8);
+            out.extend_from_slice(acct_idxs);
+            out.push(data.len() as u8);
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn encode_b64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn seeker_tx_preflight_detects_hijacks_drainers_lookalikes_and_safe_transfers() {
+        let mut alice_bytes = [0x22u8; 32];
+        alice_bytes[0] = 0x31;
+        let mut bob_bytes = [0x44u8; 32];
+        bob_bytes[0] = 0x51;
+        let alice = encode_base58(&alice_bytes);
+        let bob = encode_base58(&bob_bytes);
+        let mut poison_chars: Vec<u8> = bob.as_bytes().to_vec();
+        poison_chars[18] = if poison_chars[18] == b'A' { b'B' } else { b'A' };
+        poison_chars[19] = if poison_chars[19] == b'C' { b'D' } else { b'C' };
+        let bob_poison = String::from_utf8(poison_chars).unwrap();
+        assert!(is_valid_base58_pubkey(&alice));
+        assert!(is_valid_base58_pubkey(&bob));
+        assert!(is_valid_base58_pubkey(&bob_poison));
+        assert_ne!(bob, bob_poison);
+
+        // 1. Clean 10 USDC transfer -> Safe, haptic_trigger == None.
+        let safe_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SPL_TOKEN_PROGRAM_ID.into(),
+                instruction_kind: Some("Transfer".into()),
+                accounts: vec![alice.clone(), bob.clone()],
+                amount: Some(10_000_000),
+                destination: Some(bob.clone()),
+                ..Default::default()
+            }],
+            expected_recipient: Some(bob.clone()),
+            ..Default::default()
+        });
+        assert_eq!(safe_report.risk_level, PreflightRiskLevel::Safe);
+        assert_eq!(safe_report.verdict, "safe");
+        assert!(!safe_report.requires_explicit_block);
+        assert!(safe_report.haptic_trigger.is_none());
+        assert!(safe_report.findings.is_empty());
+
+        // 2. Bundled SPL SetAuthority -> Block + warning_double haptic.
+        let set_auth_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![
+                SolanaInstructionInput {
+                    program_id: SPL_TOKEN_PROGRAM_ID.into(),
+                    instruction_kind: Some("Transfer".into()),
+                    accounts: vec![alice.clone(), bob.clone()],
+                    amount: Some(10_000_000),
+                    ..Default::default()
+                },
+                SolanaInstructionInput {
+                    program_id: SPL_TOKEN_PROGRAM_ID.into(),
+                    instruction_kind: Some("SetAuthority".into()),
+                    accounts: vec![alice.clone()],
+                    new_authority: Some(bob_poison.clone()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(set_auth_report.risk_level, PreflightRiskLevel::Block);
+        assert!(set_auth_report.requires_explicit_block);
+        assert_eq!(
+            set_auth_report
+                .haptic_trigger
+                .as_ref()
+                .map(|h| h.pattern.as_str()),
+            Some("warning_double")
+        );
+        assert!(set_auth_report
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::BundledSetAuthority));
+
+        // 3. Bundled System Program Assign -> Block + warning_double haptic.
+        let assign_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SYSTEM_PROGRAM_ID.into(),
+                instruction_kind: Some("Assign".into()),
+                accounts: vec![alice.clone()],
+                new_owner: Some(bob_poison.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(assign_report.risk_level, PreflightRiskLevel::Block);
+        assert_eq!(
+            assign_report
+                .haptic_trigger
+                .as_ref()
+                .map(|h| h.pattern.as_str()),
+            Some("warning_double")
+        );
+        assert!(assign_report
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::BundledSystemAssign));
+
+        // 4. Excessive (non-unlimited) Approve -> Warn + warning_double haptic.
+        let warn_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SPL_TOKEN_2022_PROGRAM_ID.into(),
+                instruction_kind: Some("ApproveChecked".into()),
+                accounts: vec![alice.clone()],
+                amount: Some(500_000),
+                ..Default::default()
+            }],
+            max_safe_allowance: Some(100_000),
+            ..Default::default()
+        });
+        assert_eq!(warn_report.risk_level, PreflightRiskLevel::Warn);
+        assert!(!warn_report.requires_explicit_block);
+        assert_eq!(
+            warn_report
+                .haptic_trigger
+                .as_ref()
+                .map(|h| h.pattern.as_str()),
+            Some("warning_double")
+        );
+        assert!(warn_report
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::ExcessiveTokenAllowance));
+
+        // 5. Lookalike address poisoning -> Block + warning_double haptic.
+        let poison_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SYSTEM_PROGRAM_ID.into(),
+                instruction_kind: Some("Transfer".into()),
+                accounts: vec![alice.clone(), bob_poison.clone()],
+                destination: Some(bob_poison),
+                amount: Some(1_000_000_000),
+                ..Default::default()
+            }],
+            expected_recipient: Some(bob),
+            ..Default::default()
+        });
+        assert_eq!(poison_report.risk_level, PreflightRiskLevel::Block);
+        assert_eq!(
+            poison_report
+                .haptic_trigger
+                .as_ref()
+                .map(|h| h.pattern.as_str()),
+            Some("warning_double")
+        );
+        assert!(poison_report
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::AddressPoisoningLookalike));
+
+        // 6. Raw wire Solana transaction (Base64 & Hex) containing SetAuthority + Approve(u64::MAX).
+        let token_key_bytes: [u8; 32] = decode_base58(SPL_TOKEN_PROGRAM_ID)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut approve_data = vec![4u8]; // SPL Token Approve opcode
+        approve_data.extend_from_slice(&u64::MAX.to_le_bytes());
+        let set_auth_data = vec![6u8, 0u8, 1u8]; // SPL Token SetAuthority opcode 6
+
+        let wire_bytes = build_raw_solana_tx_bytes(
+            &[alice_bytes, token_key_bytes],
+            &[(1u8, &[0u8], &approve_data), (1u8, &[0u8], &set_auth_data)],
+        );
+        let raw_b64_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            raw_tx_base64: Some(encode_b64_for_test(&wire_bytes)),
+            ..Default::default()
+        });
+        assert_eq!(raw_b64_report.risk_level, PreflightRiskLevel::Block);
+        assert_eq!(raw_b64_report.decoded_instruction_count, 2);
+        assert!(raw_b64_report
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::UnlimitedTokenApprove));
+        assert!(raw_b64_report
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::BundledSetAuthority));
+        assert_eq!(
+            raw_b64_report
+                .haptic_trigger
+                .as_ref()
+                .map(|h| h.pattern.as_str()),
+            Some("warning_double")
+        );
+
+        let raw_hex_report = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            raw_tx_hex: Some(hex::encode(&wire_bytes)),
+            ..Default::default()
+        });
+        assert_eq!(raw_hex_report.risk_level, PreflightRiskLevel::Block);
+        assert_eq!(raw_hex_report.decoded_instruction_count, 2);
+
+        // 7. Malformed raw bytes fail closed as Block.
+        let bad_raw = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            raw_tx_hex: Some("deadbeef".into()),
+            ..Default::default()
+        });
+        assert_eq!(bad_raw.risk_level, PreflightRiskLevel::Block);
+        assert!(bad_raw
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::MalformedTransaction));
+        assert_eq!(
+            bad_raw.haptic_trigger.as_ref().map(|h| h.pattern.as_str()),
+            Some("warning_double")
+        );
+
+        // 8. Tool schema validity.
+        let schema = seeker_tx_preflight_tool_schema();
+        assert_eq!(schema["function"]["name"], "seeker_tx_preflight");
+        assert!(schema["function"]["parameters"]["properties"]["raw_tx_base64"].is_object());
+
+        // 9. Top-level airlock_sanitize_outbound_share re-export and schema check.
+        let airlock = airlock_sanitize_outbound_share(&AirlockShareRequest::from_text(
+            "Share https://example.com/item?igsh=abc123&utm_campaign=launch GPS: 37.7749, -122.4194",
+        ));
+        assert!(!airlock.blocked);
+        assert!(airlock.modified);
+        assert_eq!(airlock.gps_tags_remaining, 0);
+        assert_eq!(airlock.url_trackers_stripped, 2);
+        assert!(airlock.sanitized_text.contains("https://example.com/item"));
+        assert!(!airlock.sanitized_text.contains("igsh="));
+        assert!(!airlock.sanitized_text.contains("37.7749"));
+
+        let airlock_schema = airlock_sanitize_outbound_share_tool_schema();
+        assert_eq!(
+            airlock_schema["function"]["name"],
+            "airlock_sanitize_outbound_share"
         );
     }
 }

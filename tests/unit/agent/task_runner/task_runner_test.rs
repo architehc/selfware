@@ -971,7 +971,7 @@ async fn session_usage_folds_every_task_while_run_summary_stays_per_task() {
     // run-summary totals, and the main-loop share must fit inside it.
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Text("Complete.".to_string()))
-        .with_usage(40_000, 20, 40_020)
+        .with_usage(75_000, 20, 75_020)
         .build()
         .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
@@ -4635,6 +4635,8 @@ fn read_snapshots(dir: &std::path::Path) -> Vec<serde_json::Value> {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn completed_run_writes_one_snapshot_with_terminal_counters_and_not_run_checks() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_usage(40_000, 300, 40_300)
         .with_response("Analyzed.")
@@ -4642,14 +4644,17 @@ async fn completed_run_writes_one_snapshot_with_terminal_counters_and_not_run_ch
         .build()
         .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
-    let mut agent = Agent::new(config).await.unwrap();
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
     let data = tempfile::tempdir().unwrap();
     agent.learning_data_dir = Some(data.path().to_path_buf());
     // Start from an empty engine: `Agent::new` loads whatever state other
     // tests in this process saved.
     agent.self_improvement = crate::cognitive::self_improvement::SelfImprovementEngine::new();
 
-    let result = agent.run_task("Do a simple task").await;
+    let result =
+        crate::tools::workspace_root::scope(root, agent.run_task("Do a simple task")).await;
     assert!(result.is_ok(), "{:?}", result.err());
 
     let snapshots = read_snapshots(data.path());

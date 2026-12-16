@@ -1082,3 +1082,147 @@ async fn default_window_policy_and_none_policy_verify_move_and_resize_by_default
         );
     }
 }
+
+#[tokio::test]
+async fn verify_after_move_false_never_reports_success_when_geometry_stays_put() {
+    let no_verify_policy = WindowPolicy {
+        verify_after_move: false,
+        ..Default::default()
+    };
+
+    // 1. wmctrl exits 0 on move, but listed geometry never leaves (100, 100) -> must fail.
+    let mut stale_move_polls = std::collections::VecDeque::new();
+    for _ in 0..16 {
+        stale_move_polls.push_back((100, 100, 1200, 800));
+    }
+    let move_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x95),
+            title: "stuck-move".to_string(),
+            app_name: "xterm".to_string(),
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (100, 100, 1200, 800),
+        verify_queue: std::sync::Mutex::new(stale_move_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    assert!(
+        linux_move_window_with_ops(
+            Some(&no_verify_policy),
+            &move_ops,
+            &WindowId(0x95),
+            900,
+            500
+        )
+        .await
+        .is_err(),
+        "verify_after_move=false must not report move success when window geometry stays put"
+    );
+
+    // 2. wmctrl exits 0 on resize, but listed geometry stays 1200x800 instead of 800x600 -> must fail.
+    let mut stale_resize_polls = std::collections::VecDeque::new();
+    for _ in 0..16 {
+        stale_resize_polls.push_back((100, 100, 1200, 800));
+    }
+    let resize_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x96),
+            title: "stuck-resize".to_string(),
+            app_name: "xterm".to_string(),
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (100, 100, 1200, 800),
+        verify_queue: std::sync::Mutex::new(stale_resize_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    assert!(
+        linux_resize_window_with_ops(
+            Some(&no_verify_policy),
+            &resize_ops,
+            &WindowId(0x96),
+            800,
+            600,
+        )
+        .await
+        .is_err(),
+        "verify_after_move=false must not report resize success when window size stays put"
+    );
+
+    // 3. xdotool fallback exits 0 on move, but listed geometry stays put -> must fail.
+    let mut xdo_stale = std::collections::VecDeque::new();
+    for _ in 0..16 {
+        xdo_stale.push_back((100, 100, 1200, 800));
+    }
+    let xdo_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x97),
+            title: "stuck-xdo".to_string(),
+            app_name: "xterm".to_string(),
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (100, 100, 1200, 800),
+        verify_queue: std::sync::Mutex::new(xdo_stale),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    assert!(
+        linux_move_window_xdotool_with_ops(
+            Some(&no_verify_policy),
+            &xdo_ops,
+            &WindowId(0x97),
+            900,
+            500,
+            Some((100, 100, 1200, 800)),
+            false,
+            1,
+        )
+        .await
+        .is_err(),
+        "xdotool fallback must also verify post-move geometry when verify_after_move=false"
+    );
+
+    // 4. When geometry actually reaches the requested position, verify_after_move=false succeeds.
+    let ok_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x98),
+            title: "moved-ok".to_string(),
+            app_name: "xterm".to_string(),
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (900, 500, 1200, 800),
+        verify_queue: std::sync::Mutex::new(std::collections::VecDeque::from([(
+            900, 500, 1200, 800,
+        )])),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    linux_move_window_with_ops(Some(&no_verify_policy), &ok_ops, &WindowId(0x98), 900, 500)
+        .await
+        .expect("verified post-move frame at (900, 500) must succeed");
+}

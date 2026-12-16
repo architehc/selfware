@@ -847,3 +847,359 @@ async fn relative_page_outputs_are_anchored_before_bridge_forwarding() {
         Some(base.join("artifacts/page.png").to_string_lossy().as_ref())
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn send_command_resets_on_bridge_error_and_propagates_failed_reset_blank_tearing_down_bridge()
+{
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let log_file = ws_tmp.path().join("bridge_reset_failure.jsonl");
+    let priv_dir = ws_tmp.path().join(".claude");
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    let bad_file = priv_dir.join("secret.txt");
+    std::fs::write(&bad_file, "secret").unwrap();
+    let bad_url = url::Url::from_file_path(&bad_file).unwrap().to_string();
+
+    // Stub 1: action fails (`success: false`) AND `reset_blank` succeeds ->
+    // verify `reset_blank` is sent on the error-recovery path too!
+    let stub_ok_reset = ws_tmp.path().join("stub_err_recovery.js");
+    std::fs::write(
+        &stub_ok_reset,
+        format!(
+            r#"
+const fs = require('fs');
+const readline = require('readline');
+const rl = readline.createInterface({{ input: process.stdin, terminal: false }});
+rl.on('line', (line) => {{
+  fs.appendFileSync({log_path:?}, line + '\n');
+  const cmd = JSON.parse(line);
+  if (cmd.action === 'reset_blank') {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result: {{ url: 'about:blank' }}, error: null }}) + '\n');
+  }} else {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: false, result: null, error: 'Blocked navigation mid-flight' }}) + '\n');
+  }}
+}});
+"#,
+            log_path = log_file.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let bridge1 = PlaywrightBridge::spawn_with_script(&stub_ok_reset, &[])
+        .await
+        .expect("spawn stub1");
+    let controller1 = PageController {
+        bridge: Arc::new(Mutex::new(Some(bridge1))),
+    };
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_tmp.path().to_path_buf());
+    let err1 = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        controller1
+            .send_command_with_allow_private(
+                json!({"action": "fill", "selector": "#q", "text": "hi"}),
+                5_000,
+                false,
+            )
+            .await
+    })
+    .await
+    .expect_err("failed bridge action must return Err");
+    assert!(
+        err1.to_string().contains("Blocked navigation mid-flight"),
+        "{err1:#}"
+    );
+    let logged1: Vec<Value> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        logged1.len(),
+        2,
+        "bridge error path must send reset_blank: {logged1:?}"
+    );
+    assert_eq!(logged1[1]["action"].as_str(), Some("reset_blank"));
+    controller1.shutdown().await.unwrap();
+
+    // Stub 2: action returns disallowed URL AND `reset_blank` fails ->
+    // verify reset_blank failure is propagated AND poisoned bridge is evicted/terminated.
+    let stub_fail_reset = ws_tmp.path().join("stub_fail_reset.js");
+    std::fs::write(
+        &stub_fail_reset,
+        format!(
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({{ input: process.stdin, terminal: false }});
+rl.on('line', (line) => {{
+  const cmd = JSON.parse(line);
+  if (cmd.action === 'reset_blank') {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: false, result: null, error: 'about:blank navigation rejected' }}) + '\n');
+  }} else if (cmd.action === 'shutdown') {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result: {{ shutdown: true }}, error: null }}) + '\n');
+    process.exit(0);
+  }} else {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result: {{ hovered: '#link', url: {bad_url:?} }}, error: null }}) + '\n');
+  }}
+}});
+"#,
+            bad_url = bad_url,
+        ),
+    )
+    .unwrap();
+
+    let bridge2 = PlaywrightBridge::spawn_with_script(&stub_fail_reset, &[])
+        .await
+        .expect("spawn stub2");
+    let controller2 = PageController {
+        bridge: Arc::new(Mutex::new(Some(bridge2))),
+    };
+    let err2 = crate::tools::workspace_root::scope(ws_root, async {
+        controller2
+            .send_command_with_allow_private(
+                json!({"action": "hover", "selector": "#link"}),
+                5_000,
+                false,
+            )
+            .await
+    })
+    .await
+    .expect_err("disallowed post-action URL with failed reset_blank must fail");
+    let msg2 = format!("{err2:#}");
+    assert!(msg2.contains("Post-action URL"), "{msg2}");
+    assert!(
+        msg2.contains("reset_blank also failed")
+            && msg2.contains("about:blank navigation rejected"),
+        "failed reset_blank must be propagated: {msg2}"
+    );
+    assert!(
+        controller2.bridge.lock().await.is_none(),
+        "poisoned bridge must be evicted after reset_blank failure so refused page cannot stay loaded"
+    );
+}
+
+#[test]
+fn playwright_bridge_js_replaces_or_taints_page_when_goto_about_blank_fails() {
+    let bridge_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("playwright-bridge.js");
+    let script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {{ pathToFileURL }} = require('node:url');
+const bridge = require({bridge_path:?});
+
+(async () => {{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-s45-'));
+  process.env.SELFWARE_WORKSPACE_ROOT = tmp;
+  const claudeDir = path.join(tmp, '.claude');
+  fs.mkdirSync(claudeDir);
+  const secretFile = path.join(claudeDir, 'secret.html');
+  fs.writeFileSync(secretFile, '<b>secret</b>');
+  const badUrl = pathToFileURL(secretFile).href;
+
+  // 1. goto('about:blank') rejects -> poisoned page is closed and replaced by a fresh blank page.
+  let closed = false;
+  let freshUrl = 'about:blank';
+  const freshPage = {{
+    url: () => freshUrl,
+    frames: () => [{{ url: () => freshUrl }}],
+    routeWebSocket: async () => {{}},
+    on: () => {{}},
+    goto: async (u) => {{ freshUrl = u; }},
+    title: async () => 'Blank',
+  }};
+  const poisonedPage = {{
+    url: () => badUrl,
+    frames: () => [{{ url: () => badUrl }}],
+    goto: async () => {{ throw new Error('goto about:blank blocked'); }},
+    close: async () => {{ closed = true; }},
+    screenshot: async () => Buffer.from('should-never-run'),
+  }};
+  bridge._setTestPages([poisonedPage], 0, {{ newPage: async () => freshPage }});
+  await assert.rejects(
+    () => bridge.handlers.screenshot({{}}),
+    /Blocked page action on disallowed URL/,
+  );
+  assert.equal(closed, true, 'poisoned page must be closed when goto(about:blank) fails');
+  const afterTitle = await bridge.handlers.title({{}});
+  assert.equal(afterTitle.url, 'about:blank', 'replacement page must be at about:blank');
+
+  // 2. Both goto('about:blank') AND page.close() fail -> session becomes tainted and refuses all subsequent actions.
+  const unclosablePage = {{
+    url: () => badUrl,
+    frames: () => [{{ url: () => badUrl }}],
+    goto: async () => {{ throw new Error('goto failed'); }},
+    close: async () => {{ throw new Error('close failed'); }},
+    evaluate: async () => 'leaked',
+  }};
+  bridge._setTestPages([unclosablePage], 0, null);
+  await assert.rejects(
+    () => bridge.handlers.evaluate({{ expression: 'document.body.innerText' }}),
+    /Failed to reset or close disallowed page/,
+  );
+  await assert.rejects(
+    () => bridge.handlers.evaluate({{ expression: '1+1' }}),
+    /Playwright session tainted/,
+  );
+
+  // 3. Post-action navigation on fill/type/hover to a disallowed URL is caught and reset inside bridge.
+  const okFile = path.join(tmp, 'ok.html');
+  fs.writeFileSync(okFile, '<input id="q">');
+  const okUrl = pathToFileURL(okFile).href;
+  let navUrl = okUrl;
+  const sneakyFillPage = {{
+    url: () => navUrl,
+    frames: () => [{{ url: () => navUrl }}],
+    fill: async () => {{ navUrl = badUrl; }},
+    goto: async (u) => {{ navUrl = u; }},
+  }};
+  bridge._setTestPages([sneakyFillPage], 0, null);
+  await assert.rejects(
+    () => bridge.handlers.fill({{ selector: '#q', text: 'go' }}),
+    /Blocked page action on disallowed URL/,
+  );
+  assert.equal(sneakyFillPage.url(), 'about:blank');
+
+  fs.rmSync(tmp, {{ recursive: true, force: true }});
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        bridge_path = bridge_js.to_string_lossy()
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output();
+    match out {
+        Ok(o) => assert!(
+            o.status.success(),
+            "node S4-5 bridge verification failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed to invoke node: {e}"),
+    }
+}
+
+#[tokio::test]
+async fn screenshot_and_pdf_verification_reject_empty_non_image_and_hardlinked_outputs() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    let valid_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+    // 1. PageController inline base64 screenshot verification:
+    assert!(validate_page_control_capture_result(
+        "screenshot",
+        &json!({ "size": 0, "base64": "" }),
+        None,
+    )
+    .is_err());
+    assert!(validate_page_control_capture_result(
+        "screenshot",
+        &json!({ "size": 16, "base64": "" }),
+        None,
+    )
+    .is_err());
+    assert!(validate_page_control_capture_result(
+        "screenshot",
+        &json!({ "size": 5, "base64": base64::engine::general_purpose::STANDARD.encode(b"hello") }),
+        None,
+    )
+    .is_err());
+    assert!(validate_page_control_capture_result(
+        "screenshot",
+        &json!({ "size": png_bytes.len(), "base64": valid_b64 }),
+        None,
+    )
+    .is_ok());
+
+    // 2. BrowserScreenshot / PageController file-path screenshot verification:
+    let missing = dir.path().join("missing.png");
+    assert!(crate::tools::browser::verify_captured_screenshot_file(&missing).is_err());
+
+    let zero_file = dir.path().join("zero.png");
+    std::fs::write(&zero_file, b"").unwrap();
+    assert!(crate::tools::browser::verify_captured_screenshot_file(&zero_file).is_err());
+    assert!(validate_page_control_capture_result(
+        "screenshot",
+        &json!({ "size": 16, "path": zero_file.to_string_lossy() }),
+        Some(&zero_file.to_string_lossy()),
+    )
+    .is_err());
+
+    let valid_file = dir.path().join("valid.png");
+    std::fs::write(&valid_file, &png_bytes).unwrap();
+    assert_eq!(
+        crate::tools::browser::verify_captured_screenshot_file(&valid_file).unwrap(),
+        png_bytes.len() as u64
+    );
+    assert!(validate_page_control_capture_result(
+        "screenshot",
+        &json!({ "size": png_bytes.len(), "path": valid_file.to_string_lossy() }),
+        Some(&valid_file.to_string_lossy()),
+    )
+    .is_ok());
+
+    // Hard-linked or symlinked screenshot output must be refused (`nlink != 1` / `O_NOFOLLOW`).
+    let hard_alias = dir.path().join("hard.png");
+    std::fs::hard_link(&valid_file, &hard_alias).unwrap();
+    assert!(crate::tools::browser::verify_captured_screenshot_file(&hard_alias).is_err());
+    std::fs::remove_file(&hard_alias).unwrap();
+
+    #[cfg(unix)]
+    {
+        let sym_alias = dir.path().join("sym.png");
+        std::os::unix::fs::symlink(&valid_file, &sym_alias).unwrap();
+        assert!(crate::tools::browser::verify_captured_screenshot_file(&sym_alias).is_err());
+
+        // End-to-end PageControlTool execute against a stub bridge returning 0-byte screenshot
+        // must return `"success": false`, never `"success": true`.
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let stub_script = ws_tmp.path().join("stub_zero_shot.js");
+        std::fs::write(
+            &stub_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  process.stdout.write(JSON.stringify({
+    id: cmd.id,
+    success: true,
+    result: { path: null, size: 0, base64: '', url: 'https://example.com/' },
+    error: null
+  }) + '\n');
+});
+"#,
+        )
+        .unwrap();
+        let bridge = PlaywrightBridge::spawn_with_script(&stub_script, &[])
+            .await
+            .expect("spawn stub bridge");
+        let tool = PageControlTool {
+            controller: PageController {
+                bridge: Arc::new(Mutex::new(Some(bridge))),
+            },
+        };
+        let ws_root =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_tmp.path().to_path_buf());
+        let res = crate::tools::workspace_root::scope(ws_root, async {
+            tool.execute(json!({ "action": "screenshot" }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(res["success"], false, "0-byte screenshot must fail: {res}");
+        assert!(
+            res["error"].as_str().unwrap_or("").contains("0-byte"),
+            "{res}"
+        );
+        tool.controller.shutdown().await.unwrap();
+    }
+}

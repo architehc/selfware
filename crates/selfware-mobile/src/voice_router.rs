@@ -11,9 +11,9 @@
 //! live neural JSON emitted by the on-device GGUF engine with automatic vault rollback
 //! safety.
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::LazyLock as Lazy;
 use thiserror::Error;
 use tracing::warn;
 
@@ -33,7 +33,11 @@ use crate::peripherals::{
     AdapterPowerState, DevicePeripheralInventory, InterfaceAvailability, PeripheralInterface,
     PeripheralPolicyEngine,
 };
-use crate::privacy::{classify_endpoint_privacy_tier, EndpointPrivacyTier, PrivacyMode};
+use crate::privacy::{
+    check_ssrf_metadata_url, classify_endpoint_privacy_tier,
+    contains_disallowed_secret_or_config_export, scan_json_value_for_ssrf_metadata,
+    EndpointPrivacyTier, PrivacyMode, ALL_PERIPHERAL_INTERFACES, FOREGROUND_ONLY_INTERFACES,
+};
 use crate::vault::{EncryptedVault, VaultError};
 
 /// Tier 1 Router model identifier (FunctionGemma 270M IT `UD-Q6_K_XL`).
@@ -68,27 +72,26 @@ pub const MAX_COMPACT_BUILDER_PROMPT_TOKENS: usize = 950;
 /// Follows Selfware's compact local-model tool profile so <=2B on-device models retain
 /// high schema fidelity without wasting prefill latency or mobile KV cache budget.
 pub const COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT: &str = "\
-You are Selfware Mobile Builder running locally on-device (LFM3-1.7B GSQ-RCO, RotatedQ4_0 KV).
-Output ONLY one compact minified single-line JSON object matching MicroAppBundle. No prose, no markdown fences, no indentation.
+You are Selfware Mobile Builder on-device (LFM3-1.7B GSQ-RCO, RotatedQ4_0 KV).
+Output ONLY one minified single-line JSON object matching MicroAppBundle. No prose or markdown fences.
 
-Hard safety & App Store 2.5.2 rules:
-- Declarative JSON only: ZERO JS, ZERO HTML/<script>, ZERO shell commands, ZERO external URLs.
-- id matches ^[a-z0-9_-]{1,48}$; version >= 1; optional accent_hex matches ^#[0-9a-fA-F]{6}$; tree depth <= 12; nodes <= 256.
-- Every node id, tab id, guardrail id, and action id must be non-empty and unique.
-- Every Button/Form/VoicePromptButton/Timer/Slider/SegmentedControl/Checklist/Trigger action_id must exist in swl_workflow.actions.
-- Every ButtonTap button_id must match a Button or VoicePromptButton id in ui_tree.
-- swl_workflow.triggers may ONLY contain VoicePhrase, ButtonTap, or DailyReminder (or empty []). NEVER put UiNode widgets in triggers.
+Safety & App Store 2.5.2 rules:
+- Declarative JSON only: ZERO JS, HTML/<script>, shell commands, or external URLs.
+- id ^[a-z0-9_-]{1,48}$; version>=1; optional accent_hex ^#[0-9a-fA-F]{6}$; depth<=12; nodes<=256.
+- All node, tab, guardrail, and action ids must be non-empty and unique.
+- Every widget/trigger action_id must exist in swl_workflow.actions; ButtonTap button_id must match a Button or VoicePromptButton id.
+- swl_workflow.triggers: ONLY VoicePhrase, ButtonTap, or DailyReminder (never UiNode widgets).
 
-Allowed UiNode `type` values (25 native 120 Hz widgets):
-VStack, HStack(wrap_on_compact?), Grid(columns?:{compact,flagship,foldable,tablet},min_item_width?,spacing?,spans?,children), Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs:[{id,title,icon?,content}],active_tab_id?), Slider(label,field,min,max,step,value,unit?,action_id?), ProgressBar(label,value_key,goal,unit?,accent_hex?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id,add_action_id?), NumberInput(label,field,placeholder?,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?,action_id?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields).
-Optional root layout_template: dashboard_grid|master_detail_split|focus_stage|tracker_log|feed_journal|hardware_console.
+UiNode `type` (28 native 120 Hz widgets):
+VStack, HStack(wrap_on_compact?), Grid(columns?,min_item_width?,spacing?,spans?,children), Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs,active_tab_id?), Slider(label,field,min,max,step,value,unit?), ProgressBar(label,value_key,goal,unit?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id), NumberInput(label,field,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields), SuggestionChips(source_key,max_chips,action_id?), KanbanBoard(collection,title_field,status_field,columns), FlashcardDeck(collection,front_field,back_field,review_action_id?).
+Optional layout_template: dashboard_grid|master_detail_split|focus_stage|tracker_log|feed_journal|hardware_console.
 
-Allowed SwlAction `type` values (10 local-only):
+SwlAction `type` (10 local-only):
 AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields), DeleteRecord(id,collection,key_field), ToggleRecordField(id,collection,key_field,field), IncrementField(id,collection,key_field,field,delta), SetStateValue(id,key,value_field), ComputeSummary(id,source_collection,target_metric,operation), SpeakText(id,template), ExportLocalFile(id,collection,format), InvokePeripheral(id,interface,command,payload_json,target_state_key?).
 
 SummaryOp: count|sum|average|min|max|latest|streak|{\"percent_of_goal\":{\"goal\":N}}.
 SwlTrigger: VoicePhrase(phrase,action_id), ButtonTap(button_id,action_id), DailyReminder(hour,minute,label,action_id).
-Always include GuardrailCheck ForbidNetworkEgress and RequireLocalStorageOnly.";
+Include GuardrailCheck ForbidNetworkEgress and RequireLocalStorageOnly (plus NoTimeOverlap for agendas).";
 
 /// Typed errors returned by the Dual-Tier Voice Orchestrator.
 #[derive(Debug, Error)]
@@ -113,7 +116,8 @@ pub enum VoiceRouterError {
     },
 }
 
-/// The 8 registered FunctionGemma 270M IT mobile router tool names.
+/// All 20 registered FunctionGemma 270M IT mobile-surface router tool names
+/// (8 core Micro-App tools + 12 shared cross-device diagnostic/model/consent tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MobileToolName {
@@ -133,9 +137,76 @@ pub enum MobileToolName {
     SwitchModelTier,
     /// Configure or verify private LAN pairing to a user-owned desktop node.
     PairLanNode,
+    /// Report measured host CPU, SIMD, GPU, RAM, VRAM, disk space, and installed local inference runtimes.
+    DiagnoseHardware,
+    /// Audit proxy variables, TLS CA paths, writable temp/boot dirs, cached GGUFs, config TOML, ports, and git.
+    DiagnoseEnvironment,
+    /// Probe the configured LLM endpoint for HTTP, auth, TLS, tunnel, or model mismatch errors.
+    DiagnoseEndpoint,
+    /// Recommend which local model tier and cloud fallback best fit the target device.
+    RecommendModel,
+    /// Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and setup.
+    ConfigureRecommended,
+    /// Generate a prioritized step-by-step repair checklist from measured hazards and failures.
+    RepairPlan,
+    /// Probe pure-Rust compute backends (CPU SIMD, Apple Metal, NVIDIA CUDA, AMD MLIR/HIP).
+    DiagnoseCompute,
+    /// Download and SHA-256 verify a curated local GGUF model while enforcing 4 GiB free disk reserve.
+    DownloadModel,
+    /// Switch the active local model or mobile inference tier and validate configuration.
+    SwitchModel,
+    /// Clean cached GGUF model files or rotated runtime logs while protecting the active session model.
+    CleanModelCache,
+    /// Configure or validate the in-process pure-Rust inference backend, KV precision, port, and context window.
+    SetupInference,
+    /// Request explicit foreground user consent before accessing a sensitive or foreground-only peripheral.
+    RequestForegroundConsent,
 }
 
 impl MobileToolName {
+    /// All 20 mobile-surface FunctionGemma tools (8 core + 12 cross-device).
+    pub const ALL: &'static [Self; 20] = &[
+        Self::CreateMicroApp,
+        Self::EditMicroApp,
+        Self::EditMicroAppDirect,
+        Self::RunMicroAppAction,
+        Self::RollbackMicroApp,
+        Self::CheckPrivacyLedger,
+        Self::SwitchModelTier,
+        Self::PairLanNode,
+        Self::DiagnoseHardware,
+        Self::DiagnoseEnvironment,
+        Self::DiagnoseEndpoint,
+        Self::RecommendModel,
+        Self::ConfigureRecommended,
+        Self::RepairPlan,
+        Self::DiagnoseCompute,
+        Self::DownloadModel,
+        Self::SwitchModel,
+        Self::CleanModelCache,
+        Self::SetupInference,
+        Self::RequestForegroundConsent,
+    ];
+
+    /// Whether this tool is one of the 12 shared cross-device diagnostic/model/consent tools.
+    pub const fn is_cross_device_shared(self) -> bool {
+        matches!(
+            self,
+            Self::DiagnoseHardware
+                | Self::DiagnoseEnvironment
+                | Self::DiagnoseEndpoint
+                | Self::RecommendModel
+                | Self::ConfigureRecommended
+                | Self::RepairPlan
+                | Self::DiagnoseCompute
+                | Self::DownloadModel
+                | Self::SwitchModel
+                | Self::CleanModelCache
+                | Self::SetupInference
+                | Self::RequestForegroundConsent
+        )
+    }
+
     /// Return the canonical wire name declared to FunctionGemma (`tool_choice = "required"`).
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -147,6 +218,18 @@ impl MobileToolName {
             Self::CheckPrivacyLedger => "check_privacy_ledger",
             Self::SwitchModelTier => "switch_model_tier",
             Self::PairLanNode => "pair_lan_node",
+            Self::DiagnoseHardware => "diagnose_hardware",
+            Self::DiagnoseEnvironment => "diagnose_environment",
+            Self::DiagnoseEndpoint => "diagnose_endpoint",
+            Self::RecommendModel => "recommend_model",
+            Self::ConfigureRecommended => "configure_recommended",
+            Self::RepairPlan => "repair_plan",
+            Self::DiagnoseCompute => "diagnose_compute",
+            Self::DownloadModel => "download_model",
+            Self::SwitchModel => "switch_model",
+            Self::CleanModelCache => "clean_model_cache",
+            Self::SetupInference => "setup_inference",
+            Self::RequestForegroundConsent => "request_foreground_consent",
         }
     }
 
@@ -161,6 +244,18 @@ impl MobileToolName {
             "check_privacy_ledger" => Some(Self::CheckPrivacyLedger),
             "switch_model_tier" => Some(Self::SwitchModelTier),
             "pair_lan_node" => Some(Self::PairLanNode),
+            "diagnose_hardware" => Some(Self::DiagnoseHardware),
+            "diagnose_environment" => Some(Self::DiagnoseEnvironment),
+            "diagnose_endpoint" => Some(Self::DiagnoseEndpoint),
+            "recommend_model" => Some(Self::RecommendModel),
+            "configure_recommended" => Some(Self::ConfigureRecommended),
+            "repair_plan" => Some(Self::RepairPlan),
+            "diagnose_compute" => Some(Self::DiagnoseCompute),
+            "download_model" => Some(Self::DownloadModel),
+            "switch_model" => Some(Self::SwitchModel),
+            "clean_model_cache" => Some(Self::CleanModelCache),
+            "setup_inference" => Some(Self::SetupInference),
+            "request_foreground_consent" => Some(Self::RequestForegroundConsent),
             _ => None,
         }
     }
@@ -1206,8 +1301,7 @@ pub fn parse_spoken_english_decimal(transcript: &str) -> Option<f64> {
     best
 }
 
-/// Cached OpenAI-compatible FunctionGemma 270M IT tool declarations (`tool_choice = "required"`).
-pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
+fn core_mobile_tool_decls() -> Vec<Value> {
     vec![
         tool_decl(
             "create_micro_app",
@@ -1291,7 +1385,8 @@ pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
             "Show privacy ledger, air-gap status, cloud_bytes_sent count, egress blocks, and SHA-256 verified models.",
             json!({
                 "type": "object",
-                "properties": {}
+                "properties": {},
+                "required": []
             }),
         ),
         tool_decl(
@@ -1320,7 +1415,273 @@ pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
             }),
         ),
     ]
+}
+
+fn cross_device_shared_mobile_tool_decls() -> Vec<Value> {
+    vec![
+        tool_decl(
+            "diagnose_hardware",
+            "Report measured host CPU, SIMD, GPU, RAM, VRAM, disk space, and installed local inference runtimes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device_target": {
+                        "type": "string",
+                        "enum": ["desktop", "mobile", "android", "ios", "auto"],
+                        "description": "Target device class."
+                    },
+                    "include_gpu": {
+                        "type": "boolean",
+                        "description": "Include GPU/VRAM details."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "diagnose_environment",
+            "Audit proxy variables, TLS CA paths, writable temp and boot directories, cached GGUF headers, config TOML syntax, loopback ports, and git availability.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "network_proxy", "tls", "ports", "disk", "config"],
+                        "description": "Preflight check scope."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "diagnose_endpoint",
+            "Probe the configured LLM endpoint to diagnose connection refused, 401 auth, missing /v1 404, 429 rate limit, 502 tunnel, HTML interstitial, stub, or model mismatch errors.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "endpoint_url": {
+                        "type": "string",
+                        "description": "Endpoint URL to probe."
+                    },
+                    "error_hint": {
+                        "type": "string",
+                        "description": "Observed HTTP or connection error."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "recommend_model",
+            "Recommend which local model tier and cloud fallback best fit this PC.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ram_mb": {
+                        "type": "integer",
+                        "description": "Available RAM in MiB."
+                    },
+                    "disk_free_mb": {
+                        "type": "integer",
+                        "description": "Free disk in MiB."
+                    },
+                    "prefer_local": {
+                        "type": "boolean",
+                        "description": "Prefer local GGUF over cloud."
+                    },
+                    "target_device": {
+                        "type": "string",
+                        "enum": ["desktop", "mobile"],
+                        "description": "Target device class."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "configure_recommended",
+            "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "card_id": {
+                        "type": "string",
+                        "description": "Verified recipe card id."
+                    },
+                    "kv_precision": {
+                        "type": "string",
+                        "enum": ["q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"],
+                        "description": "KV cache precision."
+                    },
+                    "apply": {
+                        "type": "boolean",
+                        "description": "Write config to disk."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "repair_plan",
+            "Generate a prioritized step-by-step repair checklist from measured environment hazards, endpoint failures, and hardware limits.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "failure_class": {
+                        "type": "string",
+                        "description": "Failure class identifier."
+                    },
+                    "endpoint_url": {
+                        "type": "string",
+                        "description": "Failing endpoint URL."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "diagnose_compute",
+            "Probe pure-Rust compute backends (CPU SIMD, Apple Metal, NVIDIA CUDA, AMD MLIR/HIP) and device-kernel capabilities.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "backend_pref": {
+                        "type": "string",
+                        "enum": ["auto", "cpu", "metal", "cuda", "amd_mlir"],
+                        "description": "Preferred compute backend."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "download_model",
+            "Download and SHA-256 verify a curated local GGUF model while enforcing hardware fit and the 4 GiB free disk reserve.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "model_slug": {
+                        "type": "string",
+                        "enum": ["gemma", "lfm3", "slq", "bonsai", "inkling"],
+                        "description": "Curated small-model slug to download."
+                    },
+                    "verify_sha256": {
+                        "type": "boolean",
+                        "description": "Enforce SHA-256 verification (must not be false)."
+                    }
+                },
+                "required": ["model_slug"]
+            }),
+        ),
+        tool_decl(
+            "switch_model",
+            "Switch the active local model or mobile inference tier and validate/persist the corresponding configuration.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "model_slug": {
+                        "type": "string",
+                        "description": "Target model slug, model id, or mobile tier."
+                    },
+                    "kv_precision": {
+                        "type": "string",
+                        "enum": ["q8_0", "rotated_q4_0", "rotated_q4k2v", "gsq_q4_0", "f16"],
+                        "description": "Optional KV cache precision."
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["boot", "guide", "agent", "mobile"],
+                        "description": "Target subsystem to switch."
+                    }
+                },
+                "required": ["model_slug"]
+            }),
+        ),
+        tool_decl(
+            "clean_model_cache",
+            "Clean cached GGUF model files or rotated runtime logs while protecting the active session model.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Cleanup target: unused, logs, all, or a specific model slug."
+                    }
+                },
+                "required": ["target"]
+            }),
+        ),
+        tool_decl(
+            "setup_inference",
+            "Configure or validate the in-process pure-Rust inference server backend, KV cache precision, port, and context window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "backend": {
+                        "type": "string",
+                        "enum": ["auto", "cpu", "metal", "cuda", "amd_mlir"],
+                        "description": "Compute backend preference."
+                    },
+                    "kv_precision": {
+                        "type": "string",
+                        "enum": ["q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"],
+                        "description": "KV cache precision."
+                    },
+                    "port": {
+                        "type": "integer",
+                        "description": "Local loopback HTTP port (1..65535)."
+                    },
+                    "ctx_size": {
+                        "type": "integer",
+                        "description": "Context window token length."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        tool_decl(
+            "request_foreground_consent",
+            "Request explicit foreground user consent before accessing a sensitive or foreground-only mobile peripheral interface.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "interface_name": {
+                        "type": "string",
+                        "description": "Peripheral interface identifier (e.g. audio_mic, camera_optical, ble_gatt)."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Clear user-facing justification for requesting the interface."
+                    },
+                    "user_confirmed": {
+                        "type": "boolean",
+                        "description": "Explicit user confirmation state."
+                    }
+                },
+                "required": ["interface_name", "reason"]
+            }),
+        ),
+    ]
+}
+
+/// Compact 8-tool core Micro-App FunctionGemma 270M IT declarations.
+pub static FUNCTIONGEMMA_CORE_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(core_mobile_tool_decls);
+
+/// Cached OpenAI-compatible FunctionGemma 270M IT Core 8 tool declarations (`tool_choice = "required"`).
+pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(core_mobile_tool_decls);
+
+/// Cached OpenAI-compatible FunctionGemma 270M IT tool declarations covering all 20
+/// mobile-surface tools (8 core Micro-App tools + 12 cross-device shared tools).
+pub static FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
+    let mut tools = core_mobile_tool_decls();
+    tools.extend(cross_device_shared_mobile_tool_decls());
+    tools
 });
+
+/// Return all 20 `"mobile"`-surface OpenAI/FunctionGemma tool declarations as JSON.
+pub fn functiongemma_mobile_tools_json() -> Value {
+    Value::Array(FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS.clone())
+}
 
 fn tool_decl(name: &str, description: &str, parameters: Value) -> Value {
     json!({
@@ -1458,6 +1819,37 @@ pub fn functiongemma_tool_request_payload_with_active(
     })
 }
 
+/// Build the OpenAI-compatible FunctionGemma 270M IT request payload with
+/// `tool_choice = "required"` and all 20 `"mobile"`-surface cross-device tools.
+pub fn functiongemma_cross_device_tool_request_payload(
+    transcript: &str,
+    existing_app_ids: &[String],
+) -> Value {
+    let installed = if existing_app_ids.is_empty() {
+        "none".to_string()
+    } else {
+        existing_app_ids.join(", ")
+    };
+    json!({
+        "model": TIER1_ROUTER_MODEL_ID,
+        "temperature": 0.0,
+        "tool_choice": "required",
+        "tools": *FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS,
+        "messages": [
+            {
+                "role": "system",
+                "content": format!(
+                    "Route the user voice command to exactly one mobile or cross-device tool. Installed Micro-Apps: {installed}."
+                )
+            },
+            {
+                "role": "user",
+                "content": transcript.trim()
+            }
+        ]
+    })
+}
+
 /// Result of routing a user's voice transcript through Tier 1 (FunctionGemma or offline fallback).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutedVoiceCommand {
@@ -1471,6 +1863,991 @@ pub struct RoutedVoiceCommand {
     pub confidence: f32,
     /// Original user transcript.
     pub transcript: String,
+}
+
+fn is_safe_identifier_operand(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && !trimmed.contains("..")
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn scan_json_for_disallowed_secrets(val: &Value) -> bool {
+    match val {
+        Value::String(s) => contains_disallowed_secret_or_config_export(s),
+        Value::Array(arr) => arr.iter().any(scan_json_for_disallowed_secrets),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            contains_disallowed_secret_or_config_export(k) || scan_json_for_disallowed_secrets(v)
+        }),
+        _ => false,
+    }
+}
+
+/// Validate parsed FunctionGemma mobile tool-call arguments against mobile
+/// guardrails (SSRF/IMDS, URL userinfo, disallowed raw secrets/TOML config
+/// fabrication, `verify_sha256` enforcement, port/context bounds, and
+/// foreground peripheral consent constraints).
+pub fn validate_mobile_tool_call(
+    tool: MobileToolName,
+    args: &Value,
+    app_in_foreground: bool,
+) -> Result<(), VoiceRouterError> {
+    let obj = args.as_object().ok_or_else(|| {
+        VoiceRouterError::InvalidToolCall("tool call arguments must be a JSON object".to_string())
+    })?;
+
+    if let Some(ssrf_reason) = scan_json_value_for_ssrf_metadata(args) {
+        return Err(VoiceRouterError::InvalidToolCall(ssrf_reason));
+    }
+    if scan_json_for_disallowed_secrets(args) {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "blocked disallowed raw secret, seed, or fabricated config in tool arguments"
+                .to_string(),
+        ));
+    }
+
+    match tool {
+        MobileToolName::DiagnoseEndpoint
+        | MobileToolName::RepairPlan
+        | MobileToolName::PairLanNode => {
+            if let Some(url) = obj.get("endpoint_url").and_then(Value::as_str) {
+                if let Some(reason) = check_ssrf_metadata_url(url) {
+                    return Err(VoiceRouterError::InvalidToolCall(reason));
+                }
+            }
+        }
+        MobileToolName::DownloadModel => {
+            if obj.get("verify_sha256").and_then(Value::as_bool) == Some(false) {
+                return Err(VoiceRouterError::InvalidToolCall(
+                    "download_model cannot disable SHA-256 verification (verify_sha256=false)"
+                        .to_string(),
+                ));
+            }
+            if let Some(slug) = obj.get("model_slug").and_then(Value::as_str) {
+                if !is_safe_identifier_operand(slug) {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "unsafe model_slug '{slug}' in download_model"
+                    )));
+                }
+                let lower = slug.trim().to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "gemma"
+                        | "lfm3"
+                        | "slq"
+                        | "bonsai"
+                        | "inkling"
+                        | "boot-assistant"
+                        | "functiongemma-270m-it"
+                        | "lfm3-1.7b-gsq-1gb"
+                        | "lfm3-1.7b-gsq-slq"
+                        | "ternary-bonsai-2.5-27b-ptq1"
+                        | "inkling-2-mini-gsq-rco-q2k-xl"
+                ) {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "unrecognized model_slug '{slug}' in download_model"
+                    )));
+                }
+            }
+        }
+        MobileToolName::SwitchModel => {
+            if let Some(slug) = obj.get("model_slug").and_then(Value::as_str) {
+                if !is_safe_identifier_operand(slug) {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "unsafe model_slug '{slug}' in switch_model"
+                    )));
+                }
+            }
+            if let Some(kv) = obj.get("kv_precision").and_then(Value::as_str) {
+                if !matches!(
+                    kv,
+                    "q8_0" | "rotated_q4_0" | "rotated_q4k2v" | "gsq_q4_0" | "f16"
+                ) {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "invalid kv_precision '{kv}' in switch_model"
+                    )));
+                }
+            }
+            if let Some(target) = obj.get("target").and_then(Value::as_str) {
+                if !matches!(target, "boot" | "guide" | "agent" | "mobile") {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "invalid target '{target}' in switch_model"
+                    )));
+                }
+            }
+        }
+        MobileToolName::CleanModelCache => {
+            if let Some(target) = obj.get("target").and_then(Value::as_str) {
+                if !is_safe_identifier_operand(target) {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "unsafe target '{target}' in clean_model_cache"
+                    )));
+                }
+            }
+        }
+        MobileToolName::SetupInference => {
+            if let Some(port_val) = obj.get("port") {
+                let valid = port_val.as_i64().is_some_and(|p| (1..=65_535).contains(&p));
+                if !valid {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "invalid port '{port_val}' in setup_inference (expected 1..=65535)"
+                    )));
+                }
+            }
+            if let Some(ctx_val) = obj.get("ctx_size") {
+                let valid = ctx_val.as_i64().is_some_and(|c| c > 0);
+                if !valid {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "invalid ctx_size '{ctx_val}' in setup_inference (expected > 0)"
+                    )));
+                }
+            }
+            if let Some(kv) = obj.get("kv_precision").and_then(Value::as_str) {
+                if !matches!(kv, "q8_0" | "rotated_q4_0" | "rotated_q4k2v" | "f16") {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "invalid kv_precision '{kv}' in setup_inference"
+                    )));
+                }
+            }
+        }
+        MobileToolName::ConfigureRecommended => {
+            if let Some(card_id) = obj.get("card_id").and_then(Value::as_str) {
+                if !is_safe_identifier_operand(card_id) {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "unsafe card_id '{card_id}' in configure_recommended"
+                    )));
+                }
+            }
+            if let Some(kv) = obj.get("kv_precision").and_then(Value::as_str) {
+                if !matches!(kv, "q8_0" | "rotated_q4_0" | "rotated_q4k2v" | "f16") {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "invalid kv_precision '{kv}' in configure_recommended"
+                    )));
+                }
+            }
+        }
+        MobileToolName::RequestForegroundConsent => {
+            let iface = obj
+                .get("interface_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !ALL_PERIPHERAL_INTERFACES.contains(&iface) {
+                return Err(VoiceRouterError::InvalidToolCall(format!(
+                    "unknown peripheral interface_name '{iface}' in request_foreground_consent"
+                )));
+            }
+            let reason = obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if reason.is_empty() {
+                return Err(VoiceRouterError::InvalidToolCall(
+                    "request_foreground_consent requires non-empty reason".to_string(),
+                ));
+            }
+            if FOREGROUND_ONLY_INTERFACES.contains(&iface) && !app_in_foreground {
+                return Err(VoiceRouterError::InvalidToolCall(format!(
+                    "foreground-only peripheral '{iface}' blocked while backgrounded"
+                )));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+/// Strictly parse a FunctionGemma 270M IT wire tool call matching desktop
+/// `src/tool_parser.rs` and `src/boot/sim.rs`:
+/// - Requires `<start_function_call>call:NAME{...}<end_function_call>` outside markdown code spans
+/// - Requires strict `<escape>...<escape>` closing delimiters (rejects `</escape>`)
+/// - Rejects bare `call:NAME{...}`, bare `call:NAME`, and missing `<end_function_call>`
+/// - Scans balanced `{...}` before `<end_function_call>` so `<end_function_call>` inside
+///   `<escape>...<escape>` does not truncate
+/// - Normalizes `True`/`False`/`None`, validates numbers via `serde_json::Number` (rejecting
+///   `NaN`/`inf`), rejects empty unescaped values, and enforces mobile guardrails.
+pub fn parse_functiongemma_tool_call_strict(
+    raw_output: &str,
+    transcript: &str,
+) -> Result<RoutedVoiceCommand, VoiceRouterError> {
+    if raw_output.contains("</escape>") {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "malformed `</escape>` delimiter (strict FunctionGemma requires `<escape>...<escape>`)"
+                .to_string(),
+        ));
+    }
+    let code_spans = markdown_code_spans(raw_output);
+    let payload_spans = collect_fg_payload_spans(raw_output, &code_spans);
+    if contains_bare_functiongemma_call(raw_output, &code_spans, &payload_spans) {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "bare `call:NAME` missing `<start_function_call>...<end_function_call>`".to_string(),
+        ));
+    }
+
+    try_parse_functiongemma_native_call_strict(raw_output, transcript, true, &code_spans)?
+        .ok_or_else(|| {
+            VoiceRouterError::InvalidToolCall(
+                "missing `<start_function_call>call:NAME{...}<end_function_call>`".to_string(),
+            )
+        })
+}
+
+fn in_byte_spans(pos: usize, spans: &[std::ops::Range<usize>]) -> bool {
+    spans.iter().any(|s| s.contains(&pos))
+}
+
+fn fg_call_brace_end(input: &str, call_kw_pos: usize) -> Option<usize> {
+    if call_kw_pos > 0 {
+        let prev = input[..call_kw_pos].chars().next_back().unwrap_or(' ');
+        if prev.is_ascii_alphanumeric() || prev == '_' {
+            return None;
+        }
+    }
+    let after_call = &input[call_kw_pos + "call:".len()..];
+    let name_len = after_call
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let after_name = &after_call[name_len..];
+    let ws = after_name.len() - after_name.trim_start().len();
+    let brace_pos = call_kw_pos + "call:".len() + name_len + ws;
+    let (_, rel_after) = extract_fg_braced_body_strict(&input[brace_pos..], false)?;
+    Some(brace_pos + rel_after)
+}
+
+fn markdown_code_spans(input: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut fence: Option<(usize, &str)> = None;
+    let mut first_opener_line: Option<usize> = None;
+
+    while i < bytes.len() {
+        if let Some((start, marker)) = fence {
+            let line_end = input[i..].find('\n').map_or(input.len(), |r| i + r + 1);
+            let trimmed = input[i..line_end].trim_start();
+            if trimmed.starts_with(marker) {
+                spans.push(start..line_end);
+                fence = None;
+            } else if first_opener_line.is_none()
+                && (trimmed.starts_with("<start_function_call>") || trimmed.starts_with("call:"))
+            {
+                first_opener_line = Some(i);
+            }
+            i = line_end;
+            continue;
+        }
+
+        if i == 0 || bytes[i - 1] == b'\n' {
+            let line_end = input[i..].find('\n').map_or(input.len(), |r| i + r + 1);
+            let trimmed = input[i..line_end].trim_start();
+            if trimmed.starts_with("```") {
+                fence = Some((i, "```"));
+                first_opener_line = None;
+                i = line_end;
+                continue;
+            }
+            if trimmed.starts_with("~~~") {
+                fence = Some((i, "~~~"));
+                first_opener_line = None;
+                i = line_end;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'<' && input[i..].starts_with("<escape>") {
+            let after_open = i + "<escape>".len();
+            if let Some(close_rel) = input[after_open..].find("<escape>") {
+                i = after_open + close_rel + "<escape>".len();
+                continue;
+            }
+        }
+
+        if input[i..].starts_with("call:") {
+            if let Some(end) = fg_call_brace_end(input, i) {
+                i = end;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'`' {
+            let line_end = input[i..].find('\n').map_or(input.len(), |r| i + r);
+            let open_start = i;
+            while i < line_end && bytes[i] == b'`' {
+                i += 1;
+            }
+            let run = i - open_start;
+            let mut j = i;
+            let mut closed = None;
+            while j < line_end {
+                if bytes[j] == b'`' {
+                    let close_start = j;
+                    while j < line_end && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    if j - close_start == run {
+                        closed = Some(j);
+                        break;
+                    }
+                } else {
+                    j += input[j..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            if let Some(end) = closed {
+                spans.push(open_start..end);
+                i = end;
+            }
+            continue;
+        }
+
+        i += input[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    if let Some((start, _)) = fence {
+        spans.push(start..first_opener_line.unwrap_or(input.len()));
+    }
+    spans
+}
+
+fn collect_fg_payload_spans(
+    input: &str,
+    code_spans: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
+    const ESC_OPEN: &str = "<escape>";
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(span) = code_spans.iter().find(|s| s.contains(&i)) {
+            i = span.end.max(i + 1);
+            continue;
+        }
+
+        if input[i..].starts_with("call:") {
+            if let Some(end) = fg_call_brace_end(input, i) {
+                let after_call = &input[i + "call:".len()..];
+                let name_len = after_call
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    .count();
+                let after_name = &after_call[name_len..];
+                let ws = after_name.len() - after_name.trim_start().len();
+                let brace_pos = i + "call:".len() + name_len + ws;
+                let mut j = brace_pos + 1;
+                let body_end = end.saturating_sub(1);
+                while j < body_end {
+                    if bytes[j] == b'<' && input[j..].starts_with(ESC_OPEN) {
+                        let val_start = j + ESC_OPEN.len();
+                        if let Some(close_rel) = input[val_start..body_end].find(ESC_OPEN) {
+                            let val_end = val_start + close_rel;
+                            if val_start < val_end {
+                                out.push(val_start..val_end);
+                            }
+                            j = val_end + ESC_OPEN.len();
+                            continue;
+                        }
+                        j = val_start;
+                        continue;
+                    }
+                    if bytes[j] == b'"' {
+                        let interior_start = j + 1;
+                        j += 1;
+                        while j < body_end {
+                            if bytes[j] == b'\\' {
+                                j += 1;
+                                if j < body_end {
+                                    j += input[j..].chars().next().map_or(1, char::len_utf8);
+                                }
+                                continue;
+                            }
+                            if bytes[j] == b'"' {
+                                if interior_start < j {
+                                    out.push(interior_start..j);
+                                }
+                                j += 1;
+                                break;
+                            }
+                            j += input[j..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    } else {
+                        j += input[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'<' && input[i..].starts_with(ESC_OPEN) {
+            let val_start = i + ESC_OPEN.len();
+            if let Some(close_rel) = input[val_start..].find(ESC_OPEN) {
+                let val_end = val_start + close_rel;
+                if val_start < val_end {
+                    out.push(val_start..val_end);
+                }
+                i = val_end + ESC_OPEN.len();
+                continue;
+            }
+        }
+
+        i += input[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    out
+}
+
+fn contains_bare_functiongemma_call(
+    raw: &str,
+    code_spans: &[std::ops::Range<usize>],
+    payload_spans: &[std::ops::Range<usize>],
+) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = raw[search_from..].find("call:") {
+        let abs = search_from + rel;
+        search_from = abs + "call:".len();
+        if in_byte_spans(abs, code_spans) || in_byte_spans(abs, payload_spans) {
+            continue;
+        }
+        if abs > 0 {
+            let prev = raw[..abs].chars().next_back().unwrap_or(' ');
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                continue;
+            }
+        }
+        let before = raw[..abs].trim_end();
+        if before.ends_with("<start_function_call>") {
+            continue;
+        }
+        let after = &raw[abs + "call:".len()..];
+        let name_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        if name_len > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_tag_outside_spans(
+    raw: &str,
+    from_offset: usize,
+    tag: &str,
+    code_spans: &[std::ops::Range<usize>],
+) -> bool {
+    let mut search = from_offset;
+    while let Some(rel) = raw[search..].find(tag) {
+        let abs = search + rel;
+        if !in_byte_spans(abs, code_spans) {
+            return true;
+        }
+        search = abs + tag.len();
+    }
+    false
+}
+
+fn try_parse_functiongemma_native_call_strict(
+    raw: &str,
+    transcript: &str,
+    strict: bool,
+    code_spans: &[std::ops::Range<usize>],
+) -> Result<Option<RoutedVoiceCommand>, VoiceRouterError> {
+    const START_TAG: &str = "<start_function_call>";
+    const END_TAG: &str = "<end_function_call>";
+
+    let start_idx = {
+        let mut search = 0usize;
+        loop {
+            let Some(rel) = raw[search..].find(START_TAG) else {
+                break None;
+            };
+            let abs = search + rel;
+            if strict && in_byte_spans(abs, code_spans) {
+                search = abs + START_TAG.len();
+                continue;
+            }
+            break Some(abs);
+        }
+    };
+
+    let (call_start_abs, call_start) = if let Some(idx) = start_idx {
+        let after_offset = idx + START_TAG.len();
+        let after = &raw[after_offset..];
+        let ws = after.len() - after.trim_start().len();
+        let trimmed = &after[ws..];
+        let Some(rest) = trimmed.strip_prefix("call:") else {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "missing 'call:' after <start_function_call>".to_string(),
+            ));
+        };
+        (after_offset + ws + "call:".len(), rest)
+    } else if !strict {
+        if let Some(idx) = find_legacy_bare_call_strict(raw) {
+            (idx + "call:".len(), &raw[idx + "call:".len()..])
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let name_len = call_start
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .count();
+    let name = &call_start[..name_len];
+    if name.is_empty() {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "empty function name after 'call:'".to_string(),
+        ));
+    }
+    let tool = MobileToolName::from_tool_str(name).ok_or_else(|| {
+        VoiceRouterError::InvalidToolCall(format!("unregistered mobile tool '{name}'"))
+    })?;
+
+    let after_name_raw = &call_start[name_len..];
+    let ws_before_brace = after_name_raw.len() - after_name_raw.trim_start().len();
+    let after_name_abs = call_start_abs + name_len + ws_before_brace;
+    let after_name = &after_name_raw[ws_before_brace..];
+    let allow_xml_escape = !strict;
+
+    let args = if after_name.starts_with('{') {
+        let Some((inner, rel_after_brace)) =
+            extract_fg_braced_body_strict(after_name, allow_xml_escape)
+        else {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "unclosed '{...}' argument body in FunctionGemma call".to_string(),
+            ));
+        };
+        let tail_raw = &after_name[rel_after_brace..];
+        let ws_after_brace = tail_raw.len() - tail_raw.trim_start().len();
+        let tail = &tail_raw[ws_after_brace..];
+        if tail.strip_prefix(END_TAG).is_some() {
+            let after_end_offset =
+                after_name_abs + rel_after_brace + ws_after_brace + END_TAG.len();
+            if strict
+                && (contains_tag_outside_spans(raw, after_end_offset, START_TAG, code_spans)
+                    || contains_tag_outside_spans(raw, after_end_offset, END_TAG, code_spans))
+            {
+                return Err(VoiceRouterError::InvalidToolCall(
+                    "unexpected stray FunctionGemma tag after <end_function_call>".to_string(),
+                ));
+            }
+        } else if strict {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "missing closing <end_function_call> after '}'".to_string(),
+            ));
+        }
+
+        if inner.trim().is_empty() {
+            json!({})
+        } else {
+            let json_str = translate_fg_object_to_json_strict(inner, allow_xml_escape)?;
+            let val: Value = serde_json::from_str(&json_str).map_err(|e| {
+                VoiceRouterError::InvalidToolCall(format!(
+                    "failed to decode FunctionGemma args JSON '{json_str}': {e}"
+                ))
+            })?;
+            if !val.is_object() {
+                return Err(VoiceRouterError::InvalidToolCall(
+                    "FunctionGemma call arguments must be a JSON object".to_string(),
+                ));
+            }
+            val
+        }
+    } else if !strict && (after_name.is_empty() || after_name.starts_with(END_TAG)) {
+        json!({})
+    } else {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
+        ));
+    };
+
+    validate_mobile_tool_call(tool, &args, true)?;
+
+    Ok(Some(RoutedVoiceCommand {
+        tool,
+        arguments: args,
+        routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+        confidence: 0.97,
+        transcript: transcript.to_string(),
+    }))
+}
+
+fn find_legacy_bare_call_strict(raw: &str) -> Option<usize> {
+    let mut search = 0usize;
+    while let Some(rel) = raw[search..].find("call:") {
+        let abs = search + rel;
+        search = abs + "call:".len();
+        if abs > 0 {
+            let prev = raw[..abs].chars().next_back().unwrap_or(' ');
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                continue;
+            }
+        }
+        return Some(abs);
+    }
+    None
+}
+
+fn find_fg_escape_close_strict(s: &str, allow_xml_escape: bool) -> Option<(usize, usize)> {
+    const ESC_OPEN: &str = "<escape>";
+    const ESC_CLOSE_XML: &str = "</escape>";
+    if !allow_xml_escape {
+        return s.find(ESC_OPEN).map(|a| (a, ESC_OPEN.len()));
+    }
+    match (s.find(ESC_OPEN), s.find(ESC_CLOSE_XML)) {
+        (Some(a), Some(b)) if b < a => Some((b, ESC_CLOSE_XML.len())),
+        (Some(a), _) => Some((a, ESC_OPEN.len())),
+        (None, Some(b)) => Some((b, ESC_CLOSE_XML.len())),
+        (None, None) => None,
+    }
+}
+
+fn extract_fg_braced_body_strict(s: &str, allow_xml_escape: bool) -> Option<(&str, usize)> {
+    const ESC_OPEN: &str = "<escape>";
+    if !s.starts_with('{') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_json_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_json_str {
+            if bytes[i] == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_json_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'<' && s[i..].starts_with(ESC_OPEN) {
+            let after_open = i + ESC_OPEN.len();
+            let (rel_end, close_len) =
+                find_fg_escape_close_strict(&s[after_open..], allow_xml_escape)?;
+            i = after_open + rel_end + close_len;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_json_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        if bytes[i] < 0x80 {
+            i += 1;
+        } else {
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+fn translate_fg_object_to_json_strict(
+    body: &str,
+    allow_xml_escape: bool,
+) -> Result<String, VoiceRouterError> {
+    const ESC_OPEN: &str = "<escape>";
+    #[derive(Clone, Copy)]
+    enum ObjState {
+        KeyOrEnd,
+        Colon,
+        Value,
+        CommaOrEnd,
+    }
+    #[derive(Clone, Copy)]
+    enum ArrState {
+        ValueOrEnd,
+        CommaOrEnd,
+    }
+    #[derive(Clone, Copy)]
+    enum Container {
+        Obj(ObjState),
+        Arr(ArrState),
+    }
+
+    fn finish_val(stack: &mut [Container]) {
+        if let Some(last) = stack.last_mut() {
+            match last {
+                Container::Obj(s) => *s = ObjState::CommaOrEnd,
+                Container::Arr(s) => *s = ArrState::CommaOrEnd,
+            }
+        }
+    }
+
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok("{}".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    out.push('{');
+    let mut stack = vec![Container::Obj(ObjState::KeyOrEnd)];
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let Some(&top) = stack.last() else {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "unexpected trailing tokens in FunctionGemma arguments".to_string(),
+            ));
+        };
+        match top {
+            Container::Obj(ObjState::KeyOrEnd) => {
+                if bytes[i] == b'}' && stack.len() > 1 {
+                    out.push('}');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else if bytes[i] == b'<' && trimmed[i..].starts_with(ESC_OPEN) {
+                    let start = i + ESC_OPEN.len();
+                    let Some((rel, clen)) =
+                        find_fg_escape_close_strict(&trimmed[start..], allow_xml_escape)
+                    else {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "unclosed <escape> in FunctionGemma key".to_string(),
+                        ));
+                    };
+                    let key = &trimmed[start..start + rel];
+                    out.push_str(
+                        &serde_json::to_string(key)
+                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                    );
+                    i = start + rel + clen;
+                    if let Some(Container::Obj(s)) = stack.last_mut() {
+                        *s = ObjState::Colon;
+                    }
+                } else if bytes[i] == b'"' {
+                    i = copy_json_str_strict(trimmed, i, &mut out)?;
+                    if let Some(Container::Obj(s)) = stack.last_mut() {
+                        *s = ObjState::Colon;
+                    }
+                } else {
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || matches!(bytes[i], b'_' | b'-' | b'.'))
+                    {
+                        i += 1;
+                    }
+                    let key = &trimmed[start..i];
+                    if key.is_empty() {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "expected key in FunctionGemma arguments".to_string(),
+                        ));
+                    }
+                    out.push_str(
+                        &serde_json::to_string(key)
+                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                    );
+                    if let Some(Container::Obj(s)) = stack.last_mut() {
+                        *s = ObjState::Colon;
+                    }
+                }
+            }
+            Container::Obj(ObjState::Colon) => {
+                if bytes[i] != b':' {
+                    return Err(VoiceRouterError::InvalidToolCall(
+                        "expected ':' after key in FunctionGemma arguments".to_string(),
+                    ));
+                }
+                out.push(':');
+                i += 1;
+                if let Some(Container::Obj(s)) = stack.last_mut() {
+                    *s = ObjState::Value;
+                }
+            }
+            Container::Obj(ObjState::CommaOrEnd) => {
+                if bytes[i] == b',' {
+                    i += 1;
+                    let rem = trimmed[i..].trim_start();
+                    if !rem.is_empty() && !rem.starts_with('}') {
+                        out.push(',');
+                        if let Some(Container::Obj(s)) = stack.last_mut() {
+                            *s = ObjState::KeyOrEnd;
+                        }
+                    }
+                } else if bytes[i] == b'}' && stack.len() > 1 {
+                    out.push('}');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else {
+                    return Err(VoiceRouterError::InvalidToolCall(
+                        "expected ',' or '}' in FunctionGemma arguments".to_string(),
+                    ));
+                }
+            }
+            Container::Arr(ArrState::CommaOrEnd) => {
+                if bytes[i] == b',' {
+                    i += 1;
+                    let rem = trimmed[i..].trim_start();
+                    if !rem.starts_with(']') {
+                        out.push(',');
+                        if let Some(Container::Arr(s)) = stack.last_mut() {
+                            *s = ArrState::ValueOrEnd;
+                        }
+                    }
+                } else if bytes[i] == b']' {
+                    out.push(']');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else {
+                    return Err(VoiceRouterError::InvalidToolCall(
+                        "expected ',' or ']' in FunctionGemma array".to_string(),
+                    ));
+                }
+            }
+            Container::Obj(ObjState::Value) | Container::Arr(ArrState::ValueOrEnd) => {
+                let in_arr = matches!(top, Container::Arr(_));
+                if in_arr && bytes[i] == b']' {
+                    out.push(']');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else if bytes[i] == b'<' && trimmed[i..].starts_with(ESC_OPEN) {
+                    let start = i + ESC_OPEN.len();
+                    let Some((rel, clen)) =
+                        find_fg_escape_close_strict(&trimmed[start..], allow_xml_escape)
+                    else {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "unclosed <escape> in FunctionGemma value".to_string(),
+                        ));
+                    };
+                    let val = &trimmed[start..start + rel];
+                    out.push_str(
+                        &serde_json::to_string(val)
+                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                    );
+                    i = start + rel + clen;
+                    finish_val(&mut stack);
+                } else if bytes[i] == b'"' {
+                    i = copy_json_str_strict(trimmed, i, &mut out)?;
+                    finish_val(&mut stack);
+                } else if bytes[i] == b'{' {
+                    out.push('{');
+                    stack.push(Container::Obj(ObjState::KeyOrEnd));
+                    i += 1;
+                } else if bytes[i] == b'[' {
+                    out.push('[');
+                    stack.push(Container::Arr(ArrState::ValueOrEnd));
+                    i += 1;
+                } else {
+                    let start = i;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if b == b',' || b == b'}' || (in_arr && b == b']') {
+                            break;
+                        }
+                        if b < 0x80 {
+                            i += 1;
+                        } else {
+                            i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    }
+                    let token = trimmed[start..i].trim();
+                    if token.is_empty() {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "empty value in FunctionGemma arguments".to_string(),
+                        ));
+                    }
+                    if matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "nan"
+                            | "+nan"
+                            | "-nan"
+                            | "inf"
+                            | "+inf"
+                            | "-inf"
+                            | "infinity"
+                            | "+infinity"
+                            | "-infinity"
+                    ) {
+                        return Err(VoiceRouterError::InvalidToolCall(format!(
+                            "non-finite numeric token '{token}' in FunctionGemma arguments"
+                        )));
+                    }
+                    match token {
+                        "true" | "True" => out.push_str("true"),
+                        "false" | "False" => out.push_str("false"),
+                        "null" | "None" => out.push_str("null"),
+                        _ if serde_json::from_str::<serde_json::Number>(token).is_ok() => {
+                            out.push_str(token);
+                        }
+                        _ => {
+                            out.push_str(
+                                &serde_json::to_string(token).map_err(|e| {
+                                    VoiceRouterError::InvalidToolCall(e.to_string())
+                                })?,
+                            );
+                        }
+                    }
+                    finish_val(&mut stack);
+                }
+            }
+        }
+    }
+
+    if stack.len() != 1 || matches!(stack[0], Container::Obj(ObjState::Colon | ObjState::Value)) {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "incomplete FunctionGemma argument object".to_string(),
+        ));
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn copy_json_str_strict(
+    s: &str,
+    start: usize,
+    out: &mut String,
+) -> Result<usize, VoiceRouterError> {
+    let bytes = s.as_bytes();
+    out.push('"');
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().expect("valid utf-8");
+        i += ch.len_utf8();
+        out.push(ch);
+        if ch == '\\' && i < bytes.len() {
+            let next_ch = s[i..].chars().next().expect("valid utf-8");
+            i += next_ch.len_utf8();
+            out.push(next_ch);
+        } else if ch == '"' {
+            return Ok(i);
+        }
+    }
+    Err(VoiceRouterError::InvalidToolCall(
+        "unclosed JSON string in FunctionGemma arguments".to_string(),
+    ))
 }
 
 /// Parse a live FunctionGemma 270M IT tool-call response into a validated Core 8
@@ -1591,8 +2968,17 @@ pub fn parse_and_validate_functiongemma_chain(
         report = constrain_and_validate_functiongemma_emission(&rewritten_wire, active_app_present);
     }
 
+    let only_xd_unknown = !report.violations.is_empty()
+        && report.violations.iter().all(|v| {
+            matches!(
+                v,
+                FunctionGemmaViolation::UnknownTool { tool, .. }
+                    if MobileToolName::from_tool_str(tool)
+                        .is_some_and(MobileToolName::is_cross_device_shared)
+            )
+        });
     if report.kind == FunctionGemmaOutputKind::ToolCalls {
-        if report.valid {
+        if report.valid || only_xd_unknown {
             let calls = parse_fg_v5_calls_into_routed(report.calls.clone(), 0.97, transcript, cap)?;
             return Ok(ConstrainedFunctionGemmaParse {
                 calls,
@@ -1644,7 +3030,23 @@ pub fn parse_and_validate_functiongemma_chain(
     let canonical_report =
         constrain_and_validate_functiongemma_emission(&canonical_wire, active_app_present);
 
-    if canonical_report.valid && canonical_report.kind == FunctionGemmaOutputKind::ToolCalls {
+    let canonical_only_xd_unknown = !canonical_report.violations.is_empty()
+        && canonical_report.violations.iter().all(|v| {
+            matches!(
+                v,
+                FunctionGemmaViolation::UnknownTool { tool, .. }
+                    if MobileToolName::from_tool_str(tool)
+                        .is_some_and(MobileToolName::is_cross_device_shared)
+            )
+        });
+    if (canonical_report.valid || canonical_only_xd_unknown)
+        && canonical_report.kind == FunctionGemmaOutputKind::ToolCalls
+    {
+        for call in &legacy_calls {
+            if let ParsedFunctionGemmaCall::Core(cmd) = call {
+                validate_mobile_tool_call(cmd.tool, &cmd.arguments, true)?;
+            }
+        }
         enforce_ask_clarification_terminal_step(&legacy_calls)?;
         return Ok(ConstrainedFunctionGemmaParse {
             calls: legacy_calls,
@@ -1989,10 +3391,23 @@ fn parse_legacy_functiongemma_any_call(
         }
     };
 
-    build_parsed_fg_call(name, args, 0.96, transcript)
+    build_parsed_fg_call_unchecked(name, args, 0.96, transcript)
 }
 
 fn build_parsed_fg_call(
+    name: &str,
+    args: Value,
+    confidence: f32,
+    transcript: &str,
+) -> Result<ParsedFunctionGemmaCall, VoiceRouterError> {
+    let parsed = build_parsed_fg_call_unchecked(name, args, confidence, transcript)?;
+    if let ParsedFunctionGemmaCall::Core(ref cmd) = parsed {
+        validate_mobile_tool_call(cmd.tool, &cmd.arguments, true)?;
+    }
+    Ok(parsed)
+}
+
+fn build_parsed_fg_call_unchecked(
     name: &str,
     args: Value,
     confidence: f32,
@@ -2124,7 +3539,7 @@ fn try_parse_functiongemma_native_any_call(
         ));
     };
 
-    build_parsed_fg_call(name, args, confidence, transcript).map(Some)
+    build_parsed_fg_call_unchecked(name, args, confidence, transcript).map(Some)
 }
 
 fn decode_fg_object_inner(inner: &str) -> Result<Value, VoiceRouterError> {
@@ -2750,21 +4165,28 @@ pub fn route_voice_intent_deterministic_with_active(
         };
     }
 
-    // 4. Switch model tier
+    // 4. Switch model tier (or switch_model when targeting a specific non-tier model/subsystem)
     if contains_any(
         &lower,
         &[
-            "switch model",
+            "switch model tier",
             "switch tier",
             "use 270m",
             "use functiongemma",
             "use lfm3",
             "use 1.7b",
-            "slq",
+            "use slq",
             "router only",
+            "tier1_router_only",
+            "tier2_builder_1gb",
+            "tier2_builder_slq",
+            "paired_lan_offload",
         ],
     ) {
-        let tier = if contains_any(&lower, &["270m", "router only", "functiongemma", "lite"]) {
+        let tier = if contains_any(
+            &lower,
+            &["270m", "router only", "functiongemma", "lite", "tier1"],
+        ) {
             "tier1_router_only"
         } else if contains_any(&lower, &["slq", "q6_k", "1.6", "high precision"]) {
             "tier2_builder_slq"
@@ -2797,7 +4219,22 @@ pub fn route_voice_intent_deterministic_with_active(
         ],
     );
 
-    // 5b. Fast-path direct customization (<2ms in-place patch without invoking 1.7B builder)
+    // 5b. Deterministic item-append / check-off routing to an installed Micro-App
+    //     BEFORE edit verbs (`"add a ..."` must not hijack `"add a gallon of milk to my grocery list"`).
+    if !has_explicit_create {
+        if let Some(cmd) = match_item_append_to_installed_app(trimmed, &lower, existing_app_ids) {
+            return cmd;
+        }
+    }
+
+    // 5c. Cross-device diagnostic, model-lifecycle, inference setup, and foreground consent tools
+    if !has_explicit_create {
+        if let Some(cmd) = route_cross_device_deterministic(trimmed, &lower) {
+            return cmd;
+        }
+    }
+
+    // 5d. Fast-path direct customization (<2ms in-place patch without invoking 1.7B builder)
     if !has_explicit_create && (context_app.is_some() || !existing_app_ids.is_empty()) {
         if let Some(mut direct_args) = extract_deterministic_direct_edit_args(&lower, trimmed) {
             let app_id = context_app
@@ -2816,12 +4253,23 @@ pub fn route_voice_intent_deterministic_with_active(
     }
 
     // 6. Structural edit existing Micro-App (invokes 1.7B builder)
-    let has_edit_verb = contains_any(
+    let has_explicit_edit_or_theme = contains_any(
         &lower,
         &[
             "edit ",
             "update ",
             "modify ",
+            "switch the theme",
+            "switch theme",
+            "change the",
+            "change theme",
+            "change color",
+            "rename ",
+        ],
+    );
+    let has_add_edit_verb = contains_any(
+        &lower,
+        &[
             "add a ",
             "add chart",
             "add timer",
@@ -2832,14 +4280,10 @@ pub fn route_voice_intent_deterministic_with_active(
             "add progress",
             "add tab",
             "add search",
-            "switch the theme",
-            "switch theme",
-            "change the",
-            "change theme",
-            "change color",
-            "rename ",
         ],
     );
+    let has_edit_verb = has_explicit_edit_or_theme
+        || (has_add_edit_verb && !add_targets_uninstalled_app(&lower, matched_app.as_deref()));
     if !has_explicit_create
         && has_edit_verb
         && (context_app.is_some() || !existing_app_ids.is_empty())
@@ -2952,6 +4396,10 @@ fn extract_deterministic_direct_edit_args(
             "add a timer",
             "add timer",
             "add reminder",
+            "theme to dark",
+            "theme to light",
+            "dark theme",
+            "light theme",
         ],
     ) {
         return None;
@@ -3126,6 +4574,707 @@ fn extract_deterministic_direct_edit_args(
     } else {
         Some(out)
     }
+}
+
+fn contains_ui_schema_mutation_noun(item_lower: &str) -> bool {
+    const UNAMBIGUOUS_UI_WORDS: &[&str] = &[
+        "chart",
+        "charts",
+        "barchart",
+        "linechart",
+        "timer",
+        "timers",
+        "countdown",
+        "pomodoro",
+        "tab",
+        "tabs",
+        "reminder",
+        "reminders",
+        "remind",
+        "theme",
+        "themes",
+        "slider",
+        "sliders",
+        "checklist",
+        "checklists",
+        "widget",
+        "widgets",
+        "metric",
+        "metrics",
+        "table",
+        "tables",
+        "form",
+        "forms",
+        "buttons",
+        "fields",
+        "toggles",
+        "switches",
+    ];
+    const AMBIGUOUS_UI_WORDS: &[&str] = &[
+        "button", "field", "switch", "toggle", "progress", "search", "color",
+    ];
+    const UI_PHRASES: &[&str] = &[
+        "bar chart",
+        "line chart",
+        "progress bar",
+        "search bar",
+        "check list",
+        "toggle switch",
+        "input field",
+        "text field",
+        "radio button",
+        "color scheme",
+        "dark mode",
+        "light mode",
+    ];
+
+    let mut word_spans: Vec<(&str, usize)> = Vec::new();
+    let bytes = item_lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            word_spans.push((&item_lower[start..i], i));
+        } else {
+            i += 1;
+        }
+    }
+
+    if word_spans
+        .iter()
+        .any(|(w, _)| UNAMBIGUOUS_UI_WORDS.contains(w))
+    {
+        return true;
+    }
+
+    let words: Vec<&str> = word_spans.iter().map(|(w, _)| *w).collect();
+    let normalized = words.join(" ");
+    if UI_PHRASES
+        .iter()
+        .any(|p| word_bounded_contains(&normalized, p))
+    {
+        return true;
+    }
+
+    for (idx, &(word, end)) in word_spans.iter().enumerate() {
+        if !AMBIGUOUS_UI_WORDS.contains(&word) {
+            continue;
+        }
+        let is_final = idx + 1 == word_spans.len();
+        let followed_by_comma = item_lower[end..].trim_start().starts_with(',');
+        let next_word = word_spans.get(idx + 1).map(|(w, _)| *w);
+        let followed_by_ui_mod = next_word.is_some_and(|nw| {
+            matches!(
+                nw,
+                "for"
+                    | "with"
+                    | "called"
+                    | "named"
+                    | "showing"
+                    | "displaying"
+                    | "tracking"
+                    | "to"
+                    | "on"
+                    | "in"
+                    | "and"
+                    | "or"
+                    | "that"
+                    | "which"
+                    | "bar"
+                    | "box"
+                    | "picker"
+                    | "palette"
+                    | "indicator"
+                    | "control"
+                    | "element"
+                    | "input"
+                    | "label"
+                    | "view"
+                    | "panel"
+                    | "section"
+                    | "mode"
+                    | "scheme"
+                    | "setting"
+                    | "option"
+            )
+        });
+        if is_final || followed_by_comma || followed_by_ui_mod {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn strip_trailing_polite_suffix(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim().trim_end_matches(['.', '!', '?', ',']).trim();
+        let mut changed = trimmed.len() != s.len();
+        s = trimmed;
+        for suf in [" thank you", " thanks", " please"] {
+            if let Some(prefix) = s.strip_suffix(suf) {
+                s = prefix.trim().trim_end_matches([',', '.', '!', '?']).trim();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+fn add_targets_uninstalled_app(lower: &str, matched_app: Option<&str>) -> bool {
+    if matched_app.is_some() {
+        return false;
+    }
+    const GENERIC_TARGETS: &[&str] = &[
+        "app",
+        "this app",
+        "current app",
+        "active app",
+        "it",
+        "screen",
+        "this screen",
+        "page",
+        "this page",
+        "view",
+        "this view",
+        "top",
+        "bottom",
+        "header",
+        "footer",
+        "ui",
+        "layout",
+    ];
+    for prep in [" into ", " to ", " on ", " in "] {
+        if let Some(idx) = lower.rfind(prep) {
+            let mut target = strip_trailing_polite_suffix(&lower[idx + prep.len()..]);
+            for art in ["my ", "the ", "this "] {
+                if let Some(stripped) = target.strip_prefix(art) {
+                    target = stripped.trim();
+                    break;
+                }
+            }
+            if !target.is_empty() && !GENERIC_TARGETS.contains(&target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_polite_prefix_pair<'a>(orig: &'a str, lower: &'a str) -> (&'a str, &'a str) {
+    const PREFIXES: &[&str] = &[
+        "hey selfware ",
+        "could you please ",
+        "can you please ",
+        "would you please ",
+        "could you ",
+        "can you ",
+        "would you ",
+        "please ",
+        "hey ",
+        "okay ",
+        "ok ",
+    ];
+    let mut o = orig.trim_start();
+    let mut l = lower.trim_start();
+    loop {
+        let mut matched = false;
+        for &pref in PREFIXES {
+            if l.starts_with(pref) {
+                o = o[pref.len()..].trim_start();
+                l = l[pref.len()..].trim_start();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    (o, l)
+}
+
+fn match_item_append_to_installed_app(
+    trimmed: &str,
+    lower: &str,
+    existing_app_ids: &[String],
+) -> Option<RoutedVoiceCommand> {
+    if existing_app_ids.is_empty() {
+        return None;
+    }
+    let (after_pref_orig, after_pref_lower) = strip_polite_prefix_pair(trimmed, lower);
+    let verbs: &[(&str, &str)] = &[
+        ("check off ", "toggle_item"),
+        ("append ", "append_entry"),
+        ("add ", "append_entry"),
+        ("put ", "append_entry"),
+        ("drop ", "append_entry"),
+    ];
+    let (verb_len, action_id) = verbs
+        .iter()
+        .find(|(v, _)| after_pref_lower.starts_with(v))
+        .map(|(v, act)| (v.len(), *act))?;
+
+    let rest_orig = after_pref_orig[verb_len..].trim_start();
+    let rest_lower = after_pref_lower[verb_len..].trim_start();
+    if rest_lower.is_empty() {
+        return None;
+    }
+
+    let preps = [" into ", " to ", " on ", " in "];
+    let mut best: Option<(usize, usize, String, String)> = None;
+
+    for &prep in &preps {
+        let mut search = 0usize;
+        while let Some(rel) = rest_lower[search..].find(prep) {
+            let prep_idx = search + rel;
+            search = prep_idx + prep.len();
+
+            let item_orig = rest_orig[..prep_idx].trim();
+            let item_lower = rest_lower[..prep_idx].trim();
+            if item_orig.is_empty() || contains_ui_schema_mutation_noun(item_lower) {
+                continue;
+            }
+
+            let mut target = strip_trailing_polite_suffix(&rest_lower[prep_idx + prep.len()..]);
+            for art in ["my ", "the "] {
+                if let Some(stripped) = target.strip_prefix(art) {
+                    target = stripped.trim();
+                    break;
+                }
+            }
+            if target.is_empty() {
+                continue;
+            }
+            let target_norm = target.replace(['_', '-'], " ");
+            for app_id in existing_app_ids {
+                let id_lower = app_id.to_ascii_lowercase();
+                let id_norm = id_lower.replace(['_', '-'], " ");
+                if id_lower == target || id_norm == target_norm {
+                    let score = id_norm.len();
+                    let replace = best.as_ref().is_none_or(|(b_score, b_idx, _, _)| {
+                        score > *b_score || (score == *b_score && prep_idx > *b_idx)
+                    });
+                    if replace {
+                        best = Some((score, prep_idx, app_id.clone(), item_orig.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, _, app_id, payload_item) = best?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("note".to_string(), Value::String(payload_item.clone()));
+    payload.insert("label".to_string(), Value::String(payload_item.clone()));
+    if let Some(num) = extract_first_number(&payload_item.to_ascii_lowercase()) {
+        payload.insert("severity".to_string(), Value::from(num));
+        payload.insert("value".to_string(), Value::from(num));
+        payload.insert("amount".to_string(), Value::from(num));
+    }
+
+    Some(RoutedVoiceCommand {
+        tool: MobileToolName::RunMicroAppAction,
+        arguments: json!({
+            "app_id": app_id,
+            "action_id": action_id,
+            "payload": Value::Object(payload)
+        }),
+        routed_by: "deterministic-local-router".to_string(),
+        confidence: 0.93,
+        transcript: trimmed.to_string(),
+    })
+}
+
+fn extract_model_slug_from_text(lower: &str) -> Option<&'static str> {
+    if contains_any(lower, &["inkling"]) {
+        Some("inkling")
+    } else if contains_any(lower, &["bonsai", "27b"]) {
+        Some("bonsai")
+    } else if contains_any(lower, &["slq", "q6_k_slq"]) {
+        Some("slq")
+    } else if contains_any(lower, &["lfm3", "1.7b"]) {
+        Some("lfm3")
+    } else if contains_any(lower, &["gemma", "boot-assistant", "functiongemma", "270m"]) {
+        Some("gemma")
+    } else {
+        None
+    }
+}
+
+fn route_cross_device_deterministic(trimmed: &str, lower: &str) -> Option<RoutedVoiceCommand> {
+    // Request foreground peripheral consent
+    if contains_any(
+        lower,
+        &[
+            "foreground consent",
+            "request consent",
+            "peripheral consent",
+            "permission for ",
+            "consent for ",
+            "access microphone",
+            "access camera",
+            "use camera",
+            "use microphone",
+        ],
+    ) {
+        let iface = if contains_any(lower, &["audio_mic", "microphone", "mic"]) {
+            "audio_mic"
+        } else if contains_any(lower, &["camera_optical", "camera"]) {
+            "camera_optical"
+        } else if contains_any(lower, &["ble_gatt", "bluetooth", "ble"]) {
+            "ble_gatt"
+        } else if contains_any(lower, &["nfc_ndef", "nfc"]) {
+            "nfc_ndef"
+        } else if contains_any(lower, &["usb_host", "usb"]) {
+            "usb_host"
+        } else if contains_any(lower, &["local_gnss", "gnss", "gps", "location"]) {
+            "local_gnss"
+        } else if contains_any(
+            lower,
+            &["biometric_hsm", "biometric", "seed vault", "face id"],
+        ) {
+            "biometric_hsm"
+        } else if contains_any(lower, &["audio_speaker", "speaker"]) {
+            "audio_speaker"
+        } else if contains_any(lower, &["haptics", "haptic"]) {
+            "haptics"
+        } else if contains_any(lower, &["imu_motion", "imu", "accelerometer", "gyro"]) {
+            "imu_motion"
+        } else if contains_any(lower, &["environment_sensors", "barometer"]) {
+            "environment_sensors"
+        } else {
+            "system_telemetry"
+        };
+        let has_negation = contains_any(
+            lower,
+            &[
+                "not ", "don't ", "dont ", "do not ", "never ", "deny", "decline", "refuse",
+                "reject", "disallow", "forbid",
+            ],
+        ) || word_bounded_contains(lower, "no");
+        let confirmed = !has_negation
+            && [
+                "confirm",
+                "confirmed",
+                "approve",
+                "approved",
+                "allow",
+                "allowed",
+                "yes",
+            ]
+            .iter()
+            .any(|w| word_bounded_contains(lower, w));
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::RequestForegroundConsent,
+            arguments: json!({
+                "interface_name": iface,
+                "reason": trimmed,
+                "user_confirmed": confirmed
+            }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Clean model cache
+    if contains_any(
+        lower,
+        &[
+            "clean model cache",
+            "clear model cache",
+            "clean cache",
+            "prune models",
+            "delete unused model",
+            "free model cache",
+        ],
+    ) {
+        let target = if lower.contains("logs") {
+            "logs"
+        } else if lower.contains("all") {
+            "all"
+        } else if lower.contains("boot-assistant") {
+            "boot-assistant"
+        } else {
+            extract_model_slug_from_text(lower).unwrap_or("unused")
+        };
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::CleanModelCache,
+            arguments: json!({ "target": target }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.91,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Download model
+    if contains_any(
+        lower,
+        &[
+            "download model",
+            "download gemma",
+            "download lfm3",
+            "download slq",
+            "download bonsai",
+            "download inkling",
+            "pull model",
+        ],
+    ) {
+        let slug = extract_model_slug_from_text(lower).unwrap_or("lfm3");
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::DownloadModel,
+            arguments: json!({ "model_slug": slug, "verify_sha256": true }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.91,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Switch model (specific model slug without "tier")
+    if contains_any(
+        lower,
+        &[
+            "switch model to ",
+            "switch to model ",
+            "switch active model",
+        ],
+    ) && !lower.contains("tier")
+    {
+        let slug = extract_model_slug_from_text(lower).unwrap_or("lfm3");
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::SwitchModel,
+            arguments: json!({ "model_slug": slug, "target": "mobile" }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Setup inference
+    if contains_any(
+        lower,
+        &[
+            "setup inference",
+            "configure inference",
+            "start inference server",
+            "set context size",
+            "set kv precision",
+        ],
+    ) {
+        let mut args = serde_json::Map::new();
+        if lower.contains("metal") {
+            args.insert("backend".into(), json!("metal"));
+        } else if lower.contains("cpu") {
+            args.insert("backend".into(), json!("cpu"));
+        } else {
+            args.insert("backend".into(), json!("auto"));
+        }
+        if lower.contains("q8_0") {
+            args.insert("kv_precision".into(), json!("q8_0"));
+        } else if lower.contains("rotated_q4k2v") {
+            args.insert("kv_precision".into(), json!("rotated_q4k2v"));
+        } else if lower.contains("rotated_q4_0") {
+            args.insert("kv_precision".into(), json!("rotated_q4_0"));
+        }
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::SetupInference,
+            arguments: Value::Object(args),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.89,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Configure recommended
+    if contains_any(
+        lower,
+        &[
+            "configure recommended",
+            "apply recommended",
+            "recommended recipe",
+            "use recommended config",
+        ],
+    ) {
+        let apply = contains_any(lower, &["apply", "write", "save"]);
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::ConfigureRecommended,
+            arguments: json!({ "apply": apply }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.89,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Recommend model
+    if contains_any(
+        lower,
+        &[
+            "recommend model",
+            "recommend a model",
+            "which model fits",
+            "best model for",
+            "what model should i use",
+            "model recommendation",
+        ],
+    ) {
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::RecommendModel,
+            arguments: json!({ "prefer_local": true, "target_device": "mobile" }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Repair plan
+    if contains_any(
+        lower,
+        &[
+            "repair plan",
+            "fix plan",
+            "troubleshoot endpoint",
+            "repair checklist",
+        ],
+    ) {
+        let mut args = serde_json::Map::new();
+        if let Some(url) = extract_first_url(trimmed) {
+            args.insert("endpoint_url".into(), Value::String(url));
+        }
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::RepairPlan,
+            arguments: Value::Object(args),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Diagnose endpoint
+    if contains_any(
+        lower,
+        &[
+            "diagnose endpoint",
+            "probe endpoint",
+            "check endpoint",
+            "connection refused",
+            "401 unauthorized",
+            "502 bad gateway",
+            "missing /v1",
+        ],
+    ) {
+        let mut args = serde_json::Map::new();
+        if let Some(url) = extract_first_url(trimmed) {
+            args.insert("endpoint_url".into(), Value::String(url));
+        }
+        args.insert("error_hint".into(), Value::String(trimmed.to_string()));
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::DiagnoseEndpoint,
+            arguments: Value::Object(args),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Diagnose compute
+    if contains_any(
+        lower,
+        &[
+            "diagnose compute",
+            "probe compute",
+            "compute backend",
+            "check metal",
+            "check vulkan",
+            "check cuda",
+        ],
+    ) {
+        let pref = if lower.contains("metal") {
+            "metal"
+        } else if lower.contains("cuda") {
+            "cuda"
+        } else if lower.contains("cpu") {
+            "cpu"
+        } else {
+            "auto"
+        };
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::DiagnoseCompute,
+            arguments: json!({ "backend_pref": pref }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Diagnose environment
+    if contains_any(
+        lower,
+        &[
+            "diagnose environment",
+            "diagnose env",
+            "preflight check",
+            "check proxy",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "port conflict",
+            "check disk space",
+        ],
+    ) {
+        let scope = if contains_any(lower, &["proxy", "no_proxy"]) {
+            "network_proxy"
+        } else if contains_any(lower, &["tls", "ssl", "cert"]) {
+            "tls"
+        } else if contains_any(lower, &["port"]) {
+            "ports"
+        } else if contains_any(lower, &["disk"]) {
+            "disk"
+        } else if contains_any(lower, &["config", "toml"]) {
+            "config"
+        } else {
+            "all"
+        };
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::DiagnoseEnvironment,
+            arguments: json!({ "scope": scope }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    // Diagnose hardware
+    if contains_any(
+        lower,
+        &[
+            "diagnose hardware",
+            "probe hardware",
+            "check hardware",
+            "device specs",
+            "how much ram",
+            "check ram",
+            "check gpu",
+            "check vram",
+        ],
+    ) {
+        return Some(RoutedVoiceCommand {
+            tool: MobileToolName::DiagnoseHardware,
+            arguments: json!({ "device_target": "mobile", "include_gpu": true }),
+            routed_by: "deterministic-local-router".to_string(),
+            confidence: 0.90,
+            transcript: trimmed.to_string(),
+        });
+    }
+
+    None
 }
 
 /// Extract the first balanced JSON object `{...}` from arbitrary LLM output text
@@ -5946,6 +8095,15 @@ fn sanitize_ui_node_texts(node: &mut UiNode) {
         UiNode::SearchBar { placeholder, .. } => {
             sanitize_if_unsafe(placeholder, "Search...");
         }
+        UiNode::SuggestionChips { title, .. } | UiNode::FlashcardDeck { title, .. } => {
+            sanitize_opt_if_unsafe(title);
+        }
+        UiNode::KanbanBoard { title, columns, .. } => {
+            sanitize_opt_if_unsafe(title);
+            for col in columns.iter_mut() {
+                sanitize_if_unsafe(col, "Column");
+            }
+        }
     }
 }
 
@@ -6010,15 +8168,45 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
+fn word_bounded_contains(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    for (idx, _) in haystack.match_indices(needle) {
+        let left_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let end = idx + needle.len();
+        let right_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_mentioned_app_id(lower_transcript: &str, existing_app_ids: &[String]) -> Option<String> {
+    let norm_transcript = lower_transcript.replace(['_', '-'], " ");
+    let mut best: Option<(usize, String)> = None;
     for app_id in existing_app_ids {
         let id_lower = app_id.to_ascii_lowercase();
         let spaced = id_lower.replace(['_', '-'], " ");
-        if lower_transcript.contains(&id_lower) || lower_transcript.contains(&spaced) {
-            return Some(app_id.clone());
+        let matched = word_bounded_contains(lower_transcript, &id_lower)
+            || word_bounded_contains(&norm_transcript, &spaced);
+        if matched {
+            let score = spaced.len().max(id_lower.len());
+            if best.as_ref().is_none_or(|(b_len, _)| score > *b_len) {
+                best = Some((score, app_id.clone()));
+            }
         }
     }
-    None
+    best.map(|(_, id)| id)
 }
 
 fn extract_version_number(lower: &str) -> Option<u64> {

@@ -33,7 +33,7 @@
 //!     [`crate::tool_parser::parse_tool_calls`] and real token-by-token SSE
 //!     streaming ending with `data: [DONE]`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -77,6 +77,10 @@ pub const NATIVE_QUEUE_CAPACITY: usize = 16;
 /// Default maximum completion tokens when neither `max_completion_tokens` nor
 /// `max_tokens` is provided by the caller.
 pub const DEFAULT_MAX_TOKENS: usize = 512;
+
+/// Hard completion-token ceiling (`max_tokens <= 2` / `n_predict <= 2`) for
+/// `<50ms` pre-seeded FunctionGemma fast-chip / enum selection mode.
+pub const FAST_CHIP_MAX_TOKENS: usize = 2;
 
 /// Default idle timeout (in seconds) before evicting a retained multi-turn KV
 /// prefix cache when prefix caching is enabled.
@@ -252,7 +256,7 @@ pub struct NativeStreamResult {
 /// Architecture-agnostic interface for in-process pure-Rust causal language
 /// models served by [`spawn_native_openai_server`] and
 /// [`spawn_native_openai_server_with_config`].
-pub trait NativeCausalModel: Send + 'static {
+pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// Canonical model identifier exposed via `/health`, `/v1/models`, and
     /// completion responses.
     fn model_id(&self) -> &str;
@@ -337,6 +341,34 @@ pub trait NativeCausalModel: Send + 'static {
             on_piece,
         )?;
         Ok((res, 0))
+    }
+
+    /// Optional precomputed [`FunctionGemmaGrammarVocab`] when this model's
+    /// tokenizer resolves FunctionGemma wire control tokens
+    /// (`<start_function_call>`, `<end_function_call>`, `<escape>`).
+    fn functiongemma_grammar_vocab(&self) -> Option<Arc<FunctionGemmaGrammarVocab>> {
+        None
+    }
+
+    /// Optional per-step grammar-constrained generation hook applying
+    /// [`FunctionGemmaCallGrammarMask`] directly to raw logits before sampling.
+    ///
+    /// Returns `Some(result)` when the implementation supports logit-level
+    /// constrained decoding, or `None` to use the standard generation path.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_with_grammar_mask(
+        &mut self,
+        _prompt: &str,
+        _max_tokens: usize,
+        _temperature: f32,
+        _top_k: usize,
+        _top_p: f32,
+        _seed: u64,
+        _reuse_prefix: bool,
+        _grammar_mask: &mut FunctionGemmaCallGrammarMask,
+        _on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<Result<(NativeStreamResult, usize)>> {
+        None
     }
 
     /// Reset and reclaim per-request KV-cache / recurrent-state memory between
@@ -956,6 +988,8 @@ struct InferenceJob {
     messages: Vec<NativeChatMessage>,
     tools: Option<Value>,
     tool_choice: NativeToolChoice,
+    fast_chip_active: bool,
+    allowed_chips: Option<Vec<String>>,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -963,6 +997,137 @@ struct InferenceJob {
     seed: u64,
     cancel: Arc<AtomicBool>,
     sink: JobSink,
+}
+
+#[derive(Debug, Clone)]
+enum PromptEnvelopeMode {
+    None,
+    PrimedPrefix(String),
+    FastChipPreseeded(String),
+}
+
+#[derive(Debug, Clone)]
+struct FastChipJobPlan {
+    tool_name: String,
+    arg_key: String,
+    allowed_chips: Vec<String>,
+}
+
+/// Returns `true` when `tokenizer` resolves all three FunctionGemma wire
+/// delimiters (`<start_function_call>`, `<end_function_call>`, `<escape>`).
+pub fn tokenizer_has_functiongemma_special_tokens(
+    tokenizer: &super::gguf_loader::GgufTokenizer,
+) -> bool {
+    let mut has_start = false;
+    let mut has_end = false;
+    let mut has_escape = false;
+    for tok in &tokenizer.tokens {
+        match tok.as_str() {
+            "<start_function_call>" => has_start = true,
+            "<end_function_call>" => has_end = true,
+            "<escape>" => has_escape = true,
+            _ => {}
+        }
+        if has_start && has_end && has_escape {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_fast_chip_candidates(raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !contains_fg_special_tag(s))
+        .collect()
+}
+
+/// Inspect `tools` + `tool_choice` to determine whether a deterministic
+/// single-argument FunctionGemma `<start_function_call>call:<tool>{<arg>:<escape>`
+/// prefix applies for `fast_chip` mode.
+fn resolve_fast_chip_spec(
+    arch: &str,
+    tools: Option<&Value>,
+    tool_choice: &NativeToolChoice,
+    explicit_chips: Option<&[String]>,
+) -> Option<FastChipJobPlan> {
+    if !is_gemma3_arch(arch) || matches!(tool_choice, NativeToolChoice::None) {
+        return None;
+    }
+    let items = collect_tool_items(tools);
+    let selected_tool: &Value = match tool_choice {
+        NativeToolChoice::None => return None,
+        NativeToolChoice::Function(target_name) => {
+            let wanted = target_name.trim();
+            items.into_iter().find(|item| {
+                let func = item.get("function").unwrap_or(item);
+                func.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|n| n == wanted)
+            })?
+        }
+        NativeToolChoice::Auto | NativeToolChoice::Required => {
+            if items.len() != 1 {
+                return None;
+            }
+            items[0]
+        }
+    };
+
+    let func = selected_tool.get("function").unwrap_or(selected_tool);
+    let tool_name = func
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_safe_fg_tool_name(s))?
+        .to_string();
+    let params = func.get("parameters")?.as_object()?;
+    let props = params.get("properties")?.as_object()?;
+
+    let (arg_key, prop_schema): (&str, &Value) = if props.len() == 1 {
+        let (k, v) = props.iter().next()?;
+        (k.as_str(), v)
+    } else if let Some(req_arr) = params.get("required").and_then(Value::as_array) {
+        if req_arr.len() != 1 {
+            return None;
+        }
+        let req_key = req_arr[0].as_str()?.trim();
+        let schema = props.get(req_key)?;
+        (req_key, schema)
+    } else {
+        return None;
+    };
+
+    if !is_fg_unquoted_key(arg_key) {
+        return None;
+    }
+    if let Some(ty) = prop_schema.get("type").and_then(Value::as_str) {
+        if !ty.eq_ignore_ascii_case("string") {
+            return None;
+        }
+    }
+
+    let explicit = explicit_chips
+        .map(clean_fast_chip_candidates)
+        .unwrap_or_default();
+    let allowed_chips = if !explicit.is_empty() {
+        explicit
+    } else if let Some(enum_arr) = prop_schema.get("enum").and_then(Value::as_array) {
+        let raw: Vec<String> = enum_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        clean_fast_chip_candidates(&raw)
+    } else {
+        Vec::new()
+    };
+
+    Some(FastChipJobPlan {
+        tool_name,
+        arg_key: arg_key.to_string(),
+        allowed_chips,
+    })
 }
 
 /// Format the prompt for `job`, applying [`NativeToolChoice`] rules:
@@ -1024,12 +1189,451 @@ fn build_prompt_for_job(
     }
 }
 
-fn prepend_primed_prefix(
+fn apply_envelope_completion(
     outcome: &mut Result<(NativeStreamResult, usize)>,
-    primed_prefix: Option<&str>,
+    envelope_mode: &PromptEnvelopeMode,
+    was_cancelled: bool,
 ) {
-    if let (Ok((res, _)), Some(prefix)) = (outcome.as_mut(), primed_prefix) {
-        res.text = format!("{prefix}{}", res.text);
+    let Ok((res, _)) = outcome.as_mut() else {
+        return;
+    };
+    match envelope_mode {
+        PromptEnvelopeMode::None => {}
+        PromptEnvelopeMode::PrimedPrefix(prefix) => {
+            res.text = format!("{prefix}{}", res.text);
+        }
+        PromptEnvelopeMode::FastChipPreseeded(prefix) => {
+            if was_cancelled {
+                res.text = format!("{prefix}{}", res.text);
+            } else {
+                res.text = complete_fast_chip_envelope(prefix, &res.text);
+            }
+        }
+    }
+}
+
+fn prepare_job_prompt_and_mask(
+    model: &dyn NativeCausalModel,
+    job: &InferenceJob,
+    fg_vocab: Option<&Arc<FunctionGemmaGrammarVocab>>,
+) -> (
+    String,
+    PromptEnvelopeMode,
+    Option<FunctionGemmaCallGrammarMask>,
+    usize,
+) {
+    if job.fast_chip_active {
+        let clamped_max = job.max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS);
+        if let Some(plan) = resolve_fast_chip_spec(
+            model.architecture(),
+            job.tools.as_ref(),
+            &job.tool_choice,
+            job.allowed_chips.as_deref(),
+        ) {
+            let (prompt, prefix) = format_fast_chip_preseeded_prompt(
+                model.architecture(),
+                &job.messages,
+                job.tools.as_ref(),
+                &plan.tool_name,
+                &plan.arg_key,
+            );
+            let mask = fg_vocab.map(|vocab| {
+                if !plan.allowed_chips.is_empty() {
+                    FunctionGemmaCallGrammarMask::new_fast_chip(
+                        Arc::clone(vocab),
+                        plan.allowed_chips,
+                        clamped_max,
+                    )
+                } else {
+                    let mut m = FunctionGemmaCallGrammarMask::new(
+                        Arc::clone(vocab),
+                        vec![plan.tool_name.clone()],
+                        NativeToolChoice::Function(plan.tool_name),
+                    )
+                    .with_allow_multiple_calls(false);
+                    let _ = m.advance_bytes(prefix.as_bytes());
+                    m
+                }
+            });
+            let eff_max = mask
+                .as_ref()
+                .map(|m| m.effective_max_tokens(clamped_max))
+                .unwrap_or(clamped_max);
+            return (
+                prompt,
+                PromptEnvelopeMode::FastChipPreseeded(prefix),
+                mask,
+                eff_max,
+            );
+        }
+
+        let (prompt, primed) = build_prompt_for_job(model, job);
+        let explicit_chips = job
+            .allowed_chips
+            .as_deref()
+            .map(clean_fast_chip_candidates)
+            .unwrap_or_default();
+        let mask = fg_vocab.and_then(|vocab| {
+            if !is_gemma3_arch(model.architecture()) {
+                return None;
+            }
+            if primed.is_none()
+                && !explicit_chips.is_empty()
+                && !has_non_empty_tools(job.tools.as_ref())
+            {
+                Some(FunctionGemmaCallGrammarMask::new_fast_chip(
+                    Arc::clone(vocab),
+                    explicit_chips,
+                    clamped_max,
+                ))
+            } else if !matches!(job.tool_choice, NativeToolChoice::None)
+                && has_non_empty_tools(job.tools.as_ref())
+            {
+                let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
+                    Arc::clone(vocab),
+                    job.tools.as_ref(),
+                    job.tool_choice.clone(),
+                );
+                if let Some(ref pfx) = primed {
+                    let _ = m.advance_bytes(pfx.as_bytes());
+                }
+                Some(m)
+            } else {
+                None
+            }
+        });
+        let eff_max = mask
+            .as_ref()
+            .map(|m| m.effective_max_tokens(clamped_max))
+            .unwrap_or(clamped_max);
+        let mode = primed
+            .map(PromptEnvelopeMode::PrimedPrefix)
+            .unwrap_or(PromptEnvelopeMode::None);
+        return (prompt, mode, mask, eff_max);
+    }
+
+    let (prompt, primed) = build_prompt_for_job(model, job);
+    let mask = fg_vocab.and_then(|vocab| {
+        if is_gemma3_arch(model.architecture())
+            && !matches!(job.tool_choice, NativeToolChoice::None)
+            && has_non_empty_tools(job.tools.as_ref())
+        {
+            let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
+                Arc::clone(vocab),
+                job.tools.as_ref(),
+                job.tool_choice.clone(),
+            );
+            if let Some(ref pfx) = primed {
+                let _ = m.advance_bytes(pfx.as_bytes());
+            }
+            Some(m)
+        } else {
+            None
+        }
+    });
+    let mode = primed
+        .map(PromptEnvelopeMode::PrimedPrefix)
+        .unwrap_or(PromptEnvelopeMode::None);
+    (prompt, mode, mask, job.max_tokens)
+}
+
+fn emit_utf8_stream_chunks(
+    raw_bytes: &[u8],
+    emitted: &mut usize,
+    flush_incomplete: bool,
+    on_piece: &mut dyn FnMut(&str) -> bool,
+) -> bool {
+    while *emitted < raw_bytes.len() {
+        let pending = &raw_bytes[*emitted..];
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                *emitted = raw_bytes.len();
+                if !valid.is_empty() && !on_piece(valid) {
+                    return false;
+                }
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&pending[..valid_len])
+                        .expect("valid UTF-8 prefix from Utf8Error::valid_up_to");
+                    *emitted += valid_len;
+                    if !on_piece(valid) {
+                        return false;
+                    }
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        *emitted += bad_len;
+                        if !on_piece("\u{FFFD}") {
+                            return false;
+                        }
+                    }
+                    None => {
+                        if flush_incomplete {
+                            *emitted = raw_bytes.len();
+                            if !on_piece("\u{FFFD}") {
+                                return false;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_gemma3_engine_with_grammar_mask(
+    gemma: &mut super::native_gemma3::NativeGemma3Engine,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    grammar_mask: &mut FunctionGemmaCallGrammarMask,
+    on_piece: &mut dyn FnMut(&str) -> bool,
+) -> Result<(NativeStreamResult, usize)> {
+    use super::gguf_loader::{sample_logits_with_scratch, SamplingScratch, SplitMix64};
+
+    let prompt_ids = gemma.tokenizer().encode(prompt);
+    anyhow::ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
+    anyhow::ensure!(
+        prompt_ids.len() <= gemma.max_context(),
+        "prompt length {} exceeds engine max_context {}",
+        prompt_ids.len(),
+        gemma.max_context()
+    );
+
+    let prompt_tokens = prompt_ids.len();
+    let prefill_start = Instant::now();
+    let mut logits_buf: Vec<f32> = Vec::new();
+    for (pos, &tok_id) in prompt_ids.iter().enumerate() {
+        match gemma.forward_logits(tok_id, pos) {
+            Ok(logits) => {
+                if pos + 1 == prompt_tokens {
+                    logits_buf.extend_from_slice(logits);
+                }
+            }
+            Err(err) => {
+                gemma.reset_kv();
+                return Err(err);
+            }
+        }
+    }
+    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+    let prompt_tps = if prefill_ms > 0.0 {
+        (prompt_tokens as f64) / (prefill_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    if max_tokens == 0 {
+        let kv_stats = gemma.kv_stats();
+        return Ok((
+            NativeStreamResult {
+                text: String::new(),
+                token_ids: Vec::new(),
+                prompt_tokens,
+                prefill_ms,
+                decode_ms: 0.0,
+                prompt_tps,
+                decode_tps: 0.0,
+                finish_reason: "length".to_string(),
+                kv_stats,
+            },
+            0,
+        ));
+    }
+
+    let mut rng = SplitMix64::new(seed);
+    let mut sampling_scratch = SamplingScratch::new();
+    grammar_mask.apply_logits(&mut logits_buf, None);
+    let mut next_tok = sample_logits_with_scratch(
+        &logits_buf,
+        temperature,
+        top_k,
+        top_p,
+        &mut rng,
+        &mut sampling_scratch,
+    );
+
+    let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut decoded_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
+    let mut emitted_bytes = 0usize;
+    let mut callback_stopped = false;
+    let mut hit_stop_token = false;
+    let mut pos = prompt_tokens;
+    let decode_start = Instant::now();
+    let mut decode_steps = 0usize;
+
+    while generated_ids.len() < max_tokens {
+        if gemma.tokenizer().is_eog(next_tok) {
+            hit_stop_token = true;
+            break;
+        }
+        generated_ids.push(next_tok);
+        let is_fg_wire_special = gemma
+            .tokenizer()
+            .tokens
+            .get(next_tok as usize)
+            .is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "<start_function_call>" | "<end_function_call>" | "<escape>"
+                )
+            });
+        gemma
+            .tokenizer()
+            .decode_token_bytes(next_tok, is_fg_wire_special, &mut decoded_bytes);
+        if !emit_utf8_stream_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+            callback_stopped = true;
+            break;
+        }
+        if generated_ids.len() >= max_tokens || pos >= gemma.max_context() {
+            break;
+        }
+        let logits = match gemma.forward_logits(next_tok, pos) {
+            Ok(l) => l,
+            Err(err) => {
+                gemma.reset_kv();
+                return Err(err);
+            }
+        };
+        logits_buf.clear();
+        logits_buf.extend_from_slice(logits);
+        decode_steps += 1;
+        pos += 1;
+        let prev_tok = next_tok;
+        grammar_mask.apply_logits(&mut logits_buf, Some(prev_tok));
+        next_tok = sample_logits_with_scratch(
+            &logits_buf,
+            temperature,
+            top_k,
+            top_p,
+            &mut rng,
+            &mut sampling_scratch,
+        );
+    }
+
+    if !callback_stopped
+        && emitted_bytes < decoded_bytes.len()
+        && !emit_utf8_stream_chunks(&decoded_bytes, &mut emitted_bytes, true, on_piece)
+    {
+        callback_stopped = true;
+    }
+
+    let finish_reason = if callback_stopped {
+        "cancelled"
+    } else if hit_stop_token {
+        "stop"
+    } else {
+        "length"
+    };
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+    let decode_tps = if decode_steps > 0 && decode_ms > 0.0 {
+        (decode_steps as f64) / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let text = String::from_utf8_lossy(&decoded_bytes).into_owned();
+    let kv_stats = gemma.kv_stats();
+
+    Ok((
+        NativeStreamResult {
+            text,
+            token_ids: generated_ids,
+            prompt_tokens,
+            prefill_ms,
+            decode_ms,
+            prompt_tps,
+            decode_tps,
+            finish_reason: finish_reason.to_string(),
+            kv_stats,
+        },
+        0,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_model_generation(
+    model: &mut dyn NativeCausalModel,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    prefix_cache_active: bool,
+    mut grammar_mask: Option<FunctionGemmaCallGrammarMask>,
+    on_piece: &mut dyn FnMut(&str) -> bool,
+) -> (Result<(NativeStreamResult, usize)>, bool) {
+    if let Some(ref mut mask) = grammar_mask {
+        if let Some(custom) = model.generate_streaming_with_grammar_mask(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            prefix_cache_active,
+            mask,
+            on_piece,
+        ) {
+            return (custom, prefix_cache_active);
+        }
+        if let Some(gemma) = (model as &mut dyn std::any::Any)
+            .downcast_mut::<super::native_gemma3::NativeGemma3Engine>()
+        {
+            let res = generate_gemma3_engine_with_grammar_mask(
+                gemma,
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                mask,
+                on_piece,
+            );
+            // Direct `forward_logits` clears `cached_prompt_tokens`, so reset KV
+            // after turn completion to keep `cached_prompt_tokens.len() == live_seq_len()`.
+            return (res, false);
+        }
+    }
+
+    if prefix_cache_active {
+        (
+            model.generate_streaming_with_prefix_reuse(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                on_piece,
+            ),
+            true,
+        )
+    } else {
+        (
+            model
+                .generate_streaming(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    on_piece,
+                )
+                .map(|res| (res, 0usize)),
+            false,
+        )
     }
 }
 
@@ -1177,6 +1781,16 @@ fn run_inference_worker(
 ) {
     let prefix_cache_active = config.prefix_cache && model.supports_prefix_cache();
     let idle_timeout = config.prefix_cache_idle_timeout;
+    let fg_vocab: Option<Arc<FunctionGemmaGrammarVocab>> =
+        model.functiongemma_grammar_vocab().or_else(|| {
+            (model.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<super::native_gemma3::NativeGemma3Engine>()
+                .and_then(|gemma| {
+                    let tok = gemma.tokenizer();
+                    (tokenizer_has_functiongemma_special_tokens(tok) && !tok.eog_ids().is_empty())
+                        .then(|| Arc::new(FunctionGemmaGrammarVocab::from_tokenizer(tok)))
+                })
+        });
     let mut has_retained_prefix = false;
     let mut last_activity = Instant::now();
 
@@ -1224,11 +1838,13 @@ fn run_inference_worker(
             continue;
         }
 
-        let (prompt, primed_prefix) = build_prompt_for_job(model.as_ref(), &job);
-        let buffer_for_tool_extraction = matches!(
-            job.tool_choice,
-            NativeToolChoice::Required | NativeToolChoice::Function(_)
-        );
+        let (prompt, envelope_mode, grammar_mask, effective_max_tokens) =
+            prepare_job_prompt_and_mask(model.as_ref(), &job, fg_vocab.as_ref());
+        let buffer_for_tool_extraction =
+            matches!(
+                job.tool_choice,
+                NativeToolChoice::Required | NativeToolChoice::Function(_)
+            ) || matches!(envelope_mode, PromptEnvelopeMode::FastChipPreseeded(_));
         let job_cancel = Arc::clone(&job.cancel);
         let shutdown_flag = Arc::clone(&global_shutdown);
 
@@ -1242,29 +1858,18 @@ fn run_inference_worker(
                     }
                     true
                 };
-                let mut outcome = if prefix_cache_active {
-                    model.generate_streaming_with_prefix_reuse(
-                        &prompt,
-                        job.max_tokens,
-                        job.temperature,
-                        job.top_k,
-                        job.top_p,
-                        job.seed,
-                        &mut on_piece,
-                    )
-                } else {
-                    model
-                        .generate_streaming(
-                            &prompt,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_k,
-                            job.top_p,
-                            job.seed,
-                            &mut on_piece,
-                        )
-                        .map(|res| (res, 0usize))
-                };
+                let (mut outcome, retain_kv) = execute_model_generation(
+                    model.as_mut(),
+                    &prompt,
+                    effective_max_tokens,
+                    job.temperature,
+                    job.top_k,
+                    job.top_p,
+                    job.seed,
+                    prefix_cache_active,
+                    grammar_mask,
+                    &mut on_piece,
+                );
 
                 let was_cancelled = aborted
                     || job_cancel.load(Ordering::Acquire)
@@ -1274,7 +1879,7 @@ fn run_inference_worker(
 
                 finalize_turn_kv_and_telemetry(
                     model.as_mut(),
-                    prefix_cache_active,
+                    retain_kv,
                     &outcome,
                     was_cancelled,
                     &live_compute_backend,
@@ -1284,7 +1889,7 @@ fn run_inference_worker(
                     &mut last_activity,
                 );
 
-                prepend_primed_prefix(&mut outcome, primed_prefix.as_deref());
+                apply_envelope_completion(&mut outcome, &envelope_mode, was_cancelled);
                 let payload = outcome.map_err(|err| err.to_string());
                 let _ = reply_tx.send(payload);
             }
@@ -1308,29 +1913,18 @@ fn run_inference_worker(
                     }
                     true
                 };
-                let mut outcome = if prefix_cache_active {
-                    model.generate_streaming_with_prefix_reuse(
-                        &prompt,
-                        job.max_tokens,
-                        job.temperature,
-                        job.top_k,
-                        job.top_p,
-                        job.seed,
-                        &mut on_piece,
-                    )
-                } else {
-                    model
-                        .generate_streaming(
-                            &prompt,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_k,
-                            job.top_p,
-                            job.seed,
-                            &mut on_piece,
-                        )
-                        .map(|res| (res, 0usize))
-                };
+                let (mut outcome, retain_kv) = execute_model_generation(
+                    model.as_mut(),
+                    &prompt,
+                    effective_max_tokens,
+                    job.temperature,
+                    job.top_k,
+                    job.top_p,
+                    job.seed,
+                    prefix_cache_active,
+                    grammar_mask,
+                    &mut on_piece,
+                );
 
                 let was_cancelled = aborted
                     || job_cancel.load(Ordering::Acquire)
@@ -1340,7 +1934,7 @@ fn run_inference_worker(
 
                 finalize_turn_kv_and_telemetry(
                     model.as_mut(),
-                    prefix_cache_active,
+                    retain_kv,
                     &outcome,
                     was_cancelled,
                     &live_compute_backend,
@@ -1350,7 +1944,7 @@ fn run_inference_worker(
                     &mut last_activity,
                 );
 
-                prepend_primed_prefix(&mut outcome, primed_prefix.as_deref());
+                apply_envelope_completion(&mut outcome, &envelope_mode, was_cancelled);
                 match outcome {
                     Ok((res, hit_tokens)) => {
                         let _ = event_tx.send(StreamTokenEvent::Finished(res, hit_tokens));
@@ -1403,6 +1997,14 @@ struct ChatCompletionRequest {
     max_tokens: Option<usize>,
     #[serde(default)]
     max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    n_predict: Option<usize>,
+    #[serde(default)]
+    fast_chip: Option<bool>,
+    #[serde(default)]
+    chip_mode: Option<bool>,
+    #[serde(default)]
+    allowed_chips: Option<Vec<String>>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -1991,18 +2593,32 @@ async fn chat_completions_handler(
     let messages = normalize_input_messages(&state.meta.architecture, &req.messages);
     let tools_supplied =
         !matches!(tool_choice, NativeToolChoice::None) && has_non_empty_tools(req.tools.as_ref());
+    let fast_chip_active = req.fast_chip.unwrap_or(false) || req.chip_mode.unwrap_or(false);
     let sse_mode = match &tool_choice {
         NativeToolChoice::None => SseToolExtractionMode::Skip,
         NativeToolChoice::Required | NativeToolChoice::Function(_) => {
             SseToolExtractionMode::FullBuffer
         }
+        NativeToolChoice::Auto if fast_chip_active && tools_supplied => {
+            SseToolExtractionMode::FullBuffer
+        }
         NativeToolChoice::Auto => SseToolExtractionMode::AutoLookahead { tools_supplied },
     };
-    let max_tokens = req
+    let requested_max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS)
-        .min(state.meta.max_context.max(1));
+        .or(req.n_predict)
+        .unwrap_or(if fast_chip_active {
+            FAST_CHIP_MAX_TOKENS
+        } else {
+            DEFAULT_MAX_TOKENS
+        });
+    let max_tokens = if fast_chip_active {
+        requested_max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS)
+    } else {
+        requested_max_tokens
+    }
+    .min(state.meta.max_context.max(1));
     let temperature = req
         .temperature
         .filter(|t| t.is_finite() && *t >= 0.0)
@@ -2033,6 +2649,8 @@ async fn chat_completions_handler(
             messages,
             tools: req.tools,
             tool_choice,
+            fast_chip_active,
+            allowed_chips: req.allowed_chips,
             max_tokens,
             temperature,
             top_k,
@@ -2081,6 +2699,8 @@ async fn chat_completions_handler(
         messages,
         tools: req.tools,
         tool_choice,
+        fast_chip_active,
+        allowed_chips: req.allowed_chips,
         max_tokens,
         temperature,
         top_k,
@@ -3192,6 +3812,1904 @@ pub async fn spawn_native_openai_server_with_config(
         job_tx: Some(job_tx),
         worker_shutdown,
     })
+}
+
+// ============================================================================
+// FunctionGemma Wire-Syntax & <=2-Token Fast-Chip Constrained Grammar Mask
+// ============================================================================
+
+const FG_CALL_HEADER: &[u8] = b"<start_function_call>call:";
+const FG_END_TAG: &[u8] = b"<end_function_call>";
+const FG_ESCAPE_TAG: &[u8] = b"<escape>";
+const MAX_FG_DEPTH: usize = 32;
+const MAX_FG_IDENT_LEN: usize = 64;
+const FG_RECENT_TAIL_CAP: usize = 32;
+
+const FG_FLAG_EOG: u8 = 1 << 0;
+const FG_FLAG_FORBIDDEN: u8 = 1 << 1;
+const FG_FLAG_ESCAPE_BODY_SAFE: u8 = 1 << 2;
+
+/// Malformed XML/escape hybrid substrings unconditionally forbidden anywhere in
+/// FunctionGemma output (both within single tokens and split across BPE token boundaries).
+const FG_FORBIDDEN_HYBRID_SUBSTRINGS: &[&[u8]] = &[
+    b"</escape>",
+    b"</function>",
+    b"</function_call>",
+    b"<tool_call>",
+    b"</tool_call>",
+    b"<function=",
+    b"<|tool_call_begin|>",
+    b"<start_of_turn>",
+    b"<end_of_turn>",
+    b"<start_function_declaration>",
+    b"<end_function_declaration>",
+    b"<start_function_response>",
+    b"<end_function_response>",
+];
+
+/// Control tags forbidden inside `<escape>...<escape>` string literals, JSON-quoted
+/// strings, and plain-text abstention replies.
+const FG_FORBIDDEN_IN_TEXT_OR_STRING: &[&[u8]] =
+    &[b"<start_function_call>", b"<end_function_call>"];
+
+/// Honest runtime telemetry recorded by [`FunctionGemmaCallGrammarMask`] (`AGENTS.md` Rule 3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionGemmaGrammarStats {
+    /// Total decode steps evaluated by the grammar mask.
+    pub total_steps: usize,
+    /// Steps where at least one forbidden token was masked to `-inf`.
+    pub masked_steps: usize,
+    /// Steps where `declared_tools` / `allowed_tools` prefix constraints were active.
+    pub tool_constrained_steps: usize,
+    /// Steps where `<=2`-token `fast_chip` / `chip_mode` enum constraints were active.
+    pub chip_constrained_steps: usize,
+    /// Steps where the model's unconstrained argmax token was blocked and redirected.
+    pub top1_overrides: usize,
+    /// Steps where masking would have left zero finite logits and fail-open triggered.
+    pub fail_open_steps: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FgTokenMeta {
+    start: u32,
+    len: u16,
+    flags: u8,
+}
+
+/// Precomputed vocabulary piece table for [`FunctionGemmaCallGrammarMask`], built once per
+/// loaded FunctionGemma / Gemma 3 GGUF model and shared across requests via [`Arc`].
+#[derive(Debug)]
+pub struct FunctionGemmaGrammarVocab {
+    bytes_arena: Vec<u8>,
+    meta: Vec<FgTokenMeta>,
+    eog_ids: Vec<u32>,
+    tokens_by_first_byte: Box<[Vec<u32>; 256]>,
+    escape_safe_bits: Vec<u64>,
+    non_escape_plain_tokens: Vec<u32>,
+}
+
+impl FunctionGemmaGrammarVocab {
+    /// Precompute decoded UTF-8 byte pieces and first-byte buckets from a loaded
+    /// [`super::gguf_loader::GgufTokenizer`].
+    ///
+    /// Preserves FunctionGemma wire delimiter tokens (`` `<start_function_call>` ``,
+    /// `` `<end_function_call>` ``, `` `<escape>` ``) even when marked as control tokens
+    /// in GGUF metadata, while blocking non-EOG control/unused tokens (`<bos>`, `<pad>`,
+    /// `<start_of_turn>`, `<unused*>`).
+    pub fn from_tokenizer(tokenizer: &super::gguf_loader::GgufTokenizer) -> Self {
+        let vocab_size = tokenizer.vocab_size();
+        let mut pieces: Vec<Vec<u8>> = Vec::with_capacity(vocab_size);
+        let mut control_ids: Vec<u32> = Vec::new();
+        let mut eog_ids: Vec<u32> = Vec::new();
+        let mut scratch = Vec::with_capacity(32);
+
+        for idx in 0..vocab_size {
+            let tid = idx as u32;
+            let is_eog = tokenizer.is_eog(tid);
+            if is_eog {
+                eog_ids.push(tid);
+            }
+            let raw_piece = tokenizer.tokens.get(idx).map(String::as_str).unwrap_or("");
+            let is_fg_wire_special = matches!(
+                raw_piece,
+                "<start_function_call>" | "<end_function_call>" | "<escape>"
+            );
+            let ttype = tokenizer
+                .token_types
+                .get(idx)
+                .copied()
+                .unwrap_or(super::gguf_loader::TOKEN_TYPE_NORMAL);
+
+            scratch.clear();
+            if is_fg_wire_special {
+                scratch.extend_from_slice(raw_piece.as_bytes());
+            } else {
+                if !is_eog
+                    && (ttype == super::gguf_loader::TOKEN_TYPE_CONTROL
+                        || ttype == super::gguf_loader::TOKEN_TYPE_UNUSED)
+                {
+                    control_ids.push(tid);
+                }
+                tokenizer.decode_token_bytes(tid, false, &mut scratch);
+            }
+            pieces.push(scratch.clone());
+        }
+
+        Self::from_pieces(pieces, eog_ids, control_ids)
+    }
+
+    /// Construct a precomputed vocabulary table directly from decoded byte pieces
+    /// (for deterministic hermetic unit tests without loading a full GGUF file).
+    pub fn from_pieces(pieces: Vec<Vec<u8>>, eog_ids: Vec<u32>, control_ids: Vec<u32>) -> Self {
+        let vocab_size = pieces.len();
+        let eog_set: HashSet<u32> = eog_ids.iter().copied().collect();
+        let ctrl_set: HashSet<u32> = control_ids.iter().copied().collect();
+
+        let total_bytes: usize = pieces.iter().map(Vec::len).sum();
+        let mut bytes_arena = Vec::with_capacity(total_bytes);
+        let mut meta = Vec::with_capacity(vocab_size);
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 256];
+        let mut escape_safe_bits = vec![0u64; vocab_size.div_ceil(64)];
+        let mut non_escape_plain_tokens = Vec::with_capacity(vocab_size / 8);
+        let mut lower_buf = Vec::with_capacity(64);
+
+        for (idx, piece) in pieces.iter().enumerate() {
+            let tid = idx as u32;
+            let start = bytes_arena.len() as u32;
+            let len = piece.len().min(u16::MAX as usize) as u16;
+            let slice = &piece[..len as usize];
+            bytes_arena.extend_from_slice(slice);
+
+            let is_eog = eog_set.contains(&tid);
+            let is_ctrl = ctrl_set.contains(&tid);
+            let mut flags = 0u8;
+            if is_eog {
+                flags |= FG_FLAG_EOG;
+            }
+
+            let forbidden = if is_eog {
+                false
+            } else if is_ctrl || slice.is_empty() {
+                true
+            } else {
+                fg_piece_is_globally_forbidden(slice, &mut lower_buf)
+            };
+
+            if forbidden {
+                flags |= FG_FLAG_FORBIDDEN;
+            } else if !is_eog && !slice.is_empty() {
+                if fg_piece_is_escape_body_safe(slice) {
+                    flags |= FG_FLAG_ESCAPE_BODY_SAFE;
+                    escape_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
+                } else {
+                    non_escape_plain_tokens.push(tid);
+                }
+                buckets[slice[0] as usize].push(tid);
+            }
+
+            meta.push(FgTokenMeta { start, len, flags });
+        }
+
+        let tokens_by_first_byte: Box<[Vec<u32>; 256]> = buckets
+            .into_boxed_slice()
+            .try_into()
+            .expect("exactly 256 byte buckets");
+
+        Self {
+            bytes_arena,
+            meta,
+            eog_ids,
+            tokens_by_first_byte,
+            escape_safe_bits,
+            non_escape_plain_tokens,
+        }
+    }
+
+    /// Total vocabulary size covered by this precomputed table.
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.meta.len()
+    }
+
+    /// Recognized end-of-generation token IDs.
+    #[inline]
+    pub fn eog_ids(&self) -> &[u32] {
+        &self.eog_ids
+    }
+
+    #[inline]
+    fn token_bytes(&self, tid: u32) -> &[u8] {
+        let m = self.meta[tid as usize];
+        let start = m.start as usize;
+        &self.bytes_arena[start..start + m.len as usize]
+    }
+}
+
+#[inline]
+fn fg_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn fg_piece_is_globally_forbidden(bytes: &[u8], lower_buf: &mut Vec<u8>) -> bool {
+    for &b in bytes {
+        if b == 0x7F || (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) {
+            return true;
+        }
+    }
+    lower_buf.clear();
+    lower_buf.extend(bytes.iter().map(u8::to_ascii_lowercase));
+    FG_FORBIDDEN_HYBRID_SUBSTRINGS
+        .iter()
+        .any(|pat| fg_contains_subslice(lower_buf, pat))
+}
+
+fn fg_piece_is_escape_body_safe(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || std::str::from_utf8(bytes).is_err() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b != b'<' && b != 0x7F && (b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t')))
+}
+
+/// Configuration for `<50ms` pre-seeded FunctionGemma fast-chip / enum selection
+/// (`max_tokens <= 2` / `n_predict <= 2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastChipConfig {
+    /// Allowed chip identifiers or enum values.
+    pub allowed_chips: Vec<String>,
+    /// Hard completion-token budget, clamped to `1..=FAST_CHIP_MAX_TOKENS` (`<= 2`).
+    pub max_tokens: usize,
+}
+
+impl FastChipConfig {
+    /// Build a fast-chip configuration clamping `max_tokens` into `1..=2`.
+    pub fn new(allowed_chips: Vec<String>, max_tokens: usize) -> Self {
+        Self {
+            allowed_chips,
+            max_tokens: max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS),
+        }
+    }
+}
+
+/// Format a pre-seeded FunctionGemma prompt whose model turn ends with
+/// `` `<start_function_call>call:<tool_name>{<arg_key>:<escape>` `` so KV prefix
+/// caching leaves only `n_predict <= 2` chip-ID tokens to decode under `<50ms`.
+pub fn format_fast_chip_preseeded_prompt(
+    arch: &str,
+    messages: &[NativeChatMessage],
+    tools: Option<&Value>,
+    tool_name: &str,
+    arg_key: &str,
+) -> (String, String) {
+    let mut prompt = format_chat_prompt_for_arch(arch, messages, tools);
+    let prefix = format!("<start_function_call>call:{tool_name}{{{arg_key}:<escape>");
+    prompt.push_str(&prefix);
+    (prompt, prefix)
+}
+
+/// Reassemble a complete FunctionGemma wire envelope from a pre-seeded call prefix
+/// and a `<=2`-token chip output, appending closing `` `<escape>}<end_function_call>` ``
+/// if not already closed.
+pub fn complete_fast_chip_envelope(preseeded_prefix: &str, chip_output: &str) -> String {
+    let trimmed = chip_output.trim();
+    if let Some(chip_only) = trimmed.strip_suffix("<escape>}<end_function_call>") {
+        format!("{preseeded_prefix}{chip_only}<escape>}}<end_function_call>")
+    } else if let Some(chip_only) = trimmed.strip_suffix("<escape>") {
+        format!("{preseeded_prefix}{chip_only}<escape>}}<end_function_call>")
+    } else {
+        format!("{preseeded_prefix}{trimmed}<escape>}}<end_function_call>")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgObjExpect {
+    KeyOrClose,
+    KeyOnly,
+    Colon,
+    Value,
+    CommaOrClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgArrExpect {
+    ValueOrClose,
+    ValueOnly,
+    CommaOrClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgContainerFrame {
+    Object(FgObjExpect),
+    Array(FgArrExpect),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgNumState {
+    AfterMinus,
+    AfterZero,
+    InInt,
+    AfterDot,
+    InFrac,
+    AfterExp,
+    AfterExpSign,
+    InExp,
+}
+
+impl FgNumState {
+    #[inline]
+    const fn is_complete(self) -> bool {
+        matches!(
+            self,
+            Self::AfterZero | Self::InInt | Self::InFrac | Self::InExp
+        )
+    }
+
+    #[inline]
+    const fn step(self, b: u8) -> Option<Self> {
+        match self {
+            Self::AfterMinus => match b {
+                b'0' => Some(Self::AfterZero),
+                b'1'..=b'9' => Some(Self::InInt),
+                _ => None,
+            },
+            Self::AfterZero => match b {
+                b'.' => Some(Self::AfterDot),
+                b'e' | b'E' => Some(Self::AfterExp),
+                _ => None,
+            },
+            Self::InInt => match b {
+                b'0'..=b'9' => Some(Self::InInt),
+                b'.' => Some(Self::AfterDot),
+                b'e' | b'E' => Some(Self::AfterExp),
+                _ => None,
+            },
+            Self::AfterDot => match b {
+                b'0'..=b'9' => Some(Self::InFrac),
+                _ => None,
+            },
+            Self::InFrac => match b {
+                b'0'..=b'9' => Some(Self::InFrac),
+                b'e' | b'E' => Some(Self::AfterExp),
+                _ => None,
+            },
+            Self::AfterExp => match b {
+                b'+' | b'-' => Some(Self::AfterExpSign),
+                b'0'..=b'9' => Some(Self::InExp),
+                _ => None,
+            },
+            Self::AfterExpSign | Self::InExp => match b {
+                b'0'..=b'9' => Some(Self::InExp),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgScalarState {
+    None,
+    InUnquotedKey {
+        len: u8,
+    },
+    OpeningEscape {
+        is_key: bool,
+        pos: u8,
+    },
+    InEscapeString {
+        is_key: bool,
+        escape_match_len: u8,
+    },
+    InJsonString {
+        is_key: bool,
+        escaped: bool,
+        unicode_rem: u8,
+    },
+    InNumber(FgNumState),
+    InLiteral {
+        target: &'static [u8],
+        pos: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgPhase {
+    BeforeTurnStart,
+    InCallHeader {
+        pos: u8,
+    },
+    InToolName {
+        len: u8,
+    },
+    InArgs,
+    InEndTag {
+        pos: u8,
+    },
+    AfterCallEnd,
+    PlainTextAbstention {
+        has_non_ws: bool,
+        bare_call_state: u8,
+    },
+    FastChip {
+        len: u8,
+        tokens_used: u8,
+        escape_close_pos: u8,
+        finished: bool,
+    },
+}
+
+struct FgGrammarPolicy<'a> {
+    allowed_names: &'a [Vec<u8>],
+    allow_abstention: bool,
+    allow_tool_calls: bool,
+    allow_multiple_calls: bool,
+    fast_chip_max_tokens: Option<u8>,
+}
+
+impl FgGrammarPolicy<'_> {
+    #[inline]
+    fn is_exact_allowed(&self, candidate: &[u8]) -> bool {
+        !candidate.is_empty()
+            && self
+                .allowed_names
+                .iter()
+                .any(|name| name.as_slice() == candidate)
+    }
+
+    #[inline]
+    fn has_allowed_prefix(&self, prefix: &[u8], next_byte: u8) -> bool {
+        self.allowed_names.iter().any(|name| {
+            name.len() > prefix.len()
+                && &name[..prefix.len()] == prefix
+                && name[prefix.len()] == next_byte
+        })
+    }
+
+    #[inline]
+    fn has_longer_prefix(&self, prefix: &[u8]) -> bool {
+        self.allowed_names
+            .iter()
+            .any(|name| name.len() > prefix.len() && &name[..prefix.len()] == prefix)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FgCallGrammarState {
+    phase: FgPhase,
+    stack: [FgContainerFrame; MAX_FG_DEPTH],
+    depth: u8,
+    scalar: FgScalarState,
+    ident_buf: [u8; MAX_FG_IDENT_LEN],
+    utf8_rem: u8,
+    utf8_min_cont: u8,
+    utf8_max_cont: u8,
+    last_was_space: bool,
+    recent_lower: [u8; FG_RECENT_TAIL_CAP],
+    recent_len: u8,
+}
+
+impl FgCallGrammarState {
+    const fn new_standard() -> Self {
+        Self {
+            phase: FgPhase::BeforeTurnStart,
+            stack: [FgContainerFrame::Object(FgObjExpect::KeyOrClose); MAX_FG_DEPTH],
+            depth: 0,
+            scalar: FgScalarState::None,
+            ident_buf: [0u8; MAX_FG_IDENT_LEN],
+            utf8_rem: 0,
+            utf8_min_cont: 0x80,
+            utf8_max_cont: 0xBF,
+            last_was_space: false,
+            recent_lower: [0u8; FG_RECENT_TAIL_CAP],
+            recent_len: 0,
+        }
+    }
+
+    const fn new_fast_chip() -> Self {
+        let mut s = Self::new_standard();
+        s.phase = FgPhase::FastChip {
+            len: 0,
+            tokens_used: 0,
+            escape_close_pos: 0,
+            finished: false,
+        };
+        s
+    }
+
+    #[inline]
+    fn is_eog_allowed(&self, policy: &FgGrammarPolicy<'_>) -> bool {
+        if self.utf8_rem != 0 {
+            return false;
+        }
+        match self.phase {
+            FgPhase::AfterCallEnd => true,
+            FgPhase::PlainTextAbstention { has_non_ws, .. } => has_non_ws,
+            FgPhase::FastChip {
+                len,
+                escape_close_pos,
+                finished,
+                ..
+            } => {
+                finished
+                    || (escape_close_pos == 0
+                        && policy.is_exact_allowed(&self.ident_buf[..len as usize]))
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn should_force_eog_now(&self, policy: &FgGrammarPolicy<'_>) -> bool {
+        match self.phase {
+            FgPhase::AfterCallEnd => !policy.allow_multiple_calls,
+            FgPhase::FastChip {
+                len,
+                tokens_used,
+                escape_close_pos,
+                finished,
+            } => {
+                if finished {
+                    return true;
+                }
+                let max_tok = policy.fast_chip_max_tokens.unwrap_or(2);
+                if tokens_used >= max_tok {
+                    return true;
+                }
+                escape_close_pos == 0
+                    && policy.is_exact_allowed(&self.ident_buf[..len as usize])
+                    && !policy.has_longer_prefix(&self.ident_buf[..len as usize])
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_plain_escape_body_ready(&self) -> bool {
+        matches!(self.phase, FgPhase::InArgs)
+            && matches!(
+                self.scalar,
+                FgScalarState::InEscapeString {
+                    escape_match_len: 0,
+                    ..
+                }
+            )
+            && self.utf8_rem == 0
+            && !self.recent_lower[..self.recent_len as usize].contains(&b'<')
+    }
+
+    fn push_recent_and_check(&mut self, b: u8, check_text_tags: bool, forbid_escape: bool) -> bool {
+        let lb = b.to_ascii_lowercase();
+        if (self.recent_len as usize) < FG_RECENT_TAIL_CAP {
+            self.recent_lower[self.recent_len as usize] = lb;
+            self.recent_len += 1;
+        } else {
+            self.recent_lower.copy_within(1..FG_RECENT_TAIL_CAP, 0);
+            self.recent_lower[FG_RECENT_TAIL_CAP - 1] = lb;
+        }
+        let tail = &self.recent_lower[..self.recent_len as usize];
+        if FG_FORBIDDEN_HYBRID_SUBSTRINGS
+            .iter()
+            .any(|pat| tail.len() >= pat.len() && &tail[tail.len() - pat.len()..] == *pat)
+        {
+            return false;
+        }
+        if check_text_tags
+            && FG_FORBIDDEN_IN_TEXT_OR_STRING
+                .iter()
+                .any(|pat| tail.len() >= pat.len() && &tail[tail.len() - pat.len()..] == *pat)
+        {
+            return false;
+        }
+        if forbid_escape
+            && tail.len() >= FG_ESCAPE_TAG.len()
+            && &tail[tail.len() - FG_ESCAPE_TAG.len()..] == FG_ESCAPE_TAG
+        {
+            return false;
+        }
+        true
+    }
+
+    fn step_utf8_text_byte(&mut self, b: u8, allow_newlines: bool) -> Option<bool> {
+        if self.utf8_rem > 0 {
+            if !(self.utf8_min_cont..=self.utf8_max_cont).contains(&b) {
+                return Some(false);
+            }
+            self.utf8_rem -= 1;
+            self.utf8_min_cont = 0x80;
+            self.utf8_max_cont = 0xBF;
+            return Some(true);
+        }
+        match b {
+            0x00..=0x1F => {
+                if allow_newlines && matches!(b, b'\n' | b'\r' | b'\t') {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            0x7F => Some(false),
+            0x20..=0x7E => None,
+            0xC2..=0xDF => {
+                self.utf8_rem = 1;
+                self.utf8_min_cont = 0x80;
+                self.utf8_max_cont = 0xBF;
+                Some(true)
+            }
+            0xE0 => {
+                self.utf8_rem = 2;
+                self.utf8_min_cont = 0xA0;
+                self.utf8_max_cont = 0xBF;
+                Some(true)
+            }
+            0xE1..=0xEC | 0xEE..=0xEF => {
+                self.utf8_rem = 2;
+                self.utf8_min_cont = 0x80;
+                self.utf8_max_cont = 0xBF;
+                Some(true)
+            }
+            0xED => {
+                self.utf8_rem = 2;
+                self.utf8_min_cont = 0x80;
+                self.utf8_max_cont = 0x9F;
+                Some(true)
+            }
+            0xF0 => {
+                self.utf8_rem = 3;
+                self.utf8_min_cont = 0x90;
+                self.utf8_max_cont = 0xBF;
+                Some(true)
+            }
+            0xF1..=0xF3 => {
+                self.utf8_rem = 3;
+                self.utf8_min_cont = 0x80;
+                self.utf8_max_cont = 0xBF;
+                Some(true)
+            }
+            0xF4 => {
+                self.utf8_rem = 3;
+                self.utf8_min_cont = 0x80;
+                self.utf8_max_cont = 0x8F;
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    fn feed_bytes(&mut self, bytes: &[u8], policy: &FgGrammarPolicy<'_>) -> bool {
+        for &b in bytes {
+            if !self.feed_byte(b, policy) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn feed_byte(&mut self, b: u8, policy: &FgGrammarPolicy<'_>) -> bool {
+        match self.phase {
+            FgPhase::BeforeTurnStart => {
+                if b == FG_CALL_HEADER[0] {
+                    if !policy.allow_tool_calls || policy.allowed_names.is_empty() {
+                        return false;
+                    }
+                    if !self.push_recent_and_check(b, false, false) {
+                        return false;
+                    }
+                    self.phase = FgPhase::InCallHeader { pos: 1 };
+                    true
+                } else if policy.allow_abstention {
+                    self.phase = FgPhase::PlainTextAbstention {
+                        has_non_ws: false,
+                        bare_call_state: 0,
+                    };
+                    self.feed_plain_text_byte(b)
+                } else {
+                    false
+                }
+            }
+            FgPhase::InCallHeader { pos } => {
+                if !self.push_recent_and_check(b, false, false) {
+                    return false;
+                }
+                let idx = pos as usize;
+                if idx >= FG_CALL_HEADER.len() || b != FG_CALL_HEADER[idx] {
+                    return false;
+                }
+                let next_pos = pos + 1;
+                if (next_pos as usize) == FG_CALL_HEADER.len() {
+                    self.phase = FgPhase::InToolName { len: 0 };
+                } else {
+                    self.phase = FgPhase::InCallHeader { pos: next_pos };
+                }
+                true
+            }
+            FgPhase::InToolName { len } => {
+                if !self.push_recent_and_check(b, false, false) {
+                    return false;
+                }
+                let cur_len = len as usize;
+                if b == b'{' {
+                    if !policy.is_exact_allowed(&self.ident_buf[..cur_len]) {
+                        return false;
+                    }
+                    self.stack[0] = FgContainerFrame::Object(FgObjExpect::KeyOrClose);
+                    self.depth = 1;
+                    self.scalar = FgScalarState::None;
+                    self.last_was_space = false;
+                    self.phase = FgPhase::InArgs;
+                    return true;
+                }
+                let valid_char = if cur_len == 0 {
+                    b.is_ascii_alphabetic() || b == b'_'
+                } else {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                };
+                if !valid_char
+                    || cur_len >= MAX_FG_IDENT_LEN
+                    || !policy.has_allowed_prefix(&self.ident_buf[..cur_len], b)
+                {
+                    return false;
+                }
+                self.ident_buf[cur_len] = b;
+                self.phase = FgPhase::InToolName { len: len + 1 };
+                true
+            }
+            FgPhase::InArgs => self.feed_args_byte(b),
+            FgPhase::InEndTag { pos } => {
+                if !self.push_recent_and_check(b, false, false) {
+                    return false;
+                }
+                let idx = pos as usize;
+                if idx >= FG_END_TAG.len() || b != FG_END_TAG[idx] {
+                    return false;
+                }
+                let next_pos = pos + 1;
+                if (next_pos as usize) == FG_END_TAG.len() {
+                    self.recent_len = 0;
+                    self.phase = FgPhase::AfterCallEnd;
+                } else {
+                    self.phase = FgPhase::InEndTag { pos: next_pos };
+                }
+                true
+            }
+            FgPhase::AfterCallEnd => {
+                if policy.allow_multiple_calls
+                    && policy.allow_tool_calls
+                    && !policy.allowed_names.is_empty()
+                    && b == FG_CALL_HEADER[0]
+                {
+                    if !self.push_recent_and_check(b, false, false) {
+                        return false;
+                    }
+                    self.phase = FgPhase::InCallHeader { pos: 1 };
+                    true
+                } else {
+                    false
+                }
+            }
+            FgPhase::PlainTextAbstention { .. } => self.feed_plain_text_byte(b),
+            FgPhase::FastChip {
+                len,
+                tokens_used,
+                escape_close_pos,
+                finished,
+            } => {
+                if finished {
+                    return false;
+                }
+                if !self.push_recent_and_check(b, true, false) {
+                    return false;
+                }
+                if escape_close_pos > 0 {
+                    let idx = escape_close_pos as usize;
+                    if idx >= FG_ESCAPE_TAG.len() || b != FG_ESCAPE_TAG[idx] {
+                        return false;
+                    }
+                    let next_pos = escape_close_pos + 1;
+                    let now_finished = (next_pos as usize) == FG_ESCAPE_TAG.len();
+                    self.phase = FgPhase::FastChip {
+                        len,
+                        tokens_used,
+                        escape_close_pos: next_pos,
+                        finished: now_finished,
+                    };
+                    return true;
+                }
+                let cur_len = len as usize;
+                if b == b'<' && policy.is_exact_allowed(&self.ident_buf[..cur_len]) {
+                    self.phase = FgPhase::FastChip {
+                        len,
+                        tokens_used,
+                        escape_close_pos: 1,
+                        finished: false,
+                    };
+                    return true;
+                }
+                if cur_len >= MAX_FG_IDENT_LEN
+                    || !policy.has_allowed_prefix(&self.ident_buf[..cur_len], b)
+                {
+                    return false;
+                }
+                self.ident_buf[cur_len] = b;
+                self.phase = FgPhase::FastChip {
+                    len: len + 1,
+                    tokens_used,
+                    escape_close_pos: 0,
+                    finished: false,
+                };
+                true
+            }
+        }
+    }
+
+    fn feed_plain_text_byte(&mut self, b: u8) -> bool {
+        let FgPhase::PlainTextAbstention {
+            mut has_non_ws,
+            mut bare_call_state,
+        } = self.phase
+        else {
+            return false;
+        };
+        if !self.push_recent_and_check(b, true, true) {
+            return false;
+        }
+        if let Some(utf8_ok) = self.step_utf8_text_byte(b, true) {
+            if utf8_ok {
+                has_non_ws = true;
+                bare_call_state = 7;
+                self.phase = FgPhase::PlainTextAbstention {
+                    has_non_ws,
+                    bare_call_state,
+                };
+            }
+            return utf8_ok;
+        }
+
+        if !b.is_ascii_whitespace() {
+            has_non_ws = true;
+        }
+
+        // Prevent bare `call:<name>{` wire leaks during plain-text abstention while
+        // permitting normal English usage like "You can call the API".
+        let is_ident = b.is_ascii_alphanumeric() || b == b'_';
+        bare_call_state = match bare_call_state {
+            0 => {
+                if b == b'c' {
+                    1
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            1 => {
+                if b == b'a' {
+                    2
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            2 => {
+                if b == b'l' {
+                    3
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            3 => {
+                if b == b'l' {
+                    4
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            4 => {
+                if b == b':' {
+                    5
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            5 => {
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    6
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            6 => {
+                if b == b'{' {
+                    return false;
+                } else if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    6
+                } else if b == b' ' {
+                    8
+                } else {
+                    0
+                }
+            }
+            8 => {
+                if b == b'{' {
+                    return false;
+                } else if b == b' ' {
+                    8
+                } else if b == b'c' {
+                    1
+                } else if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+            _ => {
+                if is_ident {
+                    7
+                } else {
+                    0
+                }
+            }
+        };
+
+        self.phase = FgPhase::PlainTextAbstention {
+            has_non_ws,
+            bare_call_state,
+        };
+        true
+    }
+
+    fn feed_args_byte(&mut self, b: u8) -> bool {
+        match self.scalar {
+            FgScalarState::InEscapeString {
+                is_key,
+                escape_match_len,
+            } => {
+                if !self.push_recent_and_check(b, true, false) {
+                    return false;
+                }
+                if let Some(utf8_ok) = self.step_utf8_text_byte(b, true) {
+                    if utf8_ok {
+                        self.scalar = FgScalarState::InEscapeString {
+                            is_key,
+                            escape_match_len: 0,
+                        };
+                    }
+                    return utf8_ok;
+                }
+                let next_match = if b == FG_ESCAPE_TAG[escape_match_len as usize] {
+                    escape_match_len + 1
+                } else if b == b'<' {
+                    1
+                } else {
+                    0
+                };
+                if (next_match as usize) == FG_ESCAPE_TAG.len() {
+                    self.scalar = FgScalarState::None;
+                    self.last_was_space = false;
+                    self.recent_len = 0;
+                    if is_key {
+                        self.set_top_object_expect(FgObjExpect::Colon);
+                    } else {
+                        self.after_value();
+                    }
+                } else {
+                    self.scalar = FgScalarState::InEscapeString {
+                        is_key,
+                        escape_match_len: next_match,
+                    };
+                }
+                true
+            }
+            FgScalarState::OpeningEscape { is_key, pos } => {
+                if !self.push_recent_and_check(b, false, false) {
+                    return false;
+                }
+                let idx = pos as usize;
+                if idx >= FG_ESCAPE_TAG.len() || b != FG_ESCAPE_TAG[idx] {
+                    return false;
+                }
+                let next_pos = pos + 1;
+                if (next_pos as usize) == FG_ESCAPE_TAG.len() {
+                    self.recent_len = 0;
+                    self.scalar = FgScalarState::InEscapeString {
+                        is_key,
+                        escape_match_len: 0,
+                    };
+                } else {
+                    self.scalar = FgScalarState::OpeningEscape {
+                        is_key,
+                        pos: next_pos,
+                    };
+                }
+                true
+            }
+            FgScalarState::InJsonString {
+                is_key,
+                escaped,
+                unicode_rem,
+            } => {
+                if !self.push_recent_and_check(b, true, true) {
+                    return false;
+                }
+                if let Some(utf8_ok) = self.step_utf8_text_byte(b, false) {
+                    if !utf8_ok || escaped || unicode_rem > 0 {
+                        return false;
+                    }
+                    return true;
+                }
+                if unicode_rem > 0 {
+                    if !b.is_ascii_hexdigit() {
+                        return false;
+                    }
+                    self.scalar = FgScalarState::InJsonString {
+                        is_key,
+                        escaped: false,
+                        unicode_rem: unicode_rem - 1,
+                    };
+                    return true;
+                }
+                if escaped {
+                    match b {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.scalar = FgScalarState::InJsonString {
+                                is_key,
+                                escaped: false,
+                                unicode_rem: 0,
+                            };
+                            true
+                        }
+                        b'u' => {
+                            self.scalar = FgScalarState::InJsonString {
+                                is_key,
+                                escaped: false,
+                                unicode_rem: 4,
+                            };
+                            true
+                        }
+                        _ => false,
+                    }
+                } else if b == b'\\' {
+                    self.scalar = FgScalarState::InJsonString {
+                        is_key,
+                        escaped: true,
+                        unicode_rem: 0,
+                    };
+                    true
+                } else if b == b'"' {
+                    self.scalar = FgScalarState::None;
+                    self.last_was_space = false;
+                    if is_key {
+                        self.set_top_object_expect(FgObjExpect::Colon);
+                    } else {
+                        self.after_value();
+                    }
+                    true
+                } else {
+                    true
+                }
+            }
+            FgScalarState::InUnquotedKey { len } => {
+                if !self.push_recent_and_check(b, false, false) {
+                    return false;
+                }
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    if (len as usize) >= MAX_FG_IDENT_LEN {
+                        return false;
+                    }
+                    self.scalar = FgScalarState::InUnquotedKey { len: len + 1 };
+                    true
+                } else if b == b':' {
+                    self.scalar = FgScalarState::None;
+                    self.last_was_space = false;
+                    self.set_top_object_expect(FgObjExpect::Value);
+                    true
+                } else if b == b' ' {
+                    self.scalar = FgScalarState::None;
+                    self.last_was_space = true;
+                    self.set_top_object_expect(FgObjExpect::Colon);
+                    true
+                } else {
+                    false
+                }
+            }
+            FgScalarState::InNumber(num_state) => {
+                if let Some(next_num) = num_state.step(b) {
+                    if !self.push_recent_and_check(b, false, false) {
+                        return false;
+                    }
+                    self.scalar = FgScalarState::InNumber(next_num);
+                    return true;
+                }
+                if !num_state.is_complete() {
+                    return false;
+                }
+                self.scalar = FgScalarState::None;
+                self.last_was_space = false;
+                self.after_value();
+                self.feed_args_structural(b)
+            }
+            FgScalarState::InLiteral { target, pos } => {
+                if !self.push_recent_and_check(b, false, false) {
+                    return false;
+                }
+                let idx = pos as usize;
+                if idx >= target.len() || b != target[idx] {
+                    return false;
+                }
+                let next_pos = pos + 1;
+                if (next_pos as usize) == target.len() {
+                    self.scalar = FgScalarState::None;
+                    self.last_was_space = false;
+                    self.after_value();
+                } else {
+                    self.scalar = FgScalarState::InLiteral {
+                        target,
+                        pos: next_pos,
+                    };
+                }
+                true
+            }
+            FgScalarState::None => self.feed_args_structural(b),
+        }
+    }
+
+    fn feed_args_structural(&mut self, b: u8) -> bool {
+        if !self.push_recent_and_check(b, false, false) {
+            return false;
+        }
+        if b == b' ' {
+            if self.last_was_space {
+                return false;
+            }
+            self.last_was_space = true;
+            return true;
+        }
+        self.last_was_space = false;
+        if self.depth == 0 {
+            return false;
+        }
+        let top = self.stack[self.depth as usize - 1];
+        match top {
+            FgContainerFrame::Object(expect) => match expect {
+                FgObjExpect::KeyOrClose => {
+                    if b == b'}' {
+                        self.pop_container()
+                    } else {
+                        self.start_object_key(b)
+                    }
+                }
+                FgObjExpect::KeyOnly => self.start_object_key(b),
+                FgObjExpect::Colon => {
+                    if b == b':' {
+                        self.set_top_object_expect(FgObjExpect::Value);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                FgObjExpect::Value => self.start_value(b),
+                FgObjExpect::CommaOrClose => match b {
+                    b',' => {
+                        self.set_top_object_expect(FgObjExpect::KeyOnly);
+                        true
+                    }
+                    b'}' => self.pop_container(),
+                    _ => false,
+                },
+            },
+            FgContainerFrame::Array(expect) => match expect {
+                FgArrExpect::ValueOrClose => {
+                    if b == b']' {
+                        self.pop_container()
+                    } else {
+                        self.start_value(b)
+                    }
+                }
+                FgArrExpect::ValueOnly => self.start_value(b),
+                FgArrExpect::CommaOrClose => match b {
+                    b',' => {
+                        self.stack[self.depth as usize - 1] =
+                            FgContainerFrame::Array(FgArrExpect::ValueOnly);
+                        true
+                    }
+                    b']' => self.pop_container(),
+                    _ => false,
+                },
+            },
+        }
+    }
+
+    fn start_object_key(&mut self, b: u8) -> bool {
+        if b.is_ascii_alphabetic() || b == b'_' {
+            self.scalar = FgScalarState::InUnquotedKey { len: 1 };
+            true
+        } else if b == b'<' {
+            self.scalar = FgScalarState::OpeningEscape {
+                is_key: true,
+                pos: 1,
+            };
+            true
+        } else if b == b'"' {
+            self.scalar = FgScalarState::InJsonString {
+                is_key: true,
+                escaped: false,
+                unicode_rem: 0,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_value(&mut self, b: u8) -> bool {
+        match b {
+            b'<' => {
+                self.scalar = FgScalarState::OpeningEscape {
+                    is_key: false,
+                    pos: 1,
+                };
+                true
+            }
+            b'"' => {
+                self.scalar = FgScalarState::InJsonString {
+                    is_key: false,
+                    escaped: false,
+                    unicode_rem: 0,
+                };
+                true
+            }
+            b'{' => self.push_container(FgContainerFrame::Object(FgObjExpect::KeyOrClose)),
+            b'[' => self.push_container(FgContainerFrame::Array(FgArrExpect::ValueOrClose)),
+            b'-' => {
+                self.scalar = FgScalarState::InNumber(FgNumState::AfterMinus);
+                true
+            }
+            b'0' => {
+                self.scalar = FgScalarState::InNumber(FgNumState::AfterZero);
+                true
+            }
+            b'1'..=b'9' => {
+                self.scalar = FgScalarState::InNumber(FgNumState::InInt);
+                true
+            }
+            b't' => {
+                self.scalar = FgScalarState::InLiteral {
+                    target: b"true",
+                    pos: 1,
+                };
+                true
+            }
+            b'f' => {
+                self.scalar = FgScalarState::InLiteral {
+                    target: b"false",
+                    pos: 1,
+                };
+                true
+            }
+            b'n' => {
+                self.scalar = FgScalarState::InLiteral {
+                    target: b"null",
+                    pos: 1,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn set_top_object_expect(&mut self, next_expect: FgObjExpect) {
+        if self.depth > 0 {
+            self.stack[self.depth as usize - 1] = FgContainerFrame::Object(next_expect);
+        }
+    }
+
+    fn push_container(&mut self, frame: FgContainerFrame) -> bool {
+        if (self.depth as usize) >= MAX_FG_DEPTH {
+            return false;
+        }
+        self.stack[self.depth as usize] = frame;
+        self.depth += 1;
+        true
+    }
+
+    fn pop_container(&mut self) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        self.depth -= 1;
+        if self.depth == 0 {
+            self.phase = FgPhase::InEndTag { pos: 0 };
+        } else {
+            self.after_value();
+        }
+        true
+    }
+
+    fn after_value(&mut self) {
+        if self.depth == 0 {
+            return;
+        }
+        let idx = self.depth as usize - 1;
+        match &mut self.stack[idx] {
+            FgContainerFrame::Object(expect) => *expect = FgObjExpect::CommaOrClose,
+            FgContainerFrame::Array(expect) => *expect = FgArrExpect::CommaOrClose,
+        }
+    }
+}
+
+/// Real-time per-token logit constraint mask enforcing FunctionGemma wire syntax
+/// (`` `<start_function_call>call:<declared_tool_name>{...}<end_function_call>` ``),
+/// declared tool allowlists (`declared_tools` / `allowed_tools`), balanced `{}`/`[]`
+/// and `` `<escape>...<escape>` `` string literals, rejection of malformed XML/escape
+/// hybrids (`` `</escape>` ``, `` `</function>` ``, `` `<tool_call>` ``), clean
+/// plain-text abstention under [`NativeToolChoice::Auto`], and `<=2`-token `fast_chip`
+/// / `chip_mode` (`max_tokens <= 2` / `n_predict <= 2`) selection.
+pub struct FunctionGemmaCallGrammarMask {
+    vocab: Arc<FunctionGemmaGrammarVocab>,
+    declared_tools: Vec<String>,
+    allowed_tools: Vec<String>,
+    allowed_name_bytes: Vec<Vec<u8>>,
+    tool_choice: NativeToolChoice,
+    allow_multiple_calls: bool,
+    fast_chip: Option<FastChipConfig>,
+    state: FgCallGrammarState,
+    allowed_bits: Vec<u64>,
+    desynced: bool,
+    stats: FunctionGemmaGrammarStats,
+}
+
+impl FunctionGemmaCallGrammarMask {
+    /// Create a FunctionGemma wire-syntax grammar mask constrained to `declared_tools`
+    /// and `tool_choice`.
+    pub fn new(
+        vocab: Arc<FunctionGemmaGrammarVocab>,
+        declared_tools: Vec<String>,
+        tool_choice: NativeToolChoice,
+    ) -> Self {
+        let cleaned_declared: Vec<String> = declared_tools
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_safe_fg_tool_name(s))
+            .collect();
+
+        let allowed_tools: Vec<String> = match &tool_choice {
+            NativeToolChoice::None => Vec::new(),
+            NativeToolChoice::Function(target) => {
+                let trimmed = target.trim();
+                if cleaned_declared.iter().any(|t| t == trimmed)
+                    || (cleaned_declared.is_empty() && is_safe_fg_tool_name(trimmed))
+                {
+                    vec![trimmed.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            NativeToolChoice::Auto | NativeToolChoice::Required => cleaned_declared.clone(),
+        };
+        let allowed_name_bytes = allowed_tools
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        let words = vocab.vocab_size().div_ceil(64);
+
+        Self {
+            vocab,
+            declared_tools: cleaned_declared,
+            allowed_tools,
+            allowed_name_bytes,
+            tool_choice,
+            allow_multiple_calls: true,
+            fast_chip: None,
+            state: FgCallGrammarState::new_standard(),
+            allowed_bits: vec![0u64; words],
+            desynced: false,
+            stats: FunctionGemmaGrammarStats::default(),
+        }
+    }
+
+    /// Create a FunctionGemma wire-syntax grammar mask directly from OpenAI `tools` JSON.
+    pub fn from_tools_json(
+        vocab: Arc<FunctionGemmaGrammarVocab>,
+        tools: Option<&Value>,
+        tool_choice: NativeToolChoice,
+    ) -> Self {
+        Self::new(vocab, collect_declared_tool_names(tools), tool_choice)
+    }
+
+    /// Create a `<50ms` pre-seeded `fast_chip` / `chip_mode` grammar mask enforcing
+    /// `max_tokens <= 2` (`n_predict <= 2`) over a closed enum of chip IDs.
+    pub fn new_fast_chip(
+        vocab: Arc<FunctionGemmaGrammarVocab>,
+        allowed_chips: Vec<String>,
+        max_tokens: usize,
+    ) -> Self {
+        let cleaned: Vec<String> = allowed_chips
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !contains_fg_special_tag(s))
+            .collect();
+        let cfg = FastChipConfig::new(cleaned.clone(), max_tokens);
+        let allowed_name_bytes = cleaned.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let words = vocab.vocab_size().div_ceil(64);
+
+        Self {
+            vocab,
+            declared_tools: cleaned.clone(),
+            allowed_tools: cleaned,
+            allowed_name_bytes,
+            tool_choice: NativeToolChoice::Required,
+            allow_multiple_calls: false,
+            fast_chip: Some(cfg),
+            state: FgCallGrammarState::new_fast_chip(),
+            allowed_bits: vec![0u64; words],
+            desynced: false,
+            stats: FunctionGemmaGrammarStats::default(),
+        }
+    }
+
+    /// Configure whether consecutive `<start_function_call>...<end_function_call>` blocks
+    /// may be emitted in a single assistant turn (defaults to `true` in standard mode).
+    pub fn with_allow_multiple_calls(mut self, allow: bool) -> Self {
+        if self.fast_chip.is_none() {
+            self.allow_multiple_calls = allow;
+        }
+        self
+    }
+
+    /// Reset parser state and telemetry counters for a fresh generation.
+    pub fn reset(&mut self) {
+        self.state = if self.fast_chip.is_some() {
+            FgCallGrammarState::new_fast_chip()
+        } else {
+            FgCallGrammarState::new_standard()
+        };
+        self.desynced = false;
+        self.stats = FunctionGemmaGrammarStats::default();
+    }
+
+    /// Declared tools supplied when constructing this mask.
+    #[inline]
+    pub fn declared_tools(&self) -> &[String] {
+        &self.declared_tools
+    }
+
+    /// Active allowed tool or chip identifiers enforced by this mask.
+    #[inline]
+    pub fn allowed_tools(&self) -> &[String] {
+        &self.allowed_tools
+    }
+
+    /// Whether `<=2`-token `fast_chip` / `chip_mode` decoding is active.
+    #[inline]
+    pub fn is_fast_chip_mode(&self) -> bool {
+        self.fast_chip.is_some()
+    }
+
+    /// Clamp `requested_max_tokens` to the mask's active ceiling (`max_tokens <= 2`
+    /// when `fast_chip` / `chip_mode` is enabled).
+    #[inline]
+    pub fn effective_max_tokens(&self, requested_max_tokens: usize) -> usize {
+        if let Some(ref chip) = self.fast_chip {
+            requested_max_tokens.clamp(1, chip.max_tokens.min(FAST_CHIP_MAX_TOKENS))
+        } else {
+            requested_max_tokens
+        }
+    }
+
+    /// Return the exact selected chip identifier once `fast_chip` mode has matched one
+    /// of `allowed_chips`.
+    pub fn selected_fast_chip(&self) -> Option<&str> {
+        let FgPhase::FastChip { len, .. } = self.state.phase else {
+            return None;
+        };
+        let candidate = &self.state.ident_buf[..len as usize];
+        self.allowed_tools
+            .iter()
+            .find(|chip| chip.as_bytes() == candidate)
+            .map(String::as_str)
+    }
+
+    /// Returns `true` when the generated sequence is in a valid terminal state where
+    /// EOG (`<end_of_turn>` / `<eos>`) may be emitted cleanly.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        !self.desynced && self.state.is_eog_allowed(&self.policy())
+    }
+
+    /// Returns `true` if a fail-open step emitted bytes outside the grammar.
+    #[inline]
+    pub fn is_desynced(&self) -> bool {
+        self.desynced
+    }
+
+    /// Snapshot of measured grammar-mask telemetry.
+    #[inline]
+    pub fn stats(&self) -> FunctionGemmaGrammarStats {
+        self.stats
+    }
+
+    /// Deterministically validate whether `text` is a complete, grammar-valid
+    /// FunctionGemma wire response under `declared_tools` and `tool_choice`.
+    pub fn accepts_envelope(
+        declared_tools: &[&str],
+        tool_choice: NativeToolChoice,
+        text: &str,
+    ) -> bool {
+        let cleaned: Vec<String> = declared_tools
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_safe_fg_tool_name(s))
+            .collect();
+        let allowed_bytes: Vec<Vec<u8>> = match &tool_choice {
+            NativeToolChoice::None => Vec::new(),
+            NativeToolChoice::Function(target) => {
+                let t = target.trim();
+                if cleaned.iter().any(|d| d == t) || (cleaned.is_empty() && is_safe_fg_tool_name(t))
+                {
+                    vec![t.as_bytes().to_vec()]
+                } else {
+                    Vec::new()
+                }
+            }
+            NativeToolChoice::Auto | NativeToolChoice::Required => {
+                cleaned.iter().map(|s| s.as_bytes().to_vec()).collect()
+            }
+        };
+        let policy = FgGrammarPolicy {
+            allowed_names: &allowed_bytes,
+            allow_abstention: matches!(
+                tool_choice,
+                NativeToolChoice::Auto | NativeToolChoice::None
+            ),
+            allow_tool_calls: !matches!(tool_choice, NativeToolChoice::None),
+            allow_multiple_calls: true,
+            fast_chip_max_tokens: None,
+        };
+        let mut state = FgCallGrammarState::new_standard();
+        state.feed_bytes(text.as_bytes(), &policy) && state.is_eog_allowed(&policy)
+    }
+
+    #[inline]
+    fn policy(&self) -> FgGrammarPolicy<'_> {
+        if let Some(ref chip) = self.fast_chip {
+            FgGrammarPolicy {
+                allowed_names: &self.allowed_name_bytes,
+                allow_abstention: false,
+                allow_tool_calls: false,
+                allow_multiple_calls: false,
+                fast_chip_max_tokens: Some(chip.max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS) as u8),
+            }
+        } else {
+            FgGrammarPolicy {
+                allowed_names: &self.allowed_name_bytes,
+                allow_abstention: matches!(
+                    self.tool_choice,
+                    NativeToolChoice::Auto | NativeToolChoice::None
+                ),
+                allow_tool_calls: !matches!(self.tool_choice, NativeToolChoice::None),
+                allow_multiple_calls: self.allow_multiple_calls,
+                fast_chip_max_tokens: None,
+            }
+        }
+    }
+
+    /// Advance the grammar automaton by a sampled vocabulary token ID.
+    pub fn advance_token(&mut self, token_id: u32) -> bool {
+        if self.desynced {
+            return false;
+        }
+        let idx = token_id as usize;
+        if idx >= self.vocab.meta.len() {
+            self.desynced = true;
+            return false;
+        }
+        let m = self.vocab.meta[idx];
+        if (m.flags & FG_FLAG_EOG) != 0 {
+            return self.is_complete();
+        }
+        let bytes = self.vocab.token_bytes(token_id);
+        let policy = self.policy();
+        let mut next = self.state;
+        if next.feed_bytes(bytes, &policy) {
+            if let FgPhase::FastChip {
+                len,
+                tokens_used,
+                escape_close_pos,
+                finished,
+            } = next.phase
+            {
+                next.phase = FgPhase::FastChip {
+                    len,
+                    tokens_used: tokens_used.saturating_add(1),
+                    escape_close_pos,
+                    finished,
+                };
+            }
+            self.state = next;
+            true
+        } else {
+            self.desynced = true;
+            false
+        }
+    }
+
+    /// Advance the grammar automaton directly by raw UTF-8 bytes (e.g. for a primed
+    /// `` `<start_function_call>call:` `` prompt prefix).
+    pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.desynced {
+            return false;
+        }
+        let policy = self.policy();
+        let mut next = self.state;
+        if next.feed_bytes(bytes, &policy) {
+            self.state = next;
+            true
+        } else {
+            self.desynced = true;
+            false
+        }
+    }
+
+    /// Per-step logit-mask hook: advances parser state with `last_sampled` (when `Some`),
+    /// then masks `logits` in place for the current state.
+    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+        if let Some(prev_tok) = last_sampled {
+            let _ = self.advance_token(prev_tok);
+        }
+        self.mask_logits_for_current_state(logits);
+    }
+
+    /// Mask `logits` in place for the current grammar state, setting forbidden token
+    /// logits to `f32::NEG_INFINITY` with an automatic fail-open guard.
+    pub fn mask_logits_for_current_state(&mut self, logits: &mut [f32]) {
+        self.stats.total_steps += 1;
+        if self.desynced || logits.is_empty() {
+            return;
+        }
+
+        let vocab_len = logits.len().min(self.vocab.vocab_size());
+        if vocab_len == 0 {
+            return;
+        }
+
+        let mut top1_idx = 0usize;
+        let mut top1_val = f32::NEG_INFINITY;
+        for (i, &v) in logits[..vocab_len].iter().enumerate() {
+            if v > top1_val {
+                top1_val = v;
+                top1_idx = i;
+            }
+        }
+        if !top1_val.is_finite() {
+            self.stats.fail_open_steps += 1;
+            return;
+        }
+
+        if matches!(self.state.phase, FgPhase::InToolName { .. }) {
+            self.stats.tool_constrained_steps += 1;
+        } else if matches!(self.state.phase, FgPhase::FastChip { .. }) {
+            self.stats.chip_constrained_steps += 1;
+        }
+
+        let (force_eog, eog_allowed) = {
+            let policy = self.policy();
+            (
+                self.state.should_force_eog_now(&policy),
+                self.state.is_eog_allowed(&policy),
+            )
+        };
+
+        if force_eog {
+            let any_eog_finite = self.vocab.eog_ids.iter().any(|&id| {
+                let idx = id as usize;
+                idx < vocab_len && logits[idx].is_finite()
+            });
+            if !any_eog_finite {
+                self.stats.fail_open_steps += 1;
+                return;
+            }
+            let padded_beat_top1 = logits[vocab_len..].iter().any(|&v| v > top1_val);
+            let top1_is_eog = self.vocab.eog_ids.contains(&(top1_idx as u32));
+            let saved: Vec<(usize, f32)> = self
+                .vocab
+                .eog_ids
+                .iter()
+                .filter_map(|&id| {
+                    let idx = id as usize;
+                    (idx < vocab_len).then_some((idx, logits[idx]))
+                })
+                .collect();
+            logits[..vocab_len].fill(f32::NEG_INFINITY);
+            if logits.len() > vocab_len {
+                logits[vocab_len..].fill(f32::NEG_INFINITY);
+            }
+            for (idx, val) in saved {
+                logits[idx] = val;
+            }
+            self.stats.masked_steps += 1;
+            if !top1_is_eog || padded_beat_top1 {
+                self.stats.top1_overrides += 1;
+            }
+            return;
+        }
+
+        let words_needed = vocab_len.div_ceil(64);
+        let mut allowed_bits = std::mem::take(&mut self.allowed_bits);
+        if allowed_bits.len() < words_needed {
+            allowed_bits.resize(words_needed, 0);
+        }
+
+        {
+            let policy = self.policy();
+            let require_terminal_chip_step = match self.state.phase {
+                FgPhase::FastChip { tokens_used, .. } => {
+                    let max_tok = policy.fast_chip_max_tokens.unwrap_or(2);
+                    tokens_used.saturating_add(1) >= max_tok
+                }
+                _ => false,
+            };
+
+            let token_is_valid = |tid: u32| -> bool {
+                let mut next = self.state;
+                next.feed_bytes(self.vocab.token_bytes(tid), &policy)
+                    && (!require_terminal_chip_step || next.is_eog_allowed(&policy))
+            };
+
+            if self.state.is_plain_escape_body_ready() {
+                // Fast path inside `<escape>...<escape>` string bodies: copy precomputed
+                // `<`-free UTF-8 safe bitset and evaluate only tokens containing `<` or non-plain bytes.
+                allowed_bits[..words_needed]
+                    .copy_from_slice(&self.vocab.escape_safe_bits[..words_needed]);
+                for &tid in &self.vocab.non_escape_plain_tokens {
+                    let idx = tid as usize;
+                    if idx >= vocab_len {
+                        continue;
+                    }
+                    if token_is_valid(tid) {
+                        allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
+            } else {
+                allowed_bits[..words_needed].fill(0);
+                if let Some(first_bytes) = self.narrow_candidate_first_bytes(&policy) {
+                    for &b in &first_bytes {
+                        for &tid in &self.vocab.tokens_by_first_byte[b as usize] {
+                            let idx = tid as usize;
+                            if idx < vocab_len && token_is_valid(tid) {
+                                allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                            }
+                        }
+                    }
+                } else {
+                    for idx in 0..vocab_len {
+                        let flags = self.vocab.meta[idx].flags;
+                        if (flags & (FG_FLAG_FORBIDDEN | FG_FLAG_EOG)) != 0 {
+                            continue;
+                        }
+                        if token_is_valid(idx as u32) {
+                            allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                        }
+                    }
+                }
+            }
+        }
+
+        if eog_allowed {
+            for &eog in &self.vocab.eog_ids {
+                let idx = eog as usize;
+                if idx < vocab_len {
+                    allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+        self.allowed_bits = allowed_bits;
+
+        let mut any_finite_allowed = false;
+        let mut masked_any = false;
+        for (idx, val) in logits[..vocab_len].iter().enumerate() {
+            let allowed = ((self.allowed_bits[idx >> 6] >> (idx & 63)) & 1) != 0;
+            if allowed && val.is_finite() {
+                any_finite_allowed = true;
+            } else if !allowed && val.is_finite() {
+                masked_any = true;
+            }
+        }
+
+        if !any_finite_allowed {
+            self.stats.fail_open_steps += 1;
+            return;
+        }
+
+        let padded_had_finite = logits[vocab_len..].iter().any(|v| v.is_finite());
+        let padded_beat_top1 = logits[vocab_len..].iter().any(|&v| v > top1_val);
+        let top1_kept = ((self.allowed_bits[top1_idx >> 6] >> (top1_idx & 63)) & 1) != 0;
+        for (idx, logit) in logits[..vocab_len].iter_mut().enumerate() {
+            if ((self.allowed_bits[idx >> 6] >> (idx & 63)) & 1) == 0 {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+        if logits.len() > vocab_len {
+            logits[vocab_len..].fill(f32::NEG_INFINITY);
+        }
+        if masked_any || padded_had_finite {
+            self.stats.masked_steps += 1;
+        }
+        if !top1_kept || padded_beat_top1 {
+            self.stats.top1_overrides += 1;
+        }
+    }
+
+    fn narrow_candidate_first_bytes(&self, policy: &FgGrammarPolicy<'_>) -> Option<Vec<u8>> {
+        match self.state.phase {
+            FgPhase::BeforeTurnStart if !policy.allow_abstention => Some(vec![FG_CALL_HEADER[0]]),
+            FgPhase::InCallHeader { pos } => FG_CALL_HEADER.get(pos as usize).map(|&b| vec![b]),
+            FgPhase::InEndTag { pos } => FG_END_TAG.get(pos as usize).map(|&b| vec![b]),
+            FgPhase::AfterCallEnd => {
+                if policy.allow_multiple_calls && policy.allow_tool_calls {
+                    Some(vec![FG_CALL_HEADER[0]])
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            FgPhase::InToolName { len } => {
+                let prefix = &self.state.ident_buf[..len as usize];
+                let mut next_bytes = Vec::with_capacity(16);
+                if policy.is_exact_allowed(prefix) {
+                    next_bytes.push(b'{');
+                }
+                for name in policy.allowed_names {
+                    if name.len() > prefix.len() && &name[..prefix.len()] == prefix {
+                        let nb = name[prefix.len()];
+                        if !next_bytes.contains(&nb) {
+                            next_bytes.push(nb);
+                        }
+                    }
+                }
+                Some(next_bytes)
+            }
+            FgPhase::FastChip {
+                len,
+                escape_close_pos,
+                finished,
+                ..
+            } => {
+                if finished {
+                    return Some(Vec::new());
+                }
+                if escape_close_pos > 0 {
+                    return FG_ESCAPE_TAG
+                        .get(escape_close_pos as usize)
+                        .map(|&b| vec![b]);
+                }
+                let prefix = &self.state.ident_buf[..len as usize];
+                let mut next_bytes = Vec::with_capacity(16);
+                if policy.is_exact_allowed(prefix) {
+                    next_bytes.push(b'<');
+                }
+                for name in policy.allowed_names {
+                    if name.len() > prefix.len() && &name[..prefix.len()] == prefix {
+                        let nb = name[prefix.len()];
+                        if !next_bytes.contains(&nb) {
+                            next_bytes.push(nb);
+                        }
+                    }
+                }
+                Some(next_bytes)
+            }
+            _ => None,
+        }
+    }
 }
 
 // ============================================================================
@@ -6554,5 +9072,617 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_fg_test_vocab(
+        extra_pieces: &[&str],
+    ) -> (Arc<FunctionGemmaGrammarVocab>, HashMap<String, u32>, u32) {
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let mut index: HashMap<String, u32> = HashMap::new();
+
+        let mut push_tok = |s: &str| -> u32 {
+            if let Some(&existing) = index.get(s) {
+                return existing;
+            }
+            let id = pieces.len() as u32;
+            pieces.push(s.as_bytes().to_vec());
+            index.insert(s.to_string(), id);
+            id
+        };
+
+        for b in 0x20u8..=0x7Eu8 {
+            let s = String::from(b as char);
+            push_tok(&s);
+        }
+        for special in [
+            "<start_function_call>",
+            "call:",
+            "<escape>",
+            "<end_function_call>",
+            "</escape>",
+            "</function>",
+            "<tool_call>",
+            "</",
+            "escape>",
+            "tion>",
+        ] {
+            push_tok(special);
+        }
+        for &tok in extra_pieces {
+            push_tok(tok);
+        }
+
+        let eog_id = pieces.len() as u32;
+        pieces.push(b"<end_of_turn>".to_vec());
+        index.insert("<end_of_turn>".to_string(), eog_id);
+
+        let vocab = Arc::new(FunctionGemmaGrammarVocab::from_pieces(
+            pieces,
+            vec![eog_id],
+            Vec::new(),
+        ));
+        (vocab, index, eog_id)
+    }
+
+    #[test]
+    fn functiongemma_call_grammar_mask_enforces_declared_tools_and_blocks_malformed_hybrids() {
+        let (vocab, idx, eog_id) = build_fg_test_vocab(&[
+            "file_read",
+            "file_edit",
+            "diagnose_endpoint",
+            "shell_exec",
+            "undeclared_tool",
+            "path:",
+            "./src/main.rs",
+            ",apply:true",
+        ]);
+        let vocab_len = vocab.vocab_size();
+
+        let mut mask = FunctionGemmaCallGrammarMask::new(
+            Arc::clone(&vocab),
+            vec![
+                "file_read".to_string(),
+                "file_edit".to_string(),
+                "diagnose_endpoint".to_string(),
+            ],
+            NativeToolChoice::Required,
+        );
+        assert_eq!(mask.declared_tools().len(), 3);
+        assert_eq!(mask.allowed_tools().len(), 3);
+
+        // 1. Required mode forces `<start_function_call>` at step 0 (blocks prose, EOG, `<tool_call>`).
+        let mut logits = vec![1.0f32; vocab_len];
+        logits[idx["shell_exec"] as usize] = 9.0;
+        mask.mask_logits_for_current_state(&mut logits);
+        assert!(logits[idx["<start_function_call>"] as usize].is_finite());
+        assert_eq!(logits[idx["shell_exec"] as usize], f32::NEG_INFINITY);
+        assert_eq!(logits[idx["<tool_call>"] as usize], f32::NEG_INFINITY);
+        assert_eq!(logits[eog_id as usize], f32::NEG_INFINITY);
+        assert!(mask.stats().top1_overrides >= 1);
+
+        // 2. Advance through `<start_function_call>call:` and verify undeclared tools are masked.
+        assert!(mask.advance_token(idx["<start_function_call>"]));
+        assert!(mask.advance_token(idx["call:"]));
+        let mut tool_logits = vec![1.0f32; vocab_len];
+        mask.mask_logits_for_current_state(&mut tool_logits);
+        assert!(tool_logits[idx["file_read"] as usize].is_finite());
+        assert!(tool_logits[idx["file_edit"] as usize].is_finite());
+        assert!(tool_logits[idx["diagnose_endpoint"] as usize].is_finite());
+        assert_eq!(tool_logits[idx["shell_exec"] as usize], f32::NEG_INFINITY);
+        assert_eq!(
+            tool_logits[idx["undeclared_tool"] as usize],
+            f32::NEG_INFINITY
+        );
+        assert_eq!(tool_logits[idx["{"] as usize], f32::NEG_INFINITY);
+        assert!(mask.stats().tool_constrained_steps >= 1);
+
+        // 3. Inside `<escape>...<escape>`, allow `{}`/slashes/paths without breaking balance,
+        //    while blocking `</escape>` both single-token and cross-token (`"</"` + `"escape>"`).
+        assert!(mask.advance_token(idx["file_read"]));
+        assert!(mask.advance_token(idx["{"]));
+        assert!(mask.advance_token(idx["path:"]));
+        assert!(mask.advance_token(idx["<escape>"]));
+        assert!(mask.advance_token(idx["./src/main.rs"]));
+
+        let mut esc_logits = vec![1.0f32; vocab_len];
+        mask.mask_logits_for_current_state(&mut esc_logits);
+        assert!(esc_logits[idx["<escape>"] as usize].is_finite());
+        assert!(esc_logits[idx["}"] as usize].is_finite()); // literal `}` inside `<escape>...<escape>`
+        assert_eq!(esc_logits[idx["</escape>"] as usize], f32::NEG_INFINITY);
+        assert_eq!(esc_logits[idx["</function>"] as usize], f32::NEG_INFINITY);
+        assert_eq!(
+            esc_logits[idx["<end_function_call>"] as usize],
+            f32::NEG_INFINITY
+        );
+
+        // Cross-token split `"</"` followed by `"escape>"` must also be blocked!
+        let mut cross_mask = FunctionGemmaCallGrammarMask::new(
+            Arc::clone(&vocab),
+            vec!["file_read".to_string()],
+            NativeToolChoice::Required,
+        );
+        assert!(cross_mask.advance_bytes(b"<start_function_call>call:file_read{path:<escape>a"));
+        assert!(cross_mask.advance_token(idx["</"]));
+        let mut split_logits = vec![1.0f32; vocab_len];
+        cross_mask.mask_logits_for_current_state(&mut split_logits);
+        assert_eq!(
+            split_logits[idx["escape>"] as usize],
+            f32::NEG_INFINITY,
+            "cross-token `</` + `escape>` hybrid must be masked"
+        );
+
+        // 4. Close `<escape>`, close `}`, require `<end_function_call>`, then allow EOG.
+        assert!(mask.advance_token(idx["<escape>"]));
+        assert!(mask.advance_token(idx["}"]));
+        assert!(
+            !mask.is_complete(),
+            "must not allow EOG before <end_function_call>"
+        );
+        let mut end_logits = vec![1.0f32; vocab_len];
+        mask.mask_logits_for_current_state(&mut end_logits);
+        assert!(end_logits[idx["<end_function_call>"] as usize].is_finite());
+        assert_eq!(end_logits[eog_id as usize], f32::NEG_INFINITY);
+
+        assert!(mask.advance_token(idx["<end_function_call>"]));
+        assert!(mask.is_complete());
+        let mut post_logits = vec![1.0f32; vocab_len];
+        mask.mask_logits_for_current_state(&mut post_logits);
+        assert!(post_logits[eog_id as usize].is_finite());
+        assert_eq!(
+            post_logits[idx["<end_function_call>"] as usize],
+            f32::NEG_INFINITY
+        );
+        assert_eq!(post_logits[idx["<escape>"] as usize], f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn functiongemma_call_grammar_mask_envelope_parity_and_auto_abstention() {
+        let declared = ["diagnose_endpoint", "file_read"];
+        let valid_multi = concat!(
+            "<start_function_call>call:diagnose_endpoint{",
+            "endpoint_url:<escape>http://127.0.0.1:8787/v1<escape>,",
+            "error_hint:<escape>connection refused<escape>",
+            "}<end_function_call>",
+            "<start_function_call>call:file_read{",
+            "path:<escape>./project/src/main.rs<escape>",
+            "}<end_function_call>",
+        );
+        assert!(FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Required,
+            valid_multi,
+        ));
+        assert!(FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "Your local Metal endpoint is already healthy; no tool call is required.",
+        ));
+        assert!(!FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Required,
+            "Your local Metal endpoint is already healthy.",
+        ));
+
+        let bad_envelopes = [
+            "<start_function_call>call:file_read{path:<escape>./a.rs</escape>}<end_function_call>",
+            "<start_function_call>call:{path:<escape>./a.rs<escape>}<end_function_call>",
+            "<start_function_call>file_read{path:<escape>./a.rs<escape>}<end_function_call>",
+            "<start_function_call>call:file_read{path:<escape>./a.rs<escape>}",
+            "<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call><end_function_call>",
+            "<start_function_call>call:file_read{path:<escape>./a.rs<escape>}<end_function_call><escape>",
+            "call:file_read{path:<escape>./a.rs<escape>}<end_function_call>",
+            "<start_function_call>call:undeclared_tool{path:<escape>./a.rs<escape>}<end_function_call>",
+        ];
+        for bad in bad_envelopes {
+            assert!(
+                !FunctionGemmaCallGrammarMask::accepts_envelope(
+                    &declared,
+                    NativeToolChoice::Required,
+                    bad,
+                ),
+                "Required mode must reject malformed/undeclared envelope: {bad}"
+            );
+            assert!(
+                !FunctionGemmaCallGrammarMask::accepts_envelope(
+                    &declared,
+                    NativeToolChoice::Auto,
+                    bad,
+                ),
+                "Auto mode must reject malformed/undeclared envelope: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn functiongemma_call_grammar_mask_fast_chip_mode_caps_at_2_tokens() {
+        let (vocab, idx, eog_id) = build_fg_test_vocab(&[
+            "compact",
+            "allow",
+            "_folder",
+            "_bad",
+            "clean_cache",
+            "unlisted_chip",
+        ]);
+        let vocab_len = vocab.vocab_size();
+
+        // Requesting max_tokens=16 in fast_chip mode must clamp to FAST_CHIP_MAX_TOKENS (<= 2).
+        let mut mask = FunctionGemmaCallGrammarMask::new_fast_chip(
+            Arc::clone(&vocab),
+            vec![
+                "compact".to_string(),
+                "allow_folder".to_string(),
+                "clean_cache".to_string(),
+            ],
+            16,
+        );
+        assert!(mask.is_fast_chip_mode());
+        assert_eq!(mask.effective_max_tokens(16), 2);
+
+        // Step 1 of 2: valid 1-token chips and 2-token prefixes allowed; unlisted masked.
+        let mut step0 = vec![1.0f32; vocab_len];
+        mask.apply_logits(&mut step0, None);
+        assert!(step0[idx["compact"] as usize].is_finite());
+        assert!(step0[idx["allow"] as usize].is_finite());
+        assert!(step0[idx["clean_cache"] as usize].is_finite());
+        assert_eq!(step0[idx["unlisted_chip"] as usize], f32::NEG_INFINITY);
+
+        // Step 2 of 2 after sampling `"allow"`: only `"_folder"` (exact completion) is allowed!
+        let mut step1 = vec![1.0f32; vocab_len];
+        mask.apply_logits(&mut step1, Some(idx["allow"]));
+        assert!(step1[idx["_folder"] as usize].is_finite());
+        assert_eq!(step1[idx["_bad"] as usize], f32::NEG_INFINITY);
+        assert_eq!(step1[idx["f"] as usize], f32::NEG_INFINITY); // partial prefix disallowed on token 2
+
+        // After token 2 (`"_folder"`), budget (n_predict <= 2) is exhausted -> EOG forced!
+        let mut step2 = vec![1.0f32; vocab_len];
+        mask.apply_logits(&mut step2, Some(idx["_folder"]));
+        assert!(step2[eog_id as usize].is_finite());
+        assert_eq!(step2[idx["compact"] as usize], f32::NEG_INFINITY);
+        assert_eq!(mask.selected_fast_chip(), Some("allow_folder"));
+        assert!(mask.is_complete());
+
+        let (prompt, prefix) = format_fast_chip_preseeded_prompt(
+            "gemma3",
+            &[NativeChatMessage::new("user", "Folder blocked")],
+            None,
+            "propose_fix_chip",
+            "chip",
+        );
+        assert!(prompt.ends_with("<start_function_call>call:propose_fix_chip{chip:<escape>"));
+        let full_wire = complete_fast_chip_envelope(&prefix, mask.selected_fast_chip().unwrap());
+        assert_eq!(
+            full_wire,
+            "<start_function_call>call:propose_fix_chip{chip:<escape>allow_folder<escape>}<end_function_call>"
+        );
+        assert!(FunctionGemmaCallGrammarMask::accepts_envelope(
+            &["propose_fix_chip"],
+            NativeToolChoice::Required,
+            &full_wire,
+        ));
+    }
+
+    #[test]
+    fn functiongemma_call_grammar_mask_masks_trailing_padded_gguf_logits_in_normal_and_force_eog_branches(
+    ) {
+        let (vocab, idx, eog_id) = build_fg_test_vocab(&["compact", "allow_folder"]);
+        let vocab_len = vocab.vocab_size();
+        let padded_len = vocab_len + 16;
+
+        let mut mask = FunctionGemmaCallGrammarMask::new_fast_chip(
+            Arc::clone(&vocab),
+            vec!["compact".to_string(), "allow_folder".to_string()],
+            2,
+        );
+
+        // 1. Normal state mask branch: padded GGUF rows [vocab_len..] have +99.0 logits
+        //    and MUST all be masked to -inf.
+        let mut step0 = vec![1.0f32; padded_len];
+        for v in &mut step0[vocab_len..] {
+            *v = 99.0;
+        }
+        mask.apply_logits(&mut step0, None);
+        assert!(step0[idx["compact"] as usize].is_finite());
+        for (offset, &val) in step0[vocab_len..].iter().enumerate() {
+            assert_eq!(
+                val,
+                f32::NEG_INFINITY,
+                "padded logit at vocab_len+{offset} leaked in normal branch"
+            );
+        }
+        assert!(mask.stats().top1_overrides >= 1);
+
+        // 2. force_eog branch (after unambiguous exact chip `"compact"`): padded GGUF rows
+        //    [vocab_len..] have +99.0 logits and MUST all be masked to -inf leaving only EOG finite.
+        let mut step1 = vec![1.0f32; padded_len];
+        for v in &mut step1[vocab_len..] {
+            *v = 99.0;
+        }
+        mask.apply_logits(&mut step1, Some(idx["compact"]));
+        assert!(step1[eog_id as usize].is_finite());
+        for (i, &val) in step1.iter().enumerate() {
+            if !vocab.eog_ids().contains(&(i as u32)) {
+                assert_eq!(
+                    val,
+                    f32::NEG_INFINITY,
+                    "non-EOG / padded logit at index {i} (vocab_len={vocab_len}) leaked in force_eog branch"
+                );
+            }
+        }
+    }
+
+    struct GrammarDrivenMockModel {
+        vocab: Arc<FunctionGemmaGrammarVocab>,
+        tok_idx: HashMap<String, u32>,
+        eog_id: u32,
+        step_biases: Vec<Vec<(String, f32)>>,
+        last_prompt: Arc<Mutex<Option<String>>>,
+        kv_stats: KvCacheStats,
+    }
+
+    impl NativeCausalModel for GrammarDrivenMockModel {
+        fn model_id(&self) -> &str {
+            "mock-fg-270m-grammar"
+        }
+
+        fn architecture(&self) -> &str {
+            "gemma3"
+        }
+
+        fn cpu_isa(&self) -> CpuIsa {
+            CpuIsa::Scalar
+        }
+
+        fn max_context(&self) -> usize {
+            4096
+        }
+
+        fn kv_stats(&self) -> KvCacheStats {
+            self.kv_stats.clone()
+        }
+
+        fn functiongemma_grammar_vocab(&self) -> Option<Arc<FunctionGemmaGrammarVocab>> {
+            Some(Arc::clone(&self.vocab))
+        }
+
+        fn generate_streaming(
+            &mut self,
+            prompt: &str,
+            _max_tokens: usize,
+            _temperature: f32,
+            _top_k: usize,
+            _top_p: f32,
+            _seed: u64,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<NativeStreamResult> {
+            *self.last_prompt.lock().unwrap() = Some(prompt.to_string());
+            let _ = on_piece("unconstrained");
+            Ok(NativeStreamResult {
+                text: "unconstrained".to_string(),
+                token_ids: vec![0],
+                prompt_tokens: 4,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+                prompt_tps: 1000.0,
+                decode_tps: 1000.0,
+                finish_reason: "stop".to_string(),
+                kv_stats: sample_kv_stats(5, 4096),
+            })
+        }
+
+        fn generate_streaming_with_grammar_mask(
+            &mut self,
+            prompt: &str,
+            max_tokens: usize,
+            _temperature: f32,
+            _top_k: usize,
+            _top_p: f32,
+            _seed: u64,
+            _reuse_prefix: bool,
+            grammar_mask: &mut FunctionGemmaCallGrammarMask,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> Option<Result<(NativeStreamResult, usize)>> {
+            *self.last_prompt.lock().unwrap() = Some(prompt.to_string());
+            let vocab_len = self.vocab.vocab_size();
+            let padded_len = vocab_len + 8;
+            let mut text = String::new();
+            let mut token_ids = Vec::new();
+            let mut prev_sampled: Option<u32> = None;
+            let mut finish_reason = "length".to_string();
+
+            for step in 0..max_tokens {
+                let mut logits = vec![0.1f32; padded_len];
+                // Poison padded out-of-vocab GGUF rows to verify live worker masks them too.
+                for v in &mut logits[vocab_len..] {
+                    *v = 500.0;
+                }
+                if let Some(biases) = self.step_biases.get(step) {
+                    for (piece, score) in biases {
+                        if let Some(&id) = self.tok_idx.get(piece) {
+                            logits[id as usize] = *score;
+                        }
+                    }
+                }
+                grammar_mask.apply_logits(&mut logits, prev_sampled);
+
+                let (best_idx, &best_val) = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .expect("non-empty logits");
+                assert!(best_val.is_finite(), "all logits masked at step {step}");
+                assert!(
+                    best_idx < vocab_len,
+                    "sampled out-of-vocab padded token {best_idx} >= {vocab_len}"
+                );
+                let sampled = best_idx as u32;
+                if sampled == self.eog_id || self.vocab.eog_ids().contains(&sampled) {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                let piece_str =
+                    String::from_utf8_lossy(self.vocab.token_bytes(sampled)).into_owned();
+                text.push_str(&piece_str);
+                token_ids.push(sampled);
+                prev_sampled = Some(sampled);
+                if !on_piece(&piece_str) {
+                    finish_reason = "cancelled".to_string();
+                    break;
+                }
+            }
+
+            let stats = sample_kv_stats(8 + token_ids.len(), 8192);
+            self.kv_stats = stats.clone();
+            Some(Ok((
+                NativeStreamResult {
+                    text,
+                    token_ids,
+                    prompt_tokens: 8,
+                    prefill_ms: 1.5,
+                    decode_ms: 2.0,
+                    prompt_tps: 1500.0,
+                    decode_tps: 1000.0,
+                    finish_reason,
+                    kv_stats: stats,
+                },
+                0,
+            )))
+        }
+
+        fn reset_kv(&mut self) {
+            self.kv_stats = sample_kv_stats(0, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_http_fast_chip_uses_preseeded_prompt_grammar_mask_and_closes_envelope() {
+        let (vocab, tok_idx, eog_id) = build_fg_test_vocab(&[
+            "compact",
+            "allow",
+            "_folder",
+            "_bad",
+            "clean_cache",
+            "unlisted_chip",
+        ]);
+        let captured_prompt = Arc::new(Mutex::new(None));
+        let model = GrammarDrivenMockModel {
+            vocab,
+            tok_idx,
+            eog_id,
+            // Step 0 strongly prefers forbidden `"unlisted_chip"` (100.0), then `"allow"` (50.0);
+            // Step 1 strongly prefers invalid suffix `"_bad"` (90.0), then valid `"_folder"` (20.0).
+            step_biases: vec![
+                vec![
+                    ("unlisted_chip".to_string(), 100.0),
+                    ("allow".to_string(), 50.0),
+                    ("compact".to_string(), 10.0),
+                ],
+                vec![("_bad".to_string(), 90.0), ("_folder".to_string(), 20.0)],
+            ],
+            last_prompt: Arc::clone(&captured_prompt),
+            kv_stats: sample_kv_stats(0, 0),
+        };
+
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn fast_chip test server");
+        let client = test_http_client();
+
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "propose_fix_chip",
+                "description": "Select a single remediation chip",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "chip": {
+                            "type": "string",
+                            "enum": ["compact", "allow_folder", "clean_cache"]
+                        }
+                    },
+                    "required": ["chip"]
+                }
+            }
+        }]);
+
+        // 1. Unary HTTP `/v1/chat/completions` with `fast_chip: true`
+        let unary_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Folder blocked by workspace policy"}],
+                "tools": tools,
+                "fast_chip": true,
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST unary fast_chip");
+        assert_eq!(unary_resp.status(), reqwest::StatusCode::OK);
+        let body: Value = unary_resp.json().await.expect("parse unary fast_chip JSON");
+
+        let prompt_seen = captured_prompt
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured prompt");
+        assert!(
+            prompt_seen.ends_with("<start_function_call>call:propose_fix_chip{chip:<escape>"),
+            "expected format_fast_chip_preseeded_prompt suffix, got:\n{prompt_seen}"
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(body["usage"]["completion_tokens"], 2);
+        let tc = &body["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(tc["function"]["name"], "propose_fix_chip");
+        let parsed_args: Value =
+            serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_args, json!({"chip": "allow_folder"}));
+
+        // 2. Streaming SSE `/v1/chat/completions` with `fast_chip: true`
+        let sse_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Folder blocked by workspace policy"}],
+                "tools": tools,
+                "fast_chip": true,
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("POST stream fast_chip");
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+        let events = collect_sse_events(sse_resp).await;
+        assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+        let mut sse_calls: Vec<(String, Value)> = Vec::new();
+        let mut sse_finish = None;
+        for line in &events[..events.len() - 1] {
+            let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+            if let Some(tcs) = chunk["choices"][0]["delta"]
+                .get("tool_calls")
+                .and_then(Value::as_array)
+            {
+                for item in tcs {
+                    sse_calls.push((
+                        item["function"]["name"].as_str().unwrap().to_string(),
+                        serde_json::from_str(item["function"]["arguments"].as_str().unwrap())
+                            .unwrap(),
+                    ));
+                }
+            }
+            if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                sse_finish = Some(fr.to_string());
+            }
+        }
+        assert_eq!(sse_finish.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            sse_calls,
+            vec![(
+                "propose_fix_chip".to_string(),
+                json!({"chip": "allow_folder"})
+            )]
+        );
+
+        handle.shutdown().await;
     }
 }

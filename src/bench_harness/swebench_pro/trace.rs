@@ -94,6 +94,11 @@ impl RunTrace {
 
     /// Write events as newline-delimited JSON.
     pub fn write_jsonl(&self, path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
         let mut out = String::new();
         for event in &self.events {
             let line = serde_json::to_string(event)?;
@@ -101,6 +106,7 @@ impl RunTrace {
             out.push('\n');
         }
         crate::session::checkpoint::write_bytes_atomically(path, out.as_bytes(), 0o644)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
         Ok(())
     }
 
@@ -141,13 +147,62 @@ pub struct TraceProgressEmitter {
 
 impl TraceProgressEmitter {
     pub fn new(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+        std::fs::create_dir_all(parent)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    anyhow::bail!(
+                        "refusing symlink or non-regular trace file: {}",
+                        path.display()
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        anyhow::bail!(
+                            "refusing multi-link trace file {} (nlink={})",
+                            path.display(),
+                            meta.nlink()
+                        );
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = opts.open(path)?;
+        let opened_meta = file.metadata()?;
+        if !opened_meta.file_type().is_file() {
+            anyhow::bail!("trace path {} is not a regular file", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened_meta.nlink() != 1 {
+                anyhow::bail!(
+                    "refusing multi-link trace file {} (nlink={})",
+                    path.display(),
+                    opened_meta.nlink()
+                );
+            }
+        }
         Ok(Self {
             file: Arc::new(Mutex::new(file)),
             current_step: AtomicUsize::new(0),
@@ -458,3 +513,51 @@ fn median_f64(sorted: &[f64]) -> f64 {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/swebench_pro/trace/trace_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn trace_progress_emitter_and_write_jsonl_reject_symlinks_and_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.jsonl");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL\n").unwrap();
+
+        let sym_anc = tmp.path().join("sym_anc");
+        symlink(&outside_dir, &sym_anc).unwrap();
+
+        // Ancestor directory symlink -> rejected before create_dir_all.
+        assert!(TraceProgressEmitter::new(&sym_anc.join("sub").join("trace.jsonl")).is_err());
+        assert!(!outside_dir.join("sub").exists());
+
+        let trace = RunTrace::new("r1".into(), "i1".into(), "q1".into(), 1);
+        assert!(trace.write_jsonl(&sym_anc.join("trace.jsonl")).is_err());
+        assert!(!outside_dir.join("trace.jsonl").exists());
+
+        // Planted trace.jsonl symlink -> rejected without modifying outside_file.
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let planted_trace = real_dir.join("trace.jsonl");
+        symlink(&outside_file, &planted_trace).unwrap();
+        assert!(TraceProgressEmitter::new(&planted_trace).is_err());
+        assert!(trace.write_jsonl(&planted_trace).is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL\n");
+
+        // Multi-link hardlink -> rejected by TraceProgressEmitter::new.
+        let hardlink_trace = real_dir.join("hardlink_trace.jsonl");
+        std::fs::hard_link(&outside_file, &hardlink_trace).unwrap();
+        assert!(TraceProgressEmitter::new(&hardlink_trace).is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL\n");
+
+        // Clean path -> succeeds.
+        let clean_trace = real_dir.join("clean").join("trace.jsonl");
+        let emitter = TraceProgressEmitter::new(&clean_trace).unwrap();
+        emitter.emit(ProgressEvent::LlmRequestSent { tokens: 42 });
+        let loaded = RunTrace::read_jsonl(&clean_trace).unwrap();
+        assert_eq!(loaded.events.len(), 1);
+    }
+}

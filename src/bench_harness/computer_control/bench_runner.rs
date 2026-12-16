@@ -121,7 +121,9 @@ impl BrowserBenchReport {
     }
 
     pub fn write_to_dir(&self, dir: &std::path::Path) -> Result<()> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
         std::fs::create_dir_all(dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
         crate::session::checkpoint::write_bytes_atomically(
             &dir.join("browser_bench_report.json"),
             self.to_json()?.as_bytes(),
@@ -135,7 +137,9 @@ impl BrowserBenchReport {
 
         // Write individual traces
         let traces_dir = dir.join("traces");
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&traces_dir)?;
         std::fs::create_dir_all(&traces_dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&traces_dir)?;
         for trace in &self.traces {
             let path = traces_dir.join(format!("{}.json", trace.task_id));
             let json = serde_json::to_string_pretty(trace)?;
@@ -232,7 +236,9 @@ impl BrowserBenchRunner {
         // Phase 3: Store traces for consolidation
         if self.config.store_traces {
             let traces_dir = self.config.output_dir.join("traces");
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&traces_dir)?;
             std::fs::create_dir_all(&traces_dir)?;
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&traces_dir)?;
             for trace in &traces {
                 let path = traces_dir.join(format!("{}.json", trace.task_id));
                 let json = serde_json::to_string_pretty(trace)?;
@@ -421,3 +427,65 @@ fn is_image_path(path: &std::path::Path) -> bool {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/computer_control/bench_runner/bench_runner_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn browser_bench_rejects_symlink_ancestors_and_planted_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+        let sym_out = tmp.path().join("sym_out");
+        symlink(&outside_dir, &sym_out).unwrap();
+
+        let report = BrowserBenchReport {
+            timestamp: "2026-12-12T00:00:00Z".into(),
+            tasks_total: 0,
+            tasks_passed: 0,
+            traces: Vec::new(),
+            llm_report: None,
+            total_duration_secs: 0.1,
+        };
+
+        assert!(report.write_to_dir(&sym_out).is_err());
+        assert!(report.write_to_dir(&sym_out.join("nested")).is_err());
+        assert!(!outside_dir.join("nested").exists());
+
+        // BrowserBenchRunner::new and run_tasks reject symlinked output_dir ancestors.
+        let bad_cfg = BrowserBenchConfig {
+            output_dir: sym_out.join("browser_run"),
+            llm_analysis: false,
+            store_traces: true,
+            ..Default::default()
+        };
+        assert!(BrowserBenchRunner::new(bad_cfg).is_err());
+        assert!(!outside_dir.join("browser_run").exists());
+
+        // Planted report symlink inside real directory -> rejected.
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        symlink(&outside_file, real_dir.join("browser_bench_report.json")).unwrap();
+        assert!(report.write_to_dir(&real_dir).is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+
+        // Clean real directory -> succeeds, including run_tasks trace write.
+        let clean_dir = tmp.path().join("clean_dir");
+        let runner = BrowserBenchRunner::new(BrowserBenchConfig {
+            output_dir: clean_dir.clone(),
+            llm_analysis: false,
+            store_traces: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let out_report = runner.run_tasks(&[]).await.unwrap();
+        out_report.write_to_dir(&clean_dir).unwrap();
+        assert!(clean_dir.join("browser_bench_report.json").is_file());
+        assert!(clean_dir.join("traces").is_dir());
+    }
+}

@@ -278,6 +278,16 @@ async fn dispatcher_reports_references_an_edit_moved_once() {
     };
     assert_eq!(notices(&agent), 0, "writing the notes moves nothing");
 
+    let read_args = serde_json::json!({"path": lib.to_str().unwrap()}).to_string();
+    agent
+        .messages
+        .push(crate::api::types::Message::assistant(format!(
+            "<tool>\n<name>file_read</name>\n<arguments>{read_args}</arguments>\n</tool>"
+        )));
+    agent
+        .execute_tool_batch(vec![("file_read".to_string(), read_args, None)])
+        .await
+        .unwrap();
     agent
         .execute_tool_batch(vec![(
             "file_write".to_string(),

@@ -689,14 +689,29 @@ pub(crate) async fn rollback_improve_tree(
 }
 
 /// Write a report or policy artifact under `<repo_root>/.selfware/<rel_path>`,
-/// refusing symlinks on `.selfware`, any intermediate directory, or the target file.
+/// refusing symlinks on any ancestor of `repo_root`, `.selfware`, any intermediate
+/// directory, or the target file.
 pub(crate) fn write_selfware_artifact_checked(
     repo_root: &std::path::Path,
     rel_path: &std::path::Path,
     contents: impl AsRef<[u8]>,
 ) -> Result<std::path::PathBuf> {
+    if rel_path.as_os_str().is_empty() || rel_path.file_name().is_none() {
+        anyhow::bail!(
+            "Refusing empty or filename-less artifact path: {}",
+            rel_path.display()
+        );
+    }
+    for component in rel_path.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            anyhow::bail!(
+                "Refusing relative/non-normal artifact component in {}",
+                rel_path.display()
+            );
+        }
+    }
     let selfware_dir = repo_root.join(".selfware");
-    let mut current = repo_root.to_path_buf();
+    let mut target_parent = repo_root.to_path_buf();
     for component in std::path::Path::new(".selfware")
         .components()
         .chain(rel_path.parent().into_iter().flat_map(|p| p.components()))
@@ -707,17 +722,11 @@ pub(crate) fn write_selfware_artifact_checked(
                 rel_path.display()
             );
         };
-        current.push(part);
-        if let Ok(meta) = std::fs::symlink_metadata(&current) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Refusing to write artifact through symlinked directory: {}",
-                    current.display()
-                );
-            }
-        }
+        target_parent.push(part);
     }
-    std::fs::create_dir_all(&current)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&target_parent)?;
+    std::fs::create_dir_all(&target_parent)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&target_parent)?;
     let target = selfware_dir.join(rel_path);
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() {
@@ -728,6 +737,7 @@ pub(crate) fn write_selfware_artifact_checked(
         }
     }
     crate::session::checkpoint::write_bytes_atomically(&target, contents.as_ref(), 0o600)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&target_parent)?;
     Ok(target)
 }
 
@@ -1739,4 +1749,62 @@ pub(crate) async fn handle_evolve_command(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::write_selfware_artifact_checked;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[test]
+    fn write_selfware_artifact_checked_rejects_repo_root_under_symlinked_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir_all(outside_dir.join("repo")).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.json");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+        let sym_link = tmp.path().join("link");
+        symlink(&outside_dir, &sym_link).unwrap();
+
+        // repo_root = /tmp/.../link/repo must fail closed BEFORE create_dir_all
+        // creates .selfware inside outside_dir/repo.
+        let repo_via_link = sym_link.join("repo");
+        assert!(write_selfware_artifact_checked(
+            &repo_via_link,
+            Path::new("evolve-arms/report.json"),
+            b"{}"
+        )
+        .is_err());
+        assert!(!outside_dir.join("repo").join(".selfware").exists());
+
+        // Direct symlink on .selfware or target file is also rejected.
+        let real_repo = tmp.path().join("real_repo");
+        std::fs::create_dir_all(&real_repo).unwrap();
+        symlink(&outside_dir, real_repo.join(".selfware")).unwrap();
+        assert!(write_selfware_artifact_checked(
+            &real_repo,
+            Path::new("active_policy.json"),
+            b"{}"
+        )
+        .is_err());
+
+        std::fs::remove_file(real_repo.join(".selfware")).unwrap();
+        let written = write_selfware_artifact_checked(
+            &real_repo,
+            Path::new("evolve-arms/report.json"),
+            b"{\"ok\":true}\n",
+        )
+        .unwrap();
+        assert_eq!(written, real_repo.join(".selfware/evolve-arms/report.json"));
+        assert_eq!(std::fs::read(&written).unwrap(), b"{\"ok\":true}\n");
+
+        let planted_file = real_repo.join(".selfware").join("planted.json");
+        symlink(&outside_file, &planted_file).unwrap();
+        assert!(
+            write_selfware_artifact_checked(&real_repo, Path::new("planted.json"), b"bad").is_err()
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+    }
 }

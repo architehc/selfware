@@ -1074,9 +1074,7 @@ impl BurnableExperimentSession {
 
     /// Zeroize all RAM buffers and mark the session permanently burned (`0 B` disk, `0` RAM samples).
     pub fn burn(&mut self) -> BurnableSessionReceipt {
-        for s in &mut self.ram_samples {
-            *s = 0.0;
-        }
+        self.ram_samples.fill(0.0);
         self.ram_samples.clear();
         self.ram_samples.shrink_to_fit();
         for note in &mut self.quarantined_notes {
@@ -1131,6 +1129,7 @@ pub fn generate_bearing_fault_imu_fixture(
     for i in 0..sample_count {
         let t = (i as f64) / sr;
         // Deterministic PRNG-free micro-jitter via irrational-ratio phase sinusoid.
+        #[allow(clippy::approx_constant)]
         let jitter = 0.015 * ((i as f64) * 1.618_033_988_7).sin();
         let shaft_30hz = 0.35 * (2.0 * PI * 30.0 * t).sin();
         let fault_120hz = if fault_injected {

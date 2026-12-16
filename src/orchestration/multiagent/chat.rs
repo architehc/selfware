@@ -49,7 +49,8 @@ impl Drop for AgentCleanupGuard {
 }
 
 /// RAII reservation guard ensuring `BudgetGuard` reservations are always released
-/// if the agent task is cancelled, aborted, or panics before settling.
+/// and fail-closed unmetered latches are engaged if an armed task is cancelled,
+/// aborted, or panics before settling.
 pub(super) struct ReservationGuard {
     budget: BudgetGuard,
     reserved: usize,
@@ -65,16 +66,26 @@ impl ReservationGuard {
         }
     }
 
-    fn settle(mut self, usage: Option<&Usage>, fallback_tokens: usize) {
+    pub(super) fn settle(
+        mut self,
+        usage: Option<&Usage>,
+        provider_usage_complete: bool,
+        fallback_tokens: usize,
+    ) {
         self.armed = false;
-        self.budget.settle(self.reserved, usage, fallback_tokens);
+        self.budget.settle(
+            self.reserved,
+            usage,
+            provider_usage_complete,
+            fallback_tokens,
+        );
     }
 }
 
 impl Drop for ReservationGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.budget.cancel_reservation(self.reserved);
+            self.budget.settle(self.reserved, None, false, 0);
         }
     }
 }
@@ -93,7 +104,7 @@ pub struct MultiAgentChat {
     pub(super) results: Arc<Mutex<Vec<AgentResult>>>,
     pub(super) event_tx: Option<mpsc::Sender<MultiAgentEvent>>,
     pub(super) run_supervisor: Arc<crate::supervision::RunSupervisor>,
-    last_budget_tracker: std::sync::Mutex<Option<Arc<std::sync::Mutex<BudgetTracker>>>>,
+    pub(super) last_budget_tracker: std::sync::Mutex<Option<Arc<std::sync::Mutex<BudgetTracker>>>>,
 }
 
 impl MultiAgentChat {
@@ -507,15 +518,16 @@ impl MultiAgentChat {
             }
         }
 
-        // Call the API with timeout
+        // Call the API with timeout, retaining field-presence metadata so
+        // omitted token fields or 0/0/0 snapshots cannot pass as cap-complete.
         let mut result = tokio::time::timeout(
             timeout,
-            client.chat(messages.clone(), None, ThinkingMode::Enabled),
+            client.chat_with_meta(messages.clone(), None, ThinkingMode::Enabled),
         )
         .await;
 
         // If a proxy/tunnel cut the non-streaming call (e.g. ngrok ERR_NGROK_3004
-        // after 300s of silent reasoning), retry once via streamed `side_chat`
+        // after 300s of silent reasoning), retry once via streamed `side_chat_with_meta`
         // so SSE chunks keep the tunnel alive without truncating configured max_tokens.
         // Settle the abandoned first attempt as unmetered and require a fresh
         // budget reservation before launching the retry.
@@ -528,7 +540,7 @@ impl MultiAgentChat {
             });
             if is_gateway_timeout {
                 if let Some(res_guard) = reservation.take() {
-                    res_guard.settle(None, 0);
+                    res_guard.settle(None, false, 0);
                 }
                 let remaining = timeout.saturating_sub(start.elapsed());
                 if !remaining.is_zero() {
@@ -545,9 +557,11 @@ impl MultiAgentChat {
                                 .max_tokens(client.config().max_tokens)
                                 .time_cap_secs(remaining.as_secs().max(1))
                                 .single_attempt();
-                            result =
-                                tokio::time::timeout(remaining, client.side_chat(messages, spec))
-                                    .await;
+                            result = tokio::time::timeout(
+                                remaining,
+                                client.side_chat_with_meta(messages, spec),
+                            )
+                            .await;
                         }
                         Err(budget_reason) => {
                             let gateway_err =
@@ -562,7 +576,7 @@ impl MultiAgentChat {
         let duration = start.elapsed();
 
         let agent_result = match result {
-            Ok(Ok(response)) => {
+            Ok(Ok((response, meta))) => {
                 let content = response
                     .choices
                     .first()
@@ -579,17 +593,31 @@ impl MultiAgentChat {
                     })
                     .unwrap_or_default();
 
+                let provider_usage_complete =
+                    meta.has_complete_provider_token_usage(&response.usage);
+
                 // Settle the budget reservation: drop the pessimistic estimate and
-                // record actual provider-reported usage, falling back to measured
-                // prompt + completion tokens when the provider reports 0 total_tokens
-                // (Rule 4: measured, not estimated).
-                let fallback_tokens = if response.usage.total_tokens > 0 {
-                    response.usage.total_tokens
+                // record actual provider-reported usage, falling back to reported/derived
+                // or measured prompt + completion tokens when coverage is incomplete or 0/0/0
+                // (Rule 4: measured, not estimated) while latching `unmetered_tokens`
+                // so subsequent waves fail closed under `--max-budget-tokens`.
+                let reported_total = response.usage.total_tokens.max(
+                    response
+                        .usage
+                        .prompt_tokens
+                        .saturating_add(response.usage.completion_tokens),
+                );
+                let fallback_tokens = if reported_total > 0 {
+                    reported_total
                 } else {
                     prompt_tokens + crate::token_count::estimate_content_tokens(&content)
                 };
                 if let Some(res_guard) = reservation.take() {
-                    res_guard.settle(Some(&response.usage), fallback_tokens);
+                    res_guard.settle(
+                        Some(&response.usage),
+                        provider_usage_complete,
+                        fallback_tokens,
+                    );
                 }
 
                 AgentResult {
@@ -597,7 +625,7 @@ impl MultiAgentChat {
                     agent_name: agent_name.clone(),
                     role,
                     content,
-                    usage: Some(response.usage),
+                    usage: provider_usage_complete.then_some(response.usage),
                     duration,
                     success: true,
                     error: None,
@@ -605,7 +633,7 @@ impl MultiAgentChat {
             }
             Ok(Err(e)) => {
                 if let Some(res_guard) = reservation.take() {
-                    res_guard.settle(None, 0);
+                    res_guard.settle(None, false, 0);
                 }
                 settled.store(true, Ordering::Release);
                 if let Some(ref tx) = event_tx {
@@ -627,7 +655,7 @@ impl MultiAgentChat {
             }
             Err(_) => {
                 if let Some(res_guard) = reservation.take() {
-                    res_guard.settle(None, 0);
+                    res_guard.settle(None, false, 0);
                 }
                 settled.store(true, Ordering::Release);
                 let error = "Request timed out".to_string();
@@ -851,26 +879,37 @@ impl BudgetGuard {
         Ok(call_estimate)
     }
 
-    /// Release a reservation when a task is cancelled or panics without
-    /// receiving a post-dispatch outcome.
-    fn cancel_reservation(&self, reserved: usize) {
-        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.reserved_tokens = tracker.reserved_tokens.saturating_sub(reserved);
-    }
-
     /// Settle a finished (or failed/timed-out/abandoned post-dispatch) call:
     /// release its reservation and record actual provider-reported usage when
-    /// available, or latch `unmetered_tokens` / `unmetered_cost` when usage is
-    /// missing (`None`).
-    fn settle(&self, reserved: usize, usage: Option<&Usage>, fallback_tokens: usize) {
+    /// complete (`prompt_tokens`, `completion_tokens`, and `total_tokens` all
+    /// reported and not `0/0/0`), or record known/fallback tokens and latch
+    /// `unmetered_tokens` / `unmetered_cost` when usage is missing or incomplete.
+    fn settle(
+        &self,
+        reserved: usize,
+        usage: Option<&Usage>,
+        provider_usage_complete: bool,
+        fallback_tokens: usize,
+    ) {
         let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         tracker.reserved_tokens = tracker.reserved_tokens.saturating_sub(reserved);
         if let Some(usage) = usage {
-            tracker.actual_tokens += if usage.total_tokens > 0 {
-                usage.total_tokens
+            let reported_total = usage
+                .total_tokens
+                .max(usage.prompt_tokens.saturating_add(usage.completion_tokens));
+            if provider_usage_complete && usage.is_complete_for_budget() {
+                tracker.actual_tokens += reported_total;
             } else {
-                fallback_tokens
-            };
+                let known_tokens = if reported_total > 0 {
+                    reported_total
+                } else {
+                    fallback_tokens
+                };
+                tracker.actual_tokens += known_tokens;
+                if self.limits.max_budget_tokens.is_some() {
+                    tracker.unmetered_tokens = true;
+                }
+            }
             if let Some(cost) = usage.cost {
                 tracker.actual_cost += cost;
             } else if self.limits.max_cost_usd.is_some() {

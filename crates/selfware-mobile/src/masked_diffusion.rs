@@ -18,8 +18,8 @@
 use std::mem::size_of_val;
 use std::time::Instant;
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock as Lazy;
 use thiserror::Error;
 
 /// Model hidden dimension `d` matching [`crate::jepa_predictor::JEPA_LATENT_DIM`].

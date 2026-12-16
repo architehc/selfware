@@ -766,3 +766,444 @@ fn checkpoint_time_is_shown_in_local_time() {
         .to_string();
     assert_eq!(checkpoint.formatted_time(), expected);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_guarded_preserves_private_mode_defaults_missing_to_0600_and_clamps_sensitive_paths(
+) {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Existing 0o600 file stays 0o600 after restore (never widened to 0o644 / 0o666),
+    //    even if an intermediate edit widened it to 0o644 after FileSnapshot::new captured 0o600.
+    let priv_file = dir.path().join("private_cfg.toml");
+    std::fs::write(&priv_file, "api_key = \"before\"\n").unwrap();
+    std::fs::set_permissions(&priv_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let priv_snap = FileSnapshot::new(priv_file.clone(), "api_key = \"before\"\n".to_string());
+    assert_eq!(priv_snap.unix_mode, Some(0o600));
+
+    std::fs::write(&priv_file, "api_key = \"after\"\n").unwrap();
+    std::fs::set_permissions(&priv_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 2. Deleted file with no recorded mode (`unix_mode = None`) defaults to 0o600 on restore.
+    let missing_file = dir.path().join("restored_new.txt");
+    let mut missing_snap = FileSnapshot::new(missing_file.clone(), "restored secret\n".to_string());
+    missing_snap.unix_mode = None;
+
+    // 3. Executable script (`0o755`) preserves `0o755` via explicit set_permissions (ignores umask).
+    let script_file = dir.path().join("run.sh");
+    std::fs::write(&script_file, "#!/bin/sh\necho old\n").unwrap();
+    std::fs::set_permissions(&script_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script_snap = FileSnapshot::new(script_file.clone(), "#!/bin/sh\necho old\n".to_string());
+    std::fs::write(&script_file, "#!/bin/sh\necho new\n").unwrap();
+
+    // 4. Sensitive path (`.env`) clamps permissions to 0o600 even if widened on disk.
+    let env_file = dir.path().join(".env");
+    std::fs::write(&env_file, "TOKEN=new\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut env_snap = FileSnapshot::new(env_file.clone(), "TOKEN=old\n".to_string());
+    env_snap.unix_mode = Some(0o644);
+
+    let mut files = HashMap::new();
+    files.insert(priv_file.clone(), priv_snap);
+    files.insert(missing_file.clone(), missing_snap);
+    files.insert(script_file.clone(), script_snap);
+    files.insert(env_file.clone(), env_snap);
+
+    let outcomes = restore_checkpoint_guarded(&files).await;
+    for (p, outcome) in &outcomes {
+        assert_eq!(
+            *outcome,
+            RestoreOutcome::Restored,
+            "expected Restored for {}",
+            p.display()
+        );
+    }
+
+    assert_eq!(
+        std::fs::metadata(&priv_file).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "restored 0o600 file must stay 0o600"
+    );
+    assert_eq!(
+        std::fs::metadata(&missing_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "restored missing file with no prior mode must default to 0o600"
+    );
+    assert_eq!(
+        std::fs::metadata(&script_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "restored executable script must preserve 0o755"
+    );
+    assert_eq!(
+        std::fs::metadata(&env_file).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "restored sensitive .env snapshot must be clamped to 0o600"
+    );
+
+    // 5. Symlink at destination is refused without clobbering target.
+    let outside = dir.path().join("outside_target.txt");
+    std::fs::write(&outside, "untouched").unwrap();
+    let link_path = dir.path().join("planted_link.txt");
+    std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+    let mut sym_files = HashMap::new();
+    sym_files.insert(
+        link_path.clone(),
+        FileSnapshot::new(link_path.clone(), "overwrite".to_string()),
+    );
+    let sym_outcomes = restore_checkpoint_guarded(&sym_files).await;
+    assert_eq!(sym_outcomes[0].1, RestoreOutcome::WriteFailed);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_guarded_restores_exact_recorded_0640_and_0755_modes_via_temp_fchmod() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. A `0o640` file later widened to `0o644` must revert to exact recorded `0o640`.
+    let group_cfg = dir.path().join("service.conf");
+    std::fs::write(&group_cfg, "listen = 8080\n").unwrap();
+    std::fs::set_permissions(&group_cfg, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let group_snap = FileSnapshot::new(group_cfg.clone(), "listen = 8080\n".to_string());
+    assert_eq!(group_snap.unix_mode, Some(0o640));
+
+    std::fs::write(&group_cfg, "listen = 9090\n").unwrap();
+    std::fs::set_permissions(&group_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 2. An executable `0o755` script later narrowed to `0o600` (e.g. by `file_multi_edit`
+    //    or user tightening) must restore owner `+x` (`0o700`) without re-widening group/other,
+    //    while an executable `0o755` script still at `0o755` preserves `0o755`.
+    let deploy_sh = dir.path().join("deploy.sh");
+    std::fs::write(&deploy_sh, "#!/bin/sh\necho v1\n").unwrap();
+    std::fs::set_permissions(&deploy_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let deploy_snap = FileSnapshot::new(deploy_sh.clone(), "#!/bin/sh\necho v1\n".to_string());
+    assert_eq!(deploy_snap.unix_mode, Some(0o755));
+
+    std::fs::write(&deploy_sh, "#!/bin/sh\necho v2\n").unwrap();
+    std::fs::set_permissions(&deploy_sh, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let keep_exec_sh = dir.path().join("keep_exec.sh");
+    std::fs::write(&keep_exec_sh, "#!/bin/sh\necho v1\n").unwrap();
+    std::fs::set_permissions(&keep_exec_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let keep_exec_snap =
+        FileSnapshot::new(keep_exec_sh.clone(), "#!/bin/sh\necho v1\n".to_string());
+    assert_eq!(keep_exec_snap.unix_mode, Some(0o755));
+    std::fs::write(&keep_exec_sh, "#!/bin/sh\necho v2\n").unwrap();
+    std::fs::set_permissions(&keep_exec_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Even when an existing destination is `0o644` on disk, `snapshot.unix_mode == None`
+    //    must default to `0o600`.
+    let legacy_file = dir.path().join("legacy.txt");
+    std::fs::write(&legacy_file, "new\n").unwrap();
+    std::fs::set_permissions(&legacy_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut legacy_snap = FileSnapshot::new(legacy_file.clone(), "old\n".to_string());
+    legacy_snap.unix_mode = None;
+
+    // 4. A `0o644` file later tightened on disk to `0o600` must keep `0o600` private
+    //    (never re-widening group/other back to `0o644`), both when content is restored
+    //    and when content is already current.
+    let tightened_file = dir.path().join("tightened.conf");
+    std::fs::write(&tightened_file, "secret = 1\n").unwrap();
+    std::fs::set_permissions(&tightened_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let tightened_snap = FileSnapshot::new(tightened_file.clone(), "secret = 1\n".to_string());
+    assert_eq!(tightened_snap.unix_mode, Some(0o644));
+    std::fs::write(&tightened_file, "secret = 2\n").unwrap();
+    std::fs::set_permissions(&tightened_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let tightened_same = dir.path().join("tightened_same.conf");
+    std::fs::write(&tightened_same, "secret = same\n").unwrap();
+    std::fs::set_permissions(&tightened_same, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let tightened_same_snap =
+        FileSnapshot::new(tightened_same.clone(), "secret = same\n".to_string());
+    assert_eq!(tightened_same_snap.unix_mode, Some(0o644));
+    std::fs::set_permissions(&tightened_same, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut files = HashMap::new();
+    files.insert(group_cfg.clone(), group_snap);
+    files.insert(deploy_sh.clone(), deploy_snap);
+    files.insert(keep_exec_sh.clone(), keep_exec_snap);
+    files.insert(legacy_file.clone(), legacy_snap);
+    files.insert(tightened_file.clone(), tightened_snap);
+    files.insert(tightened_same.clone(), tightened_same_snap);
+
+    let outcomes = restore_checkpoint_guarded(&files).await;
+    for (p, outcome) in &outcomes {
+        let expected = if *p == tightened_same {
+            RestoreOutcome::AlreadyCurrent
+        } else {
+            RestoreOutcome::Restored
+        };
+        assert_eq!(*outcome, expected, "unexpected outcome for {}", p.display());
+    }
+
+    assert_eq!(
+        std::fs::metadata(&group_cfg).unwrap().permissions().mode() & 0o777,
+        0o640,
+        "0o640 file widened to 0o644 must revert to recorded 0o640"
+    );
+    let deploy_mode = std::fs::metadata(&deploy_sh).unwrap().permissions().mode() & 0o777;
+    assert_ne!(
+        deploy_mode & 0o100,
+        0,
+        "0o755 script narrowed to 0o600 must regain executable owner +x"
+    );
+    assert_eq!(
+        deploy_mode, 0o700,
+        "0o755 script narrowed to 0o600 must restore 0o700 without re-widening group/other"
+    );
+    assert_eq!(
+        std::fs::metadata(&keep_exec_sh)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "0o755 script over 0o755 must preserve 0o755"
+    );
+    assert_eq!(
+        std::fs::metadata(&legacy_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "snapshot with unix_mode=None must default to 0o600 even over existing 0o644 file"
+    );
+    assert_eq!(
+        std::fs::metadata(&tightened_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "0o644 file tightened to 0o600 must keep 0o600 private on Restored"
+    );
+    assert_eq!(
+        std::fs::metadata(&tightened_same)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "0o644 file tightened to 0o600 must keep 0o600 private on AlreadyCurrent"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        6,
+        "no atomic temp file residue may remain"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolve_and_restore_preserve_recorded_zero_mode_without_widening_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `Some(0)` restored onto a missing path stays `0o000`.
+    let missing_zero = dir.path().join("missing_zero.txt");
+    let mut snap_missing = FileSnapshot {
+        path: missing_zero.clone(),
+        content: "locked\n".to_string(),
+        size: "locked\n".len(),
+        hash: compute_hash("locked\n"),
+        unix_mode: Some(0),
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&missing_zero, &snap_missing).unwrap(),
+        0o000
+    );
+
+    // 2. `Some(0)` restored onto an existing `0o644` path stays `0o000`.
+    let existing_zero = dir.path().join("existing_zero.txt");
+    std::fs::write(&existing_zero, "modified\n").unwrap();
+    std::fs::set_permissions(&existing_zero, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let snap_existing = FileSnapshot {
+        path: existing_zero.clone(),
+        content: "original\n".to_string(),
+        size: "original\n".len(),
+        hash: compute_hash("original\n"),
+        unix_mode: Some(0),
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&existing_zero, &snap_existing).unwrap(),
+        0o000
+    );
+
+    // 3. `Some(0)` (and `Some(0o100)`) on a sensitive `.env` path stays `0o000`.
+    let sensitive_zero = dir.path().join(".env");
+    std::fs::write(&sensitive_zero, "SECRET=changed\n").unwrap();
+    std::fs::set_permissions(&sensitive_zero, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let snap_sensitive = FileSnapshot {
+        path: sensitive_zero.clone(),
+        content: "SECRET=orig\n".to_string(),
+        size: "SECRET=orig\n".len(),
+        hash: compute_hash("SECRET=orig\n"),
+        unix_mode: Some(0),
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&sensitive_zero, &snap_sensitive).unwrap(),
+        0o000
+    );
+    snap_missing.unix_mode = Some(0o100);
+    assert_eq!(
+        resolve_restore_unix_mode(&sensitive_zero, &snap_missing).unwrap(),
+        0o000,
+        "execute-only sensitive snapshot clamped by &= 0o600 must not widen to 0o600"
+    );
+    snap_missing.unix_mode = Some(0);
+
+    // 4. `Some(0o070)` restored over a live `0o600` file intersects to `0o000` without adding owner rw!
+    let group_only_over_owner = dir.path().join("group_only.txt");
+    std::fs::write(&group_only_over_owner, "changed\n").unwrap();
+    std::fs::set_permissions(
+        &group_only_over_owner,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let snap_group_only = FileSnapshot {
+        path: group_only_over_owner.clone(),
+        content: "group_orig\n".to_string(),
+        size: "group_orig\n".len(),
+        hash: compute_hash("group_orig\n"),
+        unix_mode: Some(0o070),
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&group_only_over_owner, &snap_group_only).unwrap(),
+        0o000
+    );
+
+    let mut files = HashMap::new();
+    files.insert(missing_zero.clone(), snap_missing);
+    files.insert(existing_zero.clone(), snap_existing);
+    files.insert(sensitive_zero.clone(), snap_sensitive);
+    files.insert(group_only_over_owner.clone(), snap_group_only);
+
+    let outcomes = restore_checkpoint_guarded(&files).await;
+    for (p, outcome) in &outcomes {
+        assert_eq!(
+            *outcome,
+            RestoreOutcome::Restored,
+            "expected Restored for {}",
+            p.display()
+        );
+        assert_eq!(
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+            0o000,
+            "expected restored mode 0o000 for {}",
+            p.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn modeless_snapshot_does_not_widen_live_zero_or_readonly_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `unix_mode: None` over a live `0o000` file must keep `0o000` (never widen to `0o600`).
+    let live_zero = dir.path().join("live_zero.txt");
+    std::fs::write(&live_zero, "modified_zero\n").unwrap();
+    std::fs::set_permissions(&live_zero, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let snap_live_zero = FileSnapshot {
+        path: live_zero.clone(),
+        content: "original_zero\n".to_string(),
+        size: "original_zero\n".len(),
+        hash: compute_hash("original_zero\n"),
+        unix_mode: None,
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&live_zero, &snap_live_zero).unwrap(),
+        0o000
+    );
+
+    // 2. `unix_mode: None` over a live `0o400` read-only file must keep `0o400` (no added write).
+    let live_ro = dir.path().join("live_readonly.txt");
+    std::fs::write(&live_ro, "modified_ro\n").unwrap();
+    std::fs::set_permissions(&live_ro, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let snap_live_ro = FileSnapshot {
+        path: live_ro.clone(),
+        content: "original_ro\n".to_string(),
+        size: "original_ro\n".len(),
+        hash: compute_hash("original_ro\n"),
+        unix_mode: None,
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&live_ro, &snap_live_ro).unwrap(),
+        0o400
+    );
+
+    // 3. `unix_mode: None` onto a missing file restores `0o600`.
+    let missing_legacy = dir.path().join("missing_legacy.txt");
+    let snap_missing_legacy = FileSnapshot {
+        path: missing_legacy.clone(),
+        content: "restored_legacy\n".to_string(),
+        size: "restored_legacy\n".len(),
+        hash: compute_hash("restored_legacy\n"),
+        unix_mode: None,
+    };
+    assert_eq!(
+        resolve_restore_unix_mode(&missing_legacy, &snap_missing_legacy).unwrap(),
+        0o600
+    );
+
+    let mut files = HashMap::new();
+    files.insert(live_zero.clone(), snap_live_zero);
+    files.insert(live_ro.clone(), snap_live_ro);
+    files.insert(missing_legacy.clone(), snap_missing_legacy);
+
+    let outcomes = restore_checkpoint_guarded(&files).await;
+    for (p, outcome) in &outcomes {
+        assert_eq!(
+            *outcome,
+            RestoreOutcome::Restored,
+            "expected Restored for {}",
+            p.display()
+        );
+    }
+
+    assert_eq!(
+        std::fs::metadata(&live_zero).unwrap().permissions().mode() & 0o777,
+        0o000
+    );
+    assert_eq!(
+        std::fs::metadata(&live_ro).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(std::fs::read_to_string(&live_ro).unwrap(), "original_ro\n");
+    assert_eq!(
+        std::fs::metadata(&missing_legacy)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::read_to_string(&missing_legacy).unwrap(),
+        "restored_legacy\n"
+    );
+
+    std::fs::set_permissions(&live_zero, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&live_zero).unwrap(),
+        "original_zero\n"
+    );
+}

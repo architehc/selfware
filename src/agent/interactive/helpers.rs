@@ -35,6 +35,7 @@ pub(crate) fn repl_help_rows() -> Vec<String> {
                 "/stats              Detailed session stats",
                 "/mode               Cycle execution mode (normal/auto-edit/yolo/daemon)",
                 "/model              Show or switch the model",
+                "/endpoint [cmd]     Endpoint status, recover, or guide",
                 "/cost               Token usage and cost",
                 "/config             Show current config",
                 "/permissions        Approval mode and how to change it",

@@ -475,9 +475,16 @@ async fn test_partial_embed_failures_never_leave_trusted_partial_index_and_query
     );
     let r1 = make_record_with("rec_001", "first clean record", vec![], vec![]);
     let r2 = make_record_with("rec_002", "second poison_embed_record", vec![], vec![]);
-    let store_res = store.store(&[r1, r2]).await.unwrap();
-    assert_eq!(store_res.stored, 2);
-    assert_eq!(store_res.errors.len(), 1);
+    let store_err = store
+        .store(&[r1, r2])
+        .await
+        .expect_err("partial embed failure in store() must fail closed");
+    let store_err_msg = store_err.to_string();
+    assert!(
+        store_err_msg.contains("stored=2/2") && store_err_msg.contains("rec_002"),
+        "expected stored count and error list in store error: {store_err_msg}"
+    );
+    assert!(!store.index_complete.load(Ordering::Acquire));
     assert!(
         store.retrieve("poison_embed_record", 2).await.is_err(),
         "retrieve after partial store embed failure must fail rather than omit rec_002"
@@ -518,6 +525,20 @@ async fn test_partial_embed_failures_never_leave_trusted_partial_index_and_query
     assert!(report.truncated);
     assert_eq!(report.records.len(), LongTermStore::MAX_LOADED_FILES);
     assert_eq!(report.skipped_errors, 0);
+    assert!(
+        tag_store.load_all().is_err(),
+        "load_all must fail closed when persisted records exceed MAX_LOADED_FILES (truncated=true)"
+    );
+    let disk_json_count = std::fs::read_dir(tag_dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert_eq!(
+        disk_json_count,
+        LongTermStore::MAX_LOADED_FILES + 8,
+        "load_all must never delete on-disk files when failing closed on truncation"
+    );
 
     let all_tagged = tag_store.query_by_tag("needle_tag").unwrap();
     assert_eq!(
@@ -531,7 +552,280 @@ async fn test_partial_embed_failures_never_leave_trusted_partial_index_and_query
         tag_store.query_by_tag("needle_tag").is_err(),
         "query_by_tag must fail closed when a persisted JSON record is corrupt"
     );
+    assert!(
+        tag_store.load_all().is_err(),
+        "load_all must fail closed when skipped_errors > 0"
+    );
     let corrupt_report = tag_store.load_all_report().unwrap();
     assert!(corrupt_report.truncated);
     assert_eq!(corrupt_report.skipped_errors, 1);
+
+    // 4. Small store (< MAX_LOADED_FILES) with a corrupt JSON file fails closed in `load_all`
+    //    while keeping on-disk files untouched and `load_all_report` available for diagnostics.
+    let small_corrupt_dir = tempfile::tempdir().unwrap();
+    let small_corrupt_store = LongTermStore::new(small_corrupt_dir.path().to_path_buf());
+    small_corrupt_store
+        .store(&[make_record("clean_one")])
+        .await
+        .unwrap();
+    let bad_json_path = small_corrupt_dir.path().join("empty_obj.json");
+    std::fs::write(&bad_json_path, "{}").unwrap();
+    assert!(
+        small_corrupt_store.load_all().is_err(),
+        "load_all must fail closed on non-TemporalRecord JSON even when not truncated"
+    );
+    assert!(
+        bad_json_path.exists(),
+        "failing load_all must preserve on-disk files"
+    );
+    let small_report = small_corrupt_store.load_all_report().unwrap();
+    assert!(!small_report.truncated);
+    assert_eq!(small_report.skipped_errors, 1);
+    assert_eq!(small_report.records.len(), 1);
+}
+
+#[tokio::test]
+async fn test_load_all_fails_closed_on_symlinks_non_directories_and_eacces() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Genuinely missing directory still returns empty Ok.
+    let missing_store = LongTermStore::new(dir.path().join("does_not_exist"));
+    assert!(missing_store.load_all().unwrap().is_empty());
+    assert!(missing_store.query_by_tag("any").unwrap().is_empty());
+
+    // 2. Non-directory regular file at `storage_dir` fails closed instead of returning Ok([]).
+    let regular_file = dir.path().join("not_a_dir");
+    std::fs::write(&regular_file, "plain file").unwrap();
+    let file_store = LongTermStore::new(regular_file);
+    assert!(file_store.load_all_report().is_err());
+    assert!(file_store.load_all().is_err());
+    assert!(file_store.query_by_tag("any").is_err());
+    assert!(file_store.index_existing().await.is_err());
+
+    // 3. Dangling symlink and directory symlink at `storage_dir` fail closed
+    //    (formerly `.exists()` returned `false` on dangling symlinks -> silent `Ok([])`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dangling_link = dir.path().join("dangling_store_link");
+        symlink(dir.path().join("nonexistent_target"), &dangling_link).unwrap();
+        let dangling_store = LongTermStore::new(dangling_link);
+        assert!(
+            dangling_store.load_all().is_err(),
+            "dangling symlink storage_dir must fail closed instead of looking empty"
+        );
+        assert!(dangling_store.load_all_report().is_err());
+        assert!(dangling_store.query_by_tag("any").is_err());
+        assert!(dangling_store.index_existing().await.is_err());
+
+        let real_target = dir.path().join("real_target_dir");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let dir_link = dir.path().join("dir_store_link");
+        symlink(&real_target, &dir_link).unwrap();
+        let dir_link_store = LongTermStore::new(dir_link);
+        assert!(
+            dir_link_store.load_all().is_err(),
+            "symlinked storage_dir must fail closed"
+        );
+        assert!(dir_link_store.query_by_tag("any").is_err());
+
+        // 4. EACCES on parent directory (when not running as root) must fail closed
+        //    instead of `.exists()` silently returning `false` -> `Ok([])`.
+        let locked_parent = dir.path().join("locked_parent");
+        let child_dir = locked_parent.join("records");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let locked_store = LongTermStore::new(child_dir);
+        locked_store
+            .store(&[make_record("secret_rec")])
+            .await
+            .unwrap();
+
+        std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let can_bypass_dac = std::fs::symlink_metadata(locked_parent.join("records")).is_ok();
+        let load_res = locked_store.load_all();
+        let tag_res = locked_store.query_by_tag("any");
+        // Always restore permissions before asserting so TempDir cleanup succeeds.
+        std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        if !can_bypass_dac {
+            assert!(
+                load_res.is_err(),
+                "PermissionDenied on parent dir must fail closed instead of returning empty Ok"
+            );
+            assert!(tag_res.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_store_fails_closed_and_clears_index_complete_on_zero_and_partial_write_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LongTermStore::new(dir.path().to_path_buf());
+
+    // Seed one clean record so `index_complete` starts `true`.
+    let seed = store
+        .store(&[make_record_with("seed_ok", "seed record", vec![], vec![])])
+        .await
+        .unwrap();
+    assert_eq!(seed.stored, 1);
+    assert!(store.index_complete.load(Ordering::Acquire));
+
+    // Plant a directory at `blocked_rec.json` so `resolve_record_path` / write fails
+    // WITHOUT triggering `embed_failed` (verifying non-embed errors also clear `index_complete`).
+    std::fs::create_dir(dir.path().join("blocked_rec.json")).unwrap();
+
+    // 1. Zero-stored error case (`stored == 0`).
+    let zero_err = store
+        .store(&[make_record_with("blocked_rec", "blocked", vec![], vec![])])
+        .await
+        .expect_err("zero-stored error case must return Err");
+    let zero_msg = zero_err.to_string();
+    assert!(
+        zero_msg.contains("stored=0/1") && zero_msg.contains("blocked_rec"),
+        "expected stored=0/1 and record details in error: {zero_msg}"
+    );
+    assert!(
+        !store.index_complete.load(Ordering::Acquire),
+        "index_complete must be cleared to false on zero-stored failure"
+    );
+
+    // Re-establish `index_complete = true` on a clean store to test partial write failure (`stored == 1/2`).
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = LongTermStore::new(dir2.path().to_path_buf());
+    store2
+        .store(&[make_record_with("seed_2", "seed two", vec![], vec![])])
+        .await
+        .unwrap();
+    assert!(store2.index_complete.load(Ordering::Acquire));
+
+    std::fs::create_dir(dir2.path().join("bad_second.json")).unwrap();
+    let partial_err = store2
+        .store(&[
+            make_record_with("good_first", "persisted cleanly", vec![], vec![]),
+            make_record_with("bad_second", "blocked by dir", vec![], vec![]),
+        ])
+        .await
+        .expect_err("partial write failure must return Err");
+    let partial_msg = partial_err.to_string();
+    assert!(
+        partial_msg.contains("stored=1/2") && partial_msg.contains("bad_second"),
+        "expected stored=1/2 and error details: {partial_msg}"
+    );
+    assert!(
+        !store2.index_complete.load(Ordering::Acquire),
+        "index_complete must not stay true after a partial write failure"
+    );
+}
+
+#[tokio::test]
+async fn test_store_fails_closed_on_corrupt_or_unreadable_primary_without_writing_secondary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LongTermStore::new(dir.path().to_path_buf());
+
+    // 1. Corrupt regular primary `{safe_id}.json` must fail `store()` immediately:
+    //    never fall through to a disambiguated secondary path and never overwrite/delete primary.
+    let primary_path = dir.path().join("corrupt_id.json");
+    let secondary_path = dir
+        .path()
+        .join(format!("{}.json", disambiguated_record_stem("corrupt_id")));
+    std::fs::write(&primary_path, "{not valid TemporalRecord json").unwrap();
+
+    let err = store
+        .store(&[make_record_with(
+            "corrupt_id",
+            "fresh content",
+            vec![],
+            vec![],
+        )])
+        .await
+        .expect_err("corrupt primary record file must fail store() instead of writing secondary");
+    assert!(
+        err.to_string().contains("corrupt_id"),
+        "expected record id in error: {err}"
+    );
+    assert!(
+        !secondary_path.exists(),
+        "corrupt primary must never write disambiguated secondary {}",
+        secondary_path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&primary_path).unwrap(),
+        "{not valid TemporalRecord json",
+        "corrupt primary must remain untouched on disk"
+    );
+
+    // 2. Unreadable regular primary (chmod 0o000, when not running as root) also fails closed
+    //    without writing a disambiguated secondary file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } != 0 {
+            let locked_primary = dir.path().join("locked_id.json");
+            let locked_secondary = dir
+                .path()
+                .join(format!("{}.json", disambiguated_record_stem("locked_id")));
+            std::fs::write(&locked_primary, "{\"id\":\"locked_id\"}").unwrap();
+            std::fs::set_permissions(&locked_primary, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let res = store
+                .store(&[make_record_with("locked_id", "fresh", vec![], vec![])])
+                .await;
+            std::fs::set_permissions(&locked_primary, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(
+                res.is_err(),
+                "unreadable primary record must fail store() instead of falling through"
+            );
+            assert!(
+                !locked_secondary.exists(),
+                "unreadable primary must never create disambiguated secondary"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_consolidation_store_refuses_symlinked_ancestor_above_selfware() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    symlink(&real_target, &home_link).unwrap();
+
+    // 1. Neither `.selfware` nor `consolidation` exists yet under `real_target`.
+    let missing_leaf = home_link.join(".selfware").join("consolidation");
+    let store = LongTermStore::new(missing_leaf);
+    assert!(
+        store.load_all().is_err(),
+        "missing leaf under symlinked ancestor must fail load_all instead of returning Ok([])"
+    );
+    assert!(store.load_all_report().is_err());
+    assert!(store.query_by_tag("any").is_err());
+    assert!(store.index_existing().await.is_err());
+    assert!(
+        store.store(&[make_record("rec_1")]).await.is_err(),
+        "store() must refuse create_dir_all through symlinked ancestor"
+    );
+    assert!(
+        !real_target.join(".selfware").exists(),
+        "store() must not create directories inside real_target through home_link"
+    );
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+    //    existing ancestor is real while `home_link` above it is a symlink), both load and store
+    //    must still fail closed without creating `consolidation`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(store.load_all().is_err());
+    assert!(store.load_all_report().is_err());
+    assert!(store.query_by_tag("any").is_err());
+    assert!(store.index_existing().await.is_err());
+    assert!(store.store(&[make_record("rec_2")]).await.is_err());
+    assert!(
+        !real_target.join(".selfware").join("consolidation").exists(),
+        "consolidation leaf must never be created inside real_target"
+    );
 }

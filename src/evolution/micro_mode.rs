@@ -174,8 +174,8 @@ pub fn select_micro_targets_detailed(
     let mut selected = Vec::new();
     let mut total_tokens = 0usize;
 
-    for (idx, (path, tokens, _size, content)) in files_with_content.into_iter().enumerate() {
-        if idx >= MICRO_MAX_FILES || total_tokens.saturating_add(tokens) > token_budget {
+    for (path, tokens, _size, content) in files_with_content {
+        if total_tokens.saturating_add(tokens) > token_budget {
             omitted_targets.push(path);
             continue;
         }
@@ -200,16 +200,10 @@ pub fn build_micro_context(targets: &[(PathBuf, String)]) -> String {
 }
 
 /// Validate that a hypothesis is "micro-safe"
+/// - No protected target or touched paths
 /// - No more than MICRO_MAX_EDITS
 /// - Each edit is reasonably sized
 pub fn validate_micro_hypothesis(hypothesis: &Hypothesis) -> Result<(), String> {
-    if hypothesis.target_files.len() > MICRO_MAX_FILES {
-        return Err(format!(
-            "Micro mode: hypothesis targets {} files, max is {}",
-            hypothesis.target_files.len(),
-            MICRO_MAX_FILES
-        ));
-    }
     for target in &hypothesis.target_files {
         if crate::evolution::is_protected(target) {
             return Err(format!(
@@ -223,16 +217,9 @@ pub fn validate_micro_hypothesis(hypothesis: &Hypothesis) -> Result<(), String> 
     let edits: Vec<serde_json::Value> = match serde_json::from_str(&hypothesis.patch) {
         Ok(v) => v,
         Err(_) => {
-            // Unified diff / legacy patch format — still enforce protected paths,
-            // file count, and edit-hunk ceiling (AGENTS.md Rule 5).
+            // Unified diff / legacy patch format — still enforce protected paths
+            // and edit-hunk ceiling (AGENTS.md Rule 5).
             let touched = super::investigate::extract_touched_files(&hypothesis.patch);
-            if touched.len() > MICRO_MAX_FILES {
-                return Err(format!(
-                    "Micro mode: diff touches {} files, max is {}",
-                    touched.len(),
-                    MICRO_MAX_FILES
-                ));
-            }
             for file in &touched {
                 if crate::evolution::is_protected(Path::new(file)) {
                     return Err(format!("Micro mode: diff touches protected path {file}"));

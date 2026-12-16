@@ -8,9 +8,9 @@
 //! 2. Killswitch file: `.selfware/KILLSWITCH` in project root, current directory, or user home
 //! 3. In-process atomic flag: [`trip_in_process`]
 
-use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 
 pub const KILLSWITCH_ENV_VAR: &str = "SELFWARE_KILLSWITCH";
 pub const KILLSWITCH_FILE_NAME: &str = "KILLSWITCH";
@@ -53,12 +53,13 @@ impl KillswitchStatus {
 }
 
 #[cfg(test)]
-pub(crate) static TEST_ROOT_OVERRIDE: parking_lot::RwLock<Option<PathBuf>> =
-    parking_lot::RwLock::new(None);
+pub(crate) static TEST_ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 #[cfg(test)]
 pub(crate) fn set_test_root_override(path: Option<PathBuf>) {
-    *TEST_ROOT_OVERRIDE.write() = path;
+    *TEST_ROOT_OVERRIDE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = path;
 }
 
 #[cfg(test)]
@@ -69,7 +70,7 @@ pub(crate) struct KillswitchTestGuard {
     /// Owner recorded before this guard took ownership (nested guards on the
     /// same thread restore it on drop).
     prev_owner: Option<std::thread::ThreadId>,
-    _lock: parking_lot::ReentrantMutexGuard<'static, ()>,
+    _lock: crate::test_support::StateLockGuard,
 }
 
 /// Thread currently holding [`KILLSWITCH_TEST_LOCK`] (test builds only).
@@ -87,14 +88,17 @@ pub(crate) struct KillswitchTestGuard {
 /// File-based checks against an explicit project root and the home check are
 /// unaffected. Production builds have no owner and no scoping.
 #[cfg(test)]
-static KILLSWITCH_TEST_OWNER: parking_lot::Mutex<Option<std::thread::ThreadId>> =
-    parking_lot::Mutex::new(None);
+static KILLSWITCH_TEST_OWNER: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
 
 /// True when another thread holds [`KILLSWITCH_TEST_LOCK`], so the
 /// process-global killswitch state belongs to that test, not this caller.
 #[cfg(test)]
 fn global_state_owned_by_other_thread() -> bool {
-    matches!(*KILLSWITCH_TEST_OWNER.lock(), Some(owner) if owner != std::thread::current().id())
+    matches!(
+        *KILLSWITCH_TEST_OWNER.lock().unwrap_or_else(|e| e.into_inner()),
+        Some(owner) if owner != std::thread::current().id()
+    )
 }
 
 #[cfg(test)]
@@ -103,10 +107,13 @@ impl KillswitchTestLock {
         let lock = crate::test_support::state_lock();
         let prev_owner = KILLSWITCH_TEST_OWNER
             .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .replace(std::thread::current().id());
         std::env::remove_var(KILLSWITCH_ENV_VAR);
         std::env::remove_var("SELFWARE_KILLSWITCH_IGNORE_HOME");
-        *TEST_ROOT_OVERRIDE.write() = None;
+        *TEST_ROOT_OVERRIDE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         reset_in_process();
         KillswitchTestGuard {
             prev_owner,
@@ -122,9 +129,13 @@ impl Drop for KillswitchTestGuard {
         // the lock), so no other thread can ever observe a leftover trip.
         std::env::remove_var(KILLSWITCH_ENV_VAR);
         std::env::remove_var("SELFWARE_KILLSWITCH_IGNORE_HOME");
-        *TEST_ROOT_OVERRIDE.write() = None;
+        *TEST_ROOT_OVERRIDE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         reset_in_process();
-        *KILLSWITCH_TEST_OWNER.lock() = self.prev_owner.take();
+        *KILLSWITCH_TEST_OWNER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.prev_owner.take();
     }
 }
 
@@ -134,14 +145,14 @@ pub(crate) static KILLSWITCH_TEST_LOCK: KillswitchTestLock = KillswitchTestLock;
 /// Trip the in-process killswitch with an explanatory reason.
 pub fn trip_in_process(reason: impl Into<String>) {
     let reason_str = reason.into();
-    *IN_PROCESS_REASON.write() = Some(reason_str);
+    *IN_PROCESS_REASON.write().unwrap_or_else(|e| e.into_inner()) = Some(reason_str);
     IN_PROCESS_KILLSWITCH.store(true, Ordering::SeqCst);
 }
 
 /// Reset the in-process killswitch flag (primarily for tests).
 pub fn reset_in_process() {
     IN_PROCESS_KILLSWITCH.store(false, Ordering::SeqCst);
-    *IN_PROCESS_REASON.write() = None;
+    *IN_PROCESS_REASON.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Parse an environment variable value to determine if it activates the killswitch.
@@ -190,6 +201,7 @@ pub fn check_killswitch_with_home(
     if consult_globals && IN_PROCESS_KILLSWITCH.load(Ordering::SeqCst) {
         let reason = IN_PROCESS_REASON
             .read()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| "In-process killswitch triggered".to_string());
         return Err(KillswitchError::InProcess { reason });
@@ -212,7 +224,10 @@ pub fn check_killswitch_with_home(
     #[cfg(test)]
     let effective_root_buf = {
         let override_root = if consult_globals {
-            TEST_ROOT_OVERRIDE.read().clone()
+            TEST_ROOT_OVERRIDE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         } else {
             None
         };

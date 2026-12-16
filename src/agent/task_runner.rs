@@ -1490,6 +1490,7 @@ impl Agent {
             .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
         self.input_census_note = None;
         self.input_census_suspicious.clear();
+        self.input_census_truncated = false;
         self.failed_install_streak = 0;
         self.last_workspace_fingerprint = None;
         self.stagnation_streak = 0;
@@ -1795,6 +1796,12 @@ impl Agent {
         if census_requested && super::input_census::census_applies(task) {
             let census = super::input_census::census_task_inputs(&super::current_project_root());
             self.input_census_suspicious = census.suspicious_identifiers.clone();
+            self.input_census_truncated =
+                if !self.input_census_suspicious.is_empty() || census.suspicious_truncated {
+                    census.truncated || census.suspicious_truncated
+                } else {
+                    false
+                };
             self.input_census_note = census.render();
             if let Some(note) = &self.input_census_note {
                 self.messages
@@ -1853,7 +1860,7 @@ impl Agent {
         // main loop (see `review_shards`); no-op for any other task.
         self.review_shard_phase_boxed().await;
 
-        self.run_execution_loop(&task_description, LoopMode::NewTask)
+        self.run_execution_loop_boxed(&task_description, LoopMode::NewTask)
             .await
     }
 
@@ -2100,12 +2107,64 @@ impl Agent {
         .with_agent(self.agent_id.clone());
         let result = crate::resources::context::scope(
             owner.clone(),
-            Box::pin(self.continue_execution_segment()),
+            self.continue_execution_segment_boxed(),
         )
         .await;
         let effects = self.lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
         result
+    }
+
+    /// Build [`Self::continue_execution_segment`] on the heap inside a separate
+    /// `#[inline(never)]` function so unoptimized debug poll frames on the
+    /// 3-deep auto-continue chain never reserve the recursive child future on
+    /// the caller's stack before moving it into `Box`.
+    #[inline(never)]
+    fn continue_execution_segment_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.continue_execution_segment())
+    }
+
+    #[inline(never)]
+    fn run_execution_loop_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        mode: LoopMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.run_execution_loop(task_description, mode))
+    }
+
+    #[inline(never)]
+    fn plan_with_thinking_boxed(
+        &mut self,
+        thinking: crate::api::ThinkingMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + '_>> {
+        Box::pin(self.plan_with_thinking(thinking))
+    }
+
+    #[inline(never)]
+    fn execute_planned_tool_calls_if_any_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        has_tool_calls: bool,
+        step_for_reflection: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PlannedToolExecution>> + Send + 'a>,
+    > {
+        Box::pin(self.execute_planned_tool_calls_if_any(
+            task_description,
+            has_tool_calls,
+            step_for_reflection,
+        ))
+    }
+
+    #[inline(never)]
+    fn execute_step_with_logging_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(self.execute_step_with_logging(task_description))
     }
 
     /// One continuation segment in this agent's workspace root, without
@@ -2171,7 +2230,7 @@ impl Agent {
                 });
         }
 
-        self.run_execution_loop(&task_description, LoopMode::Resume)
+        self.run_execution_loop_boxed(&task_description, LoopMode::Resume)
             .await
     }
 
@@ -2298,6 +2357,7 @@ impl Agent {
     /// run finishes naturally if it accepts; no further model turn is
     /// granted). True when the run completed (finalized and checkpointed).
     /// Steps run in the order the loop ran them in 0.9.5.
+    #[inline(never)]
     fn complete_at_cap_boxed<'a>(
         &'a mut self,
         task_description: &'a str,
@@ -2314,6 +2374,16 @@ impl Agent {
             if !done_check {
                 if !(self.cap_hit_with_fresh_green_verification()
                     && self.check_completion_gate().await.is_none())
+                {
+                    return false;
+                }
+                if self.is_cancelled() {
+                    return false;
+                }
+                if self
+                    .check_stop_hooks_before_completion(false)
+                    .await
+                    .is_some()
                 {
                     return false;
                 }
@@ -2442,9 +2512,10 @@ impl Agent {
 
         // `continue_execution` re-enters `run_execution_loop_inner`, whose
         // `Failed` arm calls back into this helper — a type-level recursive
-        // future. Box the edge so the future has finite size; runtime depth
-        // stays bounded by [`MAX_AUTO_CONTINUES`] (3 chains per task).
-        Some(Box::pin(self.continue_execution_segment()).await)
+        // future. Box the edge via an `#[inline(never)]` constructor so the
+        // future is built directly on the heap; runtime depth stays bounded by
+        // [`MAX_AUTO_CONTINUES`] (3 chains per task).
+        Some(self.continue_execution_segment_boxed().await)
     }
 
     async fn run_execution_loop(&mut self, task_description: &str, mode: LoopMode) -> Result<()> {
@@ -2745,6 +2816,10 @@ impl Agent {
                 if Box::pin(self.requirements_audit_at_limit(read_only))
                     .await
                     .is_none()
+                    && self
+                        .check_stop_hooks_before_completion(true)
+                        .await
+                        .is_none()
                 {
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
@@ -2762,6 +2837,9 @@ impl Agent {
                         warn!("Failed to save completed checkpoint: {}", e);
                     }
                     return Ok(());
+                }
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
                 }
             }
             self.trim_message_history();
@@ -2828,7 +2906,7 @@ impl Agent {
                                         crate::config::TurnWorkload::Planning,
                                     )
                                 };
-                            match self.plan_with_thinking(thinking).await {
+                            match self.plan_with_thinking_boxed(thinking).await {
                                 Ok(has_tool_calls) => break has_tool_calls,
                                 Err(e) => {
                                     if !planning_endpoint_scout_used
@@ -3002,20 +3080,32 @@ impl Agent {
                             if self.is_cancelled() {
                                 return Err(self.cancellation_loop_exit(task_description));
                             }
-                            output::final_answer(&answer);
-                            self.last_assistant_response = answer;
-                            record_state_transition("Planning", "Completed");
-                            if mode == LoopMode::NewTask {
-                                progress.complete_phase();
+                            if self
+                                .check_stop_hooks_before_completion(true)
+                                .await
+                                .is_none()
+                            {
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                output::final_answer(&answer);
+                                self.last_assistant_response = answer;
+                                record_state_transition("Planning", "Completed");
+                                if mode == LoopMode::NewTask {
+                                    progress.complete_phase();
+                                }
+                                self.finalize_natural_completion(task_description).await;
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                if let Err(e) = self.complete_checkpoint() {
+                                    warn!("Failed to save completed checkpoint: {}", e);
+                                }
+                                return Ok(());
                             }
-                            self.finalize_natural_completion(task_description).await;
                             if self.is_cancelled() {
                                 return Err(self.cancellation_loop_exit(task_description));
                             }
-                            if let Err(e) = self.complete_checkpoint() {
-                                warn!("Failed to save completed checkpoint: {}", e);
-                            }
-                            return Ok(());
                         }
                         if self.is_cancelled() {
                             return Err(self.cancellation_loop_exit(task_description));
@@ -3066,7 +3156,11 @@ impl Agent {
                     self.enforce_hard_budgets(task_description).await?;
 
                     match self
-                        .execute_planned_tool_calls_if_any(task_description, has_tool_calls, 1)
+                        .execute_planned_tool_calls_if_any_boxed(
+                            task_description,
+                            has_tool_calls,
+                            1,
+                        )
                         .await
                     {
                         Ok(PlannedToolExecution::Interrupted) => {
@@ -3075,6 +3169,11 @@ impl Agent {
                         Ok(PlannedToolExecution::Completed) => {
                             if self.is_cancelled() {
                                 return Err(self.cancellation_loop_exit(task_description));
+                            }
+                            #[cfg(feature = "resilience")]
+                            {
+                                let _ = &recovery_attempts;
+                                self.reset_self_healing_retry();
                             }
                             record_state_transition("Executing", "Completed");
                             let fm = self.finalize_natural_completion(task_description).await;
@@ -3224,7 +3323,10 @@ impl Agent {
                                         super::execution::extract_code_and_path(&answer).await
                                     {
                                         info!("Synthesis produced code — auto-writing to {}", path);
-                                        match self.execute_auto_write_batch(&path, &code).await {
+                                        match self
+                                            .execute_fence_auto_write_batch(&path, &code)
+                                            .await
+                                        {
                                             Ok(Ok(())) => {
                                                 self.consecutive_read_only_steps = 0;
                                                 self.seen_read_targets.clear();
@@ -3262,8 +3364,10 @@ impl Agent {
                                                 self.messages.push(Message::user(format!(
                                                     "<selfware_system_directive>\n\
                                                      Auto-writing the code from your response FAILED: {reason}. \
-                                                     Nothing was written to disk. Write the code yourself \
-                                                     with file_write, then {verify_directive}\n\
+                                                     Nothing was written to disk. Apply the change yourself \
+                                                     with file_edit (or file_read any missing line range first; \
+                                                     use file_write only for new files or files already read in full), \
+                                                     then {verify_directive}\n\
                                                      </selfware_system_directive>"
                                                 )));
                                             }
@@ -3353,6 +3457,18 @@ impl Agent {
                                 if self.is_cancelled() {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
+                                if let Some(hook_err) =
+                                    self.check_stop_hooks_before_completion(true).await
+                                {
+                                    if self.is_cancelled() {
+                                        return Err(self.cancellation_loop_exit(task_description));
+                                    }
+                                    output::gate_blocked(&format!("Stop hook failed: {hook_err}"));
+                                    continue;
+                                }
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
                                 output::final_answer(&answer);
                                 self.last_assistant_response = answer;
                                 record_state_transition("Executing", "Completed");
@@ -3383,7 +3499,7 @@ impl Agent {
                         }
                     }
 
-                    match self.execute_step_with_logging(task_description).await {
+                    match self.execute_step_with_logging_boxed(task_description).await {
                         Ok(completed) => {
                             if self.is_cancelled() {
                                 return Err(self.cancellation_loop_exit(task_description));
@@ -3519,6 +3635,11 @@ impl Agent {
                         // like it was still on its last step.
                         progress.begin_phase("Recovery");
                     }
+
+                    // Any pending checkpoint-restore recovery from an earlier
+                    // ErrorRecovery pass failed to produce a clean step.
+                    #[cfg(feature = "resilience")]
+                    self.fail_pending_self_healing_recovery();
 
                     // Hard terminal for recurring errors (any recovery branch):
                     // the consecutive cap, and the lifetime cap that successful

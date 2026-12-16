@@ -163,7 +163,18 @@ impl ScreenCapture {
             .map_err(|e| anyhow::anyhow!("PNG encoding failed: {}", e))?;
 
         // Use run_blocking so current-thread Tokio runtimes do not panic on block_in_place
-        let png_data = crate::tools::screen_capture::run_blocking(|| std::fs::read(&tmp_path))?;
+        Self::read_and_finalize_temp_capture(width, height, &tmp_path)
+    }
+
+    #[cfg_attr(not(feature = "screen-capture"), allow(dead_code))]
+    fn read_and_finalize_temp_capture(
+        width: u32,
+        height: u32,
+        tmp_path: &Path,
+    ) -> Result<CapturedScreen> {
+        let png_data = crate::tools::screen_capture::run_blocking(|| {
+            crate::tools::screen_capture::read_captured_temp_png(tmp_path)
+        })?;
         Self::finalize_encoded_capture(width, height, &png_data)
     }
 
@@ -490,5 +501,37 @@ mod s10_screen_validation_tests {
             .expect("valid dimensions and non-empty PNG bytes succeed");
         assert_eq!((ok.width, ok.height), (640, 480));
         assert!(!ok.base64_png.is_empty());
+    }
+
+    #[test]
+    fn read_and_finalize_temp_capture_refuses_hardlinks_symlinks_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("cap.png");
+        std::fs::write(&valid, b"\x89PNG\r\n\x1a\nsingle-link-payload").unwrap();
+        let ok = ScreenCapture::read_and_finalize_temp_capture(320, 240, &valid)
+            .expect("single-link temp capture file should succeed");
+        assert_eq!((ok.width, ok.height), (320, 240));
+
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(ScreenCapture::read_and_finalize_temp_capture(320, 240, &empty).is_err());
+
+        let hard = dir.path().join("hard.png");
+        std::fs::hard_link(&valid, &hard).unwrap();
+        assert!(
+            ScreenCapture::read_and_finalize_temp_capture(320, 240, &hard).is_err(),
+            "hard-linked temp capture (nlink != 1) must be refused"
+        );
+        std::fs::remove_file(&hard).unwrap();
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.png");
+            std::os::unix::fs::symlink(&valid, &sym).unwrap();
+            assert!(
+                ScreenCapture::read_and_finalize_temp_capture(320, 240, &sym).is_err(),
+                "symlinked temp capture must be refused"
+            );
+        }
     }
 }

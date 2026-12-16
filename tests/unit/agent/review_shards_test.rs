@@ -81,8 +81,10 @@ fn shards_respect_the_budget_and_group_by_directory() {
 fn shard_budget_is_clamped_to_the_context_window() {
     // qwen38: 163,840 window, 12,288 output → the configured 32k holds.
     assert_eq!(effective_shard_tokens(32_000, 163_840, 12_288), 32_000);
-    // A 32k window cannot hold a 32k shard plus its answer.
+    // A 32k window cannot hold a 32k shard plus its answer; it keeps the exact
+    // measured room after reserves (`32_768 - 12_288 - 4_096 = 16_384`) without a 9/10 haircut.
     let small = effective_shard_tokens(32_000, 32_768, 12_288);
+    assert_eq!(small, 16_384);
     assert!(
         small < 32_000 && small + 12_288 + 4_096 <= 32_768,
         "{small}"
@@ -1023,4 +1025,607 @@ async fn an_endpoint_that_recovers_never_trips_the_breaker() {
         shards.line
     );
     assert!(coverage.complete, "{coverage:?}");
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn oversized_single_line_slice_is_not_dispatched_or_committed_as_read() {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    std::fs::write(
+        dir.path().join("pkg/normal.py"),
+        "def normal_fn(y):\n    return y * 2\n",
+    )
+    .unwrap();
+
+    // `context_length = 8_192`, `shard_max_tokens = 2_048`, `shard_tokens = 2_000`:
+    // `effective_shard_tokens == 2_000 >= MIN_SHARD_TOKENS` so the shard phase runs,
+    // while `max_prompt_tokens = 8_192 - 2_048 = 6_144`. Build a single line > 6,600
+    // tokens so its solo shard prompt exceeds `max_prompt_tokens`.
+    let mut giant_inner = String::from("OVERSIZED_SINGLE_LINE_SENTINEL ");
+    while estimate_content_tokens(&giant_inner) < 6_600 {
+        giant_inner.push_str("alpha_beta_gamma_delta + 42, ");
+    }
+    let giant_file = format!("def header_ok(x): return x + 1\nDATA = [{giant_inner}]\n");
+    std::fs::write(dir.path().join("pkg/giant_line.py"), &giant_file).unwrap();
+
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let answer = r#"{"files":[{"path":"pkg/normal.py","summary":"doubles y"},{"path":"pkg/giant_line.py","summary":"header"}],"findings":[]}"#;
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(answer.to_string()))
+        .build()
+        .await;
+
+    let mut config = shard_config(server.url());
+    config.context_length = 8_192;
+    config.review.shard_max_tokens = 2_048;
+    config.review.shard_tokens = 2_000;
+
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context = "review this repository for bugs".to_string();
+    agent.classify_task_policy();
+    agent.begin_review_session().await;
+    agent.run_review_shard_phase().await;
+
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+
+    assert_eq!(
+        bodies.len(),
+        2,
+        "only the two fitting shards (giant_line.py:1-1 and normal.py:1-2) may be dispatched; oversized single-line shard (giant_line.py:2-2) must be withheld"
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.contains("OVERSIZED_SINGLE_LINE_SENTINEL")),
+        "oversized single-line slice must never be sent past max_prompt_tokens"
+    );
+
+    let cov = agent.review_coverage().expect("review session");
+    assert!(
+        !cov.complete,
+        "coverage must not mark an un-dispatched oversized line as read: {cov:?}"
+    );
+    assert_eq!(
+        (cov.read_files, cov.partially_read_files, cov.relevant_files),
+        (1, 1, 2),
+        "{cov:?}"
+    );
+    assert_eq!(
+        (cov.read_lines, cov.relevant_lines),
+        (3, 4),
+        "line 2 of pkg/giant_line.py must stay unread: {cov:?}"
+    );
+
+    let shards = cov.shards.expect("shard report");
+    assert_eq!((shards.shards, shards.succeeded), (2, 2), "{shards:?}");
+    assert_eq!(shards.unreadable.len(), 1, "{shards:?}");
+    assert!(
+        shards.line.contains("pkg/giant_line.py:2-2"),
+        "shard report must name the withheld oversized slice: {}",
+        shards.line
+    );
+    assert!(
+        shards.unreadable.iter().any(|u| {
+            u.contains("pkg/giant_line.py:2-2") && u.contains("exceeds 6144-token prompt budget")
+        }),
+        "shard report must record the oversized slice range: {:?}",
+        shards.unreadable
+    );
+    assert!(
+        shards.line.contains("1 slice(s) not read by shards")
+            && shards.line.contains("pkg/giant_line.py:2-2"),
+        "rendered shard line must disclose the skipped oversized slice: {}",
+        shards.line
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn multi_slice_framing_overflow_splits_into_fitting_measured_shards_instead_of_dropping_slices(
+) {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+
+    // `context_length = 8_192`, `shard_max_tokens = 2_048`, `shard_tokens = 2_000`:
+    // `effective_shard_tokens == 2_000` and `max_prompt_tokens == 6_144`.
+    // Build small 1-line files whose raw content tokens sum well below `2_000`
+    // (so `pack_shards` packs them into a single group), while per-slice
+    // `<review_file>` framing pushes the combined shard prompt over `6_144`.
+    let max_prompt_tokens = 8_192 - 2_048;
+    let mut preview_slices: Vec<Slice> = Vec::new();
+    let mut raw_sum = 0usize;
+    for k in 0..250usize {
+        let rel = format!("pkg/sub_module_entry_{k:03}.py");
+        let numbered = "1\tv = 1".to_string();
+        let tok = estimate_content_tokens(&numbered);
+        assert!(
+            raw_sum + tok <= 1_900,
+            "precondition: raw tokens ({}) must stay under 2,000 pack budget",
+            raw_sum + tok
+        );
+        raw_sum += tok;
+        std::fs::write(dir.path().join(&rel), "v = 1\n").unwrap();
+        preview_slices.push(Slice {
+            path: rel,
+            start: 1,
+            end: 1,
+            total_lines: 1,
+            tokens: tok,
+            content: numbered,
+            notes: Vec::new(),
+            args: serde_json::json!({}),
+            payload: String::new(),
+        });
+        let refs: Vec<&Slice> = preview_slices.iter().collect();
+        let combined_msgs = vec![
+            Message::system(SHARD_SYSTEM_PROMPT),
+            Message::user(render_shard_prompt("", "", 0, 1, &refs)),
+        ];
+        if measure_shard_request_tokens(&combined_msgs) > max_prompt_tokens + 600 {
+            break;
+        }
+    }
+    let n_files = preview_slices.len();
+    let preview_metas: Vec<SliceMeta> = preview_slices
+        .iter()
+        .map(|s| meta(&s.path, s.tokens))
+        .collect();
+    assert_eq!(
+        pack_shards(&preview_metas, 2_000).len(),
+        1,
+        "precondition: raw content tokens ({raw_sum}) must pack into 1 unsplit group"
+    );
+
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let answer = r#"{"files":[],"findings":[]}"#;
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(answer.to_string()))
+        .build()
+        .await;
+
+    let mut config = shard_config(server.url());
+    config.context_length = 8_192;
+    config.review.shard_max_tokens = 2_048;
+    config.review.shard_tokens = 2_000;
+
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context = "review this repository for bugs".to_string();
+    agent.classify_task_policy();
+    agent.begin_review_session().await;
+    agent.run_review_shard_phase().await;
+
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+
+    assert_eq!(
+        bodies.len(),
+        2,
+        "framing-overflowing group of {n_files} small files must split into 2 fitting shards"
+    );
+    for (idx, body) in bodies.iter().enumerate() {
+        let req: serde_json::Value = serde_json::from_str(body).unwrap();
+        let msgs: Vec<Message> = serde_json::from_value(req["messages"].clone()).unwrap();
+        let tokens = crate::token_count::estimate_messages_tokens(&msgs);
+        assert!(
+            tokens <= max_prompt_tokens,
+            "dispatched shard #{idx} ({tokens} tokens) exceeded max_prompt_tokens ({max_prompt_tokens})"
+        );
+    }
+
+    let cov = agent.review_coverage().expect("review session");
+    assert!(
+        cov.complete,
+        "every split shard must dispatch and commit full coverage: {cov:?}"
+    );
+    assert_eq!(
+        (cov.read_files, cov.relevant_files),
+        (n_files, n_files),
+        "{cov:?}"
+    );
+    let shards = cov.shards.expect("shard report");
+    assert!(
+        shards.unreadable.is_empty(),
+        "no fitting slice may be marked unreadable on multi-slice framing overflow: {:?}",
+        shards.unreadable
+    );
+    assert_eq!(
+        (shards.shards, shards.succeeded, shards.failed),
+        (2, 2, 0),
+        "{shards:?}"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn multiline_single_slice_framing_overflow_splits_line_ranges_and_commits_full_coverage() {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+
+    // `context_length = 20_480`, `shard_max_tokens = 2_048`, `shard_tokens = 14_000`:
+    // `effective_shard_tokens == 14_000` and `max_prompt_tokens == 18_432`.
+    // Build one 40-line file whose raw numbered tokens stay <= 13,600 (so
+    // `review_slices` keeps it as a single 1..=40 slice and `sanitize_tool_context`
+    // passes `<s>` through untouched), while special-token escaping (`<s>` -> `&lt;s>`)
+    // in `frame_untrusted_file("review_file", ...)` expands the solo 40-line
+    // shard prompt past `18_432`.
+    let max_prompt_tokens = 20_480 - 2_048;
+    let mut repeats = 40usize;
+    let raw_lines: Vec<String> = loop {
+        let payload = "<s>".repeat(repeats);
+        let candidate_lines: Vec<String> = (1..=40)
+            .map(|i| format!("LINE_{i:02} = \"{payload}\""))
+            .collect();
+        let numbered = crate::tools::line_numbers::number_line_list(&candidate_lines, 1);
+        let raw_tok = estimate_content_tokens(&numbered);
+        assert!(
+            raw_tok <= 13_800,
+            "precondition: 40-line file raw tokens ({raw_tok}) must stay under 14,000 slice budget"
+        );
+        let preview = Slice {
+            path: "pkg/framed_multiline.py".to_string(),
+            start: 1,
+            end: 40,
+            total_lines: 40,
+            tokens: raw_tok,
+            content: numbered,
+            notes: Vec::new(),
+            args: serde_json::json!({}),
+            payload: String::new(),
+        };
+        let solo_msgs = vec![
+            Message::system(SHARD_SYSTEM_PROMPT),
+            Message::user(render_shard_prompt("", "", 0, 1, &[&preview])),
+        ];
+        if measure_shard_request_tokens(&solo_msgs) > max_prompt_tokens + 1_200 {
+            break candidate_lines;
+        }
+        repeats += 10;
+    };
+    let file_body = format!("{}\n", raw_lines.join("\n"));
+    std::fs::write(dir.path().join("pkg/framed_multiline.py"), &file_body).unwrap();
+
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let answer =
+        r#"{"files":[{"path":"pkg/framed_multiline.py","summary":"constants"}],"findings":[]}"#;
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(answer.to_string()))
+        .build()
+        .await;
+
+    let mut config = shard_config(server.url());
+    config.context_length = 20_480;
+    config.review.shard_max_tokens = 2_048;
+    config.review.shard_tokens = 14_000;
+
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context = "review this repository for bugs".to_string();
+    agent.classify_task_policy();
+    agent.begin_review_session().await;
+    agent.run_review_shard_phase().await;
+
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+
+    assert_eq!(
+        bodies.len(),
+        2,
+        "40-line framing-overflowing slice must split into 2 fitting sub-range shards"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("lines 1-20 of 40")),
+        "first 20-line half must be dispatched"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("lines 21-40 of 40")),
+        "second 20-line half must be dispatched"
+    );
+    for (idx, body) in bodies.iter().enumerate() {
+        let req: serde_json::Value = serde_json::from_str(body).unwrap();
+        let msgs: Vec<Message> = serde_json::from_value(req["messages"].clone()).unwrap();
+        let tokens = crate::token_count::estimate_messages_tokens(&msgs);
+        assert!(
+            tokens <= max_prompt_tokens,
+            "dispatched sub-range shard #{idx} ({tokens} tokens) exceeded max_prompt_tokens ({max_prompt_tokens})"
+        );
+    }
+
+    let cov = agent.review_coverage().expect("review session");
+    assert!(
+        cov.complete,
+        "both split sub-ranges must commit full 40-line coverage: {cov:?}"
+    );
+    assert_eq!((cov.read_files, cov.relevant_files), (1, 1), "{cov:?}");
+    assert_eq!((cov.read_lines, cov.relevant_lines), (40, 40), "{cov:?}");
+    let shards = cov.shards.expect("shard report");
+    assert!(
+        shards.unreadable.is_empty(),
+        "splittable multi-line slice must not be marked unreadable: {:?}",
+        shards.unreadable
+    );
+    assert_eq!(
+        (shards.shards, shards.succeeded, shards.failed),
+        (2, 2, 0),
+        "{shards:?}"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn final_header_split_preserves_fitting_single_line_shard_without_plus_one_probe() {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    // 1. Exact tokenizer-boundary proof on `finalize_shard_prompts`:
+    //    Locate a real shard count `boundary_total` where `"shard 1 of {boundary_total + 1}"`
+    //    costs strictly more tokens than `"shard 1 of {boundary_total}"` (`9 -> 10` on
+    //    digit-level HF tokenizers, `1000 -> 1001` on cl100k, `<= 12` on heuristic).
+    let make_one_line_slice = |path: &str, code: &str| -> Slice {
+        let content = format!("1\t{code}");
+        Slice {
+            path: path.to_string(),
+            start: 1,
+            end: 1,
+            total_lines: 1,
+            tokens: estimate_content_tokens(&content),
+            content,
+            notes: Vec::new(),
+            args: serde_json::json!({}),
+            payload: String::new(),
+        }
+    };
+    let shard_a = make_one_line_slice(
+        "pkg/boundary_single.py",
+        "BOUNDARY_SINGLE_LINE = 10 + 20 + 30 + 40 + 50 + 60 + 70 + 80 + 90",
+    );
+    let shard_output_reserve = 1_024usize;
+    let probe_tokens = |idx: usize, total: usize, refs: &[&Slice]| -> usize {
+        let msgs =
+            assemble_shard_messages("", idx, total, refs, 65_536, shard_output_reserve, |_| {
+                String::new()
+            });
+        measure_shard_request_tokens(&msgs)
+    };
+    let boundary_total = (3..=2_500)
+        .find(|&n| probe_tokens(0, n + 1, &[&shard_a]) > probe_tokens(0, n, &[&shard_a]))
+        .expect("must find shard count where N+1 header costs strictly more tokens than N");
+    let max_prompt_tokens = probe_tokens(0, boundary_total, &[&shard_a]);
+    assert!(
+        probe_tokens(0, boundary_total + 1, &[&shard_a]) > max_prompt_tokens,
+        "precondition: Shard A fits at {boundary_total} ({max_prompt_tokens}) and misses {boundary_total}+1"
+    );
+
+    let b1 = make_one_line_slice("pkg/b1.py", "b1_val = 1 + 2");
+    let b2 = make_one_line_slice("pkg/b2.py", "b2_val = 3 + 4");
+    let filler = make_one_line_slice("f.py", "x=1");
+    assert!(probe_tokens(1, boundary_total, &[&b1]) <= max_prompt_tokens);
+    assert!(probe_tokens(2, boundary_total, &[&b2]) <= max_prompt_tokens);
+    assert!(
+        probe_tokens(1, boundary_total - 1, &[&b1, &b2]) > max_prompt_tokens,
+        "precondition: combined 2-slice Shard B must overflow and split"
+    );
+    assert!(
+        probe_tokens(boundary_total - 1, boundary_total, &[&filler]) <= max_prompt_tokens,
+        "precondition: filler shards must fit comfortably within max_prompt_tokens"
+    );
+
+    // Case A: Start with `boundary_total - 1` groups; Shard B (`vec![1, 2]`) splits
+    // into `vec![1]` and `vec![2]`, bringing the real total to `boundary_total`.
+    // Shard A (`vec![0]`) fits at `boundary_total` and must NOT be probed at `boundary_total + 1`.
+    let mut slices = vec![shard_a.clone(), b1, b2, filler.clone()];
+    let mut initial_groups = Vec::with_capacity(boundary_total - 1);
+    initial_groups.push(vec![0]); // Shard A (boundary-fitting 1-line slice)
+    initial_groups.push(vec![1, 2]); // Shard B (2-slice shard that splits into 2)
+    for _ in 2..(boundary_total - 1) {
+        initial_groups.push(vec![3]);
+    }
+    assert_eq!(initial_groups.len(), boundary_total - 1);
+
+    let mut unreadable = Vec::new();
+    let cfg = ShardPromptConfig {
+        task: "",
+        context_length: max_prompt_tokens + shard_output_reserve,
+        shard_output_reserve,
+        max_prompt_tokens,
+    };
+    let (final_shards, final_prompts) = finalize_shard_prompts(
+        initial_groups,
+        &mut slices,
+        cfg,
+        &mut unreadable,
+        |_| String::new(),
+        |_path, _s, _e, _total| async { Err("unexpected line split".to_string()) },
+    )
+    .await;
+
+    assert!(
+        unreadable.is_empty(),
+        "boundary-fitting 1-line Shard A must not be marked unreadable after Shard B splits: {unreadable:?}"
+    );
+    assert_eq!(final_shards.len(), boundary_total);
+    assert_eq!(final_prompts.len(), boundary_total);
+    assert_eq!(
+        final_shards[0],
+        vec![0],
+        "Shard A must remain intact at index 0"
+    );
+    assert_eq!(final_shards[1], vec![1]);
+    assert_eq!(final_shards[2], vec![2]);
+    for (i, prompt) in final_prompts.iter().enumerate() {
+        let tok = measure_shard_request_tokens(prompt);
+        assert!(
+            tok <= max_prompt_tokens,
+            "final prompt #{i} ({tok} tok) must fit max_prompt_tokens ({max_prompt_tokens})"
+        );
+    }
+
+    // Case B: Start with `boundary_total + 1` groups where the trailing group is a
+    // genuinely oversized 1-line slice (`> max_prompt_tokens` at every shard count).
+    // Removing ONLY that oversized shard drops the real shard count to `boundary_total`,
+    // where Shard A fits and must be preserved!
+    let huge_one_line = make_one_line_slice(
+        "pkg/genuinely_huge.py",
+        &"alpha_beta_gamma + 1, ".repeat(120),
+    );
+    let mut slices_b = vec![shard_a, filler, huge_one_line];
+    let mut groups_b = Vec::with_capacity(boundary_total + 1);
+    groups_b.push(vec![0]); // Shard A
+    for _ in 1..boundary_total {
+        groups_b.push(vec![1]);
+    }
+    groups_b.push(vec![2]); // Genuinely oversized 1-line slice
+    let mut unreadable_b = Vec::new();
+    let (final_shards_b, final_prompts_b) = finalize_shard_prompts(
+        groups_b,
+        &mut slices_b,
+        cfg,
+        &mut unreadable_b,
+        |_| String::new(),
+        |_path, _s, _e, _total| async { Err("unexpected line split".to_string()) },
+    )
+    .await;
+    assert_eq!(
+        unreadable_b.len(),
+        1,
+        "only the genuinely oversized 1-line slice may be marked unreadable: {unreadable_b:?}"
+    );
+    assert!(unreadable_b[0].contains("pkg/genuinely_huge.py:1-1"));
+    assert_eq!(final_shards_b.len(), boundary_total);
+    assert_eq!(final_prompts_b.len(), boundary_total);
+    assert_eq!(final_shards_b[0], vec![0]);
+
+    // 2. End-to-end `run_review_shard_phase` verification:
+    //    Shard A (`a/single_line_a.py`) is a near-limit 1-line slice that fits
+    //    `max_prompt_tokens`, while Shard B (`b/sub_*.py`) overflows from per-file
+    //    framing and splits into 2 shards. Shard A must be preserved, dispatched,
+    //    and credited for full coverage.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("a")).unwrap();
+    std::fs::create_dir_all(dir.path().join("b")).unwrap();
+
+    let e2e_max_prompt = 8_192 - 2_048; // 6,144
+    let mut single_line_body = String::from("SINGLE_LINE_SHARD_A_OK = [");
+    loop {
+        let candidate = format!("{single_line_body}alpha_beta_gamma + 7, ");
+        let numbered = format!("1\t{candidate}]");
+        let preview = Slice {
+            path: "a/single_line_a.py".to_string(),
+            start: 1,
+            end: 1,
+            total_lines: 1,
+            tokens: estimate_content_tokens(&numbered),
+            content: numbered,
+            notes: Vec::new(),
+            args: serde_json::json!({}),
+            payload: String::new(),
+        };
+        let msgs = assemble_shard_messages(
+            "review this repository for bugs",
+            0,
+            3,
+            &[&preview],
+            8_192,
+            2_048,
+            |_| String::new(),
+        );
+        if measure_shard_request_tokens(&msgs) > e2e_max_prompt - 80 {
+            break;
+        }
+        single_line_body = candidate;
+    }
+    single_line_body.push_str("]\n");
+    std::fs::write(dir.path().join("a/single_line_a.py"), &single_line_body).unwrap();
+
+    let mut preview_b: Vec<Slice> = Vec::new();
+    let mut raw_b = 0usize;
+    for k in 0..250usize {
+        let rel = format!("b/sub_entry_{k:03}.py");
+        let numbered = "1\tv = 1".to_string();
+        let tok = estimate_content_tokens(&numbered);
+        assert!(raw_b + tok <= 1_900);
+        raw_b += tok;
+        std::fs::write(dir.path().join(&rel), "v = 1\n").unwrap();
+        preview_b.push(Slice {
+            path: rel,
+            start: 1,
+            end: 1,
+            total_lines: 1,
+            tokens: tok,
+            content: numbered,
+            notes: Vec::new(),
+            args: serde_json::json!({}),
+            payload: String::new(),
+        });
+        let refs: Vec<&Slice> = preview_b.iter().collect();
+        let combined = vec![
+            Message::system(SHARD_SYSTEM_PROMPT),
+            Message::user(render_shard_prompt("", "", 1, 2, &refs)),
+        ];
+        if measure_shard_request_tokens(&combined) > e2e_max_prompt + 500 {
+            break;
+        }
+    }
+    let total_files = 1 + preview_b.len();
+
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let answer = r#"{"files":[],"findings":[]}"#;
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(answer.to_string()))
+        .build()
+        .await;
+
+    let mut config = shard_config(server.url());
+    config.context_length = 8_192;
+    config.review.shard_max_tokens = 2_048;
+    config.review.shard_tokens = 2_000;
+
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context = "review this repository for bugs".to_string();
+    agent.classify_task_policy();
+    agent.begin_review_session().await;
+    agent.run_review_shard_phase().await;
+
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+
+    assert_eq!(
+        bodies.len(),
+        3,
+        "fitting single-line Shard A + 2 split halves of Shard B must all dispatch"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("SINGLE_LINE_SHARD_A_OK")),
+        "fitting single-line Shard A must be dispatched rather than dropped"
+    );
+    let cov = agent.review_coverage().expect("review session");
+    assert!(cov.complete, "full coverage must be committed: {cov:?}");
+    assert_eq!(
+        (cov.read_files, cov.relevant_files),
+        (total_files, total_files),
+        "{cov:?}"
+    );
+    let shards = cov.shards.expect("shard report");
+    assert!(
+        shards.unreadable.is_empty(),
+        "no fitting shard may be marked unreadable when sibling shard splits: {:?}",
+        shards.unreadable
+    );
 }

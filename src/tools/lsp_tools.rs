@@ -156,9 +156,9 @@ const UNVERIFIED_OPEN_MESSAGE: &str =
 const INDEXING_PARTIAL_NOTE: &str =
     "the language server was still indexing; results may be partial";
 
-/// Note attached when a server-side result cap truncated additional matches.
+/// Note attached when a server-side result cap or incomplete index prevented a complete answer.
 const TRUNCATED_RESULTS_NOTE: &str =
-    "results were truncated at the server symbol limit; narrow the query for complete matches";
+    "results were truncated at the server symbol limit or produced from an incomplete symbol index; absence is not confirmed";
 
 /// Build the response for a list-valued LSP query (Rule 3: never a plain
 /// `ok`/`not_found` for an empty result the server could not vouch for, and
@@ -233,10 +233,22 @@ fn list_response<T: serde::Serialize>(
     response
 }
 
-/// Build the `lsp_hover` response (same indexing and open-verification honesty as [`list_response`]).
+/// Build the `lsp_hover` response (same indexing, open-verification, and truncation honesty as [`list_response`]).
 fn hover_response(outcome: &LspQueryOutcome<Option<String>>) -> Value {
     match &outcome.value {
-        Some(text) => json!({ "status": "ok", "hover": text }),
+        Some(text) => {
+            let status = if outcome.truncated { "partial" } else { "ok" };
+            let mut response = json!({ "status": status, "hover": text });
+            if outcome.truncated {
+                response["truncated"] = json!(true);
+                response["note"] = json!(TRUNCATED_RESULTS_NOTE);
+            }
+            if outcome.still_indexing {
+                response["server_indexing"] = json!(true);
+                response["note"] = json!(INDEXING_PARTIAL_NOTE);
+            }
+            response
+        }
         None if outcome.still_indexing => json!({
             "status": "incomplete",
             "server_indexing": true,
@@ -246,6 +258,12 @@ fn hover_response(outcome: &LspQueryOutcome<Option<String>>) -> Value {
             "status": "incomplete",
             "unverified_open": true,
             "message": UNVERIFIED_OPEN_MESSAGE,
+        }),
+        None if outcome.truncated => json!({
+            "status": "partial",
+            "truncated": true,
+            "note": TRUNCATED_RESULTS_NOTE,
+            "message": TRUNCATED_RESULTS_NOTE,
         }),
         None => json!({
             "status": "not_found",

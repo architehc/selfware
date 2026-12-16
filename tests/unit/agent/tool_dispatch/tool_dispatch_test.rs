@@ -10171,6 +10171,22 @@ async fn s3_2_env_skip_flags_and_addopts_do_not_earn_verification_or_proof_credi
             r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
         ),
         (
+            "pytest -oaddopts=--ignore=e2e",
+            r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
+        ),
+        (
+            "pytest -oaddopts=--co",
+            r#"{"exit_code":0,"stdout":"2 tests collected","stderr":""}"#,
+        ),
+        (
+            "python3 test_app.py --ignore=e2e",
+            r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
+        ),
+        (
+            "bash verify_suite.sh --ignore=e2e",
+            r#"{"exit_code":0,"stdout":"ok","stderr":""}"#,
+        ),
+        (
             "MAVEN_OPTS=-DskipTests mvn test",
             r#"{"exit_code":0,"stdout":"BUILD SUCCESS","stderr":""}"#,
         ),
@@ -10241,5 +10257,1488 @@ async fn s3_2_env_skip_flags_and_addopts_do_not_earn_verification_or_proof_credi
     assert!(
         agent.fresh_authoritative_pass().is_none(),
         "zero-test run must not satisfy fresh_authoritative_pass"
+    );
+}
+
+#[tokio::test]
+async fn file_write_and_auto_write_refuse_existing_file_unless_whole_in_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let existing = dir.path().join("existing.rs");
+    let original = "pub fn line_one() -> i32 { 1 }\npub fn line_two() -> i32 { 2 }\npub fn line_three() -> i32 { 3 }\n";
+    std::fs::write(&existing, original).unwrap();
+
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    let mut agent = Agent::new(cfg).await.unwrap();
+
+    // 1. Pre-existing unread file: file_write must be refused without mutating disk or state.
+    let mutation_before = agent.mutation_sequence;
+    let write_unread_args = serde_json::json!({
+        "path": "existing.rs",
+        "content": "pub fn clobbered() {}\n"
+    });
+    let (ok, msg, _) = agent
+        .execute_single_tool(
+            "file_write",
+            &write_unread_args.to_string(),
+            &write_unread_args,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+    assert!(!ok, "unread existing file_write must fail: {msg}");
+    assert!(
+        msg.contains("file_edit") && msg.contains("file_read"),
+        "refusal must guide model to file_edit or file_read: {msg}"
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+    assert_eq!(agent.mutation_sequence, mutation_before);
+    assert!(!agent.has_written_any_file);
+    assert!(
+        agent.written_paths().is_empty(),
+        "refused file_write must not pollute written_paths"
+    );
+
+    // 2. Partial/ranged file_read: still not whole in context, so both file_write and
+    //    execute_auto_write_batch must refuse.
+    agent
+        .execute_tool_batch(vec![(
+            "file_read".to_string(),
+            serde_json::json!({"path": "existing.rs", "line_range": [1, 2]}).to_string(),
+            None,
+        )])
+        .await
+        .unwrap();
+    assert!(!agent
+        .compressor
+        .is_file_whole_in_context("existing.rs", &agent.messages));
+
+    let auto_partial = agent
+        .execute_auto_write_batch("existing.rs", "pub fn snippet_only() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        auto_partial.is_err(),
+        "auto-write on partially read existing file must fail"
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+    assert_eq!(agent.mutation_sequence, mutation_before);
+    assert!(!agent.has_written_any_file);
+
+    // 3. Full file_read puts the entire file in context: fence auto-write STILL refuses
+    //    existing targets (fences are snippets), whereas explicit file_write is now allowed.
+    let read_existing_args = serde_json::json!({"path": "existing.rs"}).to_string();
+    agent
+        .messages
+        .push(crate::api::types::Message::assistant(format!(
+            "<tool>\n<name>file_read</name>\n<arguments>{read_existing_args}</arguments>\n</tool>"
+        )));
+    agent
+        .execute_tool_batch(vec![("file_read".to_string(), read_existing_args, None)])
+        .await
+        .unwrap();
+    assert!(agent
+        .compressor
+        .is_file_whole_in_context("existing.rs", &agent.messages));
+
+    let fence_existing = agent
+        .execute_fence_auto_write_batch("existing.rs", "pub fn snippet_only() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        fence_existing.is_err(),
+        "extracted fence auto-write must always refuse an existing file"
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+
+    let full_replacement = "pub fn line_one() -> i32 { 10 }\npub fn line_two() -> i32 { 20 }\npub fn line_three() -> i32 { 30 }\n";
+    let write_whole_args = serde_json::json!({
+        "path": "existing.rs",
+        "content": full_replacement
+    });
+    let (ok_whole, msg_whole, _) = agent
+        .execute_single_tool(
+            "file_write",
+            &write_whole_args.to_string(),
+            &write_whole_args,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ok_whole,
+        "whole-in-context file_write must succeed: {msg_whole}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        full_replacement
+    );
+
+    // 4. Brand-new file that does not yet exist on disk works normally (including fence auto-write
+    //    and subsequent updates in the same session).
+    let fence_new = agent
+        .execute_fence_auto_write_batch("brand_new.rs", "pub fn created() -> i32 { 7 }\n")
+        .await
+        .unwrap();
+    assert!(
+        fence_new.is_ok(),
+        "fence auto-write to new file must succeed: {fence_new:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("brand_new.rs")).unwrap(),
+        "pub fn created() -> i32 { 7 }\n"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn failing_post_tool_and_stop_hooks_surface_errors_and_block_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+
+    // 1. Failing PostToolUse hook on file_write surfaces error in tool result and checkpoint.
+    let server = MockLlmServer::builder()
+        .with_response("Final answer: everything is green.")
+        .build()
+        .await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    cfg.agent.require_verification_before_completion = false;
+    let mut agent = Agent::new(cfg).await.unwrap();
+    agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+        "s8-1-hook-task".into(),
+        "Write and verify code".into(),
+    ));
+    agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::PostToolUse,
+        command: "echo 'clippy warning promoted to error' >&2; exit 101".to_string(),
+        match_tools: vec!["file_write".to_string()],
+        timeout_secs: 10,
+    });
+    agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::Stop,
+        command: "echo 'test result: FAILED. 0 passed; 1 failed' >&2; exit 101".to_string(),
+        match_tools: vec![],
+        timeout_secs: 10,
+    });
+
+    agent
+        .execute_tool_batch(vec![(
+            "file_write".to_string(),
+            serde_json::json!({"path": "broken.rs", "content": "pub fn bad() {}\n"}).to_string(),
+            Some("call_post_fail".into()),
+        )])
+        .await
+        .unwrap();
+
+    let tool_reply = agent.messages.last().unwrap().content.text();
+    assert!(
+        tool_reply.contains("PostToolUse hook failed")
+            && tool_reply.contains("clippy warning promoted to error"),
+        "failing PostToolUse hook must surface in tool result: {tool_reply}"
+    );
+    let logged = agent
+        .current_checkpoint
+        .as_ref()
+        .unwrap()
+        .tool_calls
+        .last()
+        .unwrap();
+    assert!(
+        !logged.success,
+        "checkpoint tool call must be marked failed when PostToolUse hook fails"
+    );
+
+    // 2. Failing Stop hook blocks turn completion instead of emitting final answer as green.
+    let mut stop_cfg = test_config(format!("{}/v1", server.url()));
+    stop_cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    stop_cfg.agent.require_verification_before_completion = false;
+    let mut stop_agent = Agent::new(stop_cfg).await.unwrap();
+    stop_agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::Stop,
+        command: "echo 'test result: FAILED. 0 passed; 1 failed' >&2; exit 101".to_string(),
+        match_tools: vec![],
+        timeout_secs: 10,
+    });
+    stop_agent.current_task_context = "Summarize status".to_string();
+    stop_agent.classify_task_policy();
+    stop_agent
+        .messages
+        .push(crate::api::types::Message::user("Summarize status"));
+    let completed = stop_agent.execute_step_internal(false).await.unwrap();
+    assert!(
+        !completed,
+        "failing Stop hook must halt turn completion (return Ok(false))"
+    );
+    let stop_refusal = stop_agent.messages.last().unwrap().content.text();
+    assert!(
+        stop_refusal.contains("Stop hook failed") && stop_refusal.contains("test result: FAILED"),
+        "Stop hook failure must push directive with failure output: {stop_refusal}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn substantial_50_plus_char_final_answer_still_fires_stop_hooks_and_blocks_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+
+    // >= 50-char final answer triggers the `clean.len() >= 40` fast path in `execution.rs:1384`.
+    let long_answer = "All requested analysis and verification checks have been completed thoroughly across the repository with zero remaining issues.";
+    assert!(long_answer.len() >= 50);
+    let server = MockLlmServer::builder()
+        .with_response(long_answer)
+        .build()
+        .await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    cfg.agent.require_verification_before_completion = false;
+    let mut agent = Agent::new(cfg).await.unwrap();
+    agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::Stop,
+        command: "echo 'stop-gate suite failed on >=50 char answer' >&2; exit 101".to_string(),
+        match_tools: vec![],
+        timeout_secs: 10,
+    });
+    agent.current_task_context = "Explain ownership and borrowing in Rust conceptually".to_string();
+    agent.classify_task_policy();
+    agent.messages.push(crate::api::types::Message::user(
+        "Explain ownership and borrowing in Rust conceptually",
+    ));
+
+    let completed = agent.execute_step_internal(false).await.unwrap();
+    assert!(
+        !completed,
+        "failing Stop hook MUST block completion even on >= 50-char final answers"
+    );
+    let refusal = agent.messages.last().unwrap().content.text();
+    assert!(
+        refusal.contains("Stop hook failed")
+            && refusal.contains("stop-gate suite failed on >=50 char answer"),
+        "expected Stop hook refusal directive, got: {refusal}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn failing_post_tool_hook_prevents_best_snapshot_promotion_and_records_executed_ok_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"hook_snap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    let mut agent = Agent::new(cfg).await.unwrap();
+    agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::PostToolUse,
+        command: "echo 'post-hook lint failure' >&2; exit 1".to_string(),
+        match_tools: vec!["file_write".to_string(), "shell_exec".to_string()],
+        timeout_secs: 10,
+    });
+
+    // 1. `execute_auto_write_batch` must report `Ok(Err(...))` and `DispatchEvent::Executed { ok: false }`
+    //    when a PostToolUse hook fails on `file_write`.
+    agent.dispatch_journal = Some(Vec::new());
+    let auto_res = agent
+        .execute_auto_write_batch("src/lib.rs", "pub fn broken() -> usize { 1 }\n")
+        .await
+        .unwrap();
+    assert!(
+        auto_res.is_err(),
+        "execute_auto_write_batch must not report Ok(()) when PostToolUse hook fails: {auto_res:?}"
+    );
+    let journal = agent.dispatch_journal.take().unwrap_or_default();
+    assert!(
+        journal.iter().any(|ev| matches!(
+            ev,
+            crate::agent::turn_artifacts::DispatchEvent::Executed { name, ok: false }
+                if name == "file_write"
+        )),
+        "DispatchEvent::Executed must record ok: false on PostToolUse failure: {journal:?}"
+    );
+
+    // 2. Passing verification shell command (`python3 -m unittest`) whose PostToolUse hook fails
+    //    must NOT promote `best_snapshot`, whereas the exact same command promotes `best_snapshot`
+    //    once the failing PostToolUse hook is removed.
+    std::fs::write(
+        dir.path().join("test_ok.py"),
+        "import unittest\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(1, 1)\n",
+    )
+    .unwrap();
+    agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+        "hook-snap-check".into(),
+        "Fix src/lib.rs".into(),
+    ));
+    agent.task_verification_root = Some(dir.path().to_path_buf());
+    // Record a clean write without PostToolUse hook failure first so `written_paths()` is populated.
+    agent.hook_registry = crate::hooks::HookRegistry::new();
+    let clean_write =
+        serde_json::json!({"path": "src/lib.rs", "content": "pub fn ok() -> usize { 2 }\n"});
+    let (write_ok, _, _) = agent
+        .execute_single_tool(
+            "file_write",
+            &clean_write.to_string(),
+            &clean_write,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+    assert!(write_ok);
+    assert!(!agent.best_snapshot.has_snapshot());
+
+    agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::PostToolUse,
+        command: "echo 'post-hook verification veto' >&2; exit 1".to_string(),
+        match_tools: vec!["shell_exec".to_string()],
+        timeout_secs: 10,
+    });
+    agent.dispatch_journal = Some(Vec::new());
+    agent
+        .execute_tool_batch(vec![(
+            "shell_exec".to_string(),
+            serde_json::json!({"command": "python3 -m unittest -v test_ok.py"}).to_string(),
+            Some("call_ver_hook_fail".into()),
+        )])
+        .await
+        .unwrap();
+    assert!(
+        !agent.best_snapshot.has_snapshot(),
+        "failing PostToolUse hook must prevent note_green_verification from promoting best_snapshot"
+    );
+    let batch_journal = agent.dispatch_journal.take().unwrap_or_default();
+    assert!(
+        batch_journal.iter().any(|ev| matches!(
+            ev,
+            crate::agent::turn_artifacts::DispatchEvent::Executed { name, ok: false }
+                if name == "shell_exec"
+        )),
+        "parallel/batch DispatchEvent::Executed must record ok: false when PostToolUse hook fails: {batch_journal:?}"
+    );
+
+    // Control check: clearing the failing PostToolUse hook lets the identical verification promote `best_snapshot`.
+    agent.hook_registry = crate::hooks::HookRegistry::new();
+    agent.recent_failed_tool_attempts.clear();
+    agent
+        .execute_tool_batch(vec![(
+            "shell_exec".to_string(),
+            serde_json::json!({"command": "python3 -m unittest -v test_ok.py"}).to_string(),
+            Some("call_ver_hook_pass".into()),
+        )])
+        .await
+        .unwrap();
+    assert!(
+        agent.best_snapshot.has_snapshot(),
+        "control verification without failing PostToolUse hook must promote best_snapshot"
+    );
+
+    server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_greenfield_lib_rs_fails_closed_on_symlinks_and_read_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let lib_rs = src_dir.join("lib.rs");
+
+    // 1. Missing `src/lib.rs`: `(lib_exists=false, lib_read_ok=true, meaningful=0, is_empty_placeholder=true)`.
+    assert_eq!(
+        crate::agent::execution::inspect_greenfield_lib_rs(&lib_rs).await,
+        (false, true, 0, true)
+    );
+
+    // 2. Empty placeholder `src/lib.rs`: `(true, true, 0, true)`.
+    std::fs::write(&lib_rs, "// placeholder\n").unwrap();
+    assert_eq!(
+        crate::agent::execution::inspect_greenfield_lib_rs(&lib_rs).await,
+        (true, true, 0, true)
+    );
+    std::fs::remove_file(&lib_rs).unwrap();
+
+    // 3. Broken symlink `src/lib.rs`: `lib_exists=true, lib_read_ok=false, is_empty_placeholder=false`.
+    std::os::unix::fs::symlink(dir.path().join("nonexistent_target.rs"), &lib_rs).unwrap();
+    assert_eq!(
+        crate::agent::execution::inspect_greenfield_lib_rs(&lib_rs).await,
+        (true, false, 0, false)
+    );
+    std::fs::remove_file(&lib_rs).unwrap();
+
+    // 4. Symlink to an empty regular file: `read_to_string_capped_async` rejects symlinks (`O_NOFOLLOW`),
+    //    and `inspect_greenfield_lib_rs` MUST fail closed (`is_empty_placeholder = false`).
+    let target = dir.path().join("empty_target.rs");
+    std::fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, &lib_rs).unwrap();
+    assert_eq!(
+        crate::agent::execution::inspect_greenfield_lib_rs(&lib_rs).await,
+        (true, false, 0, false)
+    );
+    std::fs::remove_file(&lib_rs).unwrap();
+
+    // 5. Unreadable regular file (`chmod 000`) when not running as root: fails closed.
+    std::fs::write(&lib_rs, "pub fn secret() {}\n").unwrap();
+    std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let probe_unreadable = std::fs::read_to_string(&lib_rs).is_err();
+    if probe_unreadable {
+        assert_eq!(
+            crate::agent::execution::inspect_greenfield_lib_rs(&lib_rs).await,
+            (true, false, 0, false)
+        );
+    }
+    std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[tokio::test]
+async fn post_tool_hook_veto_preserves_prior_verification_failures_on_sequential_and_parallel_paths(
+) {
+    let server = MockLlmServer::builder().with_response("done").build().await;
+
+    for use_parallel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+        let mut cfg = test_config(format!("{}/v1", server.url()));
+        cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+        let mut agent = Agent::new(cfg.clone()).await.unwrap();
+        let session_log_dir = dir.path().join("session_logs");
+        agent.session_logger = crate::agent::session_log::new_test_session_logger(
+            &format!("g3-2-veto-{use_parallel}"),
+            session_log_dir,
+        )
+        .await;
+        let session_log_path = agent
+            .session_logger
+            .as_ref()
+            .expect("test session logger")
+            .path()
+            .to_path_buf();
+        agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+            format!("g3-2-{use_parallel}"),
+            "Fix test_suite.py".into(),
+        ));
+        agent.task_verification_root = Some(dir.path().to_path_buf());
+
+        let failing_py = "import unittest\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(1, 2)\n";
+        let write_fail = serde_json::json!({"path": "test_suite.py", "content": failing_py});
+        let (w_ok, _, _) = agent
+            .execute_single_tool(
+                "file_write",
+                &write_fail.to_string(),
+                &write_fail,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(w_ok);
+
+        // 1. Record an actual failing unittest run in `verification_failures`.
+        let cmd_json =
+            serde_json::json!({"command": "python3 -B -m unittest -v test_suite.py"}).to_string();
+        agent
+            .execute_tool_batch(vec![(
+                "shell_exec".to_string(),
+                cmd_json.clone(),
+                Some("call_init_fail".into()),
+            )])
+            .await
+            .unwrap();
+        assert!(
+            agent
+                .verification_failures
+                .blocking(dir.path(), agent.mutation_sequence)
+                .is_some(),
+            "precondition: failing unittest must be recorded in verification_failures"
+        );
+
+        // 2. Make the python test pass on disk (using `-B` and a distinct byte size so
+        //    same-second PEP 552 `(mtime_sec, size)` `.pyc` caching can never load stale
+        //    bytecode) and install a failing PostToolUse hook. Drop `-v` so raw `shell_exec`
+        //    arguments differ (avoiding identical-call retry suppression) while keeping the
+        //    identical `python3 unittest test_suite.py` check_id.
+        let passing_py = "import unittest\n\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(1, 1)  # fixed\n";
+        std::fs::write(dir.path().join("test_suite.py"), passing_py).unwrap();
+        let cmd_pass_json =
+            serde_json::json!({"command": "python3 -B -m unittest test_suite.py"}).to_string();
+        agent.hook_registry.register(crate::hooks::HookConfig {
+            event: crate::hooks::HookEvent::PostToolUse,
+            command: "echo 'linter vetoed passing test run' >&2; exit 1".to_string(),
+            match_tools: vec!["shell_exec".to_string()],
+            timeout_secs: 10,
+        });
+
+        if use_parallel {
+            agent
+                .execute_parallel_tools(vec![(
+                    "shell_exec".to_string(),
+                    cmd_pass_json.clone(),
+                    Some("call_veto_par".into()),
+                )])
+                .await
+                .unwrap();
+        } else {
+            agent
+                .execute_tool_batch(vec![(
+                    "shell_exec".to_string(),
+                    cmd_pass_json.clone(),
+                    Some("call_veto_seq".into()),
+                )])
+                .await
+                .unwrap();
+        }
+
+        // The vetoed pass MUST NOT have cleared `test_suite.py`'s failure, and the checkpoint
+        // row must record `success == false` on both sequential and parallel paths.
+        assert!(
+            agent
+                .verification_failures
+                .blocking(dir.path(), agent.mutation_sequence)
+                .is_some(),
+            "PostToolUse veto (parallel={use_parallel}) must preserve/record unresolved verification failure"
+        );
+        let last_row = agent
+            .current_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.tool_calls.last())
+            .expect("checkpoint row");
+        assert!(
+            !last_row.success,
+            "checkpoint row must be marked success=false after PostToolUse veto (parallel={use_parallel})"
+        );
+        let recent_shell_events: Vec<_> = agent
+            .session_logger
+            .as_ref()
+            .expect("session logger")
+            .recent_events(16)
+            .into_iter()
+            .filter(|ev| {
+                ev.event_type == crate::agent::session_log::SessionEventType::ToolCall
+                    && ev.tool_name.as_deref() == Some("shell_exec")
+            })
+            .collect();
+        assert_eq!(
+            recent_shell_events.len(),
+            2,
+            "expected initial fail + vetoed shell_exec ToolCall events (parallel={use_parallel}), got: {recent_shell_events:?}"
+        );
+        assert!(
+            recent_shell_events.iter().all(|ev| ev.success == Some(false)),
+            "vetoed sequential/parallel shell_exec must never emit success=true to SessionLogger (parallel={use_parallel}): {recent_shell_events:?}"
+        );
+        assert!(
+            recent_shell_events[1]
+                .result
+                .as_deref()
+                .unwrap_or("")
+                .contains("linter vetoed passing test run"),
+            "vetoed SessionLogger row must carry post-hook veto payload (parallel={use_parallel}): {:?}",
+            recent_shell_events[1].result
+        );
+        let mut disk_shell_events = Vec::new();
+        for _ in 0..40 {
+            let events =
+                crate::agent::session_log::SessionLogger::read_recent(&session_log_path, 16)
+                    .await
+                    .unwrap();
+            disk_shell_events = events
+                .into_iter()
+                .filter(|ev| {
+                    ev.event_type == crate::agent::session_log::SessionEventType::ToolCall
+                        && ev.tool_name.as_deref() == Some("shell_exec")
+                })
+                .collect();
+            if disk_shell_events.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(disk_shell_events.len(), 2);
+        assert!(
+            disk_shell_events.iter().all(|ev| ev.success == Some(false)),
+            "on-disk JSONL must contain zero success=true shell_exec rows after veto (parallel={use_parallel}): {disk_shell_events:?}"
+        );
+
+        // 3. Even if the hook is removed and an UNRELATED check (`py_compile`) passes at the
+        //    new sequence, the unresolved `unittest` failure must STILL block!
+        agent.hook_registry = crate::hooks::HookRegistry::new();
+        agent.recent_failed_tool_attempts.clear();
+        agent
+            .execute_tool_batch(vec![(
+                "shell_exec".to_string(),
+                serde_json::json!({"command": "python3 -m py_compile test_suite.py"}).to_string(),
+                Some("call_unrelated_pass".into()),
+            )])
+            .await
+            .unwrap();
+        assert!(
+            agent
+                .verification_failures
+                .blocking(dir.path(), agent.mutation_sequence)
+                .is_some(),
+            "unrelated py_compile pass must not waive unresolved unittest failure after veto (parallel={use_parallel})"
+        );
+
+        // 4. Running `unittest` itself without the veto finally clears the failure.
+        agent
+            .execute_tool_batch(vec![(
+                "shell_exec".to_string(),
+                cmd_json,
+                Some("call_real_pass".into()),
+            )])
+            .await
+            .unwrap();
+        assert!(
+            agent.verification_failures.is_empty(),
+            "clean unittest pass without hook veto must clear the failure (parallel={use_parallel})"
+        );
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn empty_tool_search_query_logs_and_emits_failure_instead_of_success() {
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let cfg = test_config(format!("{}/v1", server.url()));
+    let mut agent = Agent::new(cfg).await.unwrap();
+    agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+        "g3-3-tool-search".into(),
+        "Search tools".into(),
+    ));
+    agent.dispatch_journal = Some(Vec::new());
+
+    // Direct call
+    let (direct_ok, direct_res, _) = agent
+        .execute_single_tool(
+            "tool_search",
+            "{}",
+            &serde_json::json!({}),
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !direct_ok,
+        "empty tool_search query returning error payload must report ok=false: {direct_res}"
+    );
+    assert!(
+        !agent
+            .current_checkpoint
+            .as_ref()
+            .unwrap()
+            .tool_calls
+            .last()
+            .unwrap()
+            .success
+    );
+
+    // Batch call
+    agent
+        .execute_tool_batch(vec![(
+            "tool_search".to_string(),
+            "{}".to_string(),
+            Some("call_bad_tool_search".into()),
+        )])
+        .await
+        .unwrap();
+    let journal = agent.dispatch_journal.take().unwrap_or_default();
+    assert!(
+        journal.iter().any(|ev| matches!(
+            ev,
+            crate::agent::turn_artifacts::DispatchEvent::Executed { name, ok: false }
+                if name == "tool_search"
+        )),
+        "DispatchEvent::Executed for invalid tool_search must record ok: false, got: {journal:?}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn yolo_auto_approved_failed_and_timed_out_tools_record_failed_audit_with_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    std::fs::write(dir.path().join("present.txt"), "hello\n").unwrap();
+
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+    cfg.agent.step_timeout_secs = 1;
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    let mut agent = Agent::new(cfg).await.unwrap();
+    agent.yolo_manager.enable();
+
+    // 1. Approval check alone must NOT prematurely log `AuditResult::Success`.
+    let approved = agent
+        .confirm_tool_execution("shell_exec", r#"{"command":"echo hi"}"#, "call_probe", true)
+        .await
+        .unwrap();
+    assert!(approved);
+    assert_eq!(
+        agent.yolo_manager.audit_summary().total_operations,
+        0,
+        "confirm_tool_execution must not record AuditResult::Success before execution"
+    );
+
+    // 2. Auto-approved shell command that sleeps ~20ms and exits 1 -> Failed with duration_ms > 0.
+    agent
+        .execute_tool_batch(vec![(
+            "shell_exec".to_string(),
+            serde_json::json!({"command": "sleep 0.02; exit 1"}).to_string(),
+            Some("call_yolo_fail".into()),
+        )])
+        .await
+        .unwrap();
+    let after_fail = agent.yolo_manager.audit_summary();
+    assert_eq!(after_fail.success, 0);
+    assert_eq!(after_fail.failed, 1);
+    let entries = agent.yolo_manager.audit_entries();
+    assert!(matches!(
+        entries[0].result,
+        crate::safety::yolo::AuditResult::Failed(_)
+    ));
+    assert!(entries[0].auto_approved);
+    assert!(
+        entries[0].duration_ms > 0,
+        "failed auto-approved operation must record actual duration_ms > 0, got {}",
+        entries[0].duration_ms
+    );
+
+    // 3. Auto-approved shell command that times out -> Failed (not Success) with duration_ms >= 900.
+    agent
+        .execute_tool_batch(vec![(
+            "shell_exec".to_string(),
+            serde_json::json!({"command": "sleep 3"}).to_string(),
+            Some("call_yolo_timeout".into()),
+        )])
+        .await
+        .unwrap();
+    let after_timeout = agent.yolo_manager.audit_summary();
+    assert_eq!(after_timeout.success, 0);
+    assert_eq!(after_timeout.failed, 2);
+    let entries = agent.yolo_manager.audit_entries();
+    assert!(
+        matches!(
+            &entries[1].result,
+            crate::safety::yolo::AuditResult::Failed(reason) if reason.contains("timed out")
+        ),
+        "timed-out auto-approved call must record Failed(timed out), got: {:?}",
+        entries[1].result
+    );
+    assert!(entries[1].duration_ms >= 900);
+
+    // 4. Parallel batch with one succeeding `file_read` and one failing `file_read` -> +1 Success, +1 Failed.
+    agent
+        .execute_tool_batch(vec![
+            (
+                "file_read".to_string(),
+                serde_json::json!({"path": "present.txt"}).to_string(),
+                Some("call_par_ok".into()),
+            ),
+            (
+                "file_read".to_string(),
+                serde_json::json!({"path": "does_not_exist.txt"}).to_string(),
+                Some("call_par_fail".into()),
+            ),
+        ])
+        .await
+        .unwrap();
+    let final_summary = agent.yolo_manager.audit_summary();
+    assert_eq!(final_summary.success, 1);
+    assert_eq!(final_summary.failed, 3);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sequential_file_write_post_tool_hook_veto_logs_failed_session_jsonl_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+    let mut agent = Agent::new(cfg).await.unwrap();
+    let log_dir = dir.path().join("logs");
+    agent.session_logger =
+        crate::agent::session_log::new_test_session_logger("c3-3-file-write-veto", log_dir).await;
+    let log_path = agent.session_logger.as_ref().unwrap().path().to_path_buf();
+    agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+        "c3-3-fw".into(),
+        "Write gated file".into(),
+    ));
+    agent.hook_registry.register(crate::hooks::HookConfig {
+        event: crate::hooks::HookEvent::PostToolUse,
+        command: "echo 'formatter rejected file_write' >&2; exit 1".to_string(),
+        match_tools: vec!["file_write".to_string()],
+        timeout_secs: 10,
+    });
+
+    agent
+        .execute_tool_batch(vec![(
+            "file_write".to_string(),
+            serde_json::json!({"path": "gated.txt", "content": "hello\n"}).to_string(),
+            Some("call_fw_veto".into()),
+        )])
+        .await
+        .unwrap();
+
+    let cp_row = agent
+        .current_checkpoint
+        .as_ref()
+        .and_then(|cp| cp.tool_calls.last())
+        .expect("checkpoint row");
+    assert!(!cp_row.success);
+    assert!(cp_row
+        .result
+        .as_deref()
+        .unwrap_or("")
+        .contains("formatter rejected file_write"));
+
+    let mut disk_events = Vec::new();
+    for _ in 0..40 {
+        disk_events = crate::agent::session_log::SessionLogger::read_recent(&log_path, 10)
+            .await
+            .unwrap();
+        if !disk_events.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let fw_events: Vec<_> = disk_events
+        .into_iter()
+        .filter(|ev| {
+            ev.event_type == crate::agent::session_log::SessionEventType::ToolCall
+                && ev.tool_name.as_deref() == Some("file_write")
+        })
+        .collect();
+    assert_eq!(fw_events.len(), 1, "must emit exactly one ToolCall row");
+    assert_eq!(fw_events[0].success, Some(false));
+    assert!(fw_events[0]
+        .result
+        .as_deref()
+        .unwrap_or("")
+        .contains("formatter rejected file_write"));
+
+    server.stop().await;
+}
+
+#[test]
+fn unquoted_newlines_and_command_substitutions_stay_mutating() {
+    for command in [
+        "ls -la\npython3 fix.py",
+        "echo hi\npython3 fix.py",
+        "cd /tmp\npython3 fix.py",
+        "echo $(python3 fix.py)",
+        "ls `python3 fix.py`",
+        "echo \"$(python3 fix.py &)\"",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` must not classify as observational"
+        );
+        assert!(
+            tool_call_is_mutating("shell_exec", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for shell_exec"
+        );
+        assert!(
+            tool_call_is_mutating("pty_shell", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for pty_shell"
+        );
+    }
+
+    // Descriptor duplications and single-quoted literals stay observational.
+    for safe_cmd in [
+        "cargo test 2>&1",
+        "echo '$(python3 fix.py)'",
+        "echo '`python3 fix.py`'",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_cmd),
+            "`{safe_cmd}` should remain observational"
+        );
+        assert!(!tool_call_is_mutating(
+            "shell_exec",
+            &serde_json::json!({"command": safe_cmd})
+        ));
+    }
+}
+
+#[test]
+fn per_segment_noop_verification_keeps_standalone_noops_and_records_later_real_runners() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::check_id_for;
+
+    // Standalone noop invocations remain noop and never earn verification credit.
+    for noop_cmd in [
+        "pytest --collect-only",
+        "pytest --co",
+        "cargo test --no-run",
+        "npm test -- --dry-run",
+        "go test -run=^$ ./...",
+        "go test -run '^$' ./...",
+    ] {
+        assert!(
+            command_is_noop_verification(noop_cmd),
+            "`{noop_cmd}` must classify as noop verification"
+        );
+        assert!(
+            !shell_command_is_verification(noop_cmd),
+            "`{noop_cmd}` must not classify as real verification"
+        );
+        let args_str = serde_json::json!({"command": noop_cmd}).to_string();
+        assert!(
+            !tool_call_is_verification("shell_exec", &args_str),
+            "`{noop_cmd}` must not classify as tool verification"
+        );
+    }
+
+    // Non-runner commands printing noop flag names are neither noop runners nor verification.
+    assert!(!command_is_noop_verification("echo '--collect-only'"));
+    assert!(!shell_command_is_verification("echo '--collect-only'"));
+
+    // Compound commands whose authoritative later runner is real MUST be recorded
+    // under that real runner rather than dropped by an earlier noop/echo token.
+    for (compound, expected_id) in [
+        ("pytest --collect-only && cargo test", "cargo test"),
+        ("echo '--collect-only' && cargo test", "cargo test"),
+        ("cargo test --no-run && cargo test", "cargo test"),
+        ("printf '%s\\n' --dry-run && pytest", "pytest"),
+    ] {
+        assert!(
+            !command_is_noop_verification(compound),
+            "`{compound}` runs a real suite and must NOT be dropped as noop"
+        );
+        assert!(
+            shell_command_is_verification(compound),
+            "`{compound}` must be recognized as verification"
+        );
+        let args_str = serde_json::json!({"command": compound}).to_string();
+        assert!(
+            tool_call_is_verification("shell_exec", &args_str),
+            "`{compound}` must pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound),
+            Some(VerificationKind::TestExecution),
+            "`{compound}` must classify as TestExecution"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", compound),
+            expected_id,
+            "`{compound}` must book `{expected_id}`"
+        );
+    }
+
+    // Newline-separated compile precheck + test runner classifies as TestExecution
+    // (so zero-test output is caught by `verification_call_ran_no_tests`).
+    assert_eq!(
+        shell_command_verification_kind("python3 -m py_compile app.py\npytest"),
+        Some(VerificationKind::TestExecution)
+    );
+}
+
+#[test]
+fn escaped_crlf_and_process_substitutions_stay_mutating() {
+    use crate::agent::tool_dispatch::helpers::split_shell_segments;
+
+    assert_eq!(
+        split_shell_segments("echo hi\\\r\npython3 fix.py"),
+        vec!["echo hi\\\r".to_string(), "python3 fix.py".to_string()]
+    );
+    assert_eq!(
+        split_shell_segments("cargo check\\\r\npytest"),
+        vec!["cargo check\\\r".to_string(), "pytest".to_string()]
+    );
+    assert_eq!(
+        split_shell_segments("cat <(echo a; python3 fix.py)"),
+        vec!["cat <(echo a; python3 fix.py)".to_string()]
+    );
+
+    for command in [
+        "echo hi\\\r\npython3 fix.py",
+        "cat file\\\r\npython3 fix.py",
+        "cat <(python3 fix.py)",
+        "diff <(python3 fix.py) file",
+        "cat <(echo a; python3 fix.py)",
+        "cat >(python3 fix.py)",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` must not classify as observational"
+        );
+        assert!(
+            tool_call_is_mutating("shell_exec", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for shell_exec"
+        );
+        assert!(
+            tool_call_is_mutating("pty_shell", &serde_json::json!({"command": command})),
+            "`{command}` must classify as mutating for pty_shell"
+        );
+    }
+
+    // Quoted `<(` is literal text in bash (process substitution is unquoted only),
+    // and genuine POSIX `\` + `\n` continues the same observational command.
+    for safe_cmd in [
+        "echo '<(python3 fix.py)'",
+        "echo \"<(python3 fix.py)\"",
+        "grep \"<(\" src/lib.rs",
+        "echo hi \\\n  world",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_cmd),
+            "`{safe_cmd}` should remain observational"
+        );
+        assert!(!tool_call_is_mutating(
+            "shell_exec",
+            &serde_json::json!({"command": safe_cmd})
+        ));
+    }
+}
+
+#[test]
+fn skip_flagged_prechecks_with_compile_or_typecheck_runners_book_real_compile_id() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::check_id_for;
+
+    for (compound, expected_id) in [
+        ("pytest --collect-only && cargo check", "cargo check"),
+        (
+            "pytest --collect-only && python3 -m py_compile app.py",
+            "python3 -m py_compile app.py",
+        ),
+        ("cargo test --no-run && mypy src", "mypy src"),
+        ("npm test -- --dry-run && cargo check", "cargo check"),
+        ("pytest --version && cargo check", "cargo check"),
+    ] {
+        assert!(
+            !command_is_noop_verification(compound),
+            "`{compound}` runs a real compile/typecheck runner and must NOT be noop"
+        );
+        assert!(
+            shell_command_is_verification(compound),
+            "`{compound}` must classify as verification"
+        );
+        let args_str = serde_json::json!({"command": compound}).to_string();
+        assert!(
+            tool_call_is_verification("shell_exec", &args_str),
+            "`{compound}` must pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound),
+            Some(VerificationKind::CompileOrLint),
+            "`{compound}` must classify as CompileOrLint"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", compound),
+            expected_id,
+            "`{compound}` must book `{expected_id}`"
+        );
+    }
+
+    // Escaped CR before LF splits `cargo check\` + CRLF + `pytest` and books `pytest`.
+    assert!(shell_command_is_verification("cargo check\\\r\npytest"));
+    assert_eq!(
+        shell_command_verification_kind("cargo check\\\r\npytest"),
+        Some(VerificationKind::TestExecution)
+    );
+    assert_eq!(
+        check_id_for("shell_exec", "cargo check\\\r\npytest"),
+        "pytest"
+    );
+}
+
+#[tokio::test]
+async fn posix_backslash_lf_continuations_and_git_output_flags_refused_in_headless_and_classified_mutating(
+) {
+    use crate::agent::tool_dispatch::helpers::{
+        fold_posix_backslash_lf_continuations, shell_command_is_observational, split_shell_segments,
+    };
+
+    assert_eq!(
+        fold_posix_backslash_lf_continuations("echo \"$\\\n(python3 fix.py)\""),
+        "echo \"$(python3 fix.py)\""
+    );
+    assert_eq!(
+        fold_posix_backslash_lf_continuations("find . -\\\ndelete"),
+        "find . -delete"
+    );
+    assert_eq!(
+        split_shell_segments("echo hi \\\n  world"),
+        vec!["echo hi   world".to_string()]
+    );
+    assert_eq!(
+        split_shell_segments("echo hi\\\r\npython3 fix.py"),
+        vec!["echo hi\\\r".to_string(), "python3 fix.py".to_string()]
+    );
+
+    let mut normal_cfg = test_config("http://127.0.0.1:1".to_string());
+    normal_cfg.execution_mode = crate::config::ExecutionMode::Normal;
+    let normal_agent = Agent::new(normal_cfg).await.expect("normal agent");
+
+    let mut auto_cfg = test_config("http://127.0.0.1:1".to_string());
+    auto_cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+    let auto_agent = Agent::new(auto_cfg).await.expect("auto_edit agent");
+
+    for command in [
+        "echo \"$\\\n(python3 fix.py)\"",
+        "echo $\\\n(python3 fix.py)",
+        "cat <\\\n(python3 fix.py)",
+        "cat >\\\n(python3 fix.py)",
+        "find src/safety \\\n-delete",
+        "find src/safety -\\\ndelete",
+        "find src/safety \\\n-exec rm {} +",
+        "find src/safety \\\n-fprint out.txt",
+        "find . \\\n-delete",
+        "git diff --output=out",
+        "git diff --output out",
+        "git log --output=out",
+        "git show --output=out",
+        "git diff --ext-diff",
+        "git \\\ndiff --output=out",
+    ] {
+        assert!(
+            !shell_command_is_observational(command),
+            "`{command}` must not classify as observational"
+        );
+        let args = serde_json::json!({"command": command});
+        assert!(
+            tool_call_is_mutating("shell_exec", &args),
+            "`{command}` must classify as mutating for shell_exec"
+        );
+        assert!(
+            tool_call_is_mutating("pty_shell", &args),
+            "`{command}` must classify as mutating for pty_shell"
+        );
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{command}` must not be auto-approved in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{command}` must not be auto-approved in Headless AutoEdit"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("pty_shell", &args),
+            Some(false),
+            "`{command}` must not be auto-approved via pty_shell in Headless AutoEdit"
+        );
+    }
+
+    for safe_cmd in [
+        "echo hi \\\n  world",
+        "echo '$\\\n(python3 fix.py)'",
+        "find src/safety -maxdepth 1 \\\n  -name '*.rs'",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_cmd),
+            "`{safe_cmd}` should remain observational"
+        );
+        let args = serde_json::json!({"command": safe_cmd});
+        assert!(!tool_call_is_mutating("shell_exec", &args));
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(true),
+            "`{safe_cmd}` should remain auto-approved in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(true),
+            "`{safe_cmd}` should remain auto-approved in Headless AutoEdit"
+        );
+    }
+}
+
+#[test]
+fn go_test_c_and_mvn_skip_tests_compound_compile_runners_emit_opaque_run_and_compile_kind() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::check_id_for;
+    use crate::phi::{classify, ObservedEvent, ToolCallRecord};
+
+    for standalone_skip in [
+        "go test -c",
+        "go test -c ./...",
+        "GOFLAGS=-c go test",
+        "export GOFLAGS=-c && go test ./...",
+        "mvn test -DskipTests",
+        "mvn test -DskipTests=true",
+        "mvn test -Dmaven.test.skip=true",
+        "MAVEN_OPTS=-DskipTests mvn test",
+    ] {
+        assert!(
+            command_is_noop_verification(standalone_skip),
+            "`{standalone_skip}` must be noop verification"
+        );
+        assert!(
+            !shell_command_is_verification(standalone_skip),
+            "`{standalone_skip}` must not classify as verification"
+        );
+        let args_str = serde_json::json!({"command": standalone_skip}).to_string();
+        assert!(
+            !tool_call_is_verification("shell_exec", &args_str),
+            "`{standalone_skip}` must not pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(standalone_skip),
+            None,
+            "`{standalone_skip}` must return None from shell_command_verification_kind"
+        );
+    }
+
+    for real_test in ["go test -c=false ./...", "mvn test -DskipTests=false"] {
+        assert!(!command_is_noop_verification(real_test), "`{real_test}`");
+        assert!(shell_command_is_verification(real_test), "`{real_test}`");
+        assert_eq!(
+            shell_command_verification_kind(real_test),
+            Some(VerificationKind::TestExecution),
+            "`{real_test}` runs tests when skip property is explicitly false"
+        );
+    }
+
+    for (compound, expected_id) in [
+        ("go test -c && go vet ./...", "go vet ./..."),
+        ("mvn test -DskipTests && cargo clippy", "cargo clippy"),
+        (
+            "mvn test -Dmaven.test.skip=true && cargo check",
+            "cargo check",
+        ),
+    ] {
+        assert!(
+            !command_is_noop_verification(compound),
+            "`{compound}` runs a real compile/lint check"
+        );
+        assert!(
+            shell_command_is_verification(compound),
+            "`{compound}` must classify as verification"
+        );
+        let args_val = serde_json::json!({"command": compound});
+        let args_str = args_val.to_string();
+        assert!(
+            tool_call_is_verification("shell_exec", &args_str),
+            "`{compound}` must pass tool_call_is_verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(compound),
+            Some(VerificationKind::CompileOrLint),
+            "`{compound}` must classify as CompileOrLint"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", compound),
+            expected_id,
+            "`{compound}` must book `{expected_id}`"
+        );
+
+        let events = classify(&ToolCallRecord {
+            tool: "shell_exec",
+            arguments: &args_val,
+            turn_index: 1,
+            succeeded: true,
+            output: Some(r#"{"exit_code":0,"stdout":"ok","stderr":""}"#),
+        });
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ObservedEvent::RunFinished { .. })),
+            "`{compound}` ran no tests and must NOT emit RunFinished in Phi observer: {events:?}"
+        );
+        assert!(
+            matches!(events.as_slice(), [ObservedEvent::OpaqueRun { .. }]),
+            "`{compound}` must emit OpaqueRun in Phi observer: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn observational_and_headless_auto_edit_reject_sed_write_uniq_output_less_log_xdotool_chains_and_env_dumpers(
+) {
+    use crate::safety::confirm_view::{classify_shell_risk, RiskTag};
+
+    let mut normal_cfg = test_config("http://127.0.0.1:1".to_string());
+    normal_cfg.execution_mode = crate::config::ExecutionMode::Normal;
+    let normal_agent = Agent::new(normal_cfg).await.expect("normal agent");
+
+    let mut auto_cfg = test_config("http://127.0.0.1:1".to_string());
+    auto_cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+    let auto_agent = Agent::new(auto_cfg).await.expect("auto_edit agent");
+
+    for mutating_cmd in [
+        "sed -n 'w out.txt' Cargo.toml",
+        "sed -n '1,3W out.txt' Cargo.toml",
+        "sed -n 's/a/b/w out.txt' Cargo.toml",
+        "sed -n 's/a/b/e' Cargo.toml",
+        "sed -n 'e id' Cargo.toml",
+        "sed -nf script.sed Cargo.toml",
+        "uniq Cargo.toml out.txt",
+        "uniq -f 1 Cargo.toml out.txt",
+        "less -o out.txt Cargo.toml",
+        "less -O out.txt Cargo.toml",
+        "less --log-file=out.txt Cargo.toml",
+        "less '+!id' Cargo.toml",
+        "more +10 Cargo.toml",
+        "xdotool search --name x windowkill",
+        "xdotool getactivewindow key Return",
+        "xdotool search --name x exec id",
+        "xdotool search --name x selectwindow",
+        "XDOTOOL SEARCH --name x WINDOWKILL",
+    ] {
+        assert!(
+            !shell_command_is_observational(mutating_cmd),
+            "`{mutating_cmd}` must not classify as observational"
+        );
+        let args = serde_json::json!({"command": mutating_cmd});
+        assert!(
+            tool_call_is_mutating("shell_exec", &args),
+            "`{mutating_cmd}` must classify as mutating"
+        );
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{mutating_cmd}` must not be auto-approved in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{mutating_cmd}` must not be auto-approved in Headless AutoEdit"
+        );
+    }
+
+    for env_or_non_runner in [
+        "printenv",
+        "env",
+        "ps eww",
+        "jq -n env",
+        "less -o out.txt Cargo.toml",
+        "xdotool search --name x windowkill",
+    ] {
+        let args = serde_json::json!({"command": env_or_non_runner});
+        assert_eq!(
+            normal_agent.headless_normal_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{env_or_non_runner}` must be refused in Headless Normal"
+        );
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(false),
+            "`{env_or_non_runner}` must be refused in Headless AutoEdit"
+        );
+    }
+
+    assert_eq!(
+        classify_shell_risk("less -o out.txt Cargo.toml"),
+        RiskTag::WritesWorkspace
+    );
+    assert_eq!(
+        classify_shell_risk("less '+!id' Cargo.toml"),
+        RiskTag::RunsCommand
+    );
+    assert_eq!(
+        classify_shell_risk("echo '$\\\n(python3 fix.py)'"),
+        RiskTag::Reads
+    );
+
+    for safe_obs in [
+        "sed -n '1,5p' Cargo.toml",
+        "sed -n -e 's/foo/bar/p' Cargo.toml",
+        "uniq -f 1 Cargo.toml",
+        "less Cargo.toml",
+        "xdotool getactivewindow",
+    ] {
+        assert!(
+            shell_command_is_observational(safe_obs),
+            "`{safe_obs}` should remain observational"
+        );
+    }
+
+    for runner_cmd in ["cargo test --lib", "pytest -q", "tsc --noEmit"] {
+        let args = serde_json::json!({"command": runner_cmd});
+        assert_eq!(
+            auto_agent.headless_auto_edit_auto_approve("shell_exec", &args),
+            Some(true),
+            "`{runner_cmd}` should remain auto-approved in Headless AutoEdit"
+        );
+    }
+}
+
+#[test]
+fn coqc_lake_exe_and_ctest_show_only_classify_verification_honestly() {
+    use crate::agent::tool_dispatch::helpers::{
+        command_is_noop_verification, shell_command_is_verification,
+        shell_command_verification_kind, VerificationKind,
+    };
+    use crate::agent::verification_scope::{check_id_for, check_id_skips_requested_tests};
+
+    assert!(shell_command_is_verification("coqc -Q . Top Main.v"));
+    assert_eq!(
+        shell_command_verification_kind("coqc -Q . Top Main.v"),
+        Some(VerificationKind::CompileOrLint)
+    );
+
+    for smoke_cmd in ["lake exe myapp", "lake exe test"] {
+        assert!(
+            shell_command_is_verification(smoke_cmd),
+            "`{smoke_cmd}` should classify as verification"
+        );
+        assert_eq!(
+            shell_command_verification_kind(smoke_cmd),
+            Some(VerificationKind::SmokeRun),
+            "`{smoke_cmd}` must earn SmokeRun credit rather than TestExecution"
+        );
+    }
+    assert_eq!(
+        shell_command_verification_kind("lake test"),
+        Some(VerificationKind::TestExecution)
+    );
+
+    for noop_ctest in [
+        "ctest -N",
+        "ctest -NV",
+        "ctest --show-only",
+        "ctest --show-only=json-v1",
+    ] {
+        assert!(
+            command_is_noop_verification(noop_ctest),
+            "`{noop_ctest}` must be recognized as noop verification"
+        );
+        assert!(
+            !shell_command_is_verification(noop_ctest),
+            "`{noop_ctest}` must not earn verification credit"
+        );
+        assert_eq!(shell_command_verification_kind(noop_ctest), None);
+        let check_id = check_id_for("shell_exec", noop_ctest);
+        assert!(
+            check_id_skips_requested_tests(&check_id),
+            "`{noop_ctest}` check_id `{check_id}` must be marked as skipping tests"
+        );
+    }
+
+    assert_eq!(
+        shell_command_verification_kind("ctest -N && cargo check"),
+        Some(VerificationKind::CompileOrLint)
+    );
+    assert_eq!(
+        shell_command_verification_kind("ctest -R -N"),
+        Some(VerificationKind::TestExecution),
+        "`-N` as the regex operand to `-R` must still execute tests"
     );
 }

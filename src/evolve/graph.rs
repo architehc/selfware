@@ -34,6 +34,86 @@ pub(crate) struct RepositorySourceFile {
     pub classification: RepositoryFileClass,
 }
 
+/// Completeness omissions observed while building the evolve repository source
+/// inventory or graph index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GraphScanOmissions {
+    #[serde(default)]
+    pub walk_errors: usize,
+    #[serde(default)]
+    pub unsafe_or_hardlink_skipped: usize,
+    #[serde(default)]
+    pub unreadable_files: usize,
+    #[serde(default)]
+    pub invalid_utf8_files: usize,
+    #[serde(default)]
+    pub private_root_refused: bool,
+    #[serde(default)]
+    pub git_probe_failed: bool,
+    #[serde(default)]
+    pub gitignore_bypassed_for_ignored_root: bool,
+}
+
+impl GraphScanOmissions {
+    pub fn has_omissions(&self) -> bool {
+        self.walk_errors > 0
+            || self.unsafe_or_hardlink_skipped > 0
+            || self.unreadable_files > 0
+            || self.invalid_utf8_files > 0
+            || self.private_root_refused
+            || self.git_probe_failed
+            || self.gitignore_bypassed_for_ignored_root
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.walk_errors = self.walk_errors.saturating_add(other.walk_errors);
+        self.unsafe_or_hardlink_skipped = self
+            .unsafe_or_hardlink_skipped
+            .saturating_add(other.unsafe_or_hardlink_skipped);
+        self.unreadable_files = self.unreadable_files.saturating_add(other.unreadable_files);
+        self.invalid_utf8_files = self
+            .invalid_utf8_files
+            .saturating_add(other.invalid_utf8_files);
+        self.private_root_refused |= other.private_root_refused;
+        self.git_probe_failed |= other.git_probe_failed;
+        self.gitignore_bypassed_for_ignored_root |= other.gitignore_bypassed_for_ignored_root;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RepositorySourceInventory {
+    pub files: Vec<RepositorySourceFile>,
+    pub omissions: GraphScanOmissions,
+}
+
+/// Result of an inventory-oriented repository file walk, including omission and truncation flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepositoryCensusWalk {
+    pub paths: Vec<PathBuf>,
+    pub walk_errors: usize,
+    pub skipped_symlinks: usize,
+    pub symlink_paths: Vec<PathBuf>,
+    pub private_root_refused: bool,
+    pub git_probe_failed: bool,
+    pub gitignore_bypassed_for_ignored_root: bool,
+    pub truncated: bool,
+}
+
+pub(crate) const SCAN_OMISSIONS_STRUCTURE_ID: &str = "structure::scan_omissions";
+
+/// Extract persisted [`GraphScanOmissions`] from a built or loaded [`Graph`].
+pub(crate) fn graph_scan_omissions(graph: &Graph) -> GraphScanOmissions {
+    graph
+        .nodes
+        .iter()
+        .find(|node| {
+            node.id == SCAN_OMISSIONS_STRUCTURE_ID && node.layer == super::NodeLayer::Structure
+        })
+        .and_then(|node| node.symbol_kind.as_deref())
+        .and_then(|raw| serde_json::from_str::<GraphScanOmissions>(raw).ok())
+        .unwrap_or_default()
+}
+
 impl GraphBuilder {
     pub fn new(src_root: impl AsRef<Path>) -> Self {
         Self {
@@ -56,16 +136,25 @@ impl GraphBuilder {
     /// repository-relative paths and remain stable across scan order and
     /// machine paths.
     pub fn scan_src(&self) -> Result<Graph> {
-        let project_root = self
-            .src_root
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let project_root =
+            if crate::safety::source_context::path_contains_private_discovery_state(&self.src_root)
+                || (self.src_root.exists()
+                    && crate::safety::source_context::discovery_root_is_private(&self.src_root))
+            {
+                self.src_root.as_path()
+            } else {
+                self.src_root
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            };
         let analyzer = QualityAnalyzer::static_only();
         let partitioner = AstAnalyzer::new();
         let mut nodes = Vec::new();
 
-        let inventory = repository_source_inventory(project_root)?;
+        let source_inventory = repository_source_inventory_with_omissions(project_root)?;
+        let scan_omissions = source_inventory.omissions;
+        let inventory = source_inventory.files;
         let source_files = inventory
             .iter()
             .map(|entry| entry.path.clone())
@@ -183,7 +272,20 @@ impl GraphBuilder {
                 nodes.push(node);
             }
         }
-        let hierarchy_edges = add_repository_hierarchy(&mut nodes, project_root);
+        let mut hierarchy_edges = add_repository_hierarchy(&mut nodes, project_root);
+        if scan_omissions.has_omissions() {
+            if !nodes.iter().any(|node| node.id == REPOSITORY_STRUCTURE_ID) {
+                nodes.push(Node::structure(REPOSITORY_STRUCTURE_ID));
+            }
+            let mut omissions_node = Node::structure(SCAN_OMISSIONS_STRUCTURE_ID);
+            omissions_node.symbol_kind = Some(serde_json::to_string(&scan_omissions)?);
+            nodes.push(omissions_node);
+            hierarchy_edges.push(Edge {
+                from: REPOSITORY_STRUCTURE_ID.to_string(),
+                to: SCAN_OMISSIONS_STRUCTURE_ID.to_string(),
+                edge_type: EdgeType::Contains,
+            });
+        }
         nodes.sort_by(|left, right| left.id.cmp(&right.id));
 
         let node_ids: HashSet<String> = nodes.iter().map(|node| node.id.clone()).collect();
@@ -400,53 +502,140 @@ impl GraphBuilder {
     }
 }
 
-/// Enumerate the repository text files that the graph and IDE are allowed to
-/// expose. The allowlist is intentionally format-based and prunes generated,
-/// dependency, private-state, and credential locations before descent.
-pub(crate) fn repository_source_inventory(
+fn classify_root_access(project_root: &Path) -> (bool, usize) {
+    if crate::safety::source_context::path_contains_private_discovery_state(project_root) {
+        return (true, 0);
+    }
+    match std::fs::canonicalize(project_root) {
+        Ok(resolved)
+            if crate::safety::source_context::path_contains_private_discovery_state(&resolved) =>
+        {
+            (true, 0)
+        }
+        Ok(_) => (false, 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, 0),
+        // `discovery_root_is_private` fails closed on non-NotFound canonicalize
+        // errors (permission denied / symlink loop); refuse descent and count the
+        // root walk error honestly.
+        Err(_) => (false, 1),
+    }
+}
+
+pub(crate) fn repository_source_inventory_with_omissions(
     project_root: &Path,
-) -> Result<Vec<RepositorySourceFile>> {
+) -> Result<RepositorySourceInventory> {
     if !project_root.exists() {
-        return Ok(Vec::new());
+        return Ok(RepositorySourceInventory::default());
     }
     let root_metadata = std::fs::symlink_metadata(project_root)?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
         anyhow::bail!("repository root must be a real directory");
     }
 
-    let visibility = GitVisibleRepository::for_root(project_root);
+    let mut omissions = GraphScanOmissions::default();
+    let (private_root, root_walk_errors) = classify_root_access(project_root);
+    if private_root || root_walk_errors > 0 {
+        omissions.private_root_refused = private_root;
+        omissions.walk_errors = root_walk_errors;
+        return Ok(RepositorySourceInventory {
+            files: Vec::new(),
+            omissions,
+        });
+    }
+
+    let (visibility, git_probe_failed, ignored_root_bypassed) =
+        GitVisibleRepository::for_root(project_root);
+    omissions.git_probe_failed = git_probe_failed;
+    omissions.gitignore_bypassed_for_ignored_root = ignored_root_bypassed;
     let mut paths = Vec::new();
+    let mut walk_non_utf8 = 0usize;
     let walker = walkdir::WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            retain_repository_entry(entry)
-                && visibility
-                    .as_ref()
-                    .is_none_or(|visible| visible.retains(entry, project_root))
+            !entry.file_type().is_dir()
+                || (retain_repository_entry(entry)
+                    && visibility
+                        .as_ref()
+                        .is_none_or(|visible| visible.retains(entry, project_root)))
         });
     for entry in walker {
-        let entry = entry?;
-        if !entry.file_type().is_file() || entry.file_type().is_symlink() {
+        let Ok(entry) = entry else {
+            omissions.walk_errors = omissions.walk_errors.saturating_add(1);
+            continue;
+        };
+        if entry.depth() == 0 || entry.file_type().is_dir() {
             continue;
         }
         let relative = entry.path().strip_prefix(project_root)?;
-        if !repository_relative_path_supported(relative) || !is_utf8_text(entry.path()) {
+        let Ok(rel_slash) = crate::analysis::repo_inventory::strict_slash_path(relative) else {
+            if !crate::safety::source_context::path_contains_private_discovery_state(entry.path()) {
+                omissions.invalid_utf8_files = omissions.invalid_utf8_files.saturating_add(1);
+                walk_non_utf8 = walk_non_utf8.saturating_add(1);
+            }
+            continue;
+        };
+        if let Some(ref visible) = visibility {
+            if !visible.files.contains(&rel_slash) {
+                continue;
+            }
+        }
+        if entry.file_type().is_symlink() {
+            let is_dir_or_dangling = std::fs::metadata(entry.path())
+                .map(|m| m.is_dir())
+                .unwrap_or(true);
+            if !is_excluded_repository_directory(entry.file_name())
+                && (repository_relative_path_supported(relative)
+                    || entry.path().extension().is_none()
+                    || is_dir_or_dangling
+                    || entry.file_name() == "Cargo.toml")
+            {
+                omissions.unsafe_or_hardlink_skipped =
+                    omissions.unsafe_or_hardlink_skipped.saturating_add(1);
+            }
             continue;
         }
-        paths.push(entry.into_path());
+        if !repository_relative_path_supported(relative) {
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            omissions.unsafe_or_hardlink_skipped =
+                omissions.unsafe_or_hardlink_skipped.saturating_add(1);
+            continue;
+        }
+        match check_broad_discovery_utf8_source(entry.path()) {
+            SourceFileCheck::ValidUtf8 => paths.push(entry.into_path()),
+            SourceFileCheck::UnsafeOrHardlink => {
+                omissions.unsafe_or_hardlink_skipped =
+                    omissions.unsafe_or_hardlink_skipped.saturating_add(1);
+            }
+            SourceFileCheck::Unreadable => {
+                omissions.unreadable_files = omissions.unreadable_files.saturating_add(1);
+            }
+            SourceFileCheck::InvalidUtf8 => {
+                omissions.invalid_utf8_files = omissions.invalid_utf8_files.saturating_add(1);
+            }
+        }
+    }
+    if walk_non_utf8 == 0 {
+        if let Some(ref visible) = visibility {
+            omissions.invalid_utf8_files = omissions
+                .invalid_utf8_files
+                .saturating_add(visible.invalid_utf8_paths);
+        }
     }
     paths.sort();
 
     let classes = classify_repository_paths(project_root, &paths)?;
-    Ok(paths
+    let files = paths
         .into_iter()
         .zip(classes)
         .map(|(path, classification)| RepositorySourceFile {
             path,
             classification,
         })
-        .collect())
+        .collect();
+    Ok(RepositorySourceInventory { files, omissions })
 }
 
 /// Production / test / example classification of repository files, the
@@ -481,52 +670,114 @@ pub(crate) fn classify_repository_paths(
 /// detection is the caller's concern (nothing here opens a file).
 #[cfg(test)]
 pub(crate) fn repository_file_walk(project_root: &Path) -> Result<Vec<PathBuf>> {
-    repository_file_walk_impl(project_root, false)
+    Ok(repository_file_walk_impl(project_root, false)?.paths)
 }
 
 /// Inventory-oriented repository walk that keeps unsafe or unreadable file
 /// candidates so the caller can report incomplete coverage without consuming
 /// their bytes. Directory pruning and private-file exclusions remain the same
 /// as the ordinary repository walk.
-pub(crate) fn repository_file_census_walk(project_root: &Path) -> Result<Vec<PathBuf>> {
+pub fn repository_file_census_walk(project_root: &Path) -> Result<RepositoryCensusWalk> {
     repository_file_walk_impl(project_root, true)
 }
 
 fn repository_file_walk_impl(
     project_root: &Path,
     keep_rejected_file_candidates: bool,
-) -> Result<Vec<PathBuf>> {
+) -> Result<RepositoryCensusWalk> {
     let root_metadata = std::fs::symlink_metadata(project_root)?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
         anyhow::bail!("repository root must be a real directory");
     }
-    let visibility = GitVisibleRepository::for_root(project_root);
+    let (private_root_refused, root_walk_errors) = classify_root_access(project_root);
+    if private_root_refused || root_walk_errors > 0 {
+        return Ok(RepositoryCensusWalk {
+            paths: Vec::new(),
+            walk_errors: root_walk_errors,
+            skipped_symlinks: 0,
+            symlink_paths: Vec::new(),
+            private_root_refused,
+            git_probe_failed: false,
+            gitignore_bypassed_for_ignored_root: false,
+            truncated: true,
+        });
+    }
+    let (visibility, git_probe_failed, gitignore_bypassed_for_ignored_root) =
+        GitVisibleRepository::for_root(project_root);
     let mut paths = Vec::new();
+    let mut walk_errors = 0usize;
+    let mut skipped_symlinks = 0usize;
+    let mut symlink_paths = Vec::new();
+    let mut non_utf8_seen = visibility
+        .as_ref()
+        .is_some_and(|visible| visible.invalid_utf8_paths > 0);
     let walker = walkdir::WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            (keep_rejected_file_candidates && entry.file_type().is_file()
+            (keep_rejected_file_candidates
+                && (entry.file_type().is_file() || entry.file_type().is_symlink())
                 || retain_repository_entry(entry))
-                && visibility
-                    .as_ref()
-                    .is_none_or(|visible| visible.retains(entry, project_root))
+                && visibility.as_ref().is_none_or(|visible| {
+                    (keep_rejected_file_candidates
+                        && (entry.file_type().is_file() || entry.file_type().is_symlink())
+                        && entry.path().strip_prefix(project_root).is_ok_and(|rel| {
+                            crate::analysis::repo_inventory::strict_slash_path(rel).is_err()
+                        }))
+                        || visible.retains(entry, project_root)
+                })
         });
     for entry in walker {
         let Ok(entry) = entry else {
+            walk_errors = walk_errors.saturating_add(1);
             continue;
         };
-        if !entry.file_type().is_file() || entry.file_type().is_symlink() {
+        if entry.depth() == 0 || entry.file_type().is_dir() {
             continue;
         }
+        if entry
+            .path()
+            .strip_prefix(project_root)
+            .is_ok_and(|rel| crate::analysis::repo_inventory::strict_slash_path(rel).is_err())
+            && !crate::safety::source_context::path_contains_private_discovery_state(entry.path())
+        {
+            non_utf8_seen = true;
+        }
         let file_name = entry.file_name().to_str().unwrap_or_default();
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            if !is_excluded_repository_directory(entry.file_name())
+                && !is_private_repository_file(entry.path(), file_name)
+                && !crate::safety::source_context::path_contains_private_discovery_state(
+                    entry.path(),
+                )
+            {
+                skipped_symlinks = skipped_symlinks.saturating_add(1);
+                symlink_paths.push(entry.into_path());
+            }
+            continue;
+        }
         if is_private_repository_file(entry.path(), file_name) {
             continue;
         }
         paths.push(entry.into_path());
     }
     paths.sort();
-    Ok(paths)
+    symlink_paths.sort();
+    let truncated = walk_errors > 0
+        || skipped_symlinks > 0
+        || git_probe_failed
+        || gitignore_bypassed_for_ignored_root
+        || non_utf8_seen;
+    Ok(RepositoryCensusWalk {
+        paths,
+        walk_errors,
+        skipped_symlinks,
+        symlink_paths,
+        private_root_refused: false,
+        git_probe_failed,
+        gitignore_bypassed_for_ignored_root,
+        truncated,
+    })
 }
 
 /// The `use` paths of a Rust source file, flattened (`use a::{b, c::d}` →
@@ -659,27 +910,65 @@ pub(crate) fn read_broad_discovery_utf8(path: &Path) -> std::io::Result<String> 
 struct GitVisibleRepository {
     files: HashSet<String>,
     directories: HashSet<String>,
+    invalid_utf8_paths: usize,
+}
+
+fn root_is_explicit_gitignored_subdir(root: &Path) -> bool {
+    use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+
+    if std::fs::symlink_metadata(root.join(".git")).is_ok() {
+        return false;
+    }
+    if let Some(worktree_root) = root
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
+    {
+        match crate::analysis::repo_inventory::probe_git_visible_files(worktree_root) {
+            crate::analysis::repo_inventory::GitVisibleProbe::Visible {
+                files,
+                invalid_utf8_paths,
+            } if files.is_empty() && invalid_utf8_paths.is_empty() => {
+                return false;
+            }
+            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(_) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    std::process::Command::new("git")
+        .sanitized_git(root, GitScope::Internal)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["check-ignore", "--no-index", "-q", "."])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 impl GitVisibleRepository {
-    fn for_root(root: &Path) -> Option<Self> {
-        let files = match crate::analysis::repo_inventory::probe_git_visible_files(root) {
-            crate::analysis::repo_inventory::GitVisibleProbe::Visible(files) => files,
-            crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => return None,
-            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
-                tracing::warn!(
-                    root = %root.display(),
-                    reason = %reason,
-                    "git ls-files failed; falling back to repository exclusion policy without .gitignore filtering"
-                );
-                return None;
-            }
-        };
-        // `git ls-files` is empty when `root` itself is an explicitly selected
-        // ignored subtree. Preserve the established explicit-root behavior in
-        // that case instead of hiding every child.
-        if files.is_empty() {
-            return None;
+    fn for_root(root: &Path) -> (Option<Self>, bool, bool) {
+        let (files, invalid_utf8_paths) =
+            match crate::analysis::repo_inventory::probe_git_visible_files(root) {
+                crate::analysis::repo_inventory::GitVisibleProbe::Visible {
+                    files,
+                    invalid_utf8_paths,
+                } => (files, invalid_utf8_paths.len()),
+                crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => {
+                    return (None, false, false)
+                }
+                crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
+                    tracing::warn!(
+                        root = %root.display(),
+                        reason = %reason,
+                        "git ls-files failed; falling back to repository exclusion policy without .gitignore filtering"
+                    );
+                    return (None, true, false);
+                }
+            };
+        if files.is_empty() && invalid_utf8_paths == 0 && root_is_explicit_gitignored_subdir(root) {
+            return (None, false, true);
         }
         let mut directories = HashSet::new();
         for file in &files {
@@ -696,7 +985,15 @@ impl GitVisibleRepository {
                 directories.insert(ancestor.clone());
             }
         }
-        Some(Self { files, directories })
+        (
+            Some(Self {
+                files,
+                directories,
+                invalid_utf8_paths,
+            }),
+            false,
+            false,
+        )
     }
 
     fn retains(&self, entry: &walkdir::DirEntry, root: &Path) -> bool {
@@ -706,7 +1003,9 @@ impl GitVisibleRepository {
         let Ok(relative) = entry.path().strip_prefix(root) else {
             return false;
         };
-        let relative = path_string(relative);
+        let Ok(relative) = crate::analysis::repo_inventory::strict_slash_path(relative) else {
+            return false;
+        };
         if entry.file_type().is_dir() {
             self.directories.contains(&relative)
         } else {
@@ -792,15 +1091,42 @@ fn is_private_repository_file(path: &Path, file_name: &str) -> bool {
     )
 }
 
-fn is_utf8_text(path: &Path) -> bool {
+enum SourceFileCheck {
+    ValidUtf8,
+    UnsafeOrHardlink,
+    Unreadable,
+    InvalidUtf8,
+}
+
+fn is_broad_discovery_safety_refusal(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    err.kind() == std::io::ErrorKind::PermissionDenied && err.raw_os_error().is_none()
+}
+
+fn check_broad_discovery_utf8_source(path: &Path) -> SourceFileCheck {
     use std::io::Read;
 
-    let Ok(mut file) = crate::safety::source_context::open_broad_discovery_regular(path) else {
-        return false;
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        return SourceFileCheck::UnsafeOrHardlink;
+    }
+    let mut file = match crate::safety::source_context::open_broad_discovery_regular(path) {
+        Ok(file) => file,
+        Err(err) if is_broad_discovery_safety_refusal(&err) => {
+            return SourceFileCheck::UnsafeOrHardlink;
+        }
+        Err(_) => return SourceFileCheck::Unreadable,
     };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .is_ok_and(|_| !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok())
+    if file.read_to_end(&mut bytes).is_err() {
+        SourceFileCheck::Unreadable
+    } else if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        SourceFileCheck::InvalidUtf8
+    } else {
+        SourceFileCheck::ValidUtf8
+    }
 }
 
 fn structurally_test_path(relative: &Path) -> bool {
@@ -1576,5 +1902,154 @@ mod tests {
         std::fs::create_dir_all(private.parent().unwrap()).expect("create .git");
         std::fs::write(&private, "secret").expect("write private file");
         assert!(super::read_broad_discovery_utf8(&private).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn census_and_source_inventory_count_walk_errors_private_roots_and_file_omissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = tempfile::tempdir().unwrap();
+        let private_root = outer.path().join(".qwen/project");
+        std::fs::create_dir_all(private_root.join("src")).unwrap();
+        std::fs::write(private_root.join("src/lib.rs"), "pub fn secret() {}\n").unwrap();
+
+        let private_census = super::repository_file_census_walk(&private_root).unwrap();
+        assert!(private_census.paths.is_empty());
+        assert!(private_census.private_root_refused);
+        assert_eq!(private_census.walk_errors, 0);
+
+        let private_inv = super::repository_source_inventory_with_omissions(&private_root).unwrap();
+        assert!(private_inv.files.is_empty());
+        assert!(private_inv.omissions.private_root_refused);
+
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(root.join("src/bad_utf8.rs"), [b'/', b'/', 0xFF, b'\n']).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let out_rs = outside.path().join("out.rs");
+        std::fs::write(&out_rs, "pub fn out() {}\n").unwrap();
+        std::fs::hard_link(&out_rs, root.join("src/hardlinked.rs")).unwrap();
+
+        let locked_dir = root.join("src/locked_dir");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dir_locked = std::fs::read_dir(&locked_dir).is_err();
+
+        let census = super::repository_file_census_walk(root).unwrap();
+        let src_inv = super::repository_source_inventory_with_omissions(root).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!census.private_root_refused);
+        if dir_locked {
+            assert!(census.walk_errors >= 1);
+            assert!(src_inv.omissions.walk_errors >= 1);
+        }
+        assert_eq!(src_inv.omissions.unsafe_or_hardlink_skipped, 1);
+        assert_eq!(src_inv.omissions.invalid_utf8_files, 1);
+    }
+
+    #[test]
+    fn git_command_failure_marks_scan_omissions_while_non_git_root_stays_clean() {
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(plain.path().join("src")).unwrap();
+        std::fs::write(plain.path().join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+
+        let plain_inv = super::repository_source_inventory_with_omissions(plain.path()).unwrap();
+        assert!(!plain_inv.omissions.git_probe_failed);
+        assert!(!plain_inv.omissions.has_omissions());
+        let plain_graph = super::GraphBuilder::new(plain.path().join("src"))
+            .scan_src()
+            .unwrap();
+        assert!(!super::graph_scan_omissions(&plain_graph).has_omissions());
+
+        let corrupt = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(corrupt.path().join("src")).unwrap();
+        std::fs::write(corrupt.path().join("src/lib.rs"), "pub fn dirty() {}\n").unwrap();
+        std::fs::write(
+            corrupt.path().join(".git"),
+            "gitdir: /nonexistent/corrupt_gitdir_path\n",
+        )
+        .unwrap();
+
+        if matches!(
+            crate::analysis::repo_inventory::probe_git_visible_files(corrupt.path()),
+            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(_)
+        ) {
+            let corrupt_inv =
+                super::repository_source_inventory_with_omissions(corrupt.path()).unwrap();
+            assert!(corrupt_inv.omissions.git_probe_failed);
+            assert!(corrupt_inv.omissions.has_omissions());
+            let corrupt_graph = super::GraphBuilder::new(corrupt.path().join("src"))
+                .scan_src()
+                .unwrap();
+            let persisted = super::graph_scan_omissions(&corrupt_graph);
+            assert!(persisted.git_probe_failed);
+            assert!(persisted.has_omissions());
+        }
+    }
+
+    #[test]
+    fn all_gitignored_work_tree_returns_zero_sources_without_omissions() {
+        let repo = tempfile::tempdir().unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        std::fs::write(repo.path().join(".gitignore"), "*\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/ignored.rs"),
+            "pub fn gitignored_leak() {}\n",
+        )
+        .unwrap();
+
+        let inv = super::repository_source_inventory_with_omissions(repo.path()).unwrap();
+        assert!(
+            inv.files.is_empty(),
+            "all-gitignored work tree must not publish ignored .rs files: {:?}",
+            inv.files
+        );
+        assert!(!inv.omissions.git_probe_failed);
+        assert!(!inv.omissions.has_omissions());
+
+        let census = super::repository_file_census_walk(repo.path()).unwrap();
+        assert!(census.paths.is_empty(), "{census:?}");
+
+        let graph = super::GraphBuilder::new(repo.path().join("src"))
+            .scan_src()
+            .unwrap();
+        assert!(
+            graph.nodes.iter().all(|n| n.path.is_none()),
+            "graph must contain zero file/symbol nodes on an all-gitignored repo: {:?}",
+            graph.nodes
+        );
+        assert!(!super::graph_scan_omissions(&graph).has_omissions());
+
+        // Subdirectory roots (`repo/src`) inside an all-gitignored worktree must ALSO
+        // refuse the explicit-gitignored-subdir bypass and return 0 files without omissions.
+        let subdir_root = repo.path().join("src");
+        let subdir_inv = super::repository_source_inventory_with_omissions(&subdir_root).unwrap();
+        assert!(subdir_inv.files.is_empty(), "{subdir_inv:?}");
+        assert!(!subdir_inv.omissions.gitignore_bypassed_for_ignored_root);
+        assert!(!subdir_inv.omissions.has_omissions());
+
+        let subdir_census = super::repository_file_census_walk(&subdir_root).unwrap();
+        assert!(subdir_census.paths.is_empty(), "{subdir_census:?}");
+        assert!(!subdir_census.gitignore_bypassed_for_ignored_root);
+        assert!(!subdir_census.truncated);
+
+        let subdir_ide = crate::evolve::ide::IdeEngine::new(&subdir_root);
+        let subdir_listing = subdir_ide.list_files_with_omissions().unwrap();
+        assert!(subdir_listing.files.is_empty(), "{subdir_listing:?}");
+        assert!(!subdir_listing.truncated);
+        assert!(!subdir_listing.omissions.gitignore_bypassed_for_ignored_root);
     }
 }

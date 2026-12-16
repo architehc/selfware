@@ -187,6 +187,7 @@ jobs:
           swift package dump-package > /dev/null
           SELFWARE_MOBILE_LIB_DIR="$HOST_RUST_LIB_DIR" swift build
           SELFWARE_MOBILE_LIB_DIR="$HOST_RUST_LIB_DIR" swift test
+          rm -rf .build
 
       - name: Generate and validate iOS Xcode project via XcodeGen
         run: |
@@ -366,7 +367,23 @@ jobs:
             "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
           fi
 
-          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          NDK_PATH=""
+          for cand in "${ANDROID_NDK_ROOT:-}" "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_LATEST_HOME:-}"; do
+            if [ -n "$cand" ] && [ -x "$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" ]; then
+              NDK_PATH="$cand"
+              break
+            fi
+          done
+          if [ -z "$NDK_PATH" ] && [ -d "$SDK_PATH/ndk" ]; then
+            for cand in $(find "$SDK_PATH/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V); do
+              if [ -x "$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" ]; then
+                NDK_PATH="$cand"
+              fi
+            done
+          fi
+          if [ -z "$NDK_PATH" ]; then
+            NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          fi
           if [ -z "$NDK_PATH" ] && [ -d "$SDK_PATH/ndk" ]; then
             NDK_PATH="$(find "$SDK_PATH/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           fi
@@ -374,8 +391,18 @@ jobs:
             echo "Android NDK not found on runner." >&2
             exit 1
           fi
+          NDK_API_LEVEL="29"
+          if [ ! -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" ]; then
+            NDK_API_LEVEL="$(ls "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/"aarch64-linux-android*-clang 2>/dev/null | sed -E 's/.*aarch64-linux-android([0-9]+)-clang/\1/' | sort -n | head -n 1)"
+          fi
+          if [ -z "$NDK_API_LEVEL" ]; then
+            echo "No aarch64-linux-android*-clang found under $NDK_PATH" >&2
+            exit 1
+          fi
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
-          echo "Using Android SDK at $SDK_PATH and NDK at $NDK_PATH"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "NDK_API_LEVEL=$NDK_API_LEVEL" >> "$GITHUB_ENV"
+          echo "Using Android SDK at $SDK_PATH and NDK at $NDK_PATH (API $NDK_API_LEVEL)"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -390,7 +417,7 @@ jobs:
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
-            -p 29 \
+            -p "${NDK_API_LEVEL:-29}" \
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release -p selfware-mobile
 
@@ -408,7 +435,7 @@ jobs:
       - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so)
         run: |
           set -euo pipefail
-          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${NDK_API_LEVEL:-29}-clang"
           test -x "$CLANG"
           JNI_SO="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so"
           "$CLANG" -std=c99 -Wall -Wextra -Werror -shared -fPIC \

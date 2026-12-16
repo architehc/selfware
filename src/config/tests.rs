@@ -995,6 +995,15 @@ fn test_is_local_endpoint_0000() {
 }
 
 #[test]
+fn test_is_local_endpoint_ipv6_unspecified_and_mapped() {
+    assert!(is_local_endpoint("http://[::]:8787/v1"));
+    assert!(is_local_endpoint("https://[::]:8787/v1"));
+    assert!(is_local_endpoint("http://[::]/v1"));
+    // Nonstandard IPv4-mapped loopback stays non-local (SSRF-blocked by check_ssrf_metadata_url).
+    assert!(!is_local_endpoint("http://[::ffff:127.0.0.1]:8787/v1"));
+}
+
+#[test]
 fn test_is_local_endpoint_remote() {
     assert!(!is_local_endpoint("http://api.example.com/v1"));
     assert!(!is_local_endpoint("https://192.168.1.100:8000/v1"));

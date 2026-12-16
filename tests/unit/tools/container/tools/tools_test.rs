@@ -1013,6 +1013,9 @@ async fn container_build_stages_filtered_context_and_container_run_masks_private
     std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY src /src\n").unwrap();
     std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    let app_data = ws.join("app_data");
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::fs::write(app_data.join(".env"), "SUB_SECRET=1\n").unwrap();
     for priv_dir in [
         ".git",
         ".selfware",
@@ -1024,6 +1027,8 @@ async fn container_build_stages_filtered_context_and_container_run_masks_private
     ] {
         std::fs::create_dir_all(ws.join(priv_dir)).unwrap();
         std::fs::write(ws.join(priv_dir).join("secret.txt"), "private\n").unwrap();
+        std::fs::create_dir_all(app_data.join(priv_dir)).unwrap();
+        std::fs::write(app_data.join(priv_dir).join("secret.txt"), "private\n").unwrap();
     }
     let ext_file = outside_tmp.path().join("ext.txt");
     std::fs::write(&ext_file, "hardlinked\n").unwrap();
@@ -1071,7 +1076,7 @@ async fn container_build_stages_filtered_context_and_container_run_masks_private
             ContainerRun
                 .execute(json!({
                     "image": "alpine",
-                    "volumes": [".:/work"],
+                    "volumes": ["./app_data:/work"],
                     "command": bad_cmd
                 }))
                 .await
@@ -1096,23 +1101,49 @@ async fn container_build_stages_filtered_context_and_container_run_masks_private
         );
     }
 
-    // ContainerRun with workspace mount masks all existing private discovery directories.
+    // ContainerRun rejects mounting the workspace root itself (`.`, `./`, or explicit root path),
+    // while allowing strict workspace subpaths and masking all private discovery children inside them.
     let stub = stub_docker(Some("feedbeef12345678"));
     let reg = crate::resources::ResourceRegistry::in_memory();
+    for root_vol in [
+        ".:/work".to_string(),
+        "./:/work".to_string(),
+        format!("{}:/work", ws.display()),
+    ] {
+        let root_err = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            ContainerRun
+                .execute_with_registry(
+                    json!({
+                        "image": "alpine",
+                        "runtime": "docker",
+                        "volumes": [root_vol]
+                    }),
+                    &reg,
+                )
+                .await
+        })
+        .await
+        .expect_err("workspace-root volume bind in container_run must be refused");
+        assert!(
+            root_err.to_string().contains("Invalid volume spec"),
+            "{root_err}"
+        );
+    }
+
     let out = crate::tools::workspace_root::scope(ws_root, async {
         ContainerRun
             .execute_with_registry(
                 json!({
                     "image": "alpine",
                     "runtime": "docker",
-                    "volumes": [".:/work"]
+                    "volumes": ["./app_data:/work"]
                 }),
                 &reg,
             )
             .await
     })
     .await
-    .expect("clean container_run with workspace mount must succeed");
+    .expect("clean container_run with workspace subpath mount must succeed");
     assert_eq!(out["success"], true);
     let argv = std::fs::read_to_string(&stub.args_file).unwrap();
     for priv_dir in [
@@ -1123,10 +1154,870 @@ async fn container_build_stages_filtered_context_and_container_run_masks_private
         ".agents",
         ".qwen",
         ".superpowers",
+        ".env",
     ] {
         assert!(
             argv.contains(&format!(":/work/{priv_dir}:ro")),
             "expected read-only mask mount for {priv_dir} in docker argv:\n{argv}"
         );
     }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn compose_up_masks_top_level_driver_opts_device_and_stages_filtered_build_contexts() {
+    use crate::tools::container::validation::validate_compose_project;
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let outside_tmp = tempfile::tempdir().unwrap();
+
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir_all(ws.join("docker")).unwrap();
+    std::fs::write(
+        ws.join("docker/Dockerfile.app"),
+        "FROM scratch\nCOPY . /app\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join(".env"), "DB_SECRET=top-secret\n").unwrap();
+    let app_data = ws.join("app_data");
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::fs::write(app_data.join(".env"), "SUB_DB_SECRET=top-secret\n").unwrap();
+    for priv_dir in [".git", ".selfware", ".claude", ".ssh"] {
+        std::fs::create_dir_all(ws.join(priv_dir)).unwrap();
+        std::fs::write(ws.join(priv_dir).join("secret.txt"), "do-not-expose\n").unwrap();
+        std::fs::create_dir_all(app_data.join(priv_dir)).unwrap();
+        std::fs::write(
+            app_data.join(priv_dir).join("secret.txt"),
+            "do-not-expose\n",
+        )
+        .unwrap();
+    }
+    let ext_file = outside_tmp.path().join("outside.txt");
+    std::fs::write(&ext_file, "outside-hardlink\n").unwrap();
+    std::fs::hard_link(&ext_file, ws.join("hardlinked.txt")).unwrap();
+    std::os::unix::fs::symlink(&ext_file, ws.join("symlinked.txt")).unwrap();
+
+    // 1. Top-level volume `o: bind` without `device`, `device: .` / `./` (workspace root),
+    //    service bind `.:/work`, or `device` pointing at `.claude` / `.env`, must fail closed.
+    for (label, bad_yaml) in [
+        (
+            "o: bind without device",
+            "volumes:\n  sneaky:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\nservices:\n  web:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n",
+        ),
+        (
+            "driver_opts.device workspace root .",
+            "volumes:\n  sneaky:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: .\nservices:\n  web:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n",
+        ),
+        (
+            "driver_opts.device workspace root ./",
+            "volumes:\n  sneaky:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: ./\nservices:\n  web:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n",
+        ),
+        (
+            "service short-syntax bind workspace root .",
+            "services:\n  web:\n    image: alpine\n    volumes:\n      - .:/mnt\n",
+        ),
+        (
+            "service long-syntax bind workspace root .",
+            "services:\n  web:\n    image: alpine\n    volumes:\n      - type: bind\n        source: .\n        target: /mnt\n",
+        ),
+        (
+            "driver_opts.device .claude",
+            "volumes:\n  sneaky:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: ./.claude\nservices:\n  web:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n",
+        ),
+        (
+            "driver_opts.device .env",
+            "volumes:\n  sneaky:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: ./.env\nservices:\n  web:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n",
+        ),
+        (
+            "top-level secret .env",
+            "secrets:\n  db_pw:\n    file: ./.env\nservices:\n  web:\n    image: alpine\n",
+        ),
+    ] {
+        std::fs::write(ws.join("compose.yaml"), bad_yaml).unwrap();
+        assert!(
+            validate_compose_project(&ws, None, &ws).is_err(),
+            "{label} must be rejected by validate_compose_project"
+        );
+    }
+
+    // 2. Top-level named volume with `driver_opts.device: ./app_data` + service `build: .` and explicit dockerfile:
+    //    - `validate_compose_project` records `bind_mounts` for BOTH short-syntax (`proj_bind:/work`)
+    //      and long-syntax (`type: volume, source: proj_bind, target: /longwork`), AND records `builds`.
+    //    - `ComposeUp` rewrites `build.context` in the override `-f` YAML to a staged filtered temp
+    //      directory (never the raw project dir) and masks `.git`, `.claude`, `.selfware`, `.ssh`, `.env`.
+    let compose_yaml = "\
+volumes:
+  proj_bind:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./app_data
+services:
+  web:
+    build: .
+    volumes:
+      - proj_bind:/work
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+    volumes:
+      - type: volume
+        source: proj_bind
+        target: /longwork
+";
+    std::fs::write(ws.join("compose.yaml"), compose_yaml).unwrap();
+
+    let validated = validate_compose_project(&ws, None, &ws)
+        .expect("workspace driver_opts.device + build compose should validate for masking/staging");
+    assert_eq!(
+        validated.bind_mounts.len(),
+        2,
+        "{:?}",
+        validated.bind_mounts
+    );
+    assert_eq!(validated.builds.len(), 2, "{:?}", validated.builds);
+
+    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let stub_dir = tempfile::tempdir().unwrap();
+    let args_log = stub_dir.path().join("args.txt");
+    let override_copy = stub_dir.path().join("override_captured.yaml");
+    // Stub docker captures argv and copies the last `-f <file>` override YAML while it exists,
+    // and inspects the staged build context referenced inside it before temp guards drop.
+    let ctx_listing = stub_dir.path().join("staged_ctx_files.txt");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'Docker version 27.0.0'; exit 0; fi\n\
+         printf '%s\\n' \"$@\" > '{}'\n\
+         last_f=\"\"\n\
+         prev=\"\"\n\
+         for a in \"$@\"; do\n\
+           if [ \"$prev\" = \"-f\" ]; then last_f=\"$a\"; fi\n\
+           prev=\"$a\"\n\
+         done\n\
+         if [ -n \"$last_f\" ] && [ -f \"$last_f\" ]; then\n\
+           cp \"$last_f\" '{}'\n\
+           ctx_dir=$(awk '/context:/ {{print $2; exit}}' \"$last_f\")\n\
+           if [ -n \"$ctx_dir\" ] && [ -d \"$ctx_dir\" ]; then\n\
+             (cd \"$ctx_dir\" && find . -maxdepth 3 | sort) > '{}'\n\
+           fi\n\
+         fi\n\
+         exit 0\n",
+        args_log.display(),
+        override_copy.display(),
+        ctx_listing.display(),
+    );
+    let docker_bin = stub_dir.path().join("docker");
+    std::fs::write(&docker_bin, script).unwrap();
+    std::fs::set_permissions(&docker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{old_path}", stub_dir.path().display()));
+
+    let reg = crate::resources::ResourceRegistry::in_memory();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    let out = crate::tools::workspace_root::scope(ws_root, async {
+        ComposeUp
+            .execute_with_registry(
+                json!({
+                    "path": ".",
+                    "runtime": "docker",
+                    "build": true
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await
+    .expect("compose_up with staged build context and masked top-level bind device must succeed");
+    assert_eq!(out["success"], true);
+
+    let captured_yaml = std::fs::read_to_string(&override_copy)
+        .expect("override YAML must be passed to docker compose via -f");
+    let parsed_override: serde_yaml::Value = serde_yaml::from_str(&captured_yaml).unwrap();
+
+    // Verify both services had read-only masks emitted for their top-level driver_opts.device volume!
+    for (svc, target_prefix) in [("web", "/work"), ("worker", "/longwork")] {
+        let vols = parsed_override["services"][svc]["volumes"]
+            .as_sequence()
+            .expect("service volumes override sequence");
+        let vol_strs: Vec<&str> = vols.iter().filter_map(|v| v.as_str()).collect();
+        for priv_item in [".git", ".selfware", ".claude", ".ssh", ".env"] {
+            let expected_suffix = format!(":{target_prefix}/{priv_item}:ro");
+            assert!(
+                vol_strs.iter().any(|s| s.ends_with(&expected_suffix)),
+                "service '{svc}' missing mask '{expected_suffix}' in override:\n{captured_yaml}"
+            );
+        }
+    }
+
+    // Verify both services had `build.context` rewritten away from the raw workspace/project dir,
+    // that private/denied/hardlinked/symlinked files were omitted during `compose up`,
+    // and that the staged temp dirs were cleaned up once `compose_up` completed.
+    for svc in ["web", "worker"] {
+        let staged_ctx_str = parsed_override["services"][svc]["build"]["context"]
+            .as_str()
+            .expect("staged build.context string");
+        let staged_path = std::path::Path::new(staged_ctx_str);
+        assert_ne!(
+            staged_path, ws,
+            "service '{svc}' build.context must not be raw workspace dir"
+        );
+        assert!(
+            !staged_path.starts_with(&ws),
+            "service '{svc}' staged context must live outside raw project dir: {staged_ctx_str}"
+        );
+        assert!(
+            !staged_path.exists(),
+            "staged build context '{staged_ctx_str}' must be cleaned up after compose_up"
+        );
+    }
+    assert_eq!(
+        parsed_override["services"]["worker"]["build"]["dockerfile"].as_str(),
+        Some(".selfware_staged.Dockerfile"),
+        "explicit dockerfile must be staged inside the filtered context:\n{captured_yaml}"
+    );
+
+    let staged_files = std::fs::read_to_string(&ctx_listing).unwrap();
+    assert!(
+        staged_files.contains("./src/main.rs"),
+        "expected allowed source file in staged context:\n{staged_files}"
+    );
+    for forbidden in [
+        ".git",
+        ".selfware",
+        ".claude",
+        ".ssh",
+        ".env",
+        "hardlinked.txt",
+        "symlinked.txt",
+    ] {
+        assert!(
+            !staged_files.contains(forbidden),
+            "forbidden entry '{forbidden}' leaked into staged compose build context:\n{staged_files}"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn compose_cross_file_named_volume_devices_and_extends_propagate_masks_and_staged_builds() {
+    use crate::tools::container::validation::validate_compose_project;
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY src /src\n").unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join(".env"), "DB_SECRET=top-secret\n").unwrap();
+    let app_data = ws.join("app_data");
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::fs::write(app_data.join(".env"), "SUB_DB_SECRET=top-secret\n").unwrap();
+    for priv_dir in [".git", ".selfware", ".claude", ".ssh"] {
+        std::fs::create_dir_all(ws.join(priv_dir)).unwrap();
+        std::fs::write(ws.join(priv_dir).join("secret.txt"), "do-not-expose\n").unwrap();
+        std::fs::create_dir_all(app_data.join(priv_dir)).unwrap();
+        std::fs::write(
+            app_data.join(priv_dir).join("secret.txt"),
+            "do-not-expose\n",
+        )
+        .unwrap();
+    }
+
+    // 1. Undeclared short-syntax and long-syntax named volumes must fail closed
+    //    instead of falling through to `resolve_compose_host_str("undeclared_vol", ...)`.
+    for bad_yaml in [
+        "services:\n  web:\n    image: alpine\n    volumes:\n      - undeclared_vol:/work\n",
+        "services:\n  web:\n    image: alpine\n    volumes:\n      - type: volume\n        source: undeclared_vol\n        target: /work\n",
+    ] {
+        std::fs::write(ws.join("docker-compose.yml"), bad_yaml).unwrap();
+        assert!(
+            validate_compose_project(&ws, None, &ws).is_err(),
+            "undeclared named volume must fail closed:\n{bad_yaml}"
+        );
+    }
+
+    // 2. `extends` cycles (self, same-file, cross-file) and missing targets must fail closed.
+    std::fs::write(
+        ws.join("sub/cycle.yml"),
+        "services:\n  remote:\n    extends:\n      file: ../docker-compose.yml\n      service: app\n",
+    )
+    .unwrap();
+    for bad_extends in [
+        "services:\n  app:\n    extends: app\n",
+        "services:\n  a:\n    extends: b\n  b:\n    extends: a\n",
+        "services:\n  app:\n    extends: nonexistent_base\n",
+        "services:\n  app:\n    extends:\n      file: ./sub/cycle.yml\n      service: remote\n",
+    ] {
+        std::fs::write(ws.join("docker-compose.yml"), bad_extends).unwrap();
+        assert!(
+            validate_compose_project(&ws, None, &ws).is_err(),
+            "invalid/cyclic extends must fail closed:\n{bad_extends}"
+        );
+    }
+
+    // 2b. Relative `..:/leafwork` from `sub/templates.yml` (resolving to workspace root)
+    //     must be rejected while `build: ..` remains staged.
+    std::fs::write(
+        ws.join("sub/root_escape_template.yml"),
+        "services:\n  tmpl_root:\n    image: alpine\n    volumes:\n      - ..:/leafwork\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("docker-compose.yml"),
+        "services:\n  app:\n    extends:\n      file: ./sub/root_escape_template.yml\n      service: tmpl_root\n",
+    )
+    .unwrap();
+    assert!(
+        validate_compose_project(&ws, None, &ws).is_err(),
+        "`..:/leafwork` resolving to workspace root must be rejected"
+    );
+
+    // 3. Cross-file named volume `driver_opts.device: ./app_data` declared in `docker-compose.override.yml`
+    //    + multi-hop `extends` (both same-file `extends: base` / `extends: { service: ... }` and
+    //    cross-file `extends: { file: ./sub/templates.yml, service: tmpl_mid }`):
+    //    - `docker-compose.yml` mounts `wsbind` BEFORE `docker-compose.override.yml` declares it.
+    //    - `sub/templates.yml` (`depth > 0`) defines `tmpl_leaf` (`build: ..`, `volumes: ["../app_data:/leafwork", "wsbind:/leafnamed"]`)
+    //      and `tmpl_mid` (`extends: tmpl_leaf`), neither of which is a top-level service in root `docker-compose.yml`.
+    std::fs::write(
+        ws.join("sub/templates.yml"),
+        "\
+services:
+  tmpl_leaf:
+    build: ..
+    volumes:
+      - ../app_data:/leafwork
+      - wsbind:/leafnamed
+  tmpl_mid:
+    extends:
+      service: tmpl_leaf
+",
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("docker-compose.yml"),
+        "\
+services:
+  local_base:
+    build: .
+    volumes:
+      - wsbind:/shortnamed
+  local_app:
+    extends: local_base
+    volumes:
+      - type: volume
+        source: wsbind
+        target: /longnamed
+  ext_app:
+    extends:
+      file: ./sub/templates.yml
+      service: tmpl_mid
+",
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("docker-compose.override.yml"),
+        "\
+volumes:
+  wsbind:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./app_data
+",
+    )
+    .unwrap();
+
+    let validated = validate_compose_project(&ws, None, &ws)
+        .expect("cross-file named volume + multi-hop extends project must validate");
+
+    // Only the 3 root services exist in `root_services`, `builds`, and `bind_mounts`;
+    // `tmpl_leaf` and `tmpl_mid` from `sub/templates.yml` must NOT appear as top-level overrides.
+    let expected_roots: std::collections::BTreeSet<String> = ["ext_app", "local_app", "local_base"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(validated.root_services, expected_roots);
+    assert!(
+        validated
+            .builds
+            .iter()
+            .all(|b| expected_roots.contains(&b.service)),
+        "spurious non-root build entries emitted: {:?}",
+        validated.builds
+    );
+    assert_eq!(validated.builds.len(), 3, "{:?}", validated.builds);
+    assert!(
+        validated
+            .bind_mounts
+            .iter()
+            .all(|m| expected_roots.contains(&m.service)),
+        "spurious non-root bind_mount entries emitted: {:?}",
+        validated.bind_mounts
+    );
+
+    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let stub_dir = tempfile::tempdir().unwrap();
+    let override_copy = stub_dir.path().join("override_captured.yaml");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'Docker version 27.0.0'; exit 0; fi\n\
+         last_f=\"\"\n\
+         prev=\"\"\n\
+         for a in \"$@\"; do\n\
+           if [ \"$prev\" = \"-f\" ]; then last_f=\"$a\"; fi\n\
+           prev=\"$a\"\n\
+         done\n\
+         if [ -n \"$last_f\" ] && [ -f \"$last_f\" ]; then cp \"$last_f\" '{}'; fi\n\
+         exit 0\n",
+        override_copy.display(),
+    );
+    let docker_bin = stub_dir.path().join("docker");
+    std::fs::write(&docker_bin, script).unwrap();
+    std::fs::set_permissions(&docker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{old_path}", stub_dir.path().display()));
+
+    let reg = crate::resources::ResourceRegistry::in_memory();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    let out = crate::tools::workspace_root::scope(ws_root, async {
+        ComposeUp
+            .execute_with_registry(
+                json!({
+                    "path": ".",
+                    "runtime": "docker",
+                    "build": true
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await
+    .expect("compose_up must succeed with cross-file named volumes and extends");
+    assert_eq!(out["success"], true);
+
+    let captured_yaml = std::fs::read_to_string(&override_copy).unwrap();
+    let parsed_override: serde_yaml::Value = serde_yaml::from_str(&captured_yaml).unwrap();
+    let override_svcs = parsed_override["services"]
+        .as_mapping()
+        .expect("override services mapping");
+
+    // Spurious template service names must NOT be emitted in `compose.mask.override.yaml`.
+    assert!(
+        !override_svcs.contains_key(serde_yaml::Value::String("tmpl_leaf".into()))
+            && !override_svcs.contains_key(serde_yaml::Value::String("tmpl_mid".into())),
+        "template services leaked into top-level override:\n{captured_yaml}"
+    );
+
+    // Every extending root service must have its inherited build staged and inherited mounts masked!
+    for (svc, targets) in [
+        ("local_base", vec!["/shortnamed"]),
+        ("local_app", vec!["/shortnamed", "/longnamed"]),
+        ("ext_app", vec!["/leafwork", "/leafnamed"]),
+    ] {
+        let staged_ctx = parsed_override["services"][svc]["build"]["context"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing staged build.context on '{svc}':\n{captured_yaml}"));
+        assert_ne!(std::path::Path::new(staged_ctx), ws);
+        let vols: Vec<&str> = parsed_override["services"][svc]["volumes"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("missing mask volumes on '{svc}':\n{captured_yaml}"))
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for target_prefix in targets {
+            for priv_item in [".git", ".selfware", ".claude", ".ssh", ".env"] {
+                let expected_suffix = format!(":{target_prefix}/{priv_item}:ro");
+                assert!(
+                    vols.iter().any(|s| s.ends_with(&expected_suffix)),
+                    "service '{svc}' missing mask '{expected_suffix}':\n{captured_yaml}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn validate_volume_spec_rejects_workspace_root_spellings_and_allows_subpaths() {
+    use crate::tools::container::validation::validate_volume_spec_in_workspace;
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ws, ws.join("root_alias")).unwrap();
+
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    crate::tools::workspace_root::sync_scope(ws_root, || {
+        for blocked in [
+            ".:/work".to_string(),
+            "./:/work".to_string(),
+            "./.:/work".to_string(),
+            format!("{}:/work", ws.display()),
+            format!("{}/:/work:ro", ws.display()),
+        ] {
+            assert!(
+                !crate::tools::container::validate_volume_spec(&blocked),
+                "workspace-root mount `{blocked}` must be rejected"
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            !crate::tools::container::validate_volume_spec("./root_alias:/work"),
+            "symlink resolving to workspace root must be rejected"
+        );
+
+        assert!(crate::tools::container::validate_volume_spec("./src:/app"));
+        assert!(crate::tools::container::validate_volume_spec(&format!(
+            "{}/src:/app:ro",
+            ws.display()
+        )));
+    });
+
+    // Also verify user-home workspace roots (`/Users/<user>/<repo>` on macOS,
+    // `/home/<user>/<repo>` on Linux — note macOS maps `/home` to `/System/Volumes/Data/home`
+    // under `/System`, which `host_path_is_safe` rightly blocks) are rejected, while
+    // strict subpaths (`.../src`) remain allowed.
+    #[cfg(target_os = "macos")]
+    let synthetic_workspaces: &[&str] = &["/Users/alice/repo"];
+    #[cfg(not(target_os = "macos"))]
+    let synthetic_workspaces: &[&str] = &["/Users/alice/repo", "/home/alice/repo"];
+    for synthetic_ws in synthetic_workspaces {
+        let syn_path = std::path::Path::new(synthetic_ws);
+        assert!(!validate_volume_spec_in_workspace(
+            &format!("{synthetic_ws}:/work"),
+            syn_path
+        ));
+        assert!(!validate_volume_spec_in_workspace(".:/work", syn_path));
+        assert!(!validate_volume_spec_in_workspace("./:/work", syn_path));
+        assert!(validate_volume_spec_in_workspace(
+            &format!("{synthetic_ws}/src:/work"),
+            syn_path
+        ));
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn mask_and_staged_build_walks_fail_closed_on_traversal_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root bypasses mode 000 directory read checks on Unix.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestorePerms(std::path::PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let app_data = ws.join("app_data");
+    std::fs::create_dir_all(app_data.join("aa_locked")).unwrap();
+    std::fs::create_dir_all(app_data.join("zz_after/.claude")).unwrap();
+    std::fs::write(app_data.join("zz_after/.claude/secret.txt"), "secret\n").unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY . /app\n").unwrap();
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  web:\n    image: alpine\n    volumes:\n      - ./app_data:/work\n",
+    )
+    .unwrap();
+
+    let locked = app_data.join("aa_locked");
+    let _restore = RestorePerms(locked.clone());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 1. Direct mask walk fails closed instead of returning partial masks.
+    assert!(
+        crate::tools::container::validation::existing_private_discovery_subpaths(&app_data)
+            .is_err(),
+        "mask walk must fail closed on unreadable subdirectory"
+    );
+
+    // 2. Staged build-context walk fails closed instead of staging a partial context.
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    crate::tools::workspace_root::sync_scope(ws_root.clone(), || {
+        assert!(
+            stage_filtered_build_context(".", None).is_err(),
+            "build-context walk must fail closed on unreadable subdirectory"
+        );
+    });
+
+    // 3. ContainerRun, ComposeUp, and ContainerBuild all fail closed before spawning docker.
+    let stub = stub_docker(Some("deadbeef12345678"));
+    let reg = crate::resources::ResourceRegistry::in_memory();
+
+    let run_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        ContainerRun
+            .execute_with_registry(
+                json!({
+                    "image": "alpine",
+                    "runtime": "docker",
+                    "volumes": ["./app_data:/work"]
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await;
+    assert!(
+        run_res.is_err(),
+        "container_run must fail closed when mask walk errors"
+    );
+    let logged_after_run = std::fs::read_to_string(&stub.args_file).unwrap_or_default();
+    assert!(
+        !logged_after_run.lines().any(|l| l == "run"),
+        "docker run must not be spawned on failed mask walk: {logged_after_run}"
+    );
+
+    let compose_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        ComposeUp
+            .execute_with_registry(
+                json!({
+                    "path": ".",
+                    "runtime": "docker"
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await;
+    assert!(
+        compose_res.is_err(),
+        "compose_up must fail closed when mask walk errors"
+    );
+    let logged_after_compose = std::fs::read_to_string(&stub.args_file).unwrap_or_default();
+    assert!(
+        !logged_after_compose
+            .lines()
+            .any(|l| l == "compose" || l == "up"),
+        "docker compose must not be spawned on failed mask walk: {logged_after_compose}"
+    );
+
+    let build_res = crate::tools::workspace_root::scope(ws_root, async {
+        ContainerBuild
+            .execute(json!({
+                "tag": "test:partial",
+                "path": ".",
+                "runtime": "docker"
+            }))
+            .await
+    })
+    .await;
+    assert!(
+        build_res.is_err(),
+        "container_build must fail closed when staged-context walk errors"
+    );
+    let logged_after_build = std::fs::read_to_string(&stub.args_file).unwrap_or_default();
+    assert!(
+        !logged_after_build.lines().any(|l| l == "build"),
+        "docker build must not be spawned on failed staged-context walk: {logged_after_build}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn staged_build_context_fails_closed_on_unreadable_regular_file_while_omitting_policy_exclusions(
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root bypasses mode 000 file read checks on Unix.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreFilePerms(std::path::PathBuf);
+    impl Drop for RestoreFilePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let outside_tmp = tempfile::tempdir().unwrap();
+
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let unreadable = ws.join("src/locked.rs");
+    std::fs::write(&unreadable, "pub fn locked() {}\n").unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY src /src\n").unwrap();
+
+    // Policy-excluded entries that must continue to be omitted cleanly:
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::create_dir_all(ws.join(".claude")).unwrap();
+    std::fs::write(ws.join(".claude/secret.txt"), "private\n").unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let ext_file = outside_tmp.path().join("ext.txt");
+    std::fs::write(&ext_file, "hardlinked\n").unwrap();
+    std::fs::hard_link(&ext_file, ws.join("hardlinked.txt")).unwrap();
+    std::os::unix::fs::symlink(&ext_file, ws.join("symlinked.txt")).unwrap();
+
+    let _restore = RestoreFilePerms(unreadable.clone());
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+
+    // 1. Direct `stage_filtered_build_context_paths` fails closed naming the relative path.
+    crate::tools::workspace_root::sync_scope(ws_root.clone(), || {
+        let Err(stage_err) = stage_filtered_build_context_paths(&ws, None) else {
+            panic!("unreadable regular single-link source file must fail build-context staging");
+        };
+        let msg = format!("{stage_err:#}");
+        assert!(
+            msg.contains("src/locked.rs"),
+            "expected relative path 'src/locked.rs' in error, got: {msg}"
+        );
+    });
+
+    // 2. `ContainerBuild` fails closed before spawning `docker build`.
+    let stub = stub_docker(Some("deadbeef87654321"));
+    let Err(build_err) = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        ContainerBuild
+            .execute(json!({
+                "tag": "test:unreadable-src",
+                "path": ".",
+                "runtime": "docker"
+            }))
+            .await
+    })
+    .await
+    else {
+        panic!("ContainerBuild must return Err on unreadable regular single-link source file");
+    };
+    let build_msg = format!("{build_err:#}");
+    assert!(
+        build_msg.contains("src/locked.rs"),
+        "expected 'src/locked.rs' in ContainerBuild error, got: {build_msg}"
+    );
+    let logged = std::fs::read_to_string(&stub.args_file).unwrap_or_default();
+    assert!(
+        !logged.lines().any(|l| l == "build"),
+        "docker build must not spawn when staging fails on unreadable source file: {logged}"
+    );
+
+    // 3. Once readable again, staging succeeds while `.env`, private dirs, symlinks, and hardlinks stay omitted.
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    crate::tools::workspace_root::sync_scope(ws_root, || {
+        let (staged, _) = stage_filtered_build_context_paths(&ws, None)
+            .expect("readable workspace with policy-excluded entries must stage cleanly");
+        let sp = staged.path();
+        assert!(sp.join("src/main.rs").is_file());
+        assert!(sp.join("src/locked.rs").is_file());
+        assert!(sp.join("Dockerfile").is_file());
+        assert!(!sp.join(".env").exists(), ".env must be omitted");
+        assert!(!sp.join(".claude").exists(), ".claude must be omitted");
+        assert!(!sp.join(".git").exists(), ".git must be omitted");
+        assert!(
+            !sp.join("hardlinked.txt").exists(),
+            "hardlink must be omitted"
+        );
+        assert!(
+            !sp.join("symlinked.txt").exists(),
+            "symlink must be omitted"
+        );
+    });
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn container_build_fails_closed_when_intermediate_directory_swaps_to_outside_tree() {
+    struct ClearHookOnDrop;
+    impl Drop for ClearHookOnDrop {
+        fn drop(&mut self) {
+            super::clear_before_build_context_file_open_hook();
+        }
+    }
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let outside_tmp = tempfile::tempdir().unwrap();
+    let outside = outside_tmp.path().canonicalize().unwrap();
+
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("sub/app.txt"), "inside\n").unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY sub /sub\n").unwrap();
+    // Single-link non-private file outside the workspace.
+    std::fs::write(outside.join("app.txt"), "OUTSIDE_SECRET\n").unwrap();
+
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+
+    // 1. Direct staging fails closed when `ws/sub` is swapped for a symlink to
+    //    `outside` right after path validation and before descriptor open.
+    {
+        let _guard = ClearHookOnDrop;
+        let ws_for_hook = ws.clone();
+        let outside_for_hook = outside.clone();
+        super::set_before_build_context_file_open_hook(Box::new(move |rel| {
+            if rel == std::path::Path::new("sub/app.txt") {
+                std::fs::rename(ws_for_hook.join("sub"), ws_for_hook.join("sub_orig")).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, ws_for_hook.join("sub")).unwrap();
+            }
+        }));
+        crate::tools::workspace_root::sync_scope(ws_root.clone(), || {
+            let err = stage_filtered_build_context(".", None)
+                .expect_err("swapped intermediate directory escaping workspace must fail closed");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("sub/app.txt"),
+                "expected relative entry name in error, got: {msg}"
+            );
+            assert!(
+                !msg.contains("OUTSIDE_SECRET"),
+                "error must not leak outside file contents: {msg}"
+            );
+        });
+    }
+
+    // Restore `ws/sub` and verify `ContainerBuild::execute` also fails closed
+    // (never spawning `docker build` and never reporting `"success": true`).
+    std::fs::remove_file(ws.join("sub")).unwrap();
+    std::fs::rename(ws.join("sub_orig"), ws.join("sub")).unwrap();
+
+    let stub = stub_docker(Some("abcdef0123456789"));
+    {
+        let _guard = ClearHookOnDrop;
+        let ws_for_hook = ws.clone();
+        let outside_for_hook = outside.clone();
+        super::set_before_build_context_file_open_hook(Box::new(move |rel| {
+            if rel == std::path::Path::new("sub/app.txt") {
+                std::fs::rename(ws_for_hook.join("sub"), ws_for_hook.join("sub_orig")).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, ws_for_hook.join("sub")).unwrap();
+            }
+        }));
+        let build_err = crate::tools::workspace_root::scope(ws_root, async {
+            ContainerBuild
+                .execute(json!({
+                    "tag": "test:swapped-sub",
+                    "path": ".",
+                    "runtime": "docker"
+                }))
+                .await
+        })
+        .await
+        .expect_err("ContainerBuild must fail closed on swapped intermediate directory");
+        let build_msg = format!("{build_err:#}");
+        assert!(
+            build_msg.contains("sub/app.txt"),
+            "expected 'sub/app.txt' in ContainerBuild error, got: {build_msg}"
+        );
+    }
+    let logged = std::fs::read_to_string(&stub.args_file).unwrap_or_default();
+    assert!(
+        !logged.lines().any(|l| l == "build"),
+        "docker build must not spawn when intermediate directory escapes workspace: {logged}"
+    );
 }

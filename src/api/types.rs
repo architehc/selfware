@@ -839,11 +839,23 @@ impl Usage {
         }
     }
 
+    /// True when the provider reported non-zero token usage (`prompt_tokens > 0`,
+    /// `completion_tokens > 0`, or `total_tokens > 0`). An all-zero `0/0/0` usage
+    /// struct indicates omitted or empty provider accounting and must not be
+    /// booked as a metered `0`-token call under a token cap.
+    pub fn is_complete_for_budget(&self) -> bool {
+        self.total_tokens > 0 || self.prompt_tokens > 0 || self.completion_tokens > 0
+    }
+
     /// Check against silent prompt compression/shrinking:
     /// If an expected minimum prompt token count is known, verify that effective `prompt_tokens`
     /// does not drop below it (catching silent SGLang N-gram prefill dropping or middle-out truncation).
     pub fn verifies_prompt_floor(&self, min_expected_prompt_tokens: usize) -> bool {
-        self.effective_prompt_tokens_for_floor() >= min_expected_prompt_tokens
+        if min_expected_prompt_tokens == 0 {
+            return true;
+        }
+        let effective = self.effective_prompt_tokens_for_floor();
+        effective > 0 && effective >= min_expected_prompt_tokens
     }
 }
 
@@ -914,6 +926,18 @@ pub struct ChatMetadata {
     /// prompt floor, `Some(false)` when they dropped below it, or `None` when
     /// unreported / below the floor activation threshold.
     pub prompt_floor_verified: Option<bool>,
+}
+
+impl ChatMetadata {
+    /// True when the provider explicitly reported all three token fields
+    /// (`prompt_tokens`, `completion_tokens`, and `total_tokens`) and the
+    /// resulting usage is not an all-zero `0/0/0` placeholder.
+    pub fn has_complete_provider_token_usage(&self, usage: &Usage) -> bool {
+        self.prompt_tokens.is_some()
+            && self.completion_tokens.is_some()
+            && self.total_tokens.is_some()
+            && usage.is_complete_for_budget()
+    }
 }
 
 /// A streaming chunk of a chat completion response.

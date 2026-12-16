@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub mod access;
 pub mod analyzer;
 pub mod argv_guard;
 pub mod browser;
@@ -56,6 +57,7 @@ pub mod process;
 pub mod process_guard;
 pub mod prompt;
 pub mod pty_shell;
+pub mod schedule;
 pub mod screen_capture;
 pub mod search;
 pub mod shell_exec;
@@ -65,6 +67,7 @@ pub mod tool_search;
 pub mod vision;
 pub mod workspace_root;
 
+pub use access::{AccessCheckTool, AccessSetTool};
 pub use browser::{BrowserEval, BrowserFetch, BrowserLinks, BrowserPdf, BrowserScreenshot};
 pub use cargo::{CargoCheck, CargoClippy, CargoFmt, CargoTest};
 pub use clarify::ClarificationTool;
@@ -99,6 +102,9 @@ pub use page_controller::PageControlTool;
 pub use patch_apply::PatchApply;
 pub use process::{PortCheck, ProcessList, ProcessLogs, ProcessRestart, ProcessStart, ProcessStop};
 pub use pty_shell::PtyShellTool;
+pub use schedule::{
+    ScheduleCheckTool, ScheduleListTool, ScheduleRemoveTool, ScheduleRunDueTool, ScheduleSetTool,
+};
 pub use screen_capture::ScreenCapture;
 pub use search::{GlobFind, SymbolSearch};
 pub use shell_exec::ShellExec;
@@ -967,6 +973,45 @@ impl ToolRegistry {
         // verifier, and cross-device Micro-App / Peripheral HAL compatibility auditor.
         registry.register_deferred(mobile_tools::MobileCapabilityMatrixTool);
         registry.register_deferred(mobile_tools::MobileAppCompatAuditTool);
+
+        // Deferred: Unified API, endpoint, proxy/TLS, folder, trust, and device access tools.
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            access::AccessCheckTool::with_safety_config(cfg.clone())
+        } else {
+            access::AccessCheckTool::new()
+        });
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            access::AccessSetTool::with_safety_config(cfg.clone())
+        } else {
+            access::AccessSetTool::new()
+        });
+
+        // Deferred: Cronjob & scheduled-function tools.
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            schedule::ScheduleListTool::with_safety_config(cfg.clone())
+        } else {
+            schedule::ScheduleListTool::new()
+        });
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            schedule::ScheduleCheckTool::with_safety_config(cfg.clone())
+        } else {
+            schedule::ScheduleCheckTool::new()
+        });
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            schedule::ScheduleSetTool::with_safety_config(cfg.clone())
+        } else {
+            schedule::ScheduleSetTool::new()
+        });
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            schedule::ScheduleRemoveTool::with_safety_config(cfg.clone())
+        } else {
+            schedule::ScheduleRemoveTool::new()
+        });
+        registry.register_deferred(if let Some(cfg) = safety_config {
+            schedule::ScheduleRunDueTool::with_safety_config(cfg.clone())
+        } else {
+            schedule::ScheduleRunDueTool::new()
+        });
 
         registry.rebuild_search_index();
         registry

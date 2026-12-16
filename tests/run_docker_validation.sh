@@ -23,6 +23,10 @@ echo "  Dockerfile: $DOCKERFILE"
 echo "  Image:      $IMAGE_NAME"
 echo ""
 
+if [[ -x "$REPO_ROOT/scripts/disk_guard.sh" ]]; then
+    bash "$REPO_ROOT/scripts/disk_guard.sh" check "$REPO_ROOT/target"
+fi
+
 # Collect extra docker build args (e.g., --no-cache) and --keep-image
 KEEP_IMAGE="${SELFWARE_KEEP_VALIDATION_IMAGE:-0}"
 BUILD_ARGS=()

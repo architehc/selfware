@@ -196,7 +196,12 @@ pub fn is_local_endpoint(endpoint: &str) -> bool {
     match url.host() {
         Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        // Treat IPv6 unspecified `[::]` as local alongside `[::1]` (mirroring
+        // IPv4 `0.0.0.0` and `endpoint_requires_local_neural_proof`). Keep
+        // IPv4-mapped `[::ffff:127.0.0.1]` non-local here because
+        // `check_ssrf_metadata_url` intentionally blocks nonstandard mapped
+        // loopback forms as SSRF vectors.
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
         None => false,
     }
 }

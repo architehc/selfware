@@ -928,12 +928,9 @@ impl App {
     pub fn on_enter(&mut self) -> Option<String> {
         if matches!(self.state, AppState::Confirming(_)) {
             self.state = AppState::Chatting;
-            if self.input.is_empty() {
-                self.should_quit = true;
-                self.status = "Shutting down...".into();
-                return None;
-            }
-            self.status = "Ready".into();
+            self.should_quit = true;
+            self.status = "Shutting down...".into();
+            return None;
         }
         if self.state == AppState::Palette {
             if let Some(cmd) = self.palette.selected_command() {

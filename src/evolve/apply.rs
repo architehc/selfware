@@ -1165,35 +1165,15 @@ fn merge_shadow(
         head_ref.set_target(new_oid, "evolve apply: fast-forward staged run")
     });
     if let Err(ref_err) = set_ref_result {
-        // Restore ONLY the paths modified/deleted/added by this merge in both
-        // the live worktree and live index so unrelated dirty files and staged
-        // index entries are never clobbered.
-        if !restore_paths.is_empty() {
-            let mut cb = git2::build::CheckoutBuilder::new();
-            cb.force().disable_pathspec_match(true);
-            for rel in &restore_paths {
-                cb.path(rel);
-            }
-            let _ = live.checkout_tree(prev_live_commit.as_object(), Some(&mut cb));
-        }
-        for rel in &added_paths {
-            let _ = std::fs::remove_file(project_root.join(rel));
-        }
-        if let Ok(mut live_idx) = live.index() {
-            let _ = live_idx.read(true);
-            for rel in &added_paths {
-                if prev_live_tree.get_path(rel).is_err() {
-                    let _ = live_idx.remove_path(rel);
-                }
-            }
-            for rel in &restore_paths {
-                if prev_live_tree.get_path(rel).is_ok() {
-                    let _ = live_idx.add_path(rel);
-                }
-            }
-            let _ = live_idx.write();
-        }
-        return Err(git_err(ref_err));
+        return Err(rollback_live_merge_after_ref_failure(
+            &live,
+            project_root,
+            &prev_live_commit,
+            &prev_live_tree,
+            &restore_paths,
+            &added_paths,
+            ref_err,
+        ));
     }
 
     // Both live tree and live ref succeeded: now advance shadow HEAD to match.
@@ -1202,6 +1182,94 @@ fn merge_shadow(
     }
 
     Ok(new_oid.to_string())
+}
+
+/// Roll back ONLY the paths touched by a failed ref update in the live worktree
+/// and live index. Collects any failure from unlinking added paths, reverse
+/// `checkout_tree`, or repairing/writing the live index so callers are told
+/// explicitly when the worktree still holds winner bytes (`S6-4`).
+fn rollback_live_merge_after_ref_failure(
+    live: &git2::Repository,
+    project_root: &Path,
+    prev_live_commit: &git2::Commit<'_>,
+    prev_live_tree: &git2::Tree<'_>,
+    restore_paths: &[PathBuf],
+    added_paths: &[PathBuf],
+    ref_err: git2::Error,
+) -> CommitError {
+    let mut worktree_failures: Vec<String> = Vec::new();
+    let mut index_failures: Vec<String> = Vec::new();
+
+    for rel in added_paths {
+        let full = project_root.join(rel);
+        match std::fs::remove_file(&full) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => worktree_failures.push(format!(
+                "removing added path '{}' failed: {e}",
+                rel.display()
+            )),
+        }
+    }
+
+    if !restore_paths.is_empty() {
+        let mut cb = git2::build::CheckoutBuilder::new();
+        cb.force().update_index(false).disable_pathspec_match(true);
+        for rel in restore_paths {
+            cb.path(rel);
+        }
+        if let Err(e) = live.checkout_tree(prev_live_commit.as_object(), Some(&mut cb)) {
+            worktree_failures.push(format!("reverse checkout_tree failed: {e}"));
+        }
+    }
+
+    match live.index() {
+        Ok(mut live_idx) => {
+            if let Err(e) = live_idx.read(true) {
+                index_failures.push(format!("reading live index failed: {e}"));
+            }
+            for rel in added_paths {
+                if prev_live_tree.get_path(rel).is_err() {
+                    if let Err(e) = live_idx.remove_path(rel) {
+                        index_failures.push(format!(
+                            "removing '{}' from live index failed: {e}",
+                            rel.display()
+                        ));
+                    }
+                }
+            }
+            for rel in restore_paths {
+                if prev_live_tree.get_path(rel).is_ok() {
+                    if let Err(e) = live_idx.add_path(rel) {
+                        index_failures.push(format!(
+                            "restoring '{}' in live index failed: {e}",
+                            rel.display()
+                        ));
+                    }
+                }
+            }
+            if let Err(e) = live_idx.write() {
+                index_failures.push(format!("writing live index failed: {e}"));
+            }
+        }
+        Err(e) => index_failures.push(format!("opening live index failed: {e}")),
+    }
+
+    if worktree_failures.is_empty() && index_failures.is_empty() {
+        CommitError::Git(ref_err.to_string())
+    } else if !worktree_failures.is_empty() {
+        let mut all_failures = worktree_failures;
+        all_failures.extend(index_failures);
+        CommitError::Git(format!(
+            "ref update failed ({ref_err}); live worktree rollback failed ({}): worktree still holds winner bytes",
+            all_failures.join("; ")
+        ))
+    } else {
+        CommitError::Git(format!(
+            "ref update failed ({ref_err}); worktree bytes restored, but git index sync failed: {}",
+            index_failures.join("; ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1730,6 +1798,134 @@ mod tests {
         assert!(
             idx_after.get_path(Path::new("src/added.rs"), 0).is_none(),
             "rolled-back added file must not remain in live index"
+        );
+    }
+
+    #[test]
+    fn merge_shadow_reports_rollback_failures_when_reverse_checkout_unlink_or_index_write_fails() {
+        let live_dir = tempfile::tempdir().unwrap();
+        let live_repo = git2::Repository::init(live_dir.path()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        std::fs::create_dir_all(live_dir.path().join("src")).unwrap();
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let mut index = live_repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.write().unwrap();
+        let base_tree_id = index.write_tree().unwrap();
+        let base_tree = live_repo.find_tree(base_tree_id).unwrap();
+        let base_oid = live_repo
+            .commit(Some("HEAD"), &sig, &sig, "base", &base_tree, &[])
+            .unwrap();
+        let base_commit = live_repo.find_commit(base_oid).unwrap();
+
+        // 1. Reverse `checkout_tree` + `remove_file` + `index.write` failure:
+        // Temporarily quarantine the base blob in `.git/objects/xx/yyyy...` so
+        // `checkout_tree` deterministically fails on every OS/UID (including root),
+        // make `src/added.rs` a directory so `std::fs::remove_file` fails, and hold
+        // `.git/index.lock` so `live_idx.write()` also fails.
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 999 }\n",
+        )
+        .unwrap();
+        let base_blob_hex = base_tree
+            .get_path(Path::new("src/lib.rs"))
+            .unwrap()
+            .id()
+            .to_string();
+        let loose_blob_path = live_repo
+            .path()
+            .join("objects")
+            .join(&base_blob_hex[..2])
+            .join(&base_blob_hex[2..]);
+        let quarantined_blob_path = live_repo.path().join("quarantined_base_blob");
+        std::fs::rename(&loose_blob_path, &quarantined_blob_path).unwrap();
+        std::fs::create_dir_all(live_dir.path().join("src/added.rs")).unwrap();
+        let index_lock = live_repo.path().join("index.lock");
+        std::fs::write(&index_lock, b"locked").unwrap();
+
+        let err = rollback_live_merge_after_ref_failure(
+            &live_repo,
+            live_dir.path(),
+            &base_commit,
+            &base_tree,
+            &[PathBuf::from("src/lib.rs")],
+            &[PathBuf::from("src/added.rs")],
+            git2::Error::from_str("simulated ref lock failure"),
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("simulated ref lock failure"),
+            "must preserve original ref error: {msg}"
+        );
+        assert!(
+            msg.contains("removing added path 'src/added.rs' failed"),
+            "must report remove_file failure: {msg}"
+        );
+        assert!(
+            msg.contains("reverse checkout_tree failed"),
+            "must report reverse checkout failure: {msg}"
+        );
+        assert!(
+            msg.contains("writing live index failed"),
+            "must report index write failure: {msg}"
+        );
+        assert!(
+            msg.contains("worktree still holds winner bytes"),
+            "must warn caller that worktree still holds winner bytes: {msg}"
+        );
+
+        // 2. Index-only failure after successful worktree byte restoration:
+        // Restore the base blob and replace the `src/added.rs` directory blocker
+        // with winner file bytes so `remove_file("src/added.rs")` and reverse
+        // `checkout_tree` on `src/lib.rs` BOTH succeed, while `.git/index.lock`
+        // remains held so `live_idx.write()` fails.
+        std::fs::rename(&quarantined_blob_path, &loose_blob_path).unwrap();
+        std::fs::remove_dir_all(live_dir.path().join("src/added.rs")).unwrap();
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 999 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            live_dir.path().join("src/added.rs"),
+            b"pub fn winner_only() {}\n",
+        )
+        .unwrap();
+
+        let idx_only_err = rollback_live_merge_after_ref_failure(
+            &live_repo,
+            live_dir.path(),
+            &base_commit,
+            &base_tree,
+            &[PathBuf::from("src/lib.rs")],
+            &[PathBuf::from("src/added.rs")],
+            git2::Error::from_str("simulated ref lock failure"),
+        );
+        let idx_msg = idx_only_err.to_string();
+        assert_eq!(
+            std::fs::read_to_string(live_dir.path().join("src/lib.rs")).unwrap(),
+            "pub fn v() -> i32 { 1 }\n",
+            "worktree bytes must be restored to base commit"
+        );
+        assert!(
+            !live_dir.path().join("src/added.rs").exists(),
+            "added winner file must be removed from worktree"
+        );
+        assert!(
+            idx_msg.contains("simulated ref lock failure")
+                && idx_msg.contains("worktree bytes restored, but git index sync failed:")
+                && idx_msg.contains("writing live index failed"),
+            "index-only failure must report restored worktree bytes + git index sync failure: {idx_msg}"
+        );
+        assert!(
+            !idx_msg.contains("worktree still holds winner bytes"),
+            "must NOT claim worktree still holds winner bytes when file restoration succeeded: {idx_msg}"
         );
     }
 }

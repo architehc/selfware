@@ -1506,6 +1506,81 @@ impl SpliceRewriteCtx<'_> {
                 target_collection: target_collection.clone(),
                 filter_fields: filter_fields.clone(),
             },
+            UiNode::SuggestionChips {
+                title,
+                source_key,
+                max_chips,
+                action_id,
+                ..
+            } => {
+                let mapped_action = match action_id {
+                    Some(aid) => Some(self.remap_action_id(aid)?),
+                    None => None,
+                };
+                UiNode::SuggestionChips {
+                    id: new_id,
+                    title: title.clone(),
+                    source_key: source_key.clone(),
+                    max_chips: *max_chips,
+                    action_id: mapped_action,
+                }
+            }
+            UiNode::KanbanBoard {
+                title,
+                collection,
+                title_field,
+                status_field,
+                columns,
+                move_action_id,
+                add_action_id,
+                ..
+            } => {
+                let mapped_move = match move_action_id {
+                    Some(aid) => Some(self.remap_action_id(aid)?),
+                    None => None,
+                };
+                let mapped_add = match add_action_id {
+                    Some(aid) => Some(self.remap_action_id(aid)?),
+                    None => None,
+                };
+                UiNode::KanbanBoard {
+                    id: new_id,
+                    title: title.clone(),
+                    collection: collection.clone(),
+                    title_field: title_field.clone(),
+                    status_field: status_field.clone(),
+                    columns: columns.clone(),
+                    move_action_id: mapped_move,
+                    add_action_id: mapped_add,
+                }
+            }
+            UiNode::FlashcardDeck {
+                title,
+                collection,
+                front_field,
+                back_field,
+                stability_field,
+                difficulty_field,
+                due_field,
+                review_action_id,
+                ..
+            } => {
+                let mapped_review = match review_action_id {
+                    Some(aid) => Some(self.remap_action_id(aid)?),
+                    None => None,
+                };
+                UiNode::FlashcardDeck {
+                    id: new_id,
+                    title: title.clone(),
+                    collection: collection.clone(),
+                    front_field: front_field.clone(),
+                    back_field: back_field.clone(),
+                    stability_field: stability_field.clone(),
+                    difficulty_field: difficulty_field.clone(),
+                    due_field: due_field.clone(),
+                    review_action_id: mapped_review,
+                }
+            }
         };
         Ok(rewritten)
     }
@@ -2402,13 +2477,9 @@ impl BurnableBubbleSession {
 
     /// Zeroize RAM-only scratch buffers and restore the untouched persistent snapshot (`endBurnable` in Lean).
     pub fn end_and_zeroize(mut self) -> SovereignPersistentMemory {
-        for slot in &mut self.scratch_records {
-            *slot = 0;
-        }
+        self.scratch_records.fill(0);
         self.scratch_records.clear();
-        for slot in &mut self.scratch_prefs {
-            *slot = 0;
-        }
+        self.scratch_prefs.fill(0);
         self.scratch_prefs.clear();
         self.frozen_persistent
     }

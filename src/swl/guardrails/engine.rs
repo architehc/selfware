@@ -114,8 +114,8 @@ impl GuardrailEngine {
             }
         }
 
-        // Handle .map_or(default, |x| body)
-        if let Some(op_val) = self.try_evaluate_map_or(expr, context, unset_vars) {
+        // Handle closure combinators: .map_or, .map_or_else, .map, .and_then, .is_some_and, .filter
+        if let Some(op_val) = self.try_evaluate_combinator(expr, context, unset_vars) {
             return match op_val {
                 OperandVal::Value(val) => {
                     if Self::is_truthy(&val) {
@@ -232,7 +232,7 @@ impl GuardrailEngine {
                         InternalEval::Fail(format!("'{expr}' evaluated to falsy value: {val}"))
                     }
                 }
-                None if Self::looks_like_identifier_or_path(expr) => {
+                None if self.is_unresolved_variable_path(expr, context) => {
                     InternalEval::Unset(format!("Variable '{expr}' is not set"))
                 }
                 None => InternalEval::Error(format!("Could not resolve expression: '{expr}'")),
@@ -244,6 +244,24 @@ impl GuardrailEngine {
         let trimmed = path.trim().trim_start_matches('&').trim();
         let root = trimmed.split(['.', '(']).next().unwrap_or(trimmed).trim();
         unset_vars.get(root).cloned()
+    }
+
+    fn is_unresolved_variable_path(&self, s: &str, context: &GuardrailContext) -> bool {
+        if !Self::looks_like_identifier_or_path(s) {
+            return false;
+        }
+        let trimmed = s.trim().trim_start_matches('&').trim();
+        let Some(paren_idx) = trimmed.find('(') else {
+            return true;
+        };
+        let head = trimmed[..paren_idx].trim();
+        let Some((receiver, _method)) = head.rsplit_once('.') else {
+            // Bare unknown function call `foo(...)` is an Error, not an Unset variable.
+            return false;
+        };
+        let receiver = receiver.trim();
+        // If receiver is already set and non-null, `.unknown_method(...)` is an Error!
+        !matches!(self.resolve_value(receiver, context), Some(v) if !v.is_null())
     }
 
     fn looks_like_identifier_or_path(s: &str) -> bool {
@@ -368,7 +386,7 @@ impl GuardrailEngine {
     fn extract_string_method_call<'a>(expr: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
         let open_idx = Self::find_matching_open_paren_for_end(expr)?;
         let receiver = expr[..open_idx].strip_suffix(method)?.trim();
-        if receiver.is_empty() {
+        if receiver.is_empty() || !Self::looks_like_identifier_or_path(receiver) {
             return None;
         }
         let arg = expr[open_idx + 1..expr.len() - 1].trim();
@@ -818,19 +836,51 @@ impl GuardrailEngine {
         }
     }
 
+    /// Parse a single quoted string literal (`'...'` or `"..."`), rejecting
+    /// compound expressions that merely start and end with quotes (e.g. `"a" == "b"`).
+    fn parse_quoted_literal(raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        let quote = raw.chars().next()?;
+        if (quote != '\'' && quote != '"') || raw.len() < 2 || !raw.ends_with(quote) {
+            return None;
+        }
+        let inner = &raw[1..raw.len() - 1];
+        let mut escaped = false;
+        for c in inner.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == quote {
+                return None;
+            }
+        }
+        if escaped {
+            return None;
+        }
+        Some(Self::unescape_string_arg(raw))
+    }
+
     fn resolve_operand_checked(
         &self,
         operand: &str,
         context: &GuardrailContext,
         unset_vars: &HashMap<String, String>,
     ) -> OperandVal {
-        let operand = operand.trim();
-        if (operand.starts_with('\'') && operand.ends_with('\''))
-            || (operand.starts_with('"') && operand.ends_with('"'))
+        let mut operand = operand.trim();
+        while operand.starts_with('(') && operand.ends_with(')') && Self::has_outer_parens(operand)
         {
-            return OperandVal::Value(serde_json::Value::String(
-                operand[1..operand.len() - 1].to_string(),
-            ));
+            operand = operand[1..operand.len() - 1].trim();
+        }
+        if operand.is_empty() {
+            return OperandVal::Error("Empty operand expression".to_string());
+        }
+        if let Some(s) = Self::parse_quoted_literal(operand) {
+            return OperandVal::Value(serde_json::Value::String(s));
         }
         if operand == "true" {
             return OperandVal::Value(serde_json::Value::Bool(true));
@@ -849,16 +899,33 @@ impl GuardrailEngine {
                 return OperandVal::Value(serde_json::Value::Number(num));
             }
         }
-        if let Some(reason) = Self::lookup_unset_var(operand, unset_vars) {
-            return OperandVal::Unset(reason);
+        if let Some(val) = self.try_evaluate_combinator(operand, context, unset_vars) {
+            return val;
+        }
+        if Self::looks_like_identifier_or_path(operand) {
+            if let Some(reason) = Self::lookup_unset_var(operand, unset_vars) {
+                return OperandVal::Unset(reason);
+            }
         }
         if let Some(v) = self.resolve_value(operand, context) {
             return OperandVal::Value(v);
         }
-        if operand.contains(".contains(")
+        if (operand.starts_with('(') && operand.ends_with(')') && Self::has_outer_parens(operand))
+            || operand.contains("==")
+            || operand.contains("!=")
+            || operand.contains("&&")
+            || operand.contains("||")
+            || operand.contains('>')
+            || operand.contains('<')
+            || operand.contains(".contains(")
             || operand.contains(".starts_with(")
             || operand.contains(".matches(")
             || operand.contains(".map_or(")
+            || operand.contains(".map_or_else(")
+            || operand.contains(".map(")
+            || operand.contains(".and_then(")
+            || operand.contains(".is_some_and(")
+            || operand.contains(".filter(")
             || operand.starts_with('!')
         {
             match self.evaluate_inline_internal(operand, context, unset_vars) {
@@ -869,9 +936,14 @@ impl GuardrailEngine {
             }
         }
         if Self::looks_like_identifier_or_path(operand) {
-            return OperandVal::Unset(format!("Variable '{operand}' is not set"));
+            if self.is_unresolved_variable_path(operand, context) {
+                return OperandVal::Unset(format!("Variable '{operand}' is not set"));
+            }
+            return OperandVal::Error(format!("Unsupported call expression: '{operand}'"));
         }
-        OperandVal::Value(serde_json::Value::String(operand.to_string()))
+        OperandVal::Error(format!(
+            "Unsupported or malformed operand expression: '{operand}'"
+        ))
     }
 
     /// Evaluate equality check (fail closed when an operand is unset, unless explicitly compared with null)
@@ -1017,51 +1089,169 @@ impl GuardrailEngine {
         stmts
     }
 
-    /// Evaluate `.map_or(default, |ident| body)` expression.
-    fn try_evaluate_map_or(
+    /// Evaluate a closure body (`|param| body`), preserving exact scalar/structured
+    /// values when `body` is a literal or context path and propagating
+    /// `InternalEval::Error` immediately instead of falling back to a raw string.
+    fn evaluate_closure_body(
+        &self,
+        body: &str,
+        local_ctx: &GuardrailContext,
+        local_unset: &HashMap<String, String>,
+    ) -> OperandVal {
+        let mut body = body.trim();
+        while body.starts_with('(') && body.ends_with(')') && Self::has_outer_parens(body) {
+            body = body[1..body.len() - 1].trim();
+        }
+        if body.starts_with('{')
+            && body.ends_with('}')
+            && Self::find_matching_brace(body, 0) == Some(body.len() - 1)
+        {
+            let block_inner = body[1..body.len() - 1].trim();
+            return match self.evaluate_rust_code_internal(block_inner, local_ctx, local_unset) {
+                InternalEval::Pass => OperandVal::Value(serde_json::Value::Bool(true)),
+                InternalEval::Fail(_) => OperandVal::Value(serde_json::Value::Bool(false)),
+                InternalEval::Unset(reason) => OperandVal::Unset(reason),
+                InternalEval::Error(msg) => OperandVal::Error(msg),
+            };
+        }
+        if let Some(s) = Self::parse_quoted_literal(body) {
+            return OperandVal::Value(serde_json::Value::String(s));
+        }
+        if body == "true" {
+            return OperandVal::Value(serde_json::Value::Bool(true));
+        }
+        if body == "false" {
+            return OperandVal::Value(serde_json::Value::Bool(false));
+        }
+        if body == "null" || body == "None" {
+            return OperandVal::Value(serde_json::Value::Null);
+        }
+        if let Ok(n) = body.parse::<i64>() {
+            return OperandVal::Value(serde_json::Value::Number(n.into()));
+        }
+        if let Ok(n) = body.parse::<f64>() {
+            if let Some(num) = serde_json::Number::from_f64(n) {
+                return OperandVal::Value(serde_json::Value::Number(num));
+            }
+        }
+        if let Some(val) = self.try_evaluate_combinator(body, local_ctx, local_unset) {
+            return val;
+        }
+        if Self::looks_like_identifier_or_path(body) {
+            if let Some(reason) = Self::lookup_unset_var(body, local_unset) {
+                return OperandVal::Unset(reason);
+            }
+        }
+        if let Some(val) = self.resolve_value(body, local_ctx) {
+            return OperandVal::Value(val);
+        }
+        match self.evaluate_inline_internal(body, local_ctx, local_unset) {
+            InternalEval::Pass => OperandVal::Value(serde_json::Value::Bool(true)),
+            InternalEval::Fail(_) => OperandVal::Value(serde_json::Value::Bool(false)),
+            InternalEval::Unset(reason) => OperandVal::Unset(reason),
+            InternalEval::Error(msg) => OperandVal::Error(msg),
+        }
+    }
+
+    fn parse_unary_closure(closure_str: &str) -> Option<(&str, &str)> {
+        let closure_str = closure_str.trim();
+        if !closure_str.starts_with('|') || closure_str.starts_with("||") {
+            return None;
+        }
+        let end_pipe = closure_str[1..].find('|')? + 1;
+        let param = closure_str[1..end_pipe].trim();
+        if param.is_empty() {
+            return None;
+        }
+        let body = closure_str[end_pipe + 1..].trim();
+        if body.is_empty() {
+            return None;
+        }
+        Some((param, body))
+    }
+
+    /// Evaluate `.map_or`, `.map_or_else`, `.map`, `.and_then`, `.is_some_and`,
+    /// or `.filter` closure combinators, failing closed on unset/null receivers
+    /// and propagating closure body errors without falling back to raw strings.
+    fn try_evaluate_combinator(
         &self,
         expr: &str,
         context: &GuardrailContext,
         unset_vars: &HashMap<String, String>,
     ) -> Option<OperandVal> {
+        #[derive(Clone, Copy)]
+        enum CombinatorKind {
+            MapOr,
+            Map,
+            AndThen,
+            IsSomeAnd,
+            Filter,
+        }
+
         let expr = expr.trim();
-        if !expr.ends_with(')') {
-            return None;
-        }
-        let map_or_idx = expr.find(".map_or(")?;
-        let receiver = expr[..map_or_idx].trim();
-        let inner = expr[map_or_idx + ".map_or(".len()..expr.len() - 1].trim();
+        let open_idx = Self::find_matching_open_paren_for_end(expr)?;
+        let prefix = expr[..open_idx].trim();
+        let inner = expr[open_idx + 1..expr.len() - 1].trim();
 
-        // Find top-level comma separating default and closure
-        let mut depth = 0i32;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut comma_idx = None;
-        for (i, c) in inner.char_indices() {
-            match c {
-                '\'' if !in_double => in_single = !in_single,
-                '"' if !in_single => in_double = !in_double,
-                '(' if !in_single && !in_double => depth += 1,
-                ')' if !in_single && !in_double => depth -= 1,
-                ',' if !in_single && !in_double && depth == 0 => {
-                    comma_idx = Some(i);
-                    break;
+        let (receiver, kind, closure_str) = if let Some(rec) = prefix
+            .strip_suffix(".map_or")
+            .or_else(|| prefix.strip_suffix(".map_or_else"))
+        {
+            // Find top-level comma separating default and closure
+            let mut depth = 0i32;
+            let mut brace_depth = 0i32;
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let mut comma_idx = None;
+            for (i, c) in inner.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
                 }
-                _ => {}
+                if c == '\\' && (in_single || in_double) {
+                    escaped = true;
+                    continue;
+                }
+                match c {
+                    '\'' if !in_double => in_single = !in_single,
+                    '"' if !in_single => in_double = !in_double,
+                    '(' if !in_single && !in_double => depth += 1,
+                    ')' if !in_single && !in_double => depth -= 1,
+                    '{' if !in_single && !in_double => brace_depth += 1,
+                    '}' if !in_single && !in_double => brace_depth -= 1,
+                    ',' if !in_single && !in_double && depth == 0 && brace_depth == 0 => {
+                        comma_idx = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
             }
-        }
-        let comma_idx = comma_idx?;
-        if inner[..comma_idx].trim().is_empty() {
+            let comma_idx = comma_idx?;
+            if inner[..comma_idx].trim().is_empty() {
+                return None;
+            }
+            (
+                rec.trim(),
+                CombinatorKind::MapOr,
+                inner[comma_idx + 1..].trim(),
+            )
+        } else if let Some(rec) = prefix.strip_suffix(".is_some_and") {
+            (rec.trim(), CombinatorKind::IsSomeAnd, inner)
+        } else if let Some(rec) = prefix.strip_suffix(".and_then") {
+            (rec.trim(), CombinatorKind::AndThen, inner)
+        } else if let Some(rec) = prefix.strip_suffix(".filter") {
+            (rec.trim(), CombinatorKind::Filter, inner)
+        } else if let Some(rec) = prefix.strip_suffix(".map") {
+            (rec.trim(), CombinatorKind::Map, inner)
+        } else {
             return None;
-        }
-        let closure_str = inner[comma_idx + 1..].trim();
+        };
 
-        if !closure_str.starts_with('|') {
+        if receiver.is_empty() || !Self::looks_like_identifier_or_path(receiver) {
             return None;
         }
-        let end_pipe = closure_str[1..].find('|')? + 1;
-        let param = closure_str[1..end_pipe].trim();
-        let body = closure_str[end_pipe + 1..].trim();
+        let (param, body) = Self::parse_unary_closure(closure_str)?;
 
         if let Some(reason) = Self::lookup_unset_var(receiver, unset_vars) {
             return Some(OperandVal::Unset(reason));
@@ -1070,22 +1260,30 @@ impl GuardrailEngine {
         match self.resolve_value(receiver, context) {
             Some(val) if !val.is_null() => {
                 let mut local_ctx = context.clone();
-                local_ctx.state.insert(param.to_string(), val);
+                local_ctx.state.insert(param.to_string(), val.clone());
                 let mut local_unset = unset_vars.clone();
                 local_unset.remove(param);
-                match self.evaluate_inline_internal(body, &local_ctx, &local_unset) {
-                    InternalEval::Pass => Some(OperandVal::Value(serde_json::Value::Bool(true))),
-                    InternalEval::Fail(_) => {
-                        Some(OperandVal::Value(serde_json::Value::Bool(false)))
+                let evaluated = self.evaluate_closure_body(body, &local_ctx, &local_unset);
+                Some(match (kind, evaluated) {
+                    (_, err @ OperandVal::Error(_)) => err,
+                    (_, unset @ OperandVal::Unset(_)) => unset,
+                    (CombinatorKind::IsSomeAnd, OperandVal::Value(v)) => {
+                        OperandVal::Value(serde_json::Value::Bool(Self::is_truthy(&v)))
                     }
-                    InternalEval::Unset(reason) => Some(OperandVal::Unset(reason)),
-                    InternalEval::Error(_) => self
-                        .resolve_value(body, &local_ctx)
-                        .map(OperandVal::Value)
-                        .or_else(|| {
-                            Some(self.resolve_operand_checked(body, &local_ctx, &local_unset))
-                        }),
-                }
+                    (CombinatorKind::Filter, OperandVal::Value(v)) => {
+                        if Self::is_truthy(&v) {
+                            OperandVal::Value(val)
+                        } else {
+                            OperandVal::Unset(format!(
+                                "Filtered variable '{receiver}' did not satisfy predicate"
+                            ))
+                        }
+                    }
+                    (
+                        CombinatorKind::MapOr | CombinatorKind::Map | CombinatorKind::AndThen,
+                        val_op,
+                    ) => val_op,
+                })
             }
             Some(_) => Some(OperandVal::Unset(format!("Variable '{receiver}' is null"))),
             None => Some(OperandVal::Unset(format!(
@@ -1202,60 +1400,72 @@ impl GuardrailEngine {
         unset_vars: &HashMap<String, String>,
     ) -> OperandVal {
         let rhs = rhs.trim();
-        if let Some(val) = self.try_evaluate_map_or(rhs, context, unset_vars) {
+        if let Some(val) = self.try_evaluate_combinator(rhs, context, unset_vars) {
             return val;
+        }
+        if let Some(s) = Self::parse_quoted_literal(rhs) {
+            return OperandVal::Value(serde_json::Value::String(s));
+        }
+        if rhs == "true" {
+            return OperandVal::Value(serde_json::Value::Bool(true));
+        }
+        if rhs == "false" {
+            return OperandVal::Value(serde_json::Value::Bool(false));
+        }
+        if rhs == "null" || rhs == "None" {
+            return OperandVal::Value(serde_json::Value::Null);
+        }
+        if let Ok(n) = rhs.parse::<i64>() {
+            return OperandVal::Value(serde_json::Value::Number(n.into()));
+        }
+        if let Ok(n) = rhs.parse::<f64>() {
+            if let Some(num) = serde_json::Number::from_f64(n) {
+                return OperandVal::Value(serde_json::Value::Number(num));
+            }
         }
         // Check for top-level `+` string concatenation
         if let Some(parts) = Self::split_top_level_logical(rhs, "+") {
             let mut combined = String::new();
             for part in parts {
                 let part = part.trim().trim_start_matches('&').trim();
-                if (part.starts_with('"') && part.ends_with('"'))
-                    || (part.starts_with('\'') && part.ends_with('\''))
-                {
-                    combined.push_str(&part[1..part.len() - 1]);
+                if let Some(s) = Self::parse_quoted_literal(part) {
+                    combined.push_str(&s);
                 } else if let Some(reason) = Self::lookup_unset_var(part, unset_vars) {
                     return OperandVal::Unset(reason);
                 } else if let Some(v) = self.resolve_value(part, context) {
                     if let Some(s) = v.as_str() {
                         combined.push_str(s);
-                    } else if !v.is_null() {
-                        combined.push_str(&v.to_string());
-                    } else {
+                    } else if v.is_null() {
                         return OperandVal::Unset(format!("Variable '{part}' is null"));
+                    } else {
+                        return OperandVal::Error(format!(
+                            "Non-string operand '{part}' in `+` expression"
+                        ));
                     }
-                } else if Self::looks_like_identifier_or_path(part) {
+                } else if self.is_unresolved_variable_path(part, context) {
                     return OperandVal::Unset(format!("Variable '{part}' is not set"));
+                } else {
+                    return OperandVal::Error(format!(
+                        "Could not resolve operand '{part}' in `+` expression"
+                    ));
                 }
             }
             return OperandVal::Value(serde_json::Value::String(combined));
         }
-        if let Some(reason) = Self::lookup_unset_var(rhs, unset_vars) {
-            return OperandVal::Unset(reason);
+        if Self::looks_like_identifier_or_path(rhs) {
+            if let Some(reason) = Self::lookup_unset_var(rhs, unset_vars) {
+                return OperandVal::Unset(reason);
+            }
         }
         if let Some(val) = self.resolve_value(rhs, context) {
             return OperandVal::Value(val);
         }
-        // Check if RHS is a boolean/comparison expression
-        if rhs.contains("==")
-            || rhs.contains("!=")
-            || rhs.contains("&&")
-            || rhs.contains("||")
-            || rhs.contains('>')
-            || rhs.contains('<')
-            || rhs.contains(".contains(")
-            || rhs.contains(".starts_with(")
-            || rhs.contains(".matches(")
-            || rhs.starts_with('!')
-        {
-            match self.evaluate_inline_internal(rhs, context, unset_vars) {
-                InternalEval::Pass => return OperandVal::Value(serde_json::Value::Bool(true)),
-                InternalEval::Fail(_) => return OperandVal::Value(serde_json::Value::Bool(false)),
-                InternalEval::Unset(reason) => return OperandVal::Unset(reason),
-                InternalEval::Error(msg) => return OperandVal::Error(msg),
-            }
+        match self.evaluate_inline_internal(rhs, context, unset_vars) {
+            InternalEval::Pass => OperandVal::Value(serde_json::Value::Bool(true)),
+            InternalEval::Fail(_) => OperandVal::Value(serde_json::Value::Bool(false)),
+            InternalEval::Unset(reason) => OperandVal::Unset(reason),
+            InternalEval::Error(msg) => OperandVal::Error(msg),
         }
-        self.resolve_operand_checked(rhs, context, unset_vars)
     }
 
     /// Evaluate Rust-like pseudocode
@@ -1944,7 +2154,10 @@ impl GuardrailEngine {
             } else if let Some(open_idx) = Self::find_matching_open_paren_for_end(path) {
                 let prefix = &path[..open_idx];
                 let arg = path[open_idx + 1..path.len() - 1].trim();
-                if let Some(base) = prefix.strip_suffix(".unwrap_or") {
+                if let Some(base) = prefix
+                    .strip_suffix(".unwrap_or")
+                    .or_else(|| prefix.strip_suffix(".unwrap_or_else"))
+                {
                     transforms.push(Transform::UnwrapOr);
                     path = base.trim();
                     continue;

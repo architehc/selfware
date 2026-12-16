@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::compute_backend::ComputeBackendKind;
 use super::gguf_preflight::{GgufPreflight, KvCacheDtype};
 use super::hardware_probe::{AcceleratorBackend, HardwareProfile};
 use super::{EngineKind, EngineStatusReport};
@@ -1008,7 +1009,12 @@ pub fn plan_cohort_execution(
     let is_inkling =
         lower.contains("inkling") || preflight.is_some_and(GgufPreflight::is_inkling2_loop);
 
-    let effective_ctx = ctx_size.max(2048);
+    if ctx_size == 0 {
+        bail!(
+            "cannot plan cohort execution for `{model_id}` with zero context window (`ctx_size == 0`)"
+        );
+    }
+    let effective_ctx = ctx_size;
 
     let kv_dtype = if is_bonsai {
         if effective_ctx > 32_768 {
@@ -1835,6 +1841,36 @@ pub struct LivePortHealth {
     pub engine_kind: Option<EngineKind>,
     pub model_id: Option<String>,
     pub engine_label: Option<String>,
+    pub compute_backend: Option<ComputeBackendKind>,
+    pub accelerator_backend: Option<AcceleratorBackend>,
+}
+
+pub(crate) fn parse_health_compute_backend_kind(raw: &str) -> Option<ComputeBackendKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cpu-simd" | "cpu_simd" | "cpu" | "cpu-arm64-neon" | "cpu-x86-avx512" | "cpu-x86-avx2"
+        | "cpu-portable" => Some(ComputeBackendKind::CpuSimd),
+        "apple-metal" | "apple_metal" | "metal" => Some(ComputeBackendKind::AppleMetal),
+        "nvidia-cuda" | "nvidia_cuda" | "cuda" => Some(ComputeBackendKind::NvidiaCuda),
+        "amd-mlir-hip" | "amd_mlir_hip" | "amd-mlir" | "amd-rocm" | "amd_rocm" | "rocm-hip"
+        | "rocm" | "hip" => Some(ComputeBackendKind::AmdMlirHip),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_health_accelerator_backend(raw: &str) -> Option<AcceleratorBackend> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cpu-simd" | "cpu_simd" | "cpu" => Some(AcceleratorBackend::CpuSimd),
+        "cpu-arm64-neon" => Some(AcceleratorBackend::CpuArm64Neon),
+        "cpu-x86-avx512" => Some(AcceleratorBackend::CpuX86Avx512),
+        "cpu-x86-avx2" => Some(AcceleratorBackend::CpuX86Avx2),
+        "cpu-portable" => Some(AcceleratorBackend::CpuPortable),
+        "apple-metal" | "apple_metal" | "metal" => Some(AcceleratorBackend::AppleMetal),
+        "nvidia-cuda" | "nvidia_cuda" | "cuda" => Some(AcceleratorBackend::NvidiaCuda),
+        "amd-mlir-hip" | "amd_mlir_hip" | "amd-mlir" | "amd-rocm" | "amd_rocm" | "rocm-hip"
+        | "rocm" | "hip" => Some(AcceleratorBackend::AmdRocmHip),
+        "vulkan" | "vulkan-wgpu" | "vulkan_wgpu" | "wgpu" => Some(AcceleratorBackend::Vulkan),
+        _ => None,
+    }
 }
 
 enum LoopbackHttpResponse {
@@ -2009,6 +2045,13 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let raw_compute_backend = val
+        .get("compute_backend")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parsed_compute_backend = raw_compute_backend.and_then(parse_health_compute_backend_kind);
+    let parsed_accelerator_backend = raw_compute_backend.and_then(parse_health_accelerator_backend);
     let mut model_id = if is_stub { health_model.clone() } else { None };
 
     match http_get_loopback(port, "/v1/models", timeout) {
@@ -2055,27 +2098,17 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                             .unwrap_or_default();
 
                         // Require the exact same neural proof as `verify_boot_server_ready`:
-                        // `/v1/models` must list a non-stub model agreeing with `health.model`
-                        // (when present), AND either `/health` carried llama slots / native
-                        // engine telemetry or the matching `/v1/models` entry carried engine
-                        // owner / llama `meta` fields.
-                        model_id =
+                        // `health.model` must be present and match the `/v1/models` row, and
+                        // either `/health` or the row must carry llama/native proof.
+                        model_id = health_model.as_deref().and_then(|hm| {
                             verified_entries
                                 .into_iter()
-                                .find_map(|(listed_id, entry_proof)| {
-                                    if !(health_engine_proof || entry_proof) {
-                                        return None;
-                                    }
-                                    match health_model.as_deref() {
-                                        Some(hm)
-                                            if health_model_matches_listed_id(hm, &listed_id) =>
-                                        {
-                                            Some(hm.to_string())
-                                        }
-                                        Some(_) => None,
-                                        None => Some(listed_id),
-                                    }
-                                });
+                                .any(|(listed_id, entry_proof)| {
+                                    (health_engine_proof || entry_proof)
+                                        && health_model_matches_listed_id(hm, &listed_id)
+                                })
+                                .then(|| hm.to_string())
+                        });
                     }
                 }
                 Err(_) => {
@@ -2098,7 +2131,8 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         }
     }
 
-    let is_in_process_rust = !is_stub && native_health_proof && model_id.is_some();
+    let is_verified_neural = !is_stub && model_id.is_some();
+    let is_in_process_rust = is_verified_neural && native_health_proof;
     let engine_kind = if is_stub {
         Some(EngineKind::StubHarness)
     } else if is_in_process_rust {
@@ -2114,6 +2148,12 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         engine_kind,
         model_id,
         engine_label,
+        compute_backend: is_verified_neural
+            .then_some(parsed_compute_backend)
+            .flatten(),
+        accelerator_backend: is_verified_neural
+            .then_some(parsed_accelerator_backend)
+            .flatten(),
     })
 }
 
@@ -2149,7 +2189,6 @@ pub fn parse_llama_version_build_number(text: &str) -> Option<u32> {
 /// to inspect its build number without risking hangs or credential leaks.
 pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
     use std::process::{Command, Stdio};
-    use wait_timeout::ChildExt;
 
     use crate::safety::process_env::SanitizedEnvExt;
 
@@ -2164,20 +2203,31 @@ pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
         .spawn()
         .ok()?;
 
-    match child.wait_timeout(Duration::from_millis(400)).ok()? {
-        Some(_) => {
-            let out = child.wait_with_output().ok()?;
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            parse_llama_version_build_number(&combined)
-        }
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return parse_llama_version_build_number(&combined);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
 }
@@ -2202,6 +2252,8 @@ pub fn probe_local_engine_status(
                     kind: EngineKind::StubHarness,
                     neural_inference: false,
                     backend,
+                    backend_measured: false,
+                    live_backend: None,
                     endpoint,
                     model_id: live.model_id,
                     detail: format!(
@@ -2229,7 +2281,7 @@ pub fn probe_local_engine_status(
                     }
                 }
             };
-            let detail = if kind == EngineKind::InProcessRust {
+            let base_detail = if kind == EngineKind::InProcessRust {
                 format!(
                     "Verified live in-process pure-Rust neural inference server on 127.0.0.1:{} serving `{}`",
                     live.port, confirmed_model_id
@@ -2240,10 +2292,24 @@ pub fn probe_local_engine_status(
                     live.port, confirmed_model_id
                 )
             };
+            let (reported_backend, backend_measured, live_backend, detail) =
+                match live.accelerator_backend {
+                    Some(measured) => (measured, true, Some(measured), base_detail),
+                    None => (
+                        super::AcceleratorBackend::CpuPortable,
+                        false,
+                        None,
+                        format!(
+                            "{base_detail} (accelerator unmeasured: `/health` did not report a parseable `compute_backend`)"
+                        ),
+                    ),
+                };
             return EngineStatusReport {
                 kind,
                 neural_inference: true,
-                backend,
+                backend: reported_backend,
+                backend_measured,
+                live_backend,
                 endpoint,
                 model_id: Some(confirmed_model_id),
                 detail,
@@ -2281,6 +2347,8 @@ pub fn probe_local_engine_status(
         kind: EngineKind::StandbyNoServer,
         neural_inference: false,
         backend,
+        backend_measured: false,
+        live_backend: None,
         endpoint: None,
         model_id: None,
         detail,
@@ -2751,13 +2819,35 @@ mod tests {
             proven_chunk_payload.len(),
             proven_chunk_payload
         );
-        let (chunk_port, srv) =
-            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), proven_chunked_models);
+        let (chunk_port, srv) = spawn_two_request_mock(
+            json_200(r#"{"status":"ok","model":"boot-assistant"}"#),
+            proven_chunked_models,
+        );
         let chunk_rep =
             probe_local_engine_status(&hw, [chunk_port], None, None, Duration::from_millis(250));
         srv.join().unwrap();
         assert!(chunk_rep.neural_inference);
         assert!(chunk_rep.endpoint.is_some());
         assert_eq!(chunk_rep.model_id.as_deref(), Some("boot-assistant"));
+
+        // 8. Bare `{"status":"ok"}` + meta-only `/v1/models` row (no llama/native `owned_by`)
+        // MUST stay unverified (`neural_inference == false`, `endpoint == None`).
+        let meta_only_models = json_200(
+            r#"{"object":"list","data":[{"id":"boot-assistant","meta":{"n_ctx":32768}}]}"#,
+        );
+        let (meta_only_port, srv) =
+            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), meta_only_models);
+        let meta_only_rep = probe_local_engine_status(
+            &hw,
+            [meta_only_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(meta_only_rep.kind, EngineKind::StandbyNoServer);
+        assert!(!meta_only_rep.neural_inference);
+        assert!(meta_only_rep.endpoint.is_none());
+        assert!(meta_only_rep.model_id.is_none());
     }
 }

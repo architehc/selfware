@@ -183,7 +183,15 @@ fn test_audit_summary() {
 #[test]
 fn test_is_destructive_command() {
     assert!(is_destructive_command("rm -rf /tmp/test"));
+    assert!(is_destructive_command("rm -fr ./target"));
     assert!(is_destructive_command("git push --force"));
+    assert!(is_destructive_command("git clean -f"));
+    assert!(is_destructive_command("git clean -fd"));
+    assert!(is_destructive_command("git clean -df"));
+    assert!(is_destructive_command("git clean -xfd"));
+    assert!(is_destructive_command("git clean --force"));
+    assert!(!is_destructive_command("git clean -n"));
+    assert!(!is_destructive_command("git clean --dry-run"));
     assert!(is_destructive_command("DROP TABLE users"));
     assert!(!is_destructive_command("ls -la"));
     assert!(!is_destructive_command("cargo test"));
@@ -1674,5 +1682,321 @@ fn s4_3_and_s7_1_yolo_compose_up_and_windows_basename_readers() {
     assert!(
         matches!(rec_decision, YoloDecision::RequireConfirmation(_)),
         "YOLO recursive read guard must catch `xargs.exe cat.exe`, got {rec_decision:?}"
+    );
+}
+
+#[test]
+fn m2_r4_git_global_flags_find_delete_and_rm_flags_are_destructive() {
+    let mgr = YoloManager::new(YoloConfig {
+        enabled: true,
+        allow_git_push: false,
+        allow_destructive_shell: false,
+        allow_sandbox_destructive: false,
+        denied_paths: default_denied(),
+        ..Default::default()
+    });
+
+    // 1. Git global-flag prefix bypasses (reset --hard / --merge, clean -f / --force, push force)
+    let destructive_git_cmds = [
+        "git -C . reset --hard",
+        "git -C sub reset --hard HEAD",
+        "git -C . reset --merge",
+        "git -C . clean -fd",
+        "git -C . clean -df",
+        "git -C . clean -xfd",
+        "git -c color.ui=false clean -f",
+        "git -c color.ui=false clean --force",
+        "git --git-dir=repo_meta --work-tree=. clean -fd",
+        "git --git-dir repo_meta --work-tree . reset --hard",
+        "git --namespace=ns --super-prefix=p --exec-path=custom_git_core --config-env=a=b reset --hard",
+        "git -p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --no-advice -C . clean -fd",
+        "./bin/git -C . reset --hard",
+        r#""git" -C . clean -fd"#,
+        r"g\it -c color.ui=false clean -f",
+        "env -i git -C . reset --hard",
+        "sudo -u root git -C . clean -fd",
+        "nice -n 10 nohup git -C . reset --hard",
+        "command git -C . clean -fd",
+        "exec git -C . reset --hard",
+        "sh -c 'git -C . reset --hard'",
+        "echo ok && git -C . clean -fd",
+        "echo ok\ngit -C . reset --hard",
+    ];
+    for cmd in destructive_git_cmds {
+        assert!(
+            is_destructive_command(cmd),
+            "is_destructive_command must flag `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::RequireConfirmation(_)),
+            "YOLO must require confirmation for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    for protected_cmd in [
+        "git --git-dir=.git --work-tree=. clean -fd",
+        "git --git-dir .git --work-tree . reset --hard",
+        "git --git-dir=.git push origin +main",
+        "git --exec-path=/usr/lib/git-core reset --hard",
+        "/usr/bin/git -C . reset --hard",
+        "/usr/bin/find . -delete",
+    ] {
+        assert!(is_destructive_command(protected_cmd));
+        let decision = mgr.should_auto_approve(
+            "shell_exec",
+            &serde_json::json!({ "command": protected_cmd }),
+        );
+        assert!(
+            matches!(decision, YoloDecision::Block(_)),
+            "YOLO must block protected-path `{protected_cmd}`, got {decision:?}"
+        );
+    }
+
+    let force_push_cmds = [
+        "git -C . push --force",
+        "git -C . push -f",
+        "git -c color.ui=false push --force-with-lease",
+        "git --no-pager -C sub push --force-if-includes origin main",
+        "git -C . push origin +main",
+        "git --git-dir=repo_meta push origin +HEAD:refs/heads/main",
+        r#""git" -C . push --force"#,
+        r"g\it -C . push -f",
+        "env -i git -C . push --force",
+    ];
+    for cmd in force_push_cmds {
+        assert!(
+            is_force_git_push(cmd),
+            "is_force_git_push must flag `{cmd}`"
+        );
+        assert!(
+            is_destructive_command(cmd),
+            "is_destructive_command must also flag force-push `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::RequireConfirmation(_)),
+            "YOLO must require confirmation for force-push `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // 2. `find ... -delete` and `find ... -exec rm`
+    let destructive_find_cmds = [
+        "find . -name 'victim.txt' -delete",
+        "find . -type f -delete",
+        "./bin/find . -delete",
+        r#""find" . -name 'victim.txt' -delete"#,
+        r"f\ind . -delete",
+        "find . -type f -exec rm {} +",
+        "sh -c \"find . -name 'victim.txt' -delete\"",
+    ];
+    for cmd in destructive_find_cmds {
+        assert!(
+            is_destructive_command(cmd),
+            "is_destructive_command must flag `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::RequireConfirmation(_)),
+            "YOLO must require confirmation for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // 3. `rm --recursive` / `rm --dir` / `rm -d`
+    let destructive_rm_cmds = [
+        "rm --recursive --force ./target",
+        "rm --recursive ./target",
+        "rm --dir ./empty_dir",
+        "rm -d ./empty_dir",
+        "rm -df ./empty_dir",
+        "rm -fd ./empty_dir",
+        "rm -R ./dir_R",
+        r#""rm" --recursive ./target"#,
+        r"r\m -d ./empty_dir",
+        "env -i rm -d ./empty_dir",
+    ];
+    for cmd in destructive_rm_cmds {
+        assert!(
+            is_destructive_command(cmd),
+            "is_destructive_command must flag `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::RequireConfirmation(_)),
+            "YOLO must require confirmation for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // 4. Positive controls: benign commands and quoted prose MUST remain allowed
+    let allowed_cmds = [
+        "find . -name '*.rs'",
+        "find . -name '-delete'",
+        "find src -name '*.rs' -exec echo {} \\;",
+        "git clean -n",
+        "git -C . clean -n",
+        "git -c color.ui=false clean --dry-run",
+        "git -C . status",
+        "git -C . push origin main",
+        "git reset --soft HEAD~1",
+        r#"git commit -m "docs: explain git -C . reset --hard; find . -delete; rm -d x""#,
+        r#"echo "never run git -C . reset --hard""#,
+        "rm *.log",
+        "rm -f *.tmp",
+        "rm build/*.o",
+        "rm -- -r",
+    ];
+    for cmd in allowed_cmds {
+        assert!(
+            !is_destructive_command(cmd),
+            "is_destructive_command must NOT flag benign `{cmd}`"
+        );
+        assert!(
+            !is_force_git_push(cmd),
+            "is_force_git_push must NOT flag benign `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert_eq!(
+            decision,
+            YoloDecision::AutoApprove,
+            "YOLO must keep benign `{cmd}` auto-approved"
+        );
+    }
+}
+
+#[test]
+fn m2_r5_challenger_r4_bypasses_quoted_prose_and_depth_fail_closed() {
+    let mgr = YoloManager::new(YoloConfig {
+        enabled: true,
+        allow_git_push: false,
+        allow_destructive_shell: false,
+        allow_sandbox_destructive: false,
+        denied_paths: default_denied(),
+        ..Default::default()
+    });
+
+    // 1. Finding 1: Quoted prose containing `rm -rf` / `git reset --hard` / `rmdir` / `git push --force`
+    //    MUST remain allowed (not false-positived).
+    let benign_quoted_cmds = [
+        r#"git commit -m "rm -rf""#,
+        r#"git commit -m "git reset --hard""#,
+        r#"git commit -m "rmdir old""#,
+        r#"git commit -m "git push --force""#,
+        r#"echo "rm -rf""#,
+        r#"grep -n "git reset --hard" tracked.txt"#,
+        r#"sh -c 'echo "$1"' _ "rm -rf""#,
+        r"find src -maxdepth 0 -exec echo {} \;",
+        r"git -c alias.st='!git status' st",
+        r"git -c alias.st='status' st",
+    ];
+    for cmd in benign_quoted_cmds {
+        assert!(
+            !is_destructive_command(cmd),
+            "is_destructive_command must NOT flag benign `{cmd}`"
+        );
+        assert!(
+            !is_force_git_push(cmd),
+            "is_force_git_push must NOT flag benign `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert_eq!(
+            decision,
+            YoloDecision::AutoApprove,
+            "YOLO must keep benign `{cmd}` auto-approved"
+        );
+    }
+
+    // 2. Findings 2, 3, 4: Nested `--`, positional args, `find -exec` wrappers, and `git -c` `!` hooks
+    //    MUST be flagged as destructive and require confirmation.
+    let bypass_cmds = [
+        r#"sh -c -- "git -C . reset --hard""#,
+        r#"sh -c -- "rm -d ./empty_dir""#,
+        r#"sh -c -- "find src -delete""#,
+        r#"sh -ec -- "rm -d ./empty_dir""#,
+        r#"bash --command -- "rm -d ./empty_dir""#,
+        r#"sh -c 'git -C . "$@"' _ reset --hard"#,
+        r#"sh -c -- 'git -C . "$@"' _ reset --hard"#,
+        r#"sh -c 'rm -d "$1"' _ ./empty_dir"#,
+        r#"sh -c 'sh -c "$1"' _ "rm -d ./empty_dir""#,
+        r"find src -maxdepth 0 -exec env rm -d ./empty_dir \;",
+        r"find src -maxdepth 0 -exec env rm {} \;",
+        r"find src -maxdepth 0 -exec git -C . reset --hard \;",
+        r#"find src -maxdepth 0 -exec sh -c "rm -d ./empty_dir" \;"#,
+        r"git -c alias.x='!rm -d ./empty_dir' x",
+        r"git -c alias.x='!git -C . reset --hard' x",
+        r"git -calias.x='!rm -d ./empty_dir' x",
+        r"git -c core.fsmonitor='!rm -d ./empty_dir' status",
+        r"git -c alias.x='reset --hard' x",
+        r#""rm" -rf ./target"#,
+        r#"sh -c "rm -rf ./target""#,
+        "rm -rf ./target",
+        "git reset --hard",
+        "git clean -fd",
+    ];
+    for cmd in bypass_cmds {
+        assert!(
+            is_destructive_command(cmd),
+            "is_destructive_command must catch `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::RequireConfirmation(_)),
+            "YOLO must require confirmation for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // Force-push via `find -exec` and `git -c alias` must also trigger `is_force_git_push`
+    for push_cmd in [
+        r"find src -maxdepth 0 -exec git -C . push --force \;",
+        r"git -c alias.fp='!git push --force' fp",
+        r#"sh -c -- "git -C . push --force""#,
+        r#"sh -c 'git -C . "$@"' _ push --force"#,
+    ] {
+        assert!(
+            is_force_git_push(push_cmd),
+            "is_force_git_push must catch `{push_cmd}`"
+        );
+        assert!(
+            is_destructive_command(push_cmd),
+            "is_destructive_command must catch `{push_cmd}`"
+        );
+    }
+
+    // 3. Grok `c5f280f2` Item 1: 8+ deep nested `sh -c` / `$(...)` must fail closed (`true` / RequireConfirmation)
+    let mut deep_sh = "echo hi".to_string();
+    for _ in 0..8 {
+        deep_sh = format!("sh -c {}", shlex::try_quote(&deep_sh).unwrap());
+    }
+    assert!(
+        is_destructive_command(&deep_sh),
+        "8-deep nested sh -c must fail closed as destructive: {deep_sh}"
+    );
+    let deep_subst = "$(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo hi)))))))))";
+    assert!(
+        is_destructive_command(deep_subst),
+        "8-deep nested $(...) must fail closed as destructive"
+    );
+    let sandbox_mgr = YoloManager::new(
+        YoloConfig {
+            enabled: true,
+            allow_git_push: true,
+            denied_paths: default_denied(),
+            ..YoloConfig::fully_autonomous()
+        }
+        .with_sandbox_destructive(true),
+    );
+    assert!(
+        matches!(
+            sandbox_mgr
+                .should_auto_approve("shell_exec", &serde_json::json!({ "command": deep_sh })),
+            YoloDecision::RequireConfirmation(_)
+        ),
+        "8-deep nested sh -c must fail closed to RequireConfirmation even in sandbox YOLO"
     );
 }

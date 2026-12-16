@@ -103,7 +103,7 @@ impl ComputeDevicePreference {
             let ord = ord_str.parse::<usize>().ok()?;
             return match prefix.trim() {
                 "cuda" | "nvidia" | "ptx" => Some(Self::CudaOrdinal(ord)),
-                "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amdgpu" => {
+                "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amd_mlir" | "amdgpu" => {
                     Some(Self::AmdMlirOrdinal(ord))
                 }
                 "vulkan" | "vk" => Some(Self::VulkanOrdinal(ord)),
@@ -116,7 +116,9 @@ impl ComputeDevicePreference {
             "cpu" | "simd" | "avx2" | "avx512" | "neon" => Some(Self::Cpu),
             "metal" | "mps" | "apple" => Some(Self::Metal),
             "cuda" | "nvidia" | "ptx" => Some(Self::Cuda),
-            "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amdgpu" => Some(Self::AmdMlir),
+            "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amd_mlir" | "amdgpu" => {
+                Some(Self::AmdMlir)
+            }
             "vulkan" | "vk" => Some(Self::Vulkan),
             "opencl" | "ocl" | "cl" => Some(Self::OpenCl),
             _ => None,
@@ -2576,6 +2578,14 @@ mod tests {
         assert_eq!(
             ComputeDevicePreference::from_cli_str("mlir"),
             Some(ComputeDevicePreference::AmdMlir)
+        );
+        assert_eq!(
+            ComputeDevicePreference::from_cli_str("amd_mlir"),
+            Some(ComputeDevicePreference::AmdMlir)
+        );
+        assert_eq!(
+            ComputeDevicePreference::from_cli_str("amd_mlir:0"),
+            Some(ComputeDevicePreference::AmdMlirOrdinal(0))
         );
         assert_eq!(
             ComputeDevicePreference::from_cli_str("rocm"),

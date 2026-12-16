@@ -173,29 +173,12 @@ pub fn auto_confirm(operation: &DestructiveOperation, config: &ConfirmConfig) ->
 
 /// Detect if a shell command is potentially destructive
 pub fn detect_destructive_shell_command(command: &str) -> Option<DestructiveOperation> {
-    let dangerous_patterns = [
-        ("rm -rf", true),
-        ("rm -r", true),
-        ("rmdir", true),
-        ("git push -f", true),
-        ("git push --force", true),
-        ("git reset --hard", true),
-        ("git clean", true),
-        ("DROP TABLE", true),
-        ("DROP DATABASE", true),
-        ("DELETE FROM", true),
-        ("TRUNCATE", true),
-        ("> /dev/", true),
-        ("dd if=", true),
-        ("mkfs", true),
-    ];
-
-    for (pattern, _) in &dangerous_patterns {
-        if command.to_lowercase().contains(&pattern.to_lowercase()) {
-            return Some(DestructiveOperation::ShellExec {
-                command: command.to_string(),
-            });
-        }
+    if crate::safety::yolo::is_destructive_command(command)
+        || crate::safety::yolo::command_invokes_mkfs(command)
+    {
+        return Some(DestructiveOperation::ShellExec {
+            command: command.to_string(),
+        });
     }
 
     None

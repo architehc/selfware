@@ -415,13 +415,184 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Ensure a fixture directory exists and return its path.
+fn validate_single_normal_component(name: &str, kind: &str) -> std::io::Result<()> {
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(c)), None) if !c.is_empty() => Ok(()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid fixture {kind} component: {name:?}"),
+        )),
+    }
+}
+
+/// Ensure a fixture directory exists without following any symlinked ancestor,
+/// verify canonical containment inside `base`, and return its path.
 pub fn ensure_fixture_dir(base: &Path, level: &str) -> std::io::Result<PathBuf> {
+    validate_single_normal_component(level, "level")?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(base)?;
     let dir = base.join(level);
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&dir)?;
     std::fs::create_dir_all(&dir)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&dir)?;
+
+    let canonical_base = std::fs::canonicalize(base)?;
+    let canonical_dir = std::fs::canonicalize(&dir)?;
+    if canonical_dir != canonical_base.join(level) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "fixture directory {} escaped canonical base {}",
+                dir.display(),
+                canonical_base.display()
+            ),
+        ));
+    }
     Ok(dir)
+}
+
+/// Write a fixture PNG into `dir/filename` via an `O_NOFOLLOW` exclusive sibling
+/// temporary file + atomic replace (refusing any symlinked ancestor, symlinked
+/// destination, or multi-linked target) and verify canonical containment.
+pub fn write_fixture_png(dir: &Path, filename: &str, png_data: &[u8]) -> std::io::Result<PathBuf> {
+    validate_single_normal_component(filename, "filename")?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-directory or symlinked fixture directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    let canonical_dir = std::fs::canonicalize(dir)?;
+    let dest = dir.join(filename);
+
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-regular fixture destination: {}",
+                        dest.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing multi-linked fixture destination (nlink={}): {}",
+                            meta.nlink(),
+                            dest.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    crate::session::checkpoint::write_bytes_atomically(&dest, png_data, 0o644)?;
+
+    let post_meta = std::fs::symlink_metadata(&dest)?;
+    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("written fixture {} is not a regular file", dest.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "written fixture {} must be single-link (nlink={})",
+                    dest.display(),
+                    post_meta.nlink()
+                ),
+            ));
+        }
+    }
+    let canonical_dest = std::fs::canonicalize(&dest)?;
+    if canonical_dest.parent() != Some(canonical_dir.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "written fixture {} escaped canonical directory {}",
+                dest.display(),
+                canonical_dir.display()
+            ),
+        ));
+    }
+    Ok(dest)
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/vlm_bench/fixtures/fixtures_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod slice10_fixture_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn ensure_fixture_dir_and_write_fixture_png_reject_symlinked_ancestors_and_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.png");
+        std::fs::write(&victim, b"original-victim-bytes").unwrap();
+
+        // 1. Symlinked `vlm_fixtures` base directory rejected BEFORE `create_dir_all`.
+        let sym_base = tmp.path().join("vlm_fixtures_sym");
+        symlink(&outside, &sym_base).unwrap();
+        assert!(
+            ensure_fixture_dir(&sym_base, "l1_tui_state").is_err(),
+            "symlinked vlm_fixtures base must be rejected"
+        );
+        assert!(
+            !outside.join("l1_tui_state").exists(),
+            "outside/l1_tui_state must NOT be created through symlinked base"
+        );
+
+        // 2. Symlinked level subdirectory rejected.
+        let real_base = tmp.path().join("vlm_fixtures_real");
+        std::fs::create_dir_all(&real_base).unwrap();
+        symlink(&outside, real_base.join("l1_tui_state")).unwrap();
+        assert!(
+            ensure_fixture_dir(&real_base, "l1_tui_state").is_err(),
+            "symlinked level subdirectory must be rejected"
+        );
+
+        // 3. Symlinked destination PNG inside a real level directory rejected without modifying victim.
+        let clean_base = tmp.path().join("vlm_fixtures_clean");
+        let l1_dir = ensure_fixture_dir(&clean_base, "l1_tui_state").expect("real fixture dir");
+        symlink(&victim, l1_dir.join("dashboard_normal.png")).unwrap();
+        let png = text_to_png("hello", 8, 16);
+        assert!(
+            write_fixture_png(&l1_dir, "dashboard_normal.png", &png).is_err(),
+            "symlinked fixture output filename must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"original-victim-bytes",
+            "victim file outside fixture dir must remain untouched"
+        );
+
+        // 4. Real filename inside real fixture directory succeeds.
+        let written =
+            write_fixture_png(&l1_dir, "dashboard_ok.png", &png).expect("real fixture write");
+        assert!(written.is_file());
+    }
+}

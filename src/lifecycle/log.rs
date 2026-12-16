@@ -195,12 +195,20 @@ impl EventLog {
         self.path.as_deref()
     }
 
+    /// Append one record, returning any I/O or symlink-policy failure directly.
+    pub fn try_append(&self, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        append_line(path, record, durable)
+    }
+
     /// Append one record. Best-effort: failures are logged (once per
     /// process at `warn`, then at `debug`) and never propagate. `durable`
     /// asks for an `fsync` of the data (used for terminal transitions).
     pub fn append(&self, record: &TransitionRecord, durable: bool) {
         let Some(path) = &self.path else { return };
-        if let Err(e) = append_line(path, record, durable) {
+        if let Err(e) = self.try_append(record, durable) {
             if !WRITE_WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     "lifecycle event log {} not written ({e}); the run continues without it",
@@ -222,6 +230,14 @@ impl EventLog {
         let mut records = Vec::new();
         let mut skipped = 0;
         let mut read_errors = Vec::new();
+        match validate_log_parent_dirs(path, false) {
+            Ok(true) => {}
+            Ok(false) => return (records, skipped, read_errors),
+            Err(err) => {
+                read_errors.push(format!("{}: {err}", path.display()));
+                return (records, skipped, read_errors);
+            }
+        }
         for p in [rotated_path(path), path.clone()] {
             match crate::tools::file::read_to_string_capped(&p, crate::tools::file::MAX_READ_SIZE) {
                 Ok(text) => {
@@ -246,20 +262,51 @@ impl EventLog {
     }
 
     /// Every readable record, oldest first (the rotated generation, then the
-    /// current file), and the number of lines that did not parse.
+    /// current file), and the number of lines or unreadable generations that
+    /// could not be loaded.
     pub fn read_all(&self) -> (Vec<TransitionRecord>, usize) {
-        let (records, skipped, _) = self.read_all_detailed();
-        (records, skipped)
+        let (records, skipped, read_errors) = self.read_all_detailed();
+        (records, skipped + read_errors.len())
     }
 
-    /// The last recorded state of `entity` `id`, if any.
-    pub fn last_state(&self, entity: Entity, id: &str) -> Option<String> {
-        self.read_all()
-            .0
+    /// Every record across rotated and current generations, failing closed
+    /// (`Err`) whenever any generation had a non-`NotFound` open/read error or
+    /// any non-empty JSONL line failed to parse.
+    pub fn read_all_strict(&self) -> Result<Vec<TransitionRecord>, String> {
+        let (records, skipped, read_errors) = self.read_all_detailed();
+        let mut reasons = Vec::new();
+        if !read_errors.is_empty() {
+            reasons.push(read_errors.join("; "));
+        }
+        if skipped > 0 {
+            reasons.push(format!(
+                "{skipped} unparseable JSONL line(s) in lifecycle log"
+            ));
+        }
+        if !reasons.is_empty() {
+            let loc = self
+                .path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("(disabled via {EVENT_LOG_ENV})"));
+            return Err(format!(
+                "Failed to read lifecycle event log {loc}: {}",
+                reasons.join("; ")
+            ));
+        }
+        Ok(records)
+    }
+
+    /// The last recorded state of `entity` `id`, if any, or `Err` when any
+    /// non-`NotFound` open/read error or unparseable JSONL line prevented
+    /// verifying the full history across rotated and current generations.
+    pub fn last_state(&self, entity: Entity, id: &str) -> Result<Option<String>, String> {
+        let records = self.read_all_strict()?;
+        Ok(records
             .into_iter()
             .rev()
             .find(|r| r.entity == entity && r.id == id)
-            .map(|r| r.to)
+            .map(|r| r.to))
     }
 }
 
@@ -269,14 +316,122 @@ fn rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
     }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn validate_log_parent_dirs(path: &Path, create_missing: bool) -> std::io::Result<bool> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(true);
+    };
+    let mut parent_exists = false;
+    for (idx, anc) in parent.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                parent_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink or non-directory lifecycle log ancestor {}",
+                            anc.display()
+                        ),
+                    ));
+                }
+                if idx == 0 {
+                    parent_exists = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if parent_exists {
+        return Ok(true);
+    }
+    if !create_missing {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(parent)?;
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            continue;
+        }
+        let pm = std::fs::symlink_metadata(anc)?;
+        if pm.file_type().is_symlink() || !pm.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-directory lifecycle log ancestor {}",
+                    anc.display()
+                ),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
+    validate_log_parent_dirs(path, true)?;
+    let rotated = rotated_path(path);
+    match std::fs::symlink_metadata(&rotated) {
+        Ok(rm) if rm.file_type().is_symlink() || !rm.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing lifecycle event log with symlink or non-regular rotated sibling {}",
+                    rotated.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let should_rotate = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to append to symlink or non-regular lifecycle event log {}",
+                        path.display()
+                    ),
+                ));
+            }
+            meta.len() >= MAX_LOG_BYTES
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if should_rotate {
         // Best-effort single-generation rotation; a concurrent writer at
         // worst appends a line to the rotated file.
-        let _ = std::fs::rename(path, rotated_path(path));
+        let _ = std::fs::rename(path, &rotated);
     }
     let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     line.push(b'\n');
@@ -286,8 +441,40 @@ fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = opts.open(path)?;
+    let file_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file_meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to append to reparse-point lifecycle event log {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !file_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to append to non-regular lifecycle event log {}",
+                path.display()
+            ),
+        ));
+    }
     file.write_all(&line)?;
     if durable {
         file.sync_data()?;
@@ -298,3 +485,52 @@ fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io
 #[cfg(test)]
 #[path = "../../tests/unit/lifecycle/log_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod ancestor_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_log_refuses_symlinked_ancestor_above_selfware_on_read_and_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_target = dir.path().join("real_target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let home_link = dir.path().join("home_link");
+        std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+        let record = TransitionRecord::now(Entity::Task, "t1", None, "queued", Some("start"), "ok");
+        let log = EventLog::at(
+            home_link
+                .join(".selfware")
+                .join("state")
+                .join("events.jsonl"),
+        );
+
+        // 1. Neither `.selfware` nor `state` exists yet inside `real_target`.
+        let (recs, _, errs) = log.read_all_detailed();
+        assert!(recs.is_empty());
+        assert!(
+            !errs.is_empty(),
+            "missing leaf under symlinked ancestor must record a read error, not empty success"
+        );
+        assert!(log.read_all_strict().is_err());
+        assert!(log.last_state(Entity::Task, "t1").is_err());
+        assert!(
+            log.try_append(&record, false).is_err(),
+            "try_append must refuse create_dir_all through a symlinked ancestor"
+        );
+        assert!(!real_target.join(".selfware").exists());
+
+        // 2. Even when `real_target/.selfware` already exists as a real directory (so the nearest
+        //    existing ancestor is real while `home_link` above it is a symlink), read and append
+        //    must still fail closed without creating `state`.
+        std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+        assert!(log.read_all_strict().is_err());
+        assert!(log.last_state(Entity::Task, "t1").is_err());
+        assert!(log.try_append(&record, false).is_err());
+        assert!(
+            !real_target.join(".selfware").join("state").exists(),
+            "state leaf must never be created inside real_target"
+        );
+    }
+}

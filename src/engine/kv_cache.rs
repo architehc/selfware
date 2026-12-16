@@ -2655,7 +2655,37 @@ impl PagedKvLayer {
             let tok_stride = page.n_kv_heads * head_stride;
             let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
 
-            for _ in 0..run_len {
+            let mut t = 0usize;
+            while t + 4 <= run_len {
+                let mut s = [0.0f32; 4];
+                for (lane, s_lane) in s.iter_mut().enumerate() {
+                    let k_tok = &k[off + lane * tok_stride..off + lane * tok_stride + head_stride];
+                    let bulk_dot = vec_dot_q4_0_f32(&k_tok[..bulk_bytes], q_rot, isa)?;
+                    let dot = bulk_dot + gsq_salient_dot(&k_tok[bulk_bytes..], q_pad, n_groups);
+                    *s_lane = apply_logit_softcap(dot * scale, softcap);
+                }
+                if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                    if alpha == 0.0 {
+                        out_rot.fill(0.0);
+                        out_sal.fill(0.0);
+                    } else if alpha != 1.0 {
+                        scale_f32_slice(out_rot, alpha, isa);
+                        scale_f32_slice(out_sal, alpha, isa);
+                    }
+                    for (lane, &wt) in w.iter().enumerate() {
+                        if wt > 0.0 {
+                            let v_tok =
+                                &v[off + lane * tok_stride..off + lane * tok_stride + head_stride];
+                            axpy_q4_0_f32(&v_tok[..bulk_bytes], wt, out_rot, isa)?;
+                            gsq_salient_axpy(&v_tok[bulk_bytes..], wt, out_sal, n_groups);
+                        }
+                    }
+                }
+                off += 4 * tok_stride;
+                t += 4;
+            }
+
+            while t < run_len {
                 let bulk_dot = vec_dot_q4_0_f32(&k[off..off + bulk_bytes], q_rot, isa)?;
                 let dot = bulk_dot
                     + gsq_salient_dot(&k[off + bulk_bytes..off + head_stride], q_pad, n_groups);
@@ -2696,6 +2726,7 @@ impl PagedKvLayer {
                     }
                 }
                 off += tok_stride;
+                t += 1;
             }
             cur += run_len;
         }
@@ -4089,7 +4120,6 @@ fn apply_logit_softcap(score: f32, softcap: Option<f32>) -> f32 {
 /// `s`, returning `Some((alpha, [w0, w1, w2, w3]))` when the output accumulator
 /// needs rescaling or non-zero value accumulation, or `None` when the tile can
 /// be skipped cleanly without touching `V` memory.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
 fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option<(f32, [f32; 4])> {
     let mut m_tile = f32::NEG_INFINITY;
@@ -8506,6 +8536,126 @@ pub fn resolve_auto_kv_plan_with_provenance(
         );
     }
     Ok(auto)
+}
+
+/// Validate or safely cap `requested_ctx` for an explicitly requested
+/// [`KvPrecision`] (`--kv`) against measured host RAM (`AGENTS.md` Rule 4 & 5).
+///
+/// - Fails closed (`Err`) when `requested_ctx == 0` or `!hw.ram_available_measured`
+///   (matching [`measured_available_ram_mb_for_auto_kv`] so native servers never
+///   skip the RAM fit check or advertise an unverified `max_context` on `/health`).
+/// - When `hw.ram_available_measured` is `true`, enforces the same weight +
+///   recurrent state + OS headroom (or demand-paged `mmap` streaming dirty
+///   budget) fit check as [`resolve_auto_kv_plan_with_provenance`]: returns a
+///   typed error when `context_explicit` and `requested_ctx` cannot fit, and
+///   safely caps an implicit context window (`!context_explicit`) to avoid OOM.
+pub fn resolve_explicit_kv_context_with_provenance(
+    hw: &super::hardware_probe::HardwareProfile,
+    explicit_precision: KvPrecision,
+    weight_bytes: u64,
+    is_mmap: bool,
+    layer_specs: &[KvLayerSpec],
+    requested_ctx: usize,
+    context_explicit: bool,
+) -> Result<(usize, Option<String>)> {
+    ensure!(
+        requested_ctx > 0,
+        "cannot initialize {explicit_precision} KV cache with zero context window (`requested_ctx == 0`)"
+    );
+    let available_ram_mb = measured_available_ram_mb_for_auto_kv(hw).map_err(|_| {
+        anyhow::anyhow!(
+            "cannot verify {explicit_precision} KV cache fit for ctx={requested_ctx}: host available RAM could not be measured"
+        )
+    })?;
+    ensure!(
+        available_ram_mb > 0,
+        "insufficient RAM to safely initialize {explicit_precision} KV cache: measured available host RAM is 0 MiB"
+    );
+
+    let budget_for_ram_mb = |ram_mb: u64, counted_weights: u64| -> Option<u64> {
+        let ram_bytes = ram_mb.saturating_mul(1024 * 1024);
+        let fifteen_pct = ram_bytes.saturating_mul(15) / 100;
+        let os_headroom = fifteen_pct
+            .clamp(MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES)
+            .min(ram_bytes / 2);
+        let usable = ram_bytes.saturating_sub(os_headroom);
+        if counted_weights > usable {
+            return None;
+        }
+        let kv_budget = usable - counted_weights;
+        let recurrent = measure_recurrent_state_bytes(layer_specs);
+        if recurrent > kv_budget {
+            return None;
+        }
+        Some(kv_budget - recurrent)
+    };
+
+    let (kv_only_budget, mmap_streaming) = match budget_for_ram_mb(available_ram_mb, weight_bytes) {
+        Some(b) => (b, false),
+        None => {
+            if !is_mmap {
+                bail!(
+                    "insufficient RAM to safely initialize {explicit_precision} KV cache (non-mmap heap weights, {} MiB weights vs {available_ram_mb} MiB available RAM)",
+                    bytes_to_mib_ceil(weight_bytes),
+                );
+            }
+            let dirty_budget_mb = available_ram_mb / 2;
+            ensure!(
+                dirty_budget_mb > 0,
+                "insufficient RAM even for demand-paged mmap streaming + {explicit_precision} KV: available host RAM is {available_ram_mb} MiB"
+            );
+            let Some(b) = budget_for_ram_mb(dirty_budget_mb, 0) else {
+                bail!(
+                    "insufficient RAM even for demand-paged mmap streaming + {explicit_precision} KV ({available_ram_mb} MiB available)"
+                );
+            };
+            (b, true)
+        }
+    };
+
+    if measure_kv_bytes(layer_specs, explicit_precision, requested_ctx) <= kv_only_budget {
+        let warn_reason = mmap_streaming.then(|| {
+            format!(
+                "Weights ({} MiB) exceed immediately free RAM ({available_ram_mb} MiB); using read-only mmap demand paging + explicit {explicit_precision} KV at ctx={requested_ctx}",
+                bytes_to_mib_ceil(weight_bytes),
+            )
+        });
+        return Ok((requested_ctx, warn_reason));
+    }
+
+    let mut lo = 0usize;
+    let mut hi = requested_ctx;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if measure_kv_bytes(layer_specs, explicit_precision, mid) <= kv_only_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let max_fit_ctx = if lo >= DEFAULT_KV_PAGE_TOKENS && lo < requested_ctx {
+        (lo / DEFAULT_KV_PAGE_TOKENS) * DEFAULT_KV_PAGE_TOKENS
+    } else {
+        lo
+    };
+
+    if context_explicit {
+        bail!(
+            "explicitly configured context window ({requested_ctx} tokens) exceeds safe host RAM budget ({available_ram_mb} MiB available) with explicit {explicit_precision} KV: maximum fitting context is {max_fit_ctx} tokens. Lower `--ctx-size` / `context_length` to <= {max_fit_ctx} or free host RAM (or use `RotatedQ4_0` / `--kv q4-rot`)",
+        );
+    }
+
+    ensure!(
+        max_fit_ctx > 0,
+        "insufficient RAM to safely initialize explicit {explicit_precision} KV cache ({available_ram_mb} MiB available)"
+    );
+
+    let reason = format!(
+        "Capped context from {requested_ctx} to {max_fit_ctx} with explicit {explicit_precision} KV ({} MiB) to stay within {} MiB KV budget without OOM",
+        bytes_to_mib_ceil(measure_kv_bytes(layer_specs, explicit_precision, max_fit_ctx)),
+        bytes_to_mib_ceil(kv_only_budget),
+    );
+    Ok((max_fit_ctx, Some(reason)))
 }
 
 /// Resolve a compressed-first (`GSQ` / `TurboQuant`) automatic KV-cache plan

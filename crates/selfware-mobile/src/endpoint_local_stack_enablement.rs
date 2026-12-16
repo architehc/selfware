@@ -3047,10 +3047,7 @@ pub fn evaluate_bind_workload_routing_matrix(
                     EnablementEndpointTier::ExternalCloud
                         | EnablementEndpointTier::HuggingFaceProvider
                 );
-                if (slot.forbids_external_cloud() || req.airgap_hard_lock) && is_wan {
-                    return false;
-                }
-                true
+                !((slot.forbids_external_cloud() || req.airgap_hard_lock) && is_wan)
             })
             .collect();
 
@@ -3837,9 +3834,9 @@ mod tests {
         assert!(rep.endpoints[10].bound_key_origin.is_none());
 
         // All 4 adversarial URLs are blocked:
-        for idx in 11..15 {
-            assert!(rep.endpoints[idx].blocked, "idx {idx} must be blocked");
-            assert!(!rep.endpoints[idx].api_key_attached);
+        for (idx, ep) in rep.endpoints.iter().enumerate().take(15).skip(11) {
+            assert!(ep.blocked, "idx {idx} must be blocked");
+            assert!(!ep.api_key_attached);
         }
 
         // Explicit cross-origin key override attempt fails closed with CrossOriginApiKeyLeakBlocked:

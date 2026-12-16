@@ -42,6 +42,7 @@ pub enum AcceleratorBackend {
     NvidiaCuda,
     AmdRocmHip,
     Vulkan,
+    CpuSimd,
     CpuArm64Neon,
     CpuX86Avx512,
     CpuX86Avx2,
@@ -55,6 +56,7 @@ impl AcceleratorBackend {
             Self::NvidiaCuda => "cuda",
             Self::AmdRocmHip => "rocm-hip",
             Self::Vulkan => "vulkan",
+            Self::CpuSimd => "cpu-simd",
             Self::CpuArm64Neon => "cpu-arm64-neon",
             Self::CpuX86Avx512 => "cpu-x86-avx512",
             Self::CpuX86Avx2 => "cpu-x86-avx2",
@@ -638,21 +640,24 @@ pub fn clamp_memory_to_cgroup(
 
     if cgroup_total_bytes > 0 && (total == 0 || cgroup_total_bytes < total) {
         total = cgroup_total_bytes;
+        avail = avail.min(total);
         let cg_avail = if cgroup_free_bytes > 0 {
-            cgroup_free_bytes.min(total)
+            Some(cgroup_free_bytes.min(total))
         } else if cgroup_rss_bytes > 0 {
-            total.saturating_sub(cgroup_rss_bytes)
+            Some(total.saturating_sub(cgroup_rss_bytes))
         } else {
-            0
+            None
         };
-        if measured {
-            avail = avail.min(cg_avail);
-        } else if cgroup_free_bytes > 0 || cgroup_rss_bytes > 0 {
-            avail = cg_avail;
-            measured = true;
+        if let Some(cg_avail) = cg_avail {
+            if measured {
+                avail = avail.min(cg_avail);
+            } else {
+                avail = cg_avail;
+                measured = true;
+            }
         }
     } else if cgroup_free_bytes > 0 && measured {
-        avail = avail.min(cgroup_free_bytes);
+        avail = avail.min(cgroup_free_bytes).min(total);
     }
 
     (total / (1024 * 1024), avail / (1024 * 1024), measured)
@@ -1471,6 +1476,50 @@ fn probe_linux_drm_sysfs_fallback(gpus: &mut Vec<GpuDevice>) {
     }
 }
 
+/// Parse `Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json`
+/// JSON output into [`GpuDevice`] entries.
+///
+/// Controllers whose `AdapterRAM` is missing, `null`, or `0` (`vram_total_mb == 0`)
+/// are retained as unmeasured (`vram_total_mb: 0`, `vram_free_mb: 0`,
+/// `vram_free_measured: false`, `unified_memory: false`) so an unmeasured discrete
+/// GPU never disappears into an empty list (`AGENTS.md` Rule 3 & Rule 4).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_video_controllers_json(raw_json: &[u8]) -> Vec<GpuDevice> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => Vec::new(),
+    };
+    let mut gpus = Vec::new();
+    for item in items {
+        let Some(name) = item.get("Name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.is_empty()
+            || lower.contains("basic render")
+            || lower.contains("microsoft remote display")
+        {
+            continue;
+        }
+        let vram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
+        let vram_total_mb = vram_bytes / (1024 * 1024);
+        gpus.push(GpuDevice {
+            vendor: classify_gpu_vendor(name),
+            name: name.to_string(),
+            vram_total_mb,
+            vram_free_mb: 0,
+            vram_free_measured: false,
+            unified_memory: false,
+            arch_tag: None,
+        });
+    }
+    gpus
+}
+
 /// Sanitized Windows CIM fallback for AMD/Intel GPUs when NVML found nothing.
 /// Uses absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`,
 /// `sanitized_env()`, and a safe system working directory (`AGENTS.md` Rule 5).
@@ -1513,36 +1562,7 @@ fn probe_windows_cim_fallback(gpus: &mut Vec<GpuDevice>) {
         if !out.status.success() {
             return;
         }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-            return;
-        };
-        let items: Vec<&serde_json::Value> = match &val {
-            serde_json::Value::Array(arr) => arr.iter().collect(),
-            obj @ serde_json::Value::Object(_) => vec![obj],
-            _ => Vec::new(),
-        };
-        for item in items {
-            let Some(name) = item.get("Name").and_then(|v| v.as_str()).map(str::trim) else {
-                continue;
-            };
-            if name.is_empty() || name.to_ascii_lowercase().contains("basic render") {
-                continue;
-            }
-            let vram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
-            let vram_total_mb = vram_bytes / (1024 * 1024);
-            if vram_total_mb == 0 {
-                continue;
-            }
-            gpus.push(GpuDevice {
-                vendor: classify_gpu_vendor(name),
-                name: name.to_string(),
-                vram_total_mb,
-                vram_free_mb: 0,
-                vram_free_measured: false,
-                unified_memory: false,
-                arch_tag: None,
-            });
-        }
+        gpus.extend(parse_windows_video_controllers_json(&out.stdout));
     }
     #[cfg(not(windows))]
     {

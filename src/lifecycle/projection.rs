@@ -330,43 +330,42 @@ fn log_location(log: &super::EventLog) -> String {
         .unwrap_or_else(|| format!("(disabled via {})", super::EVENT_LOG_ENV))
 }
 
-fn skipped_note(skipped: usize) -> String {
-    if skipped == 0 {
-        String::new()
-    } else {
-        format!("({skipped} unreadable log line(s) skipped)\n")
+fn failed_log_reason(skipped: usize, read_errors: &[String]) -> Option<String> {
+    let mut reasons = Vec::new();
+    if !read_errors.is_empty() {
+        reasons.push(read_errors.join("; "));
     }
-}
-
-fn read_error_note(read_errors: &[String]) -> String {
-    if read_errors.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "(warning: unreadable log generation(s): {})\n",
-            read_errors.join("; ")
-        )
+    if skipped > 0 {
+        reasons.push(format!(
+            "{skipped} unparseable JSONL line(s) in lifecycle log"
+        ));
     }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// Output of `selfware tasks [--limit N] [--tree]`.
-pub fn tasks_command_output(log: &super::EventLog, limit: usize, tree: bool) -> String {
+///
+/// Fails closed (`Err`) whenever any generation had a read error or any line
+/// failed to parse, even if earlier records parsed.
+pub fn tasks_command_output(
+    log: &super::EventLog,
+    limit: usize,
+    tree: bool,
+) -> Result<String, String> {
     let (records, skipped, read_errors) = log.read_all_detailed();
+    if let Some(reason) = failed_log_reason(skipped, &read_errors) {
+        return Err(format!(
+            "Failed to read lifecycle event log {}: {reason}",
+            log_location(log),
+        ));
+    }
     let summaries = task_summaries(&records);
     let mut out = String::new();
     if summaries.is_empty() {
-        if !read_errors.is_empty() {
-            out.push_str(&format!(
-                "Failed to read lifecycle event log {}: {}\n",
-                log_location(log),
-                read_errors.join("; ")
-            ));
-        } else {
-            out.push_str(&format!(
-                "No task transitions recorded in {}.\n",
-                log_location(log)
-            ));
-        }
+        out.push_str(&format!(
+            "No task transitions recorded in {}.\n",
+            log_location(log)
+        ));
     } else {
         if tree {
             out.push_str(&render_task_tree(&summaries, limit));
@@ -374,10 +373,8 @@ pub fn tasks_command_output(log: &super::EventLog, limit: usize, tree: bool) -> 
             out.push_str(&render_task_list(&summaries, limit));
         }
         out.push_str(&format!("(from {})\n", log_location(log)));
-        out.push_str(&read_error_note(&read_errors));
     }
-    out.push_str(&skipped_note(skipped));
-    out
+    Ok(out)
 }
 
 /// Output of `selfware task show <id>` (a full id or a unique prefix), or
@@ -396,6 +393,12 @@ pub fn task_show_output_with(
     description_of: &dyn Fn(&str) -> Option<(String, Option<String>)>,
 ) -> Result<String, String> {
     let (records, skipped, read_errors) = log.read_all_detailed();
+    if let Some(reason) = failed_log_reason(skipped, &read_errors) {
+        return Err(format!(
+            "Failed to read lifecycle event log {} while looking up `{query}`: {reason}",
+            log_location(log),
+        ));
+    }
     match resolve_task_id(&records, query) {
         Ok(id) => {
             let timeline = task_timeline(&records, &id);
@@ -418,24 +421,12 @@ pub fn task_show_output_with(
                 out.push_str(&format!("  forks: {}\n", forks.join(", ")));
             }
             out.push_str(&render_task_resources(&records, &id));
-            out.push_str(&read_error_note(&read_errors));
-            out.push_str(&skipped_note(skipped));
             Ok(out)
         }
-        Err(ResolveError::NotFound) => {
-            if !read_errors.is_empty() {
-                Err(format!(
-                    "Failed to read lifecycle event log {} while looking up `{query}`: {}",
-                    log_location(log),
-                    read_errors.join("; ")
-                ))
-            } else {
-                Err(format!(
-                    "No task matching `{query}` is recorded in {}.",
-                    log_location(log)
-                ))
-            }
-        }
+        Err(ResolveError::NotFound) => Err(format!(
+            "No task matching `{query}` is recorded in {}.",
+            log_location(log)
+        )),
         Err(ResolveError::Ambiguous(ids)) => Err(format!(
             "`{query}` matches {} tasks: {}. Use a longer prefix.",
             ids.len(),
@@ -740,28 +731,29 @@ pub fn render_agent_list(
 
 /// Output of `selfware agents [--limit N]`. `unreleased` is `(owner task,
 /// owner agent)` of every unreleased resource registry entry.
+///
+/// Fails closed (`Err`) whenever any generation had a read error or any line
+/// failed to parse, even if earlier records parsed.
 pub fn agents_command_output(
     log: &super::EventLog,
     unreleased: &[(String, Option<String>)],
     process_alive: &dyn Fn(u32) -> bool,
     limit: usize,
-) -> String {
+) -> Result<String, String> {
     let (records, skipped, read_errors) = log.read_all_detailed();
+    if let Some(reason) = failed_log_reason(skipped, &read_errors) {
+        return Err(format!(
+            "Failed to read lifecycle event log {}: {reason}",
+            log_location(log),
+        ));
+    }
     let summaries = agent_summaries(&records);
     let mut out = String::new();
     if summaries.is_empty() {
-        if !read_errors.is_empty() {
-            out.push_str(&format!(
-                "Failed to read lifecycle event log {}: {}\n",
-                log_location(log),
-                read_errors.join("; ")
-            ));
-        } else {
-            out.push_str(&format!(
-                "No agent transitions recorded in {}.\n",
-                log_location(log)
-            ));
-        }
+        out.push_str(&format!(
+            "No agent transitions recorded in {}.\n",
+            log_location(log)
+        ));
     } else {
         out.push_str(&render_agent_list(
             &summaries,
@@ -774,10 +766,8 @@ pub fn agents_command_output(
             "(from {}; tokens = measured usage of ended tasks; resources = unreleased entries in the resource registry)\n",
             log_location(log)
         ));
-        out.push_str(&read_error_note(&read_errors));
     }
-    out.push_str(&skipped_note(skipped));
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

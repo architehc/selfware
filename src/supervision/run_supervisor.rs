@@ -20,10 +20,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex as SyncMutex, RwLock as SyncRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -270,17 +269,27 @@ impl RunPauseGate {
 
     /// Drain any steering messages queued via [`RunSupervisor::steer`] in FIFO order.
     pub fn take_steering_messages(&self) -> Vec<String> {
-        self.steering_queue.lock().drain(..).collect()
+        self.steering_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
     }
 
     /// Pop the next steering message queued via [`RunSupervisor::steer`], if any.
     pub fn pop_steering_message(&self) -> Option<String> {
-        self.steering_queue.lock().pop_front()
+        self.steering_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 
     /// Number of steering messages currently queued.
     pub fn steering_queue_len(&self) -> usize {
-        self.steering_queue.lock().len()
+        self.steering_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Suspend while paused, waking immediately on resume or cancellation.
@@ -386,21 +395,22 @@ impl RunTelemetry {
     }
 
     fn set_finished_now(&self) {
-        let mut finished = self.finished_at.lock();
+        let mut finished = self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
         if finished.is_none() {
             *finished = Some(Instant::now());
         }
     }
 
     fn elapsed(&self) -> Duration {
-        let end = self.finished_at.lock().unwrap_or_else(Instant::now);
+        let end = (*self.finished_at.lock().unwrap_or_else(|e| e.into_inner()))
+            .unwrap_or_else(Instant::now);
         end.saturating_duration_since(self.started_at)
     }
 
     fn push_log(&self, kind: impl Into<String>, message: impl Into<String>) {
         let raw_message = message.into();
         let was_char_truncated = raw_message.chars().count() > 512;
-        let mut logs = self.logs.lock();
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         self.total_logs_emitted.fetch_add(1, Ordering::Relaxed);
         if was_char_truncated {
             self.messages_char_truncated.fetch_add(1, Ordering::Relaxed);
@@ -420,14 +430,14 @@ impl RunTelemetry {
         match event {
             AgentEvent::Completed { message } => {
                 if !message.trim().is_empty() {
-                    let mut out = self.final_output.lock();
+                    let mut out = self.final_output.lock().unwrap_or_else(|e| e.into_inner());
                     if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
                         *out = Some(message.trim().to_string());
                     }
                 }
             }
             AgentEvent::Error { message } if !message.trim().is_empty() => {
-                let mut err = self.error.lock();
+                let mut err = self.error.lock().unwrap_or_else(|e| e.into_inner());
                 if err.is_none() {
                     *err = Some(message.clone());
                 }
@@ -519,8 +529,12 @@ impl RunTelemetry {
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
             mutating_tool_calls: self.mutating_tool_calls.load(Ordering::Acquire),
-            final_output: self.final_output.lock().clone(),
-            error: self.error.lock().clone(),
+            final_output: self
+                .final_output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
@@ -538,8 +552,12 @@ impl RunTelemetry {
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
             mutating_tool_calls: self.mutating_tool_calls.load(Ordering::Acquire),
-            final_output: self.final_output.lock().clone(),
-            error: self.error.lock().clone(),
+            final_output: self
+                .final_output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 }
@@ -548,7 +566,7 @@ impl RunTelemetry {
 /// event after committing the final status. Diagnostic Error events still flow.
 struct SupervisedEmitter {
     tx: tokio::sync::broadcast::Sender<AgentEvent>,
-    terminal: Mutex<Option<AgentEvent>>,
+    terminal: SyncMutex<Option<AgentEvent>>,
     telemetry: Arc<RunTelemetry>,
 }
 
@@ -562,7 +580,7 @@ impl SupervisedEmitter {
         let (tx, _) = tokio::sync::broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             tx,
-            terminal: Mutex::new(None),
+            terminal: SyncMutex::new(None),
             telemetry,
         }
     }
@@ -620,7 +638,7 @@ impl Drop for SettlementGuard {
         if !self.armed {
             return;
         }
-        let mut status = self.status.write();
+        let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
         if !status.is_terminal() {
             *status = RunStatus::Failed;
             self.telemetry.set_finished_now();
@@ -865,7 +883,7 @@ impl RunSupervisor {
                         Err(_) => return,
                     },
                     _ = wait_for_cancellation(&cancel_clone, &cancel_notify_clone) => {
-                        let mut status = status_clone.write();
+                        let mut status = status_clone.write().unwrap_or_else(|e| e.into_inner());
                         if !status.is_terminal() {
                             *status = RunStatus::Aborted;
                             telemetry_for_task.set_finished_now();
@@ -881,7 +899,7 @@ impl RunSupervisor {
             };
 
             let result = Box::pin(run).await;
-            let mut status = status_clone.write();
+            let mut status = status_clone.write().unwrap_or_else(|e| e.into_inner());
             // If the cancel flag was flipped (abort), treat the outcome as
             // Aborted regardless of what the future returned.
             let final_status = if cancel_clone.load(Ordering::Acquire) {
@@ -1048,13 +1066,19 @@ impl RunSupervisor {
                 if result.is_ok() {
                     let fallback = agent.last_assistant_response().trim();
                     if !fallback.is_empty() {
-                        let mut out = agent_telemetry.final_output.lock();
+                        let mut out = agent_telemetry
+                            .final_output
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
                             *out = Some(fallback.to_string());
                         }
                     }
                 } else if let Err(ref err) = result {
-                    let mut e = agent_telemetry.error.lock();
+                    let mut e = agent_telemetry
+                        .error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if e.is_none() {
                         *e = Some(err.to_string());
                     }
@@ -1263,13 +1287,19 @@ impl RunSupervisor {
                     if result.is_ok() {
                         let fallback = agent.last_assistant_response().trim();
                         if !fallback.is_empty() {
-                            let mut out = agent_telemetry.final_output.lock();
+                            let mut out = agent_telemetry
+                                .final_output
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
                                 *out = Some(fallback.to_string());
                             }
                         }
                     } else if let Err(ref err) = result {
-                        let mut e = agent_telemetry.error.lock();
+                        let mut e = agent_telemetry
+                            .error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if e.is_none() {
                             *e = Some(err.to_string());
                         }
@@ -1308,7 +1338,7 @@ impl RunSupervisor {
                 return false;
             };
             {
-                let status = handle.status.read();
+                let status = handle.status.read().unwrap_or_else(|e| e.into_inner());
                 if status.is_terminal() {
                     return true;
                 }
@@ -1316,7 +1346,12 @@ impl RunSupervisor {
             handle.cancel.store(true, Ordering::Release);
             handle.cancel_notify.notify_waiters();
             handle.pause_notify.notify_waiters();
-            if let Some(tc) = handle.task_control.lock().clone() {
+            if let Some(tc) = handle
+                .task_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
                 if let Some(live) = tc.snapshot() {
                     let _ = tc.request_cancel(&live.id);
                 }
@@ -1336,7 +1371,11 @@ impl RunSupervisor {
                     let notified = terminal_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if status.read().is_terminal() {
+                    if status
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_terminal()
+                    {
                         break;
                     }
                     notified.await;
@@ -1346,7 +1385,7 @@ impl RunSupervisor {
         }
         let mut should_abort = false;
         {
-            let mut status = status.write();
+            let mut status = status.write().unwrap_or_else(|e| e.into_inner());
             if !status.is_terminal() {
                 *status = RunStatus::Aborted;
                 telemetry.set_finished_now();
@@ -1368,7 +1407,12 @@ impl RunSupervisor {
             let runs = self.state.runs.read().await;
             let mut ids: Vec<RunId> = runs
                 .iter()
-                .filter(|(_, h)| !h.status.read().is_terminal())
+                .filter(|(_, h)| {
+                    !h.status
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_terminal()
+                })
                 .map(|(id, _)| *id)
                 .collect();
             ids.sort();
@@ -1386,14 +1430,20 @@ impl RunSupervisor {
     /// Read the current [`RunStatus`] of a run, or `None` if it doesn't exist.
     pub async fn status(&self, id: &RunId) -> Option<RunStatus> {
         let runs = self.state.runs.read().await;
-        runs.get(id).map(|h| *h.status.read())
+        runs.get(id)
+            .map(|h| *h.status.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Read a detailed [`SubagentSnapshot`] for `id`, or `None` if unknown.
     pub async fn status_detailed(&self, id: &RunId) -> Option<SubagentSnapshot> {
         let runs = self.state.runs.read().await;
-        runs.get(id)
-            .map(|h| h.telemetry.snapshot(*id, &h.task, *h.status.read()))
+        runs.get(id).map(|h| {
+            h.telemetry.snapshot(
+                *id,
+                &h.task,
+                *h.status.read().unwrap_or_else(|e| e.into_inner()),
+            )
+        })
     }
 
     /// Snapshot of all runs and their current statuses.
@@ -1401,7 +1451,10 @@ impl RunSupervisor {
         let runs = self.state.runs.read().await;
         let mut out = Vec::with_capacity(runs.len());
         for (id, handle) in runs.iter() {
-            out.push((*id, *handle.status.read()));
+            out.push((
+                *id,
+                *handle.status.read().unwrap_or_else(|e| e.into_inner()),
+            ));
         }
         out
     }
@@ -1411,7 +1464,13 @@ impl RunSupervisor {
         let runs = self.state.runs.read().await;
         let mut out: Vec<SubagentSnapshot> = runs
             .iter()
-            .map(|(id, h)| h.telemetry.snapshot(*id, &h.task, *h.status.read()))
+            .map(|(id, h)| {
+                h.telemetry.snapshot(
+                    *id,
+                    &h.task,
+                    *h.status.read().unwrap_or_else(|e| e.into_inner()),
+                )
+            })
             .collect();
         out.sort_by_key(|s| s.id);
         out
@@ -1427,7 +1486,11 @@ impl RunSupervisor {
     pub async fn logs_with_meta(&self, id: &RunId, tail: usize) -> Option<SubagentLogsSnapshot> {
         let runs = self.state.runs.read().await;
         let handle = runs.get(id)?;
-        let logs = handle.telemetry.logs.lock();
+        let logs = handle
+            .telemetry
+            .logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let buffered_logs = logs.len();
         let total_logs_emitted = handle.telemetry.total_logs_emitted.load(Ordering::Relaxed);
         let dropped_logs = handle.telemetry.dropped_logs.load(Ordering::Relaxed);
@@ -1473,12 +1536,19 @@ impl RunSupervisor {
             let handle = runs
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
-            let status = *handle.status.read();
+            let status = *handle.status.read().unwrap_or_else(|e| e.into_inner());
             match status {
                 RunStatus::Running | RunStatus::Paused => {
                     const MAX_STEERING_QUEUE_LEN: usize = 100;
-                    let tc_opt = handle.task_control.lock().clone();
-                    let mut sq = handle.steering_queue.lock();
+                    let tc_opt = handle
+                        .task_control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let mut sq = handle
+                        .steering_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if sq.len() >= MAX_STEERING_QUEUE_LEN
                         || tc_opt
                             .as_ref()
@@ -1502,13 +1572,23 @@ impl RunSupervisor {
                     Action::Live { queue_len }
                 }
                 RunStatus::Completed => {
-                    let follow_up_spec = handle.telemetry.follow_up.lock().clone();
+                    let follow_up_spec = handle
+                        .telemetry
+                        .follow_up
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     let Some(follow_up) = follow_up_spec else {
                         anyhow::bail!(
                             "cannot steer completed run {id}: no agent configuration recorded for follow-up"
                         );
                     };
-                    let prev_output = handle.telemetry.final_output.lock().clone();
+                    let prev_output = handle
+                        .telemetry
+                        .final_output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     let follow_up_task = match prev_output {
                         Some(out) if !out.trim().is_empty() => format!(
                             "Follow-up guidance for your previous completed task.\n\n\
@@ -1607,7 +1687,7 @@ impl RunSupervisor {
             let notified = terminal_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let st = *status_arc.read();
+            let st = *status_arc.read().unwrap_or_else(|e| e.into_inner());
             if st.is_terminal() {
                 // Drain any queued events before reporting the settled run.
                 loop {
@@ -1625,7 +1705,7 @@ impl RunSupervisor {
                         Ok(ev) => on_event(ev),
                         // All senders dropped: no further events can arrive.
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Some(*status_arc.read());
+                            return Some(*status_arc.read().unwrap_or_else(|e| e.into_inner()));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     }
@@ -1658,7 +1738,7 @@ impl RunSupervisor {
             let notified = terminal_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let st = *status_arc.read();
+            let st = *status_arc.read().unwrap_or_else(|e| e.into_inner());
             if st.is_terminal() {
                 return Ok(telemetry.outcome(*id, st));
             }
@@ -1721,7 +1801,7 @@ impl RunSupervisor {
         let handle = runs
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
-        let mut status = handle.status.write();
+        let mut status = handle.status.write().unwrap_or_else(|e| e.into_inner());
         if status.is_terminal() {
             anyhow::bail!("cannot pause terminal run {id} ({:?})", *status);
         }
@@ -1735,7 +1815,12 @@ impl RunSupervisor {
         });
         drop(status);
         handle.pause_notify.notify_waiters();
-        if let Some(tc) = handle.task_control.lock().clone() {
+        if let Some(tc) = handle
+            .task_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             if let Some(live) = tc.snapshot() {
                 let _ = tc.request_pause(&live.id);
             }
@@ -1752,7 +1837,7 @@ impl RunSupervisor {
         let handle = runs
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
-        let mut status = handle.status.write();
+        let mut status = handle.status.write().unwrap_or_else(|e| e.into_inner());
         if status.is_terminal() {
             anyhow::bail!("cannot resume terminal run {id} ({:?})", *status);
         }
@@ -1766,7 +1851,12 @@ impl RunSupervisor {
         });
         drop(status);
         handle.pause_notify.notify_waiters();
-        if let Some(tc) = handle.task_control.lock().clone() {
+        if let Some(tc) = handle
+            .task_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             if let Some(live) = tc.snapshot() {
                 let _ = tc.request_resume(&live.id);
             }
@@ -1783,7 +1873,7 @@ impl RunSupervisor {
         let Some(handle) = runs.get(id) else {
             return Ok(None);
         };
-        let status = *handle.status.read();
+        let status = *handle.status.read().unwrap_or_else(|e| e.into_inner());
         if !status.is_terminal() {
             anyhow::bail!("cannot remove active run {id} ({status:?})");
         }
@@ -1796,7 +1886,7 @@ impl RunSupervisor {
         let mut runs = self.state.runs.write().await;
         let mut reaped = Vec::new();
         runs.retain(|id, handle| {
-            let status = *handle.status.read();
+            let status = *handle.status.read().unwrap_or_else(|e| e.into_inner());
             if status.is_terminal() {
                 reaped.push((*id, status));
                 false

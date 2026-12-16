@@ -2,6 +2,7 @@
 //!
 //! Software you own. Software that knows you. Software that lasts.
 
+pub(crate) mod access_cmd;
 pub(crate) mod args;
 mod bench_cmd;
 pub(crate) mod engine_cmd;
@@ -12,9 +13,11 @@ mod improve_cmd;
 pub(crate) mod init_wizard;
 pub(crate) mod mobile_cmd;
 pub mod orchestrate_cmd;
+pub(crate) mod schedule_cmd;
 pub mod subagent_cmd;
 mod subcommands;
 mod task_cmd;
+pub(crate) mod tools_cmd;
 mod workflow_cmd;
 
 #[allow(unused_imports)]
@@ -231,7 +234,10 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Engine { .. }
                 | Commands::Models { .. }
                 | Commands::Mobile { .. }
+                | Commands::Access { .. }
+                | Commands::Schedule { .. }
                 | Commands::Guide { .. }
+                | Commands::Tools { .. }
         )
     );
     if is_diagnostic {
@@ -593,6 +599,72 @@ fn is_structured_format(output_format: HeadlessOutputFormat) -> bool {
     )
 }
 
+/// Map a follow-up [`crate::boot::env_doctor::EndpointDiagnostic`] to an honest
+/// `(error_kind, root_cause)` pair (`AGENTS.md` Rule 3), never reporting
+/// `"endpoint_unreachable"` when the server actually responded with an auth,
+/// stub, or model-mismatch error, and never emitting contradictory
+/// `"Root cause: healthy"` text when a follow-up probe recovered after a
+/// transient failure.
+pub(crate) fn classify_preflight_endpoint_diagnostic(
+    diag: &crate::boot::env_doctor::EndpointDiagnostic,
+) -> (&'static str, &'static str) {
+    use crate::boot::env_doctor::EndpointFailureClass;
+    match diag.failure_class {
+        EndpointFailureClass::Healthy => {
+            ("endpoint_preflight_failed", "transient_preflight_failure")
+        }
+        EndpointFailureClass::StubNotNeural => {
+            ("endpoint_stub_not_neural", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::AuthUnauthorized => {
+            ("endpoint_auth_error", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::ModelMismatch => {
+            ("endpoint_model_mismatch", diag.failure_class.as_str())
+        }
+        _ if !diag.reachable => ("endpoint_unreachable", diag.failure_class.as_str()),
+        EndpointFailureClass::MissingV1Path404 => {
+            ("endpoint_missing_v1_path", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::RateLimited429 => {
+            ("endpoint_rate_limited", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::TunnelBadGateway5xx => {
+            ("endpoint_bad_gateway", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::HtmlInterstitial => {
+            ("endpoint_html_interstitial", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::ProxyLocalhostTrap => {
+            ("endpoint_proxy_trap", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::TlsOrCertError => ("endpoint_tls_error", diag.failure_class.as_str()),
+        EndpointFailureClass::ConnectionRefused | EndpointFailureClass::DnsOrNetworkUnreachable => {
+            ("endpoint_unreachable", diag.failure_class.as_str())
+        }
+        EndpointFailureClass::Unknown => ("endpoint_preflight_failed", diag.failure_class.as_str()),
+    }
+}
+
+pub(crate) fn format_preflight_endpoint_error(
+    err: &impl std::fmt::Display,
+    diag: &crate::boot::env_doctor::EndpointDiagnostic,
+) -> String {
+    let (_, root_cause) = classify_preflight_endpoint_diagnostic(diag);
+    let root_detail =
+        if diag.failure_class == crate::boot::env_doctor::EndpointFailureClass::Healthy {
+            format!(
+                "initial preflight failed, follow-up probe succeeded: {}",
+                diag.detail
+            )
+        } else {
+            diag.detail.clone()
+        };
+    format!(
+        "{err}\nRoot cause: {root_cause} ({root_detail})\nRemediation: run `selfware guide --use lfm3 --yes` or `selfware boot --auto` to provision local inference, or `selfware llm-doctor` to diagnose."
+    )
+}
+
 /// Fail a headless run before it starts when nothing is listening on the
 /// configured endpoint. These are the unattended entry points (systemd timers,
 /// CI, batch files), where a dead local backend otherwise costs five streaming
@@ -602,7 +674,42 @@ fn is_structured_format(output_format: HeadlessOutputFormat) -> bool {
 /// The advisory goes to stderr: structured modes reserve stdout for the JSON
 /// result, so a human-oriented line there would corrupt it.
 pub(crate) async fn preflight_llm_endpoint(config: &Config) -> Result<()> {
-    let preflight = crate::llm_doctor::preflight_endpoint(config).await?;
+    let preflight = match crate::llm_doctor::preflight_endpoint(config).await {
+        Ok(preflight) => preflight,
+        Err(err) => {
+            let diag = crate::boot::env_doctor::diagnose_endpoint_live(
+                &config.endpoint,
+                Some(&config.model),
+                config.api_key.as_ref().map(|k| k.expose()),
+                false,
+                std::time::Duration::from_millis(1200),
+            )
+            .await;
+            let (error_kind, root_cause) = classify_preflight_endpoint_diagnostic(&diag);
+            let remediation = [
+                "selfware guide --use lfm3 --yes",
+                "selfware boot --auto",
+                "selfware llm-doctor",
+            ];
+            if crate::output::is_json_mode() {
+                let payload = serde_json::json!({
+                    "status": "error",
+                    "error_kind": error_kind,
+                    "endpoint": diag.endpoint,
+                    "model": config.model,
+                    "root_cause": root_cause,
+                    "detail": diag.detail,
+                    "message": err.to_string(),
+                    "remediation": remediation,
+                    "doctor_remediation": diag.remediation,
+                });
+                println!("{payload}");
+            }
+            return Err(anyhow::anyhow!(format_preflight_endpoint_error(
+                &err, &diag
+            )));
+        }
+    };
     if let Some(advisory) = preflight.advisory(config) {
         eprintln!("{advisory}");
     }
@@ -739,20 +846,27 @@ pub async fn run() -> Result<()> {
         original_cwd.as_deref(),
     );
 
-    // Change to working directory
+    // Change to working directory (skip for `Commands::Schedule`, which treats
+    // global `-C/--workdir` as the safety-validated schedule job target or context)
     if let Some(ref workdir) = cli.workdir {
-        std::env::set_current_dir(workdir)
-            .map_err(|e| anyhow::anyhow!("Cannot enter garden '{}': {}", workdir, e))?;
+        if !matches!(&cli.command, Some(Commands::Schedule { .. })) {
+            std::env::set_current_dir(workdir)
+                .map_err(|e| anyhow::anyhow!("Cannot enter garden '{}': {}", workdir, e))?;
 
-        // Machine-readable output (--output-format json/stream-json) must stay
-        // valid: the garden banner would precede the JSON object on stdout and
-        // break every json.load(stdout). Drop it like the other human headers.
-        if should_print_garden_banner(cli.quiet, cli.output_format) {
-            println!(
-                "{} Entering garden: {}",
-                Glyphs::sprout(),
-                workdir.as_str().path_local()
+            // Machine-readable output (--output-format json/stream-json) must stay
+            // valid: the garden banner would precede the JSON object on stdout and
+            // break every json.load(stdout). Drop it like the other human headers.
+            let access_json = matches!(
+                &cli.command,
+                Some(Commands::Access { command }) if access_cmd::access_command_wants_json(command)
             );
+            if should_print_garden_banner(cli.quiet, cli.output_format) && !access_json {
+                println!(
+                    "{} Entering garden: {}",
+                    Glyphs::sprout(),
+                    workdir.as_str().path_local()
+                );
+            }
         }
     }
 
@@ -804,11 +918,13 @@ pub async fn run() -> Result<()> {
     match &cli.command {
         Some(Commands::Tasks { limit, tree }) => {
             let log = crate::lifecycle::EventLog::default_location();
-            print!(
-                "{}",
-                crate::lifecycle::projection::tasks_command_output(&log, *limit, *tree)
-            );
-            return Ok(());
+            return match crate::lifecycle::projection::tasks_command_output(&log, *limit, *tree) {
+                Ok(out) => {
+                    print!("{out}");
+                    Ok(())
+                }
+                Err(msg) => Err(anyhow::anyhow!(msg)),
+            };
         }
         Some(Commands::Agents { limit }) => {
             let log = crate::lifecycle::EventLog::default_location();
@@ -823,16 +939,18 @@ pub async fn run() -> Result<()> {
             let alive = |pid: u32| {
                 crate::resources::driver::probe_pid(pid, None) != crate::resources::Probe::Gone
             };
-            print!(
-                "{}",
-                crate::lifecycle::projection::agents_command_output(
-                    &log,
-                    &unreleased,
-                    &alive,
-                    *limit
-                )
-            );
-            return Ok(());
+            return match crate::lifecycle::projection::agents_command_output(
+                &log,
+                &unreleased,
+                &alive,
+                *limit,
+            ) {
+                Ok(out) => {
+                    print!("{out}");
+                    Ok(())
+                }
+                Err(msg) => Err(anyhow::anyhow!(msg)),
+            };
         }
         Some(Commands::Task { command }) => {
             let log = crate::lifecycle::EventLog::default_location();
@@ -857,13 +975,7 @@ pub async fn run() -> Result<()> {
                     };
                 }
                 args::TaskCommands::Edit { id, description } => {
-                    let (records, _, read_errors) = log.read_all_detailed();
-                    if !read_errors.is_empty() {
-                        anyhow::bail!(
-                            "Failed to read lifecycle event log: {}",
-                            read_errors.join("; ")
-                        );
-                    }
+                    let records = log.read_all_strict().map_err(|m| anyhow::anyhow!(m))?;
                     let description_of = |task_id: &str| {
                         Agent::task_status(task_id).ok().map(|c| c.task_description)
                     };
@@ -884,13 +996,7 @@ pub async fn run() -> Result<()> {
                 args::TaskCommands::Resume { id } => (id, task_cmd::ControlVerb::Resume),
                 args::TaskCommands::Cancel { id } => (id, task_cmd::ControlVerb::Cancel),
             };
-            let (records, _, read_errors) = log.read_all_detailed();
-            if !read_errors.is_empty() {
-                anyhow::bail!(
-                    "Failed to read lifecycle event log: {}",
-                    read_errors.join("; ")
-                );
-            }
+            let records = log.read_all_strict().map_err(|m| anyhow::anyhow!(m))?;
             return match task_cmd::control_output(&records, &log, verb.0, verb.1, &alive) {
                 Ok(out) => {
                     print!("{out}");
@@ -1003,6 +1109,70 @@ pub async fn run() -> Result<()> {
     if let Some(Commands::Mobile { command }) = &cli.command {
         return mobile_cmd::run_mobile_command(command).await;
     }
+    if let Some(Commands::Access { command }) = &cli.command {
+        let json_global = matches!(
+            cli.output_format,
+            HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+        );
+        let env_config = std::env::var("SELFWARE_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let p = std::path::PathBuf::from(&s);
+                if p.is_relative() {
+                    original_cwd.as_deref().map(|c| c.join(&p)).unwrap_or(p)
+                } else {
+                    p
+                }
+            });
+        let access_cfg = if cli.config.is_some() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else if env_config.is_some() {
+            env_config
+        } else if cli.workdir.is_none() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        return access_cmd::run_access_command(command, access_cfg.as_deref(), json_global).await;
+    }
+    if let Some(Commands::Schedule { command }) = &cli.command {
+        let json_global = matches!(
+            cli.output_format,
+            HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+        );
+        let env_config = std::env::var("SELFWARE_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let p = std::path::PathBuf::from(&s);
+                if p.is_relative() {
+                    original_cwd.as_deref().map(|c| c.join(&p)).unwrap_or(p)
+                } else {
+                    p
+                }
+            });
+        let sched_cfg = if cli.config.is_some() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else if env_config.is_some() {
+            env_config
+        } else if cli.workdir.is_none() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        return schedule_cmd::run_schedule_command_with_sandbox(
+            command,
+            sched_cfg.as_deref(),
+            cli.workdir.as_deref(),
+            json_global,
+            cli.sandbox,
+            cli.sandbox_image.as_deref(),
+        )
+        .await;
+    }
     if let Some(Commands::Guide {
         models,
         tour,
@@ -1030,6 +1200,9 @@ pub async fn run() -> Result<()> {
         };
         return guide_cmd::run_guide_cli(opts, active_model.as_deref()).await;
     }
+    if let Some(Commands::Tools(tools_args)) = &cli.command {
+        return tools_cmd::run_tools_command(tools_args, cli.output_format).await;
+    }
 
     // Recovery must remain reachable even when the selected configuration
     // cannot be parsed or trusted. Load it only for the diagnostic branch.
@@ -1040,13 +1213,33 @@ pub async fn run() -> Result<()> {
         cards,
         bench,
         json,
+        schemas_json,
+        eval_sim,
+        model_path,
+        guide,
     }) = &cli.command
     {
+        if *schemas_json {
+            let schemas = crate::boot::chat::functiongemma_canonical_schemas_json();
+            if matches!(
+                cli.output_format,
+                HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+            ) {
+                println!("{}", serde_json::to_string(&schemas)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&schemas)?);
+            }
+            return Ok(());
+        }
+        if *eval_sim {
+            return crate::boot::sim::run_boot_env_sim_stdio().await;
+        }
         if *bench {
-            let report = crate::boot::bench::run_bootstrap_benchmark(
-                crate::boot::bench::BootstrapBenchConfig::for_host(),
-            )
-            .await;
+            let mut bench_cfg = crate::boot::bench::BootstrapBenchConfig::for_host();
+            if let Some(ref mp) = model_path {
+                bench_cfg.model_path = Some(mp.clone());
+            }
+            let report = crate::boot::bench::run_bootstrap_benchmark(bench_cfg).await;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1055,15 +1248,7 @@ pub async fn run() -> Result<()> {
                     crate::boot::bench::render_bootstrap_bench_report(&report)
                 );
             }
-            if report.axis1_hardware_status == crate::boot::bench::AxisStatus::Fail
-                || report.axis2_chaos_status == crate::boot::bench::AxisStatus::Fail
-            {
-                anyhow::bail!(
-                    "boot --bench: deterministic bootstrap checks failed (Axis 1: {}, Axis 2: {})",
-                    report.axis1_hardware_status.label(),
-                    report.axis2_chaos_status.label()
-                );
-            }
+            crate::boot::bench::ensure_bootstrap_bench_passed(&report)?;
             return Ok(());
         }
         if *cards {
@@ -1084,8 +1269,24 @@ pub async fn run() -> Result<()> {
             return Ok(());
         }
         if *auto {
-            crate::boot::wizard::run_boot_auto_for_path(config_path.map(std::path::PathBuf::from))
-                .await?;
+            crate::boot::wizard::run_boot_auto_for_path(
+                config_path.as_ref().map(std::path::PathBuf::from),
+            )
+            .await?;
+            if *guide {
+                let active_model = guide_cmd::peek_configured_model_id(config_path.as_deref());
+                let opts = guide_cmd::GuideCliOptions {
+                    models_only: false,
+                    tour_only: false,
+                    disk_only: false,
+                    clean_target: None,
+                    use_model: None,
+                    yes: false,
+                    json: *json,
+                    config_path: config_path.as_ref().map(std::path::PathBuf::from),
+                };
+                guide_cmd::run_guide_cli(opts, active_model.as_deref()).await?;
+            }
             return Ok(());
         }
         if *check {
@@ -1109,9 +1310,23 @@ pub async fn run() -> Result<()> {
             crate::boot::chat::run_boot_chat().await?;
         } else {
             crate::boot::wizard::run_boot_wizard_for_path(
-                config_path.map(std::path::PathBuf::from),
+                config_path.as_ref().map(std::path::PathBuf::from),
             )
             .await?;
+            if *guide {
+                let active_model = guide_cmd::peek_configured_model_id(config_path.as_deref());
+                let opts = guide_cmd::GuideCliOptions {
+                    models_only: false,
+                    tour_only: false,
+                    disk_only: false,
+                    clean_target: None,
+                    use_model: None,
+                    yes: false,
+                    json: *json,
+                    config_path: config_path.as_ref().map(std::path::PathBuf::from),
+                };
+                guide_cmd::run_guide_cli(opts, active_model.as_deref()).await?;
+            }
         }
         return Ok(());
     }
@@ -2679,6 +2894,17 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                     }
                                 }
                             }
+                            "guide" => {
+                                let active = agent.config().model.clone();
+                                let text = crate::cli::guide_cmd::guide_slash_text(
+                                    "models",
+                                    Some(&active),
+                                )
+                                .await;
+                                for line in text.lines() {
+                                    log_line(line.to_string());
+                                }
+                            }
                             "upgrade" => {
                                 let hw = crate::engine::probe_hardware();
                                 let rec = hw.recommended_cohort_model_id();
@@ -2709,6 +2935,19 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                 } else {
                                     default_upgrade_ctx
                                 };
+                                if let Some(spec) =
+                                    crate::boot::model::find_boot_model_spec(target_model)
+                                {
+                                    if let Err(err) =
+                                        crate::boot::model::ensure_download_disk_reserve(
+                                            spec,
+                                            &crate::boot::model::boot_dir(),
+                                        )
+                                    {
+                                        log_line(format!("⚠️ {err:#}"));
+                                        continue;
+                                    }
+                                }
                                 let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
                                 message: format!(
                                     "🦊 Upgrading local neural engine to `{target_model}` (ctx {requested_ctx})…"
@@ -2744,7 +2983,7 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                             std::time::Duration::from_millis(3000),
                                         )
                                         .await;
-                                    let Some(mut chosen) = probed else {
+                                    let Some(chosen) = probed else {
                                         if let Ok(mut state) = bridge_shared_state.lock() {
                                             state.connected = false;
                                         }
@@ -2753,20 +2992,33 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                         ));
                                         continue;
                                     };
-                                    chosen.model = target_model.to_string();
+                                    if !crate::boot::endpoint_scout::boot_model_ids_agree(
+                                        &chosen.model,
+                                        target_model,
+                                    ) {
+                                        if let Ok(mut state) = bridge_shared_state.lock() {
+                                            state.connected = false;
+                                        }
+                                        log_line(format!(
+                                            "⚠️ Model upgrade to `{target_model}` failed: `{url}` `/v1/models` served `{}` instead of `{target_model}`.",
+                                            chosen.model
+                                        ));
+                                        continue;
+                                    }
+                                    let served_model = chosen.model.clone();
                                     let ctx_len = chosen.context_length;
                                     let latency_ms = chosen.latency_ms;
                                     match agent.apply_scouted_endpoint(&chosen) {
                                         Ok(()) => {
                                             if let Ok(mut state) = bridge_shared_state.lock() {
-                                                state.model = target_model.to_string();
+                                                state.model = agent.config().model.clone();
                                                 state.connected = true;
                                             }
                                             let ctx_display = ctx_len
                                                 .map(|n| n.to_string())
                                                 .unwrap_or_else(|| "unknown".to_string());
                                             let summary = format!(
-                                                "✅ Upgraded local neural engine to `{target_model}` on `{url}` (ctx {ctx_display} · verified `/v1/models` in {latency_ms}ms)"
+                                                "✅ Upgraded local neural engine to `{served_model}` on `{url}` (ctx {ctx_display} · verified `/v1/models` in {latency_ms}ms)"
                                             );
                                             let _ = bridge_event_tx.send(
                                                 crate::ui::tui::TuiEvent::RunOutcome { summary },
@@ -2792,49 +3044,105 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                             }
                             _ if sub.starts_with("http://") || sub.starts_with("https://") => {
                                 let target_url = sub.trim();
+                                if crate::boot::chat::url_has_embedded_credentials(target_url) {
+                                    log_line(
+                                        "⚠️ Refused endpoint URL with embedded credentials; set `SELFWARE_API_KEY` instead."
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
+                                if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(
+                                    target_url,
+                                )
+                                .is_some()
+                                {
+                                    log_line(
+                                        "⚠️ Refused link-local, metadata, or zone-ID SSRF endpoint URL."
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
+                                let expected_model = agent.config().model.clone();
                                 let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
                                     target_url,
                                     "User Endpoint",
                                     None,
-                                    Some(&agent.config().model),
+                                    Some(&expected_model),
                                     Some(agent.config().context_length),
                                     None,
                                     std::time::Duration::from_millis(3000),
                                 )
                                 .await;
-                                let probe_verified = probed.is_some();
-                                let chosen = probed.unwrap_or(
-                                    crate::boot::endpoint_scout::ScoutedEndpoint {
-                                        provider: "User Endpoint".to_string(),
-                                        endpoint: target_url.to_string(),
-                                        model: agent.config().model.clone(),
-                                        context_length: Some(agent.config().context_length),
-                                        latency_ms: 0,
-                                        profile_name: None,
-                                    },
-                                );
+                                let chosen = match probed {
+                                    Some(chosen) => chosen,
+                                    None => {
+                                        if let Some(other) =
+                                            crate::boot::endpoint_scout::probe_openai_endpoint(
+                                                target_url,
+                                                "User Endpoint",
+                                                None,
+                                                None,
+                                                None,
+                                                None,
+                                                std::time::Duration::from_millis(1500),
+                                            )
+                                            .await
+                                        {
+                                            if crate::boot::endpoint_scout::boot_model_ids_agree(
+                                                &other.model,
+                                                &expected_model,
+                                            ) {
+                                                other
+                                            } else {
+                                                log_line(format!(
+                                                    "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
+                                                    crate::config::redact_endpoint(target_url),
+                                                    other.model,
+                                                    expected_model,
+                                                    crate::config::redact_endpoint(&agent.config().endpoint),
+                                                ));
+                                                continue;
+                                            }
+                                        } else {
+                                            log_line(format!(
+                                                "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint serving `{}` (active endpoint `{}` unchanged).",
+                                                crate::config::redact_endpoint(target_url),
+                                                expected_model,
+                                                crate::config::redact_endpoint(&agent.config().endpoint),
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                };
+                                if !crate::boot::endpoint_scout::boot_model_ids_agree(
+                                    &chosen.model,
+                                    &expected_model,
+                                ) {
+                                    log_line(format!(
+                                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
+                                        crate::config::redact_endpoint(target_url),
+                                        chosen.model,
+                                        expected_model,
+                                        crate::config::redact_endpoint(&agent.config().endpoint),
+                                    ));
+                                    continue;
+                                }
+                                let live_ctx = chosen.context_length;
+                                let latency_ms = chosen.latency_ms;
                                 match agent.apply_scouted_endpoint(&chosen) {
                                     Ok(()) => {
                                         if let Ok(mut state) = bridge_shared_state.lock() {
                                             state.model = agent.config().model.clone();
-                                            state.connected = probe_verified;
+                                            state.connected = true;
                                         }
-                                        let msg = if probe_verified {
-                                            format!(
-                                            "🦊 Switched session endpoint to `{}` (model `{}` · ctx {} · verified via `/models` in {}ms)",
+                                        let ctx_display = live_ctx
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_else(|| "unknown".to_string());
+                                        let msg = format!(
+                                            "🦊 Switched session endpoint to `{}` (model `{}` · ctx {ctx_display} · verified via `/models` in {latency_ms}ms)",
                                             crate::config::redact_endpoint(&agent.config().endpoint),
                                             agent.config().model,
-                                            agent.config().context_length,
-                                            chosen.latency_ms
-                                        )
-                                        } else {
-                                            format!(
-                                            "⚠️ Switched session endpoint to `{}` (model `{}` · ctx {}) — warning: `/models` probe did not respond",
-                                            crate::config::redact_endpoint(&agent.config().endpoint),
-                                            agent.config().model,
-                                            agent.config().context_length
-                                        )
-                                        };
+                                        );
                                         let _ = bridge_event_tx.send(
                                             crate::ui::tui::TuiEvent::RunOutcome { summary: msg },
                                         );
@@ -3741,9 +4049,17 @@ async fn handle_command(
             crate::safety::killswitch::check_killswitch(None)?;
             let mut config = config;
             apply_interactive_default_yolo(&mut config);
+            let offline_preflight_err = crate::llm_doctor::preflight_endpoint(&config).await.err();
             // The REPL prints the one (compact) welcome itself; the workshop
             // banner + greeting here made two greetings back to back.
             let mut agent = Agent::new(config).await?;
+            if let Some(preflight_err) = offline_preflight_err {
+                if !quiet {
+                    eprintln!(
+                        "⚠️ Offline endpoint ({preflight_err}). Run `selfware guide --use lfm3 --yes` or `selfware boot --auto` to provision a local inference model, or type `/endpoint recover` inside chat."
+                    );
+                }
+            }
             // Resume named session if --resume-session was provided
             if let Some(ref session_name) = resume_session {
                 resume_named_session_or_bail(
@@ -5222,9 +5538,12 @@ max_recovery_attempts = 3
         Commands::Engine { .. }
         | Commands::Models { .. }
         | Commands::Mobile { .. }
-        | Commands::Guide { .. } => {
+        | Commands::Access { .. }
+        | Commands::Schedule { .. }
+        | Commands::Guide { .. }
+        | Commands::Tools(_) => {
             unreachable!(
-                "engine, models, mobile, and guide commands are handled before Config::load"
+                "engine, models, mobile, access, schedule, guide, and tools commands are handled before Config::load"
             );
         }
 
@@ -5376,22 +5695,66 @@ fn render_graph_output(
     rendered: &str,
 ) -> String {
     let focus_line = focus
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| format!("Focus: {}\n", value))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let safe_value = value.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
+            if summary.focus_matched {
+                format!("Focus: {safe_value}\n")
+            } else {
+                format!("Focus: {safe_value} (no matching nodes found)\n")
+            }
+        })
         .unwrap_or_default();
 
+    let is_truncated = summary.truncated || summary.omitted_nodes > 0;
+    let nodes_display = if is_truncated {
+        if summary.omitted_nodes > 0 {
+            format!(
+                "{} (partial, {} omitted)",
+                summary.node_count, summary.omitted_nodes
+            )
+        } else {
+            format!("{} (partial)", summary.node_count)
+        }
+    } else {
+        summary.node_count.to_string()
+    };
+    let files_display = if is_truncated {
+        format!("{} (partial)", summary.file_count)
+    } else {
+        summary.file_count.to_string()
+    };
+    let cycles_display = if summary.cycles_partial {
+        format!(">={} (partial, cycle cap reached)", summary.cycle_count)
+    } else if is_truncated {
+        format!(">={} (partial, graph truncated)", summary.cycle_count)
+    } else {
+        summary.cycle_count.to_string()
+    };
+
+    let completeness_line = if is_truncated || summary.cycles_partial {
+        format!(
+            "Warning: incomplete graph output — truncated: {} | omitted_nodes: {} | cycles_partial: {}\n",
+            is_truncated, summary.omitted_nodes, summary.cycles_partial
+        )
+    } else {
+        String::new()
+    };
+
     let summary_text = format!(
-        "Workspace Graph: {}\n{}Nodes: {} | Edges: {} | Files: {} | Functions: {} | Types: {} | Imports: {} | Type deps: {} | Cycles: {}\n",
+        "Workspace Graph: {}\n{}Nodes: {} | Edges: {} | Files: {} | Functions: {} | Types: {} | Imports: {} | Type deps: {} | Cycles: {}\n{}",
         graph_name,
         focus_line,
-        summary.node_count,
+        nodes_display,
         summary.edge_count,
-        summary.file_count,
+        files_display,
         summary.function_count,
         summary.type_count,
         summary.import_edges,
         summary.dependency_edges,
-        summary.cycle_count,
+        cycles_display,
+        completeness_line,
     );
 
     match format {
@@ -5413,6 +5776,7 @@ pub(crate) fn slash_help_text() -> String {
         "  /compact         — compress context now (structured summary pass)",
         "  /cost            — token totals and cost (when the endpoint bills)",
         "  /model [name]    — show current model/endpoint; with a name, hot-switch the session model",
+        "  /endpoint [cmd]  — diagnose endpoint (`status`), auto-recover (`recover`), or model guide (`guide`)",
         "  /yolo [mode]     — autonomous mode (`on|off|safe|sandbox|full|unattended|status`; Ctrl+Y in TUI)",
         "  /mode [mode]     — cycle or set execution mode (normal|auto-edit|yolo|daemon)",
         "  /queue [cmd]     — list, clear, drop, or add messages queued while agent is running",
@@ -5518,6 +5882,7 @@ pub(crate) struct Attachment {
 /// Truncate `content` on line boundaries (falling back to char boundaries for
 /// single oversized lines) so the returned text measures at most `max_tokens`
 /// via `estimate_content_tokens`. Returns `(kept, shown_lines, total_lines, truncated)`.
+#[allow(dead_code)]
 pub(crate) fn truncate_attachment_to_tokens(
     content: &str,
     max_tokens: usize,
@@ -5614,6 +5979,158 @@ pub(crate) fn validate_attachment_file_path(
     std::fs::metadata(anchored).is_ok_and(|m| m.is_file())
 }
 
+/// Render one attachment into its `<attached-file ...>...</attached-file>` block.
+pub(crate) fn render_single_attachment(attachment: &Attachment) -> String {
+    let safe_path = attachment
+        .path
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace(['\r', '\n'], " ");
+    let attrs = if attachment.truncated {
+        format!(
+            " truncated=\"true\" shown_lines=\"{}\" total_lines=\"{}\"",
+            attachment.shown_lines, attachment.total_lines
+        )
+    } else {
+        format!(
+            " shown_lines=\"{}\" total_lines=\"{}\"",
+            attachment.shown_lines, attachment.total_lines
+        )
+    };
+    let trunc_footer = if attachment.truncated {
+        format!(
+            "\n...[truncated: shown {} of {} lines to fit context budget]",
+            attachment.shown_lines, attachment.total_lines
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\n<attached-file path=\"{safe_path}\"{attrs}>\n{}{trunc_footer}\n</attached-file>",
+        attachment.content
+    )
+}
+
+/// Fit a single attachment (`path`, `escaped_content`) into `remaining_tokens`
+/// by measuring the full rendered `<attached-file>` envelope (including any
+/// truncation footer) and cumulative `rendered_so_far + block` against
+/// `max_tokens` (`AGENTS.md` Rule 4). Returns `None` when `remaining_tokens`
+/// cannot even hold a 0-line `<attached-file>` wrapper.
+fn fit_attachment_to_budget(
+    path: &str,
+    escaped_content: &str,
+    rendered_so_far: &str,
+    remaining_tokens: usize,
+    max_tokens: usize,
+) -> Option<(Attachment, String)> {
+    use crate::token_count::estimate_content_tokens;
+
+    if remaining_tokens == 0 || max_tokens == 0 {
+        return None;
+    }
+
+    let fits_budget = |rendered_block: &str| -> bool {
+        let block_tokens = estimate_content_tokens(rendered_block);
+        if block_tokens > remaining_tokens {
+            return false;
+        }
+        if rendered_so_far.is_empty() {
+            block_tokens <= max_tokens
+        } else {
+            let mut combined = String::with_capacity(rendered_so_far.len() + rendered_block.len());
+            combined.push_str(rendered_so_far);
+            combined.push_str(rendered_block);
+            estimate_content_tokens(&combined) <= max_tokens
+        }
+    };
+
+    let lines: Vec<&str> = escaped_content.lines().collect();
+    let full_lines = if escaped_content.is_empty() {
+        0
+    } else {
+        lines.len()
+    };
+
+    let full = Attachment {
+        path: path.to_string(),
+        content: escaped_content.to_string(),
+        truncated: false,
+        shown_lines: full_lines,
+        total_lines: full_lines,
+    };
+    let full_rendered = render_single_attachment(&full);
+    if fits_budget(&full_rendered) {
+        return Some((full, full_rendered));
+    }
+    if escaped_content.is_empty() {
+        return None;
+    }
+
+    let total_lines = lines.len().max(1);
+    let zero_line = Attachment {
+        path: path.to_string(),
+        content: String::new(),
+        truncated: true,
+        shown_lines: 0,
+        total_lines,
+    };
+    let zero_rendered = render_single_attachment(&zero_line);
+    if !fits_budget(&zero_rendered) {
+        return None;
+    }
+
+    // Binary-search whole lines `1..=lines.len()` against the full rendered block.
+    let mut lo = 1usize;
+    let mut hi = lines.len();
+    let mut best: Option<(Attachment, String)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = Attachment {
+            path: path.to_string(),
+            content: lines[..mid].join("\n"),
+            truncated: true,
+            shown_lines: mid,
+            total_lines,
+        };
+        let rendered = render_single_attachment(&cand);
+        if fits_budget(&rendered) {
+            best = Some((cand, rendered));
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if let Some(found) = best {
+        return Some(found);
+    }
+
+    // Single line exceeded budget: binary-search UTF-8 chars on line 1.
+    let chars: Vec<char> = escaped_content.chars().collect();
+    let mut c_lo = 1usize;
+    let mut c_hi = chars.len();
+    let mut best_chars: Option<(Attachment, String)> = None;
+    while c_lo <= c_hi {
+        let mid = c_lo + (c_hi - c_lo) / 2;
+        let cand = Attachment {
+            path: path.to_string(),
+            content: chars[..mid].iter().collect(),
+            truncated: true,
+            shown_lines: 1,
+            total_lines,
+        };
+        let rendered = render_single_attachment(&cand);
+        if fits_budget(&rendered) {
+            best_chars = Some((cand, rendered));
+            c_lo = mid + 1;
+        } else {
+            c_hi = mid - 1;
+        }
+    }
+    best_chars.or(Some((zero_line, zero_rendered)))
+}
+
 /// Extract `@path` attachments against an explicit `workspace_root`, `safety`
 /// policy, and measured `max_tokens` budget.
 pub(crate) fn expand_attachments_in_root(
@@ -5625,8 +6142,12 @@ pub(crate) fn expand_attachments_in_root(
     use crate::token_count::estimate_content_tokens;
 
     let mut out = Vec::new();
+    let mut rendered_so_far = String::new();
     let mut remaining_tokens = max_tokens;
     for token in input.split_whitespace() {
+        if remaining_tokens == 0 {
+            break;
+        }
         let Some(raw) = token.strip_prefix('@') else {
             continue;
         };
@@ -5658,17 +6179,22 @@ pub(crate) fn expand_attachments_in_root(
         )
         .content;
         let escaped = escape_attached_file_body(&sanitized);
-        let (content, shown_lines, total_lines, truncated) =
-            truncate_attachment_to_tokens(&escaped, remaining_tokens);
-        let used = estimate_content_tokens(&content);
-        remaining_tokens = remaining_tokens.saturating_sub(used);
-        out.push(Attachment {
-            path: raw.to_string(),
-            content,
-            truncated,
-            shown_lines,
-            total_lines,
-        });
+        let Some((attachment, rendered_block)) = fit_attachment_to_budget(
+            raw,
+            &escaped,
+            &rendered_so_far,
+            remaining_tokens,
+            max_tokens,
+        ) else {
+            continue;
+        };
+        let block_tokens = estimate_content_tokens(&rendered_block);
+        rendered_so_far.push_str(&rendered_block);
+        let cumulative_tokens = estimate_content_tokens(&rendered_so_far);
+        let after_block = remaining_tokens.saturating_sub(block_tokens);
+        let after_cumulative = max_tokens.saturating_sub(cumulative_tokens);
+        remaining_tokens = after_block.min(after_cumulative);
+        out.push(attachment);
     }
     out
 }
@@ -5688,36 +6214,7 @@ pub(crate) fn expand_attachments_for_agent(
 pub(crate) fn render_attachments(attachments: &[Attachment]) -> String {
     let mut out = String::new();
     for attachment in attachments {
-        let safe_path = attachment
-            .path
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace(['\r', '\n'], " ");
-        let attrs = if attachment.truncated {
-            format!(
-                " truncated=\"true\" shown_lines=\"{}\" total_lines=\"{}\"",
-                attachment.shown_lines, attachment.total_lines
-            )
-        } else {
-            format!(
-                " shown_lines=\"{}\" total_lines=\"{}\"",
-                attachment.shown_lines, attachment.total_lines
-            )
-        };
-        let trunc_footer = if attachment.truncated {
-            format!(
-                "\n...[truncated: shown {} of {} lines to fit context budget]",
-                attachment.shown_lines, attachment.total_lines
-            )
-        } else {
-            String::new()
-        };
-        out.push_str(&format!(
-            "\n\n<attached-file path=\"{safe_path}\"{attrs}>\n{}{trunc_footer}\n</attached-file>",
-            attachment.content
-        ));
+        out.push_str(&render_single_attachment(attachment));
     }
     out
 }
@@ -6908,5 +7405,201 @@ mod rollback_and_probe_tests {
         assert_eq!(parsed.sandbox_image.as_deref(), Some("rust:1.85-slim"));
         assert!(parsed.allow_destructive);
         assert!(parsed.unattended);
+    }
+
+    #[test]
+    fn classify_preflight_endpoint_diagnostic_reports_honest_error_kind_and_never_root_cause_healthy(
+    ) {
+        use crate::boot::env_doctor::{EndpointDiagnostic, EndpointFailureClass};
+
+        let make_diag = |reachable: bool, failure_class: EndpointFailureClass, detail: &str| {
+            EndpointDiagnostic {
+                endpoint: "http://127.0.0.1:8787/v1".to_string(),
+                reachable,
+                failure_class,
+                http_status: reachable.then_some(200),
+                served_models: Vec::new(),
+                latency_ms: Some(4),
+                detail: detail.to_string(),
+                remediation: None,
+            }
+        };
+
+        let stub = make_diag(true, EndpointFailureClass::StubNotNeural, "stub server");
+        assert_eq!(
+            super::classify_preflight_endpoint_diagnostic(&stub),
+            ("endpoint_stub_not_neural", "stub_not_neural")
+        );
+
+        let auth = make_diag(true, EndpointFailureClass::AuthUnauthorized, "HTTP 401");
+        assert_eq!(
+            super::classify_preflight_endpoint_diagnostic(&auth),
+            ("endpoint_auth_error", "auth_unauthorized")
+        );
+
+        let mismatch = make_diag(true, EndpointFailureClass::ModelMismatch, "missing model");
+        assert_eq!(
+            super::classify_preflight_endpoint_diagnostic(&mismatch),
+            ("endpoint_model_mismatch", "model_mismatch")
+        );
+
+        let refused = make_diag(false, EndpointFailureClass::ConnectionRefused, "refused");
+        assert_eq!(
+            super::classify_preflight_endpoint_diagnostic(&refused),
+            ("endpoint_unreachable", "connection_refused")
+        );
+
+        let healthy = make_diag(
+            true,
+            EndpointFailureClass::Healthy,
+            "Endpoint healthy (1 model(s) served).",
+        );
+        assert_eq!(
+            super::classify_preflight_endpoint_diagnostic(&healthy),
+            ("endpoint_preflight_failed", "transient_preflight_failure")
+        );
+        let err_text = super::format_preflight_endpoint_error(&"initial timeout", &healthy);
+        assert!(
+            !err_text.contains("Root cause: healthy"),
+            "must never emit contradictory Root cause: healthy: {err_text}"
+        );
+        assert!(
+            err_text.contains("transient_preflight_failure"),
+            "{err_text}"
+        );
+    }
+
+    #[test]
+    fn expand_attachments_measures_full_attached_file_wrapper_and_omits_overflow_blocks() {
+        use crate::token_count::estimate_content_tokens;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        for name in ["first.rs", "second.rs", "third.rs"] {
+            let body: String = (1..=120)
+                .map(|i| format!("pub fn helper_{i:03}() -> usize {{ {i} }}\n"))
+                .collect();
+            std::fs::write(temp.path().join(name), body).expect("write source");
+        }
+
+        // Tiny budget (12 tokens) that cannot hold even a single 0-line `<attached-file>` wrapper:
+        // must omit all blocks rather than emitting unmeasured wrappers past max_tokens!
+        let none_fit = super::expand_attachments_in_root(
+            "@first.rs @second.rs",
+            temp.path(),
+            &crate::config::SafetyConfig::default(),
+            12,
+        );
+        assert!(
+            none_fit.is_empty(),
+            "budget smaller than 0-line wrapper must emit 0 attachments, got {none_fit:?}"
+        );
+
+        // Tight budget (90 tokens) with 3 large files: first file fits (truncated with wrapper + footer),
+        // remaining budget cannot fit second/third wrappers so they are omitted and total rendered <= 90!
+        let max_tokens = 90;
+        let fitted = super::expand_attachments_in_root(
+            "@first.rs @second.rs @third.rs",
+            temp.path(),
+            &crate::config::SafetyConfig::default(),
+            max_tokens,
+        );
+        assert_eq!(
+            fitted.len(),
+            1,
+            "overflowing trailing attachments must be omitted once remaining_tokens cannot hold wrapper: {fitted:?}"
+        );
+        let rendered = super::render_attachments(&fitted);
+        let measured = estimate_content_tokens(&rendered);
+        assert!(
+            measured <= max_tokens,
+            "full rendered `<attached-file>` block ({measured} tokens) exceeded max_tokens ({max_tokens}):\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn render_graph_output_reports_partial_cycles_truncation_and_omitted_nodes_across_all_formats()
+    {
+        use super::GraphFormat;
+        use crate::analysis::workspace_graph::WorkspaceGraphSummary;
+
+        let all_formats = [
+            GraphFormat::Ascii,
+            GraphFormat::Mermaid,
+            GraphFormat::Dot,
+            GraphFormat::Json,
+            GraphFormat::Plantuml,
+        ];
+
+        let complete = WorkspaceGraphSummary {
+            node_count: 10,
+            edge_count: 12,
+            file_count: 3,
+            function_count: 5,
+            type_count: 2,
+            import_edges: 4,
+            dependency_edges: 3,
+            contains_edges: 5,
+            cycle_count: 2,
+            cycles_partial: false,
+            focus_matched: true,
+            truncated: false,
+            omitted_nodes: 0,
+        };
+        for fmt in all_formats {
+            let out = super::render_graph_output("demo", None, &complete, fmt, "BODY");
+            assert!(out.contains("Cycles: 2\n"), "{fmt:?}: {out}");
+            assert!(
+                !out.contains("Warning: incomplete graph output"),
+                "{fmt:?}: {out}"
+            );
+        }
+
+        let partial_cycles = WorkspaceGraphSummary {
+            cycle_count: 1000,
+            cycles_partial: true,
+            ..complete.clone()
+        };
+        for fmt in all_formats {
+            let out = super::render_graph_output("demo", None, &partial_cycles, fmt, "BODY");
+            assert!(
+                out.contains("Cycles: >=1000 (partial, cycle cap reached)"),
+                "must never present capped cycle count as exact ({fmt:?}):\n{out}"
+            );
+            assert!(
+                !out.contains("Cycles: 1000\n"),
+                "exact cycle count forbidden when cycles_partial=true ({fmt:?}):\n{out}"
+            );
+            assert!(
+                out.contains("cycles_partial: true") && out.contains("omitted_nodes: 0"),
+                "status line must appear for every GraphFormat ({fmt:?}):\n{out}"
+            );
+        }
+
+        let truncated_and_partial = WorkspaceGraphSummary {
+            truncated: true,
+            omitted_nodes: 7,
+            cycle_count: 1000,
+            cycles_partial: true,
+            ..complete
+        };
+        for fmt in all_formats {
+            let out = super::render_graph_output(
+                "demo",
+                Some("missing_sym"),
+                &WorkspaceGraphSummary {
+                    focus_matched: false,
+                    ..truncated_and_partial.clone()
+                },
+                fmt,
+                "BODY",
+            );
+            assert!(
+                out.contains("truncated: true")
+                    && out.contains("omitted_nodes: 7")
+                    && out.contains("cycles_partial: true")
+                    && out.contains("Cycles: >=1000 (partial, cycle cap reached)"),
+                "every GraphFormat ({fmt:?}) must surface truncated, omitted_nodes, and cycles_partial:\n{out}"
+            );
+        }
     }
 }

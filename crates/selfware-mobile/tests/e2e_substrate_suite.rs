@@ -3403,8 +3403,9 @@ fn t1_f10_01_synthesize_micro_app_all_template_presets() {
 /// 19-byte `master_detail_split`) without buffer truncation or fail-open steps.
 #[test]
 fn t1_f10_03_and_t2_f10_02_grammar_mask_supports_grid_layout_template_and_wrap() {
-    assert_eq!(ALLOWED_UI_NODE_TYPES.len(), 25);
-    assert!(ALLOWED_UI_NODE_TYPES.contains(&"Grid"));
+    assert_eq!(ALLOWED_UI_NODE_TYPES.len(), 27);
+    assert_eq!(selfware_mobile::CANONICAL_UI_NODE_TYPES.len(), 28);
+    assert!(selfware_mobile::CANONICAL_UI_NODE_TYPES.contains(&"Grid"));
     assert_eq!(ALLOWED_LAYOUT_TEMPLATES.len(), 6);
 
     let extras = [

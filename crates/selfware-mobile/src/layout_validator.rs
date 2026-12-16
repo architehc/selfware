@@ -1142,6 +1142,36 @@ fn audit_ui_node_recursive(node: &UiNode, depth: usize, ctx: &mut StaticTreeAudi
         } => {
             require_non_empty_label(ctx, id, "placeholder", placeholder);
         }
+        UiNode::SuggestionChips {
+            id,
+            title,
+            source_key,
+            ..
+        } => {
+            if let Some(t) = title {
+                require_non_empty_label(ctx, id, "title", t);
+            } else {
+                require_non_empty_label(ctx, id, "source_key", source_key);
+            }
+        }
+        UiNode::KanbanBoard {
+            id,
+            title,
+            collection,
+            ..
+        }
+        | UiNode::FlashcardDeck {
+            id,
+            title,
+            collection,
+            ..
+        } => {
+            if let Some(t) = title {
+                require_non_empty_label(ctx, id, "title", t);
+            } else {
+                require_non_empty_label(ctx, id, "collection", collection);
+            }
+        }
         UiNode::TabGroup { id, tabs, .. } => {
             if tabs.is_empty() {
                 ctx.violations.push(LayoutViolation {

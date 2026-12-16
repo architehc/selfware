@@ -777,11 +777,13 @@ fn test_load_estimate_struct() {
     let est = LoadEstimate {
         fits: true,
         estimated_tokens: 1000,
+        used_fallback: false,
         usage_pct: 0.5,
         current_total: 5000,
         budget: 10000,
     };
     assert!(est.fits);
+    assert!(!est.used_fallback);
     assert_eq!(est.estimated_tokens, 1000);
 }
 
@@ -936,4 +938,374 @@ async fn test_recommend_context_promotes_an_explicit_filename() {
         .promote
         .iter()
         .any(|suggestion| suggestion.path == Path::new("src/agent/unrelated.rs")));
+}
+
+#[tokio::test]
+async fn test_can_load_and_focus_never_report_fit_or_compress_on_unreadable_file() {
+    let mut map = ContextMap::new(100_000, 0.75, 0.20, 0.05);
+    // Register a resident file at L3 so we can observe any unwanted compression.
+    map.register_tree_entry("resident.rs".into(), 100);
+    map.load_full(Path::new("resident.rs"), code_with_token_floor(500));
+
+    // Register a path that does NOT exist on disk (even with file_size == 0).
+    map.register_tree_entry("missing_unreadable_target.rs".into(), 0);
+    let tokens_before = map.total_tokens();
+    let full_est = map
+        .can_load(Path::new("missing_unreadable_target.rs"), ContextMode::Full)
+        .await;
+    assert!(
+        full_est.used_fallback,
+        "unreadable file must flag used_fallback"
+    );
+    assert!(
+        !full_est.fits,
+        "unreadable file must NEVER report LoadEstimate.fits = true even under ample budget"
+    );
+    assert_eq!(
+        (full_est.usage_pct * full_est.budget as f32).round() as usize,
+        tokens_before,
+        "fallback heuristic must not be added to measured totals"
+    );
+
+    let lite_est = map
+        .can_load(Path::new("missing_unreadable_target.rs"), ContextMode::Lite)
+        .await;
+    assert!(lite_est.used_fallback);
+    assert!(!lite_est.fits);
+
+    let map_est = map
+        .can_load(Path::new("missing_unreadable_target.rs"), ContextMode::Map)
+        .await;
+    assert!(
+        map_est.used_fallback,
+        "ContextMode::Map on missing/unreadable file must flag used_fallback"
+    );
+    assert!(
+        !map_est.fits,
+        "ContextMode::Map on missing/unreadable file must force fits = false"
+    );
+
+    let unreg_map_est = map
+        .can_load(
+            Path::new("unregistered_missing_target.rs"),
+            ContextMode::Map,
+        )
+        .await;
+    assert!(unreg_map_est.used_fallback);
+    assert!(!unreg_map_est.fits);
+
+    // Readable regular file on disk reports measured row cost with used_fallback = false;
+    // hard-linked regular file is rejected by read_to_string_capped and sets used_fallback = true.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let readable_short = tmp.path().join("ok.rs");
+    let mut long_dir = tmp.path().to_path_buf();
+    for i in 0..10 {
+        long_dir.push(format!("nested_module_segment_{i}"));
+    }
+    std::fs::create_dir_all(&long_dir).expect("create long_dir");
+    let readable_long = long_dir.join("ok.rs");
+    std::fs::write(&readable_short, "pub fn ok() {}\n").expect("write short");
+    std::fs::write(&readable_long, "pub fn ok() {}\n").expect("write long");
+
+    let short_map_est = map.can_load(&readable_short, ContextMode::Map).await;
+    let long_map_est = map.can_load(&readable_long, ContextMode::Map).await;
+    assert!(!short_map_est.used_fallback);
+    assert!(short_map_est.fits);
+    assert_eq!(
+        short_map_est.estimated_tokens,
+        ContextMap::measure_tree_row_tokens(&readable_short, "pub fn ok() {}\n".len() as u64)
+    );
+    assert!(!long_map_est.used_fallback);
+    assert!(long_map_est.fits);
+    assert!(
+        long_map_est.estimated_tokens > short_map_est.estimated_tokens,
+        "longer path row ({}) must measure strictly more tokens than shorter path row ({})",
+        long_map_est.estimated_tokens,
+        short_map_est.estimated_tokens
+    );
+
+    #[cfg(unix)]
+    {
+        let hard_link = tmp.path().join("hardlinked_ok.rs");
+        std::fs::hard_link(&readable_short, &hard_link).expect("hard_link");
+        let hardlink_map_est = map.can_load(&hard_link, ContextMode::Map).await;
+        assert!(
+            hardlink_map_est.used_fallback,
+            "multiply-linked file must set used_fallback = true in ContextMode::Map"
+        );
+        assert!(!hardlink_map_est.fits);
+    }
+
+    // `focus_on_query` must neither promote nor compress resident files from a fallback number.
+    let promoted = map.focus_on_query("missing_unreadable_target", 5).await;
+    assert!(
+        promoted.is_empty(),
+        "unreadable file without cached measurement must not be promoted: {promoted:?}"
+    );
+    assert_eq!(map.total_tokens(), tokens_before);
+    assert_eq!(
+        map.level_of(Path::new("resident.rs")),
+        Some(ContextMode::Full)
+    );
+}
+
+#[test]
+fn test_total_tokens_matches_stats_sum_across_unregistered_loads_and_cost_increasing_evictions() {
+    // R2-49B sign-off: replaces hardcoded L1 = 10 assertion with exact measured
+    // rendered-row cost (`ContextMap::measure_tree_row_tokens`) while preserving
+    // all `total_tokens() == stats_sum` and cost-increasing eviction invariants.
+    let assert_sum = |map: &ContextMap| {
+        let s = map.stats();
+        assert_eq!(
+            map.total_tokens(),
+            s.l1_tokens + s.l2_tokens + s.l3_tokens,
+            "total_tokens ({}) diverged from L1+L2+L3 sum ({}+{}+{})",
+            map.total_tokens(),
+            s.l1_tokens,
+            s.l2_tokens,
+            s.l3_tokens
+        );
+    };
+
+    let mut map = ContextMap::new(100_000, 0.75, 0.20, 0.05);
+    let registered_l1 = ContextMap::measure_tree_row_tokens(Path::new("registered.rs"), 128);
+    map.register_tree_entry("registered.rs".into(), 128);
+    assert_eq!(map.total_tokens(), registered_l1);
+    assert_sum(&map);
+
+    // Unregistered load_skeleton must NOT steal L1 tokens from registered.rs.
+    map.load_skeleton(
+        Path::new("unreg_skel.rs"),
+        FileSkeleton {
+            path: "unreg_skel.rs".into(),
+            items: vec![],
+            token_count: 25,
+        },
+    );
+    assert_eq!(map.total_tokens(), registered_l1 + 25);
+    assert_sum(&map);
+
+    // Unregistered load_full with tiny (1-token) content smaller than its measured L1 row.
+    let tiny_l1 = ContextMap::measure_tree_row_tokens(Path::new("tiny.rs"), 1);
+    assert!(
+        estimate_content_tokens("x") < tiny_l1,
+        "precondition: 1-byte body must cost fewer tokens than its rendered L1 row"
+    );
+    map.load_full(Path::new("tiny.rs"), "x".into());
+    assert_sum(&map);
+
+    // Unregistered add_external_context must NOT steal L1 tokens either.
+    map.add_external_context("web-hit", "result snippet".into(), "search");
+    assert_sum(&map);
+
+    // Downgrade where skeleton_cost > full_cost (tiny body, larger skeleton header).
+    map.load_skeleton(
+        Path::new("header_heavy.rs"),
+        FileSkeleton {
+            path: "header_heavy.rs".into(),
+            items: vec![],
+            token_count: 40,
+        },
+    );
+    map.load_full(Path::new("header_heavy.rs"), "fn a() {}".into());
+    assert_sum(&map);
+    let before_downgrade_total = map.total_tokens();
+    let freed_downgrade = map.downgrade_to_skeleton(Path::new("header_heavy.rs"));
+    assert_eq!(freed_downgrade, 0);
+    assert_eq!(
+        map.total_tokens(),
+        before_downgrade_total,
+        "cost-increasing downgrade must never raise total_tokens"
+    );
+    assert_sum(&map);
+
+    // Cost-increasing eviction (tree_cost > old_cost) is refused so eviction never raises total_tokens.
+    let before_evict_total = map.total_tokens();
+    let freed_evict = map.evict_to_tree(Path::new("tiny.rs"));
+    assert_eq!(freed_evict, 0);
+    assert_eq!(
+        map.total_tokens(),
+        before_evict_total,
+        "cost-increasing evict_to_tree must never raise total_tokens"
+    );
+    assert_eq!(map.level_of(Path::new("tiny.rs")), Some(ContextMode::Full));
+    assert_eq!(map.stats().l1_tokens, registered_l1);
+    assert_sum(&map);
+
+    // Equal-cost eviction (tree_cost == old_cost) transitions Lite → Map with freed == 0 and unchanged total.
+    let eq_l1 = ContextMap::measure_tree_row_tokens(Path::new("equal_cost.rs"), 64);
+    map.register_tree_entry("equal_cost.rs".into(), 64);
+    map.load_skeleton(
+        Path::new("equal_cost.rs"),
+        FileSkeleton {
+            path: "equal_cost.rs".into(),
+            items: vec![],
+            token_count: eq_l1,
+        },
+    );
+    let before_eq_evict = map.total_tokens();
+    assert_eq!(map.evict_to_tree(Path::new("equal_cost.rs")), 0);
+    assert_eq!(
+        map.level_of(Path::new("equal_cost.rs")),
+        Some(ContextMode::Map)
+    );
+    assert_eq!(map.total_tokens(), before_eq_evict);
+    assert_eq!(map.stats().l1_tokens, registered_l1 + eq_l1);
+    assert_sum(&map);
+
+    // Evict a larger L3 file with a long path and confirm exact measured L1 row charge.
+    let long_path = PathBuf::from(format!("src/{}/module.rs", "deep_component_".repeat(8)));
+    let body = code_with_token_floor(120);
+    let body_tokens = estimate_content_tokens(&body);
+    let long_l1 = ContextMap::measure_tree_row_tokens(&long_path, body.len() as u64);
+    assert!(long_l1 > tiny_l1);
+    map.register_tree_entry(long_path.clone(), body.len() as u64);
+    map.load_full(&long_path, body);
+    assert_sum(&map);
+    let freed_long = map.evict_to_tree(&long_path);
+    assert_eq!(freed_long, body_tokens - long_l1);
+    assert_eq!(map.stats().l1_tokens, registered_l1 + eq_l1 + long_l1);
+    assert_sum(&map);
+}
+
+#[test]
+fn test_render_tree_within_never_exceeds_budget_across_tiny_budgets_and_long_row_zero() {
+    let mut map = ContextMap::new(100_000, 0.75, 0.20, 0.05);
+    map.register_tree_entry("src/main.rs".into(), 1024);
+    map.register_tree_entry("src/lib.rs".into(), 512);
+    map.register_tree_entry("src/agent/context_map.rs".into(), 4096);
+    map.load_full(Path::new("src/main.rs"), "fn main() {}\n".into());
+
+    for budget in [0usize, 1, 2, 5, 15, 30, 60, 120, 250] {
+        let rendered = map.render_tree_within(budget);
+        let tokens = estimate_content_tokens(&rendered);
+        if budget == 0 {
+            assert!(rendered.is_empty(), "budget 0 must render empty string");
+        }
+        assert!(
+            tokens <= budget,
+            "render_tree_within({budget}) returned {tokens} tokens:\n{rendered}"
+        );
+    }
+
+    // Single 500+ char path that exceeds tiny/medium budgets on row 0 (`shown == 0`).
+    let mut single_huge = ContextMap::new(100_000, 0.75, 0.20, 0.05);
+    let huge_path = PathBuf::from(format!("src/{}/leaf.rs", "very_long_segment_".repeat(30)));
+    assert!(huge_path.to_string_lossy().len() >= 500);
+    single_huge.register_tree_entry(huge_path.clone(), 2048);
+
+    for budget in [0usize, 5, 15, 30, 60, 120] {
+        let rendered = single_huge.render_tree_within(budget);
+        let tokens = estimate_content_tokens(&rendered);
+        if budget == 0 {
+            assert!(rendered.is_empty());
+        }
+        assert!(
+            tokens <= budget,
+            "single 500-char row render_tree_within({budget}) returned {tokens} tokens:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("very_long_segment_"),
+            "500-char row 0 must not be emitted when it overflows budget {budget}:\n{rendered}"
+        );
+    }
+
+    let rendered_60 = single_huge.render_tree_within(60);
+    assert!(
+        rendered_60.contains("... and 1 more files"),
+        "budget 60 should emit measured omission notice when row 0 overflows:\n{rendered_60}"
+    );
+    assert!(
+        rendered_60.contains("Legend:"),
+        "budget 60 should fit legend alongside omission notice:\n{rendered_60}"
+    );
+}
+
+#[test]
+fn test_compress_to_fit_transitions_equal_cost_lite_to_map_and_refuses_cost_increasing_eviction() {
+    let mut cmap = ContextMap::new(100, 0.75, 0.20, 0.05);
+    let pa = Path::new("src/a.rs");
+    let pb = Path::new("src/b.rs");
+    let l1_a = ContextMap::measure_tree_row_tokens(pa, 100);
+    let l1_b = ContextMap::measure_tree_row_tokens(pb, 100);
+    cmap.register_tree_entry(pa.to_path_buf(), 100);
+    cmap.register_tree_entry(pb.to_path_buf(), 100);
+
+    // `pb` is Full without a skeleton; `pa` is downgraded to an equal-cost Lite skeleton (`l2 == l1_a`).
+    cmap.load_full(pb, code_with_token_floor(40));
+    cmap.load_skeleton(
+        pa,
+        FileSkeleton {
+            path: pa.to_path_buf(),
+            items: vec![],
+            token_count: l1_a,
+        },
+    );
+    cmap.load_full(pa, code_with_token_floor(40));
+    assert!(cmap.downgrade_to_skeleton(pa) > 0);
+    assert_eq!(cmap.level_of(pa), Some(ContextMode::Lite));
+
+    // Also include a 1-token unregistered Full entry (`1 < l1_tiny`) whose eviction would raise total_tokens.
+    let tiny = Path::new("tiny_inline.rs");
+    cmap.load_full(tiny, "x".into());
+    let tiny_tokens = estimate_content_tokens("x");
+    assert!(tiny_tokens < ContextMap::measure_tree_row_tokens(tiny, 1));
+
+    cmap.compress_to_fit(10_000);
+
+    assert_eq!(cmap.level_of(pa), Some(ContextMode::Map));
+    assert_eq!(cmap.level_of(pb), Some(ContextMode::Map));
+    assert!(cmap.skeleton(pa).is_none());
+    assert_eq!(cmap.level_of(tiny), Some(ContextMode::Full));
+    assert_eq!(cmap.total_tokens(), l1_a + l1_b + tiny_tokens);
+}
+
+#[tokio::test]
+async fn test_estimate_and_recommend_remeasure_modified_disk_file_over_stale_nonresident_costs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).expect("mkdir src");
+    let disk_file = tmp.path().join("src/evolving_target.rs");
+    let small_body = code_with_token_floor(40);
+    std::fs::write(&disk_file, &small_body).expect("write initial");
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(tmp.path());
+    let mut map = crate::tools::workspace_root::sync_scope(root.clone(), || {
+        ContextMap::new(10_000, 0.75, 0.20, 0.05)
+    });
+    let rel = Path::new("src/evolving_target.rs");
+    map.register_tree_entry(rel.to_path_buf(), small_body.len() as u64);
+    map.load_full(rel, small_body.clone());
+    let stale_small_tokens = estimate_content_tokens(&small_body);
+    map.evict_to_tree(rel);
+    assert_eq!(map.level_of(rel), Some(ContextMode::Map));
+
+    // Grow the file on disk after eviction so cached `costs.l3` is stale.
+    let grown_body = code_with_token_floor(360);
+    let grown_tokens = estimate_content_tokens(&grown_body);
+    assert!(grown_tokens > stale_small_tokens + 200);
+    std::fs::write(&disk_file, &grown_body).expect("write grown");
+
+    let estimate =
+        crate::tools::workspace_root::scope(root.clone(), map.can_load(rel, ContextMode::Full))
+            .await;
+    assert!(!estimate.used_fallback);
+    assert_eq!(
+        estimate.estimated_tokens, grown_tokens,
+        "non-resident can_load must re-measure grown disk file instead of returning stale costs.l3 ({stale_small_tokens})"
+    );
+
+    let rec = crate::tools::workspace_root::scope(
+        root,
+        map.recommend_context("inspect evolving_target.rs"),
+    )
+    .await;
+    let promoted_suggestion = rec
+        .promote
+        .iter()
+        .find(|s| s.path == rel)
+        .expect("expected promote suggestion for evolving_target.rs");
+    assert_eq!(
+        promoted_suggestion.estimated_tokens, grown_tokens,
+        "recommend_context must report fresh disk token estimate rather than stale costs.l3"
+    );
 }

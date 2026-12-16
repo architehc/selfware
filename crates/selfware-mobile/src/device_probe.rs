@@ -2771,7 +2771,7 @@ pub fn build_substrate_api_matrix(
         == Some(PrivacyMode::SovereignDeviceOnly);
     let schema_contract_ok = DEVICE_PROBE_V2_SCHEMA == "selfware-device-probe-v2"
         && CANONICAL_MICRO_APP_ROOT_KEYS.len() == 11
-        && CANONICAL_UI_NODE_TYPES.len() == 25
+        && CANONICAL_UI_NODE_TYPES.len() == 28
         && CANONICAL_SWL_ACTION_TYPES.len() == 10
         && PeripheralInterface::ALL.len() == 12
         && privacy_roundtrip_ok;

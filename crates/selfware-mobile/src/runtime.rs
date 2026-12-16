@@ -3,9 +3,9 @@
 //! Executes declared local [`SwlAction`] transitions against AES-256-GCM
 //! encrypted `data.enc` stores while enforcing [`crate::micro_app::SwlMobileWorkflow`] guardrails
 //! BEFORE every mutation, and computes [`RenderedAppState`] deterministically
-//! for all 25 declarative 120 Hz native widgets (`Metric`, `ProgressBar`,
+//! for all 28 declarative 120 Hz native widgets (`Metric`, `ProgressBar`,
 //! `LineChart`, `BarChart`, `List`, `Checklist`, `Table`, `TabGroup`,
-//! `Grid`, `SearchBar`, etc.).
+//! `Grid`, `SearchBar`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`, etc.).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -21,8 +21,8 @@ use thiserror::Error;
 use crate::layout::AppLayoutTemplate;
 use crate::micro_app::{
     check_identifier_field_for_runtime, check_safe_text_for_runtime, compute_local_summary,
-    evaluate_guardrails, validate_app_id, ExportFormat, MicroAppBundle, MicroAppError, SwlAction,
-    UiNode,
+    evaluate_guardrails_with_records, validate_app_id, ExportFormat, MicroAppBundle, MicroAppError,
+    SwlAction, UiNode,
 };
 use crate::peripherals::{
     PeripheralCommand, PeripheralInterface, PeripheralPolicyEngine, PeripheralPolicyError,
@@ -274,8 +274,18 @@ pub fn execute_action_with_peripherals(
                 record_map.insert("completed".to_string(), Value::Bool(true));
             }
 
-            let existing_len = store.records.get(collection).map_or(0, Vec::len);
-            evaluate_guardrails(&bundle.swl_workflow, collection, &record_map, existing_len)?;
+            let existing_records = store
+                .records
+                .get(collection)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            evaluate_guardrails_with_records(
+                &bundle.swl_workflow,
+                collection,
+                &record_map,
+                existing_records,
+                None,
+            )?;
 
             store
                 .records
@@ -317,7 +327,6 @@ pub fn execute_action_with_peripherals(
                     reason: "UpdateRecord requires key_field in inputs".to_string(),
                 })?;
             let records = store.records.entry(collection.clone()).or_default();
-            let existing_len = records.len();
             let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
                 RuntimeError::RecordNotFound {
                     collection: collection.clone(),
@@ -331,11 +340,12 @@ pub fn execute_action_with_peripherals(
                     candidate.insert(f.clone(), new_v.clone());
                 }
             }
-            evaluate_guardrails(
+            evaluate_guardrails_with_records(
                 &bundle.swl_workflow,
                 collection,
                 &candidate,
-                existing_len.saturating_sub(1),
+                records,
+                Some(idx),
             )?;
             records[idx] = Value::Object(candidate);
             recompute_workflow_summaries(bundle, &mut store);
@@ -382,7 +392,6 @@ pub fn execute_action_with_peripherals(
                     reason: "ToggleRecordField requires key_field in inputs".to_string(),
                 })?;
             let records = store.records.entry(collection.clone()).or_default();
-            let existing_len = records.len();
             let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
                 RuntimeError::RecordNotFound {
                     collection: collection.clone(),
@@ -396,11 +405,12 @@ pub fn execute_action_with_peripherals(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             candidate.insert(field.clone(), Value::Bool(!prev_bool));
-            evaluate_guardrails(
+            evaluate_guardrails_with_records(
                 &bundle.swl_workflow,
                 collection,
                 &candidate,
-                existing_len.saturating_sub(1),
+                records,
+                Some(idx),
             )?;
             records[idx] = Value::Object(candidate);
             recompute_workflow_summaries(bundle, &mut store);
@@ -429,7 +439,6 @@ pub fn execute_action_with_peripherals(
                 .filter(|d| d.is_finite())
                 .unwrap_or(*delta);
             let records = store.records.entry(collection.clone()).or_default();
-            let existing_len = records.len();
             let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
                 RuntimeError::RecordNotFound {
                     collection: collection.clone(),
@@ -447,11 +456,12 @@ pub fn execute_action_with_peripherals(
                 });
             }
             candidate.insert(field.clone(), Value::from(next_num));
-            evaluate_guardrails(
+            evaluate_guardrails_with_records(
                 &bundle.swl_workflow,
                 collection,
                 &candidate,
-                existing_len.saturating_sub(1),
+                records,
+                Some(idx),
             )?;
             records[idx] = Value::Object(candidate);
             recompute_workflow_summaries(bundle, &mut store);
@@ -698,6 +708,7 @@ pub fn render_app_state(
     let mut search_bars: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut progress_bars: Vec<(String, String, f64)> = Vec::new();
     let mut metric_keys: Vec<String> = Vec::new();
+    let mut chip_source_keys: Vec<String> = Vec::new();
     let mut first_tab_default: Option<String> = None;
     let mut valid_tabs: Vec<String> = Vec::new();
 
@@ -707,9 +718,15 @@ pub fn render_app_state(
         &mut search_bars,
         &mut progress_bars,
         &mut metric_keys,
+        &mut chip_source_keys,
         &mut first_tab_default,
         &mut valid_tabs,
     );
+    for key in chip_source_keys {
+        working_kv
+            .entry(key)
+            .or_insert_with(|| Value::Array(Vec::new()));
+    }
     for (col, recs) in &store.records {
         record_counts.insert(col.clone(), recs.len());
     }
@@ -877,12 +894,14 @@ fn find_confirmation_speak_template(bundle: &MicroAppBundle) -> Option<&str> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ui_bindings(
     node: &UiNode,
     record_counts: &mut BTreeMap<String, usize>,
     search_bars: &mut BTreeMap<String, Vec<String>>,
     progress_bars: &mut Vec<(String, String, f64)>,
     metric_keys: &mut Vec<String>,
+    chip_source_keys: &mut Vec<String>,
     first_tab_default: &mut Option<String>,
     valid_tabs: &mut Vec<String>,
 ) {
@@ -899,6 +918,7 @@ fn collect_ui_bindings(
                     search_bars,
                     progress_bars,
                     metric_keys,
+                    chip_source_keys,
                     first_tab_default,
                     valid_tabs,
                 );
@@ -922,6 +942,7 @@ fn collect_ui_bindings(
                     search_bars,
                     progress_bars,
                     metric_keys,
+                    chip_source_keys,
                     first_tab_default,
                     valid_tabs,
                 );
@@ -957,6 +978,7 @@ fn collect_ui_bindings(
                 search_bars,
                 progress_bars,
                 metric_keys,
+                chip_source_keys,
                 first_tab_default,
                 valid_tabs,
             );
@@ -974,6 +996,12 @@ fn collect_ui_bindings(
         } => {
             record_counts.entry(target_collection.clone()).or_insert(0);
             search_bars.insert(target_collection.clone(), filter_fields.clone());
+        }
+        UiNode::SuggestionChips { source_key, .. } => {
+            chip_source_keys.push(source_key.clone());
+        }
+        UiNode::KanbanBoard { collection, .. } | UiNode::FlashcardDeck { collection, .. } => {
+            record_counts.entry(collection.clone()).or_insert(0);
         }
         _ => {}
     }

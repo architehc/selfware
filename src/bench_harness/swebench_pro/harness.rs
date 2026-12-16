@@ -180,9 +180,31 @@ impl LlamaServer {
         let mut cmd = Command::new(&opts.binary);
         cmd.sanitized_env().args(&argv);
 
-        let log_path = format!("/tmp/llama-{}.log", spec.alias);
-        let log = std::fs::File::create(&log_path)
-            .with_context(|| format!("opening log file {}", log_path))?;
+        let log_dir = std::env::temp_dir().join("selfware-llama-logs");
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&log_dir)
+            .with_context(|| format!("validating llama log dir {}", log_dir.display()))?;
+        std::fs::create_dir_all(&log_dir)
+            .with_context(|| format!("creating llama log dir {}", log_dir.display()))?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&log_dir)
+            .with_context(|| format!("re-validating llama log dir {}", log_dir.display()))?;
+        let safe_alias: String = spec
+            .alias
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let log_path = log_dir.join(format!(
+            "llama-{}-{}.log",
+            safe_alias,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let log = open_log_file_no_symlink(&log_path)
+            .with_context(|| format!("opening log file {}", log_path.display()))?;
         let log_err = log.try_clone()?;
 
         cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
@@ -271,6 +293,66 @@ fn parse_session_result_from_stdout(text: &str) -> Option<crate::cli::headless::
     None
 }
 
+fn open_log_file_no_symlink(log_path: &Path) -> Result<std::fs::File> {
+    let parent = log_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+        .with_context(|| format!("validating log directory {}", parent.display()))?;
+
+    match std::fs::symlink_metadata(log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "refusing symlink or non-regular log path: {}",
+                    log_path.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    bail!(
+                        "refusing multi-link log path {} (nlink={})",
+                        log_path.display(),
+                        meta.nlink()
+                    );
+                }
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    bail!(
+                        "refusing log path {} not owned by current user",
+                        log_path.display()
+                    );
+                }
+            }
+            std::fs::remove_file(log_path)
+                .with_context(|| format!("removing previous regular log {}", log_path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting log path {}", log_path.display()));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(log_path)
+        .with_context(|| format!("exclusively creating log {}", log_path.display()))?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.file_type().is_file() {
+        bail!("log path {} is not a regular file", log_path.display());
+    }
+    Ok(file)
+}
+
 /// Run `selfware -p PROMPT -C WORKDIR --yolo --no-tui --quiet --output-format json`
 /// with a wall-clock timeout.  Mirrors `run_selfware()` in run.py.
 ///
@@ -287,14 +369,18 @@ pub fn run_selfware(
     log_path: &Path,
     result_dir: &Path,
 ) -> Result<RunOutcome> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(result_dir)
+        .with_context(|| format!("validating result dir {}", result_dir.display()))?;
     std::fs::create_dir_all(result_dir)
         .with_context(|| format!("creating result dir {}", result_dir.display()))?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(result_dir)
+        .with_context(|| format!("re-validating result dir {}", result_dir.display()))?;
     let result_dir = if result_dir.is_absolute() {
         result_dir.to_path_buf()
     } else {
         std::env::current_dir()?.join(result_dir)
     };
-    let log = std::fs::File::create(log_path)
+    let log = open_log_file_no_symlink(log_path)
         .with_context(|| format!("opening agent log {}", log_path.display()))?;
     let bench_config_path = result_dir.join("selfware_bench.toml");
     write_bench_selfware_config(&bench_config_path, endpoint, alias)
@@ -359,6 +445,11 @@ fn toml_string(value: &str) -> String {
 }
 
 fn write_bench_selfware_config(path: &Path, endpoint: &str, alias: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
     let content = format!(
         "endpoint = {}\n\
          model = {}\n\
@@ -493,13 +584,22 @@ pub fn clone_instance(repo: &str, base_commit: &str, dest: &Path) -> Result<()> 
         );
     }
 
-    if dest.exists() {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+            .with_context(|| format!("validating {}", parent.display()))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing symlink clone destination {}", dest.display());
+        }
         std::fs::remove_dir_all(dest)
             .with_context(|| format!("removing existing dest {}", dest.display()))?;
     }
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+            .with_context(|| format!("re-validating {}", parent.display()))?;
     }
 
     let url = format!("https://github.com/{}.git", repo);
@@ -586,3 +686,60 @@ pub fn clone_instance(repo: &str, base_commit: &str, dest: &Path) -> Result<()> 
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/swebench_pro/harness/harness_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn run_selfware_rejects_planted_log_symlinks_and_symlinked_result_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path().join("workdir");
+        std::fs::create_dir(&workdir).unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.log");
+        std::fs::write(&outside_file, b"OUTSIDE_LOG_SENTINEL").unwrap();
+
+        let sym_anc = tmp.path().join("sym_anc");
+        symlink(&outside_dir, &sym_anc).unwrap();
+
+        // 1. Symlinked result_dir ancestor -> fails before create_dir_all.
+        let bad_result_dir = sym_anc.join("trial_1");
+        let clean_log = tmp.path().join("agent.log");
+        assert!(run_selfware(
+            Path::new("/usr/bin/true"),
+            &workdir,
+            "noop",
+            "q1",
+            "http://127.0.0.1:8000/v1",
+            Duration::from_secs(2),
+            &clean_log,
+            &bad_result_dir,
+        )
+        .is_err());
+        assert!(!outside_dir.join("trial_1").exists());
+
+        // 2. Planted symlink at log_path -> fails without truncating outside_file.
+        let real_result_dir = tmp.path().join("real_result_dir");
+        std::fs::create_dir(&real_result_dir).unwrap();
+        let planted_log = real_result_dir.join("agent.log");
+        symlink(&outside_file, &planted_log).unwrap();
+        assert!(run_selfware(
+            Path::new("/usr/bin/true"),
+            &workdir,
+            "noop",
+            "q1",
+            "http://127.0.0.1:8000/v1",
+            Duration::from_secs(2),
+            &planted_log,
+            &real_result_dir,
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(&outside_file).unwrap(),
+            b"OUTSIDE_LOG_SENTINEL"
+        );
+    }
+}

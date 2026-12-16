@@ -142,7 +142,7 @@ fn mask_mounts_for_volume_spec(spec: &str, mask_root: &std::path::Path) -> Resul
     } else {
         crate::tools::workspace_root::current_path().join(host_raw)
     };
-    let subpaths = super::validation::existing_private_discovery_subpaths(&host_dir);
+    let subpaths = super::validation::existing_private_discovery_subpaths(&host_dir)?;
     if subpaths.is_empty() {
         return Ok(Vec::new());
     }
@@ -229,9 +229,21 @@ fn stage_filtered_build_context(
     tempfile::TempDir,
     Option<(tempfile::TempDir, std::path::PathBuf)>,
 )> {
-    let safety = crate::tools::file::resolve_safety_config(None);
     let anchored_ctx =
         std::path::PathBuf::from(crate::tools::workspace_root::anchor(raw_context_path));
+    let anchored_df = explicit_dockerfile
+        .map(|df| std::path::PathBuf::from(crate::tools::workspace_root::anchor(df)));
+    stage_filtered_build_context_paths(&anchored_ctx, anchored_df.as_deref())
+}
+
+fn stage_filtered_build_context_paths(
+    anchored_ctx: &std::path::Path,
+    anchored_df: Option<&std::path::Path>,
+) -> Result<(
+    tempfile::TempDir,
+    Option<(tempfile::TempDir, std::path::PathBuf)>,
+)> {
+    let safety = crate::tools::file::resolve_safety_config(None);
     if !anchored_ctx.is_dir() {
         anyhow::bail!(
             "container_build context '{}' is not an existing directory",
@@ -246,7 +258,14 @@ fn stage_filtered_build_context(
     let mut it = walkdir::WalkDir::new(&ctx_canon)
         .follow_links(false)
         .into_iter();
-    while let Some(Ok(entry)) = it.next() {
+    while let Some(res) = it.next() {
+        let entry = res.map_err(|err| {
+            anyhow::anyhow!(
+                "Failed to enumerate build context '{}': {}",
+                ctx_canon.display(),
+                err
+            )
+        })?;
         if entry.depth() == 0 {
             continue;
         }
@@ -268,34 +287,135 @@ fn stage_filtered_build_context(
         let Ok(rel) = entry.path().strip_prefix(&ctx_canon) else {
             continue;
         };
-        if crate::safety::source_context::path_contains_private_discovery_state(rel)
-            || crate::tools::file::validate_tool_path(&entry.path().to_string_lossy(), &safety)
-                .is_err()
-        {
+        if crate::safety::source_context::path_contains_private_discovery_state(rel) {
             continue;
         }
-        let Ok(mut src_file) =
-            crate::safety::source_context::open_broad_discovery_regular(entry.path())
-        else {
+        // Fail closed if an intermediate directory under `ctx_canon` was replaced
+        // with a symlink or non-directory after `WalkDir` descended into it, before
+        // `validate_tool_path` could misclassify an out-of-workspace swap as an
+        // omitted denied file.
+        if let Some(rel_parent) = rel.parent() {
+            let mut cur = ctx_canon.clone();
+            for comp in rel_parent.components() {
+                cur.push(comp);
+                let anc_meta = std::fs::symlink_metadata(&cur).with_context(|| {
+                    format!(
+                        "Failed to inspect build context directory '{}'",
+                        cur.display()
+                    )
+                })?;
+                if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing build context entry '{}': intermediate directory '{}' was replaced with a symlink or non-directory",
+                        rel.display(),
+                        cur.display()
+                    );
+                }
+            }
+        }
+        let pre_meta = std::fs::symlink_metadata(entry.path()).with_context(|| {
+            format!("Failed to inspect build context entry '{}'", rel.display())
+        })?;
+        if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if pre_meta.nlink() != 1 {
+                continue;
+            }
+        }
+        if let Err(err) =
+            crate::tools::file::validate_tool_path(&entry.path().to_string_lossy(), &safety)
+        {
+            match err.downcast_ref::<crate::errors::SelfwareError>() {
+                Some(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::PathDeniedPattern { .. }
+                    | crate::errors::SafetyError::BlockedPath { .. }
+                    | crate::errors::SafetyError::PathNotAllowed { .. }
+                    | crate::errors::SafetyError::PathOutsideWorkspace { .. },
+                )) => {
+                    continue;
+                }
+                Some(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::PathCanonicalizationFailed { .. },
+                )) => {
+                    // `open_nofollow_and_resolve` inside `PathValidator` opens with
+                    // `O_RDONLY`, which fails with `EACCES` on `chmod 0o000` files.
+                    // Omit only if the relative path itself matches `denied_paths`
+                    // (e.g. a `0o000` `.env`); otherwise fall through so the regular
+                    // single-link open below fails closed naming `rel`.
+                    let deny_matcher = crate::safety::yolo::YoloConfig {
+                        denied_paths: safety.denied_paths.clone(),
+                        ..Default::default()
+                    };
+                    if deny_matcher
+                        .matches_denied_path(&rel.to_string_lossy())
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+                _ => {
+                    return Err(err).with_context(|| {
+                        format!("Refusing build context entry '{}'", rel.display())
+                    });
+                }
+            }
+        }
+        #[cfg(all(test, unix))]
+        run_before_build_context_file_open_hook(rel);
+        let mut src_file = match crate::safety::source_context::open_broad_discovery_regular_in_root(
+            &ctx_canon,
+            entry.path(),
+        ) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(err)
+                if err.to_string().contains("multiple hard links")
+                    || err.to_string().contains("reparse points") =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to open build context file '{}'", rel.display())
+                });
+            }
         };
-        let Ok(meta) =
-            crate::safety::source_context::validate_broad_discovery_file_handle(&src_file)
-        else {
-            continue;
-        };
+        let meta = crate::safety::source_context::validate_broad_discovery_file_handle(&src_file)
+            .with_context(|| {
+            format!("Failed to validate build context file '{}'", rel.display())
+        })?;
         let dst_path = staged_ctx.path().join(rel);
         if let Some(parent) = dst_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to stage build directory {}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to stage build directory for '{}' at {}",
+                    rel.display(),
+                    parent.display()
+                )
+            })?;
         }
         let mut dst_file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&dst_path)
-            .with_context(|| format!("Failed to stage build file {}", dst_path.display()))?;
-        std::io::copy(&mut src_file, &mut dst_file)
-            .with_context(|| format!("Failed to copy staged build file {}", dst_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "Failed to stage build file '{}' at {}",
+                    rel.display(),
+                    dst_path.display()
+                )
+            })?;
+        std::io::copy(&mut src_file, &mut dst_file).with_context(|| {
+            format!(
+                "Failed to copy staged build file '{}' to {}",
+                rel.display(),
+                dst_path.display()
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -306,22 +426,19 @@ fn stage_filtered_build_context(
         let _ = meta;
     }
 
-    let staged_df = if let Some(df) = explicit_dockerfile {
-        let anchored_df = std::path::PathBuf::from(crate::tools::workspace_root::anchor(df));
-        if crate::safety::source_context::path_contains_private_discovery_state(&anchored_df) {
+    let staged_df = if let Some(anchored_df) = anchored_df {
+        if crate::safety::source_context::path_contains_private_discovery_state(anchored_df) {
             anyhow::bail!(
                 "Safety error: container_build refuses dockerfile in private discovery directory"
             );
         }
-        let mut df_handle = crate::safety::source_context::open_broad_discovery_regular(
-            &anchored_df,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Refusing container_build dockerfile '{}' (must be regular single-link file): {e}",
-                anchored_df.display()
-            )
-        })?;
+        let df_handle = crate::safety::source_context::open_broad_discovery_regular(anchored_df)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Refusing container_build dockerfile '{}' (must be regular single-link file): {e}",
+                    anchored_df.display()
+                )
+            })?;
         crate::safety::source_context::validate_broad_discovery_file_handle(&df_handle).map_err(
             |e| {
                 anyhow::anyhow!(
@@ -330,27 +447,36 @@ fn stage_filtered_build_context(
                 )
             },
         )?;
-        super::validation::dockerfile_references_private_discovery(&anchored_df)?;
+        let df_bytes = crate::tools::file::read_handle_to_bytes_capped(df_handle, 1024 * 1024)
+            .with_context(|| {
+                format!(
+                    "Failed to read container_build dockerfile '{}'",
+                    anchored_df.display()
+                )
+            })?;
+        super::validation::dockerfile_bytes_reference_private_discovery(&df_bytes, anchored_df)?;
         let df_dir = tempfile::tempdir().context("Failed to create staged dockerfile dir")?;
         let df_dst = df_dir.path().join("Dockerfile");
         let mut out_df = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&df_dst)?;
-        std::io::copy(&mut df_handle, &mut out_df)?;
+        std::io::Write::write_all(&mut out_df, &df_bytes)?;
         Some((df_dir, df_dst))
     } else {
         let default_df = ctx_canon.join("Dockerfile");
-        if default_df.exists() {
-            let df_handle =
-                crate::safety::source_context::open_broad_discovery_regular(&default_df).map_err(
-                    |e| {
-                        anyhow::anyhow!(
-                            "Refusing container_build Dockerfile '{}' (must be regular single-link file): {e}",
-                            default_df.display()
-                        )
-                    },
-                )?;
+        let staged_default_df = staged_ctx.path().join("Dockerfile");
+        if std::fs::symlink_metadata(&default_df).is_ok() {
+            let df_handle = crate::safety::source_context::open_broad_discovery_regular_in_root(
+                &ctx_canon,
+                &default_df,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Refusing container_build Dockerfile '{}' (must be regular single-link file): {e}",
+                    default_df.display()
+                )
+            })?;
             crate::safety::source_context::validate_broad_discovery_file_handle(&df_handle)
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -358,12 +484,114 @@ fn stage_filtered_build_context(
                         default_df.display()
                     )
                 })?;
-            super::validation::dockerfile_references_private_discovery(&default_df)?;
+            let df_bytes = crate::tools::file::read_handle_to_bytes_capped(df_handle, 1024 * 1024)
+                .with_context(|| {
+                    format!(
+                        "Failed to read container_build Dockerfile '{}'",
+                        default_df.display()
+                    )
+                })?;
+            super::validation::dockerfile_bytes_reference_private_discovery(
+                &df_bytes,
+                &default_df,
+            )?;
+            // Bind the staged Dockerfile in `staged_ctx` to the exact descriptor bytes validated above.
+            let _ = std::fs::remove_file(&staged_default_df);
+            let mut out_df = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_default_df)
+                .with_context(|| {
+                    format!(
+                        "Failed to write validated staged Dockerfile at {}",
+                        staged_default_df.display()
+                    )
+                })?;
+            std::io::Write::write_all(&mut out_df, &df_bytes).with_context(|| {
+                format!(
+                    "Failed to write validated staged Dockerfile at {}",
+                    staged_default_df.display()
+                )
+            })?;
+        } else if std::fs::symlink_metadata(&staged_default_df).is_ok() {
+            let staged_handle =
+                crate::tools::file::open_regular_single_link_nofollow(&staged_default_df)?;
+            let staged_bytes =
+                crate::tools::file::read_handle_to_bytes_capped(staged_handle, 1024 * 1024)?;
+            super::validation::dockerfile_bytes_reference_private_discovery(
+                &staged_bytes,
+                &default_df,
+            )?;
         }
         None
     };
 
     Ok((staged_ctx, staged_df))
+}
+
+fn stage_compose_service_build(
+    build: &super::validation::ValidatedComposeBuild,
+    raw_project_dir: &std::path::Path,
+    workspace_dir: &std::path::Path,
+) -> Result<(Vec<tempfile::TempDir>, serde_yaml::Mapping)> {
+    let (staged_ctx, staged_df) =
+        stage_filtered_build_context_paths(&build.context_dir, build.dockerfile.as_deref())?;
+    let staged_canon = staged_ctx
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| staged_ctx.path().to_path_buf());
+    let proj_canon = raw_project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| raw_project_dir.to_path_buf());
+    let ws_canon = workspace_dir
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_dir.to_path_buf());
+    if staged_canon == proj_canon || staged_canon == ws_canon {
+        anyhow::bail!(
+            "Safety error: compose_up refuses build context pointing at raw project directory '{}'",
+            staged_canon.display()
+        );
+    }
+
+    let mut build_map = serde_yaml::Mapping::new();
+    build_map.insert(
+        serde_yaml::Value::String("context".into()),
+        serde_yaml::Value::String(staged_ctx.path().to_string_lossy().into_owned()),
+    );
+
+    if let Some((_df_guard, df_staged_path)) = staged_df {
+        let df_in_ctx_name = ".selfware_staged.Dockerfile";
+        let df_in_ctx_path = staged_ctx.path().join(df_in_ctx_name);
+        std::fs::copy(&df_staged_path, &df_in_ctx_path).with_context(|| {
+            format!(
+                "Failed to copy staged compose dockerfile for service '{}'",
+                build.service
+            )
+        })?;
+        build_map.insert(
+            serde_yaml::Value::String("dockerfile".into()),
+            serde_yaml::Value::String(df_in_ctx_name.to_string()),
+        );
+    }
+
+    let mut guards = vec![staged_ctx];
+    if !build.additional_contexts.is_empty() {
+        let mut ac_map = serde_yaml::Mapping::new();
+        for (ac_name, ac_dir) in &build.additional_contexts {
+            let (staged_ac, _) = stage_filtered_build_context_paths(ac_dir, None)?;
+            ac_map.insert(
+                serde_yaml::Value::String(ac_name.clone()),
+                serde_yaml::Value::String(staged_ac.path().to_string_lossy().into_owned()),
+            );
+            guards.push(staged_ac);
+        }
+        build_map.insert(
+            serde_yaml::Value::String("additional_contexts".into()),
+            serde_yaml::Value::Mapping(ac_map),
+        );
+    }
+
+    Ok((guards, build_map))
 }
 
 /// Build the container-runtime isolation flags for a run request's `profile`
@@ -2033,13 +2261,21 @@ impl ComposeUp {
             &workspace,
         )?;
 
-        // Build read-only mask override YAML if any host bind mount contains
-        // existing private discovery subdirectories/files.
+        // Build read-only mask + staged build context override YAML so:
+        // 1) any host bind mount (service volume or top-level driver_opts.device)
+        //    has private discovery / credential children masked `:ro`, and
+        // 2) every compose `build:` context is staged into a filtered temp
+        //    directory (`nlink == 1`, private discovery and denied paths omitted)
+        //    instead of sending the raw project directory to the daemon.
         let _compose_mask_guard = tempfile::tempdir().context("create compose mask directory")?;
+        let mut _staged_build_guards: Vec<tempfile::TempDir> = Vec::new();
         let mut service_masks: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for bm in &validated.bind_mounts {
-            let subpaths = super::validation::existing_private_discovery_subpaths(&bm.host_path);
+            if !validated.root_services.contains(&bm.service) {
+                continue;
+            }
+            let subpaths = super::validation::existing_private_discovery_subpaths(&bm.host_path)?;
             if subpaths.is_empty() {
                 continue;
             }
@@ -2059,16 +2295,34 @@ impl ComposeUp {
                 }
             }
         }
-        let mask_override_file = if !service_masks.is_empty() {
-            let mut services_map = serde_yaml::Mapping::new();
-            for (svc, vols) in service_masks {
-                let mut svc_map = serde_yaml::Mapping::new();
-                svc_map.insert(
-                    serde_yaml::Value::String("volumes".into()),
-                    serde_yaml::Value::Sequence(
-                        vols.into_iter().map(serde_yaml::Value::String).collect(),
-                    ),
+        let mut override_services: std::collections::BTreeMap<String, serde_yaml::Mapping> =
+            std::collections::BTreeMap::new();
+        for (svc, vols) in service_masks {
+            override_services.entry(svc).or_default().insert(
+                serde_yaml::Value::String("volumes".into()),
+                serde_yaml::Value::Sequence(
+                    vols.into_iter().map(serde_yaml::Value::String).collect(),
+                ),
+            );
+        }
+        for build_spec in &validated.builds {
+            if !validated.root_services.contains(&build_spec.service) {
+                continue;
+            }
+            let (mut guards, build_map) =
+                stage_compose_service_build(build_spec, &anchored_project, &workspace)?;
+            _staged_build_guards.append(&mut guards);
+            override_services
+                .entry(build_spec.service.clone())
+                .or_default()
+                .insert(
+                    serde_yaml::Value::String("build".into()),
+                    serde_yaml::Value::Mapping(build_map),
                 );
+        }
+        let mask_override_file = if !override_services.is_empty() {
+            let mut services_map = serde_yaml::Mapping::new();
+            for (svc, svc_map) in override_services {
                 services_map.insert(
                     serde_yaml::Value::String(svc),
                     serde_yaml::Value::Mapping(svc_map),
@@ -2443,6 +2697,42 @@ fn parse_build_output(stdout: &str, stderr: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+type BuildContextOpenHook = Box<dyn FnMut(&std::path::Path)>;
+
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static BEFORE_BUILD_CONTEXT_FILE_OPEN_HOOK: std::cell::RefCell<Option<BuildContextOpenHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, unix))]
+fn set_before_build_context_file_open_hook(hook: BuildContextOpenHook) {
+    BEFORE_BUILD_CONTEXT_FILE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(hook);
+    });
+}
+
+#[cfg(all(test, unix))]
+fn clear_before_build_context_file_open_hook() {
+    BEFORE_BUILD_CONTEXT_FILE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+#[cfg(all(test, unix))]
+fn run_before_build_context_file_open_hook(rel: &std::path::Path) {
+    let mut hook = BEFORE_BUILD_CONTEXT_FILE_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(ref mut cb) = hook {
+        cb(rel);
+        BEFORE_BUILD_CONTEXT_FILE_OPEN_HOOK.with(|slot| {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = hook;
+            }
+        });
+    }
 }
 
 #[cfg(test)]

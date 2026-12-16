@@ -195,6 +195,47 @@ fn workspace_symbols_definition_and_hover_enforce_relative_denied_paths_and_hard
     )
     .unwrap();
 
+    let mut safety = crate::config::SafetyConfig::default();
+    safety.denied_paths.push("src/secret.rs".to_string());
+    let server_clean =
+        SelfwareLspServer::with_root_and_safety_config(root.to_path_buf(), safety.clone());
+
+    // Relative denied_paths pattern blocks `src/secret.rs`.
+    let secret_uri = Url::from_file_path(&secret_rs).unwrap().to_string();
+    assert!(
+        server_clean.resolve_validated_uri(&secret_uri).is_err(),
+        "relative denied_paths must block src/secret.rs"
+    );
+
+    // `definition` and `hover` must not resolve unique symbols living in denied/private files
+    // (returning `Value::Null` when the workspace symbol index itself is complete).
+    let caller_uri = Url::from_file_path(&caller_rs).unwrap().to_string();
+    let secret_call_params = serde_json::json!({
+        "textDocument": { "uri": caller_uri },
+        "position": { "line": 1, "character": 6 }
+    });
+    assert_eq!(
+        server_clean.definition(Some(&secret_call_params)).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        server_clean.hover(Some(&secret_call_params)).unwrap(),
+        Value::Null
+    );
+
+    let private_call_params = serde_json::json!({
+        "textDocument": { "uri": caller_uri },
+        "position": { "line": 2, "character": 6 }
+    });
+    assert_eq!(
+        server_clean.definition(Some(&private_call_params)).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        server_clean.hover(Some(&private_call_params)).unwrap(),
+        Value::Null
+    );
+
     #[cfg(unix)]
     let (_outside, linked_rs) = {
         let outside = tempfile::tempdir().unwrap();
@@ -205,16 +246,7 @@ fn workspace_symbols_definition_and_hover_enforce_relative_denied_paths_and_hard
         (outside, linked)
     };
 
-    let mut safety = crate::config::SafetyConfig::default();
-    safety.denied_paths.push("src/secret.rs".to_string());
     let server = SelfwareLspServer::with_root_and_safety_config(root.to_path_buf(), safety);
-
-    // Relative denied_paths pattern blocks `src/secret.rs`.
-    let secret_uri = Url::from_file_path(&secret_rs).unwrap().to_string();
-    assert!(
-        server.resolve_validated_uri(&secret_uri).is_err(),
-        "relative denied_paths must block src/secret.rs"
-    );
 
     // `workspace/symbol` must filter out symbols from denied, private, and hard-linked files.
     let ws_syms = server
@@ -231,37 +263,12 @@ fn workspace_symbols_definition_and_hover_enforce_relative_denied_paths_and_hard
     #[cfg(unix)]
     assert!(!names.contains(&"linked_sym"), "{names:?}");
 
-    // `definition` and `hover` must not resolve unique symbols living in denied/private files.
-    let caller_uri = Url::from_file_path(&caller_rs).unwrap().to_string();
-    let secret_call_params = serde_json::json!({
-        "textDocument": { "uri": caller_uri },
-        "position": { "line": 1, "character": 6 }
-    });
-    assert_eq!(
-        server.definition(Some(&secret_call_params)).unwrap(),
-        Value::Null
-    );
-    assert_eq!(
-        server.hover(Some(&secret_call_params)).unwrap(),
-        Value::Null
-    );
-
-    let private_call_params = serde_json::json!({
-        "textDocument": { "uri": caller_uri },
-        "position": { "line": 2, "character": 6 }
-    });
-    assert_eq!(
-        server.definition(Some(&private_call_params)).unwrap(),
-        Value::Null
-    );
-    assert_eq!(
-        server.hover(Some(&private_call_params)).unwrap(),
-        Value::Null
-    );
-
-    // `definition` and `hover` must refuse hard-linked source files (`nlink > 1`).
+    // `definition` and `hover` must refuse hard-linked source files (`nlink > 1`)
+    // and report incomplete-index misses rather than confirmed `Value::Null` absence.
     #[cfg(unix)]
     {
+        assert!(server.definition(Some(&secret_call_params)).is_err());
+        assert!(server.hover(Some(&secret_call_params)).is_err());
         let linked_uri = Url::from_file_path(&linked_rs).unwrap().to_string();
         let linked_params = serde_json::json!({
             "textDocument": { "uri": linked_uri },
@@ -307,4 +314,169 @@ fn workspace_symbols_propagates_incomplete_index_even_when_matches_are_empty() {
         .expect("workspace_symbols empty");
     assert_eq!(empty["truncated"], true, "{empty}");
     assert_eq!(empty["incomplete_index"], true, "{empty}");
+}
+
+#[cfg(unix)]
+#[test]
+fn lsp_symlink_miss_and_unrepresentable_uri_return_incomplete_index_error_never_empty_uri() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    symlink_only_fn();\n}\n",
+    )
+    .unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_rs = outside.path().join("sym_def.rs");
+    std::fs::write(&outside_rs, "pub fn symlink_only_fn() {}\n").unwrap();
+    std::os::unix::fs::symlink(&outside_rs, root.join("src/sym_def.rs")).unwrap();
+
+    let server = SelfwareLspServer::with_root_and_safety_config(
+        root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+    let main_uri = Url::from_file_path(root.join("src/main.rs").canonicalize().unwrap())
+        .unwrap()
+        .to_string();
+    let call_params = serde_json::json!({
+        "textDocument": { "uri": main_uri },
+        "position": { "line": 1, "character": 6 }
+    });
+
+    assert!(
+        server.definition(Some(&call_params)).is_err(),
+        "definition miss on workspace with skipped symlink must return incomplete-index error, not Null"
+    );
+    assert!(
+        server.hover(Some(&call_params)).is_err(),
+        "hover miss on workspace with skipped symlink must return incomplete-index error, not Null"
+    );
+
+    // Non-UTF-8 and relative paths must never serialize to `"uri": ""`.
+    let bad_path = PathBuf::from(OsStr::from_bytes(b"/tmp/lsp_bad_\xff.rs"));
+    assert!(path_to_uri(&bad_path).is_none());
+    let bad_sym = crate::cognitive::intelligence::Symbol::new(
+        "bad_fn".to_string(),
+        crate::cognitive::intelligence::SymbolKind::Function,
+        bad_path,
+        1,
+    );
+    assert!(location_value(&bad_sym).is_none());
+    assert!(workspace_symbol_value(&bad_sym).is_none());
+
+    let rel_sym = crate::cognitive::intelligence::Symbol::new(
+        "rel_fn".to_string(),
+        crate::cognitive::intelligence::SymbolKind::Function,
+        PathBuf::from("relative_only.rs"),
+        1,
+    );
+    assert!(location_value(&rel_sym).is_none());
+}
+
+#[test]
+fn workspace_symbols_marks_non_rust_and_polyglot_workspaces_incomplete_while_pure_rust_stays_clean()
+{
+    // 1. Pure-Rust workspace with Cargo.toml and README.md stays complete (truncated=false).
+    let pure_dir = tempfile::tempdir().unwrap();
+    let pure_root = pure_dir.path();
+    std::fs::create_dir_all(pure_root.join("src")).unwrap();
+    std::fs::write(
+        pure_root.join("Cargo.toml"),
+        "[package]\nname = \"pure-lsp\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(pure_root.join("README.md"), "# Pure Rust\n").unwrap();
+    std::fs::write(pure_root.join("src/lib.rs"), "pub fn pure_rust_sym() {}\n").unwrap();
+
+    let pure_server = SelfwareLspServer::with_root_and_safety_config(
+        pure_root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+    let pure_hit = pure_server
+        .workspace_symbols(Some(&serde_json::json!({ "query": "pure_rust_sym" })))
+        .expect("pure rust hit");
+    let pure_arr = pure_hit.as_array().expect("pure rust array");
+    assert_eq!(pure_arr.len(), 1);
+    assert!(
+        pure_arr[0].get("data").is_none(),
+        "complete pure-Rust workspace must not mark truncated: {pure_hit}"
+    );
+    let pure_miss = pure_server
+        .workspace_symbols(Some(
+            &serde_json::json!({ "query": "zzzz_nonexistent_9999" }),
+        ))
+        .expect("pure rust miss");
+    assert_eq!(pure_miss, serde_json::json!([]), "{pure_miss}");
+
+    // 2. Python/TypeScript-only workspace returns structured truncated/incomplete envelope, never `[]`.
+    let non_rust_dir = tempfile::tempdir().unwrap();
+    let non_rust_root = non_rust_dir.path();
+    std::fs::write(non_rust_root.join("service.py"), "def serve():\n    pass\n").unwrap();
+    std::fs::write(
+        non_rust_root.join("client.ts"),
+        "export function connect(): void {}\n",
+    )
+    .unwrap();
+
+    let non_rust_server = SelfwareLspServer::with_root_and_safety_config(
+        non_rust_root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+    let non_rust_ws = non_rust_server
+        .workspace_symbols(Some(&serde_json::json!({ "query": "serve" })))
+        .expect("non-rust workspace_symbols");
+    assert!(
+        non_rust_ws.is_object(),
+        "non-Rust workspace must return structured envelope instead of bare []: {non_rust_ws}"
+    );
+    assert_eq!(non_rust_ws["truncated"], true, "{non_rust_ws}");
+    assert_eq!(non_rust_ws["incomplete_index"], true, "{non_rust_ws}");
+    assert_eq!(non_rust_ws["unsupported_symbol_files"], 2, "{non_rust_ws}");
+    assert_eq!(non_rust_ws["items"], serde_json::json!([]), "{non_rust_ws}");
+    assert_eq!(
+        non_rust_ws["symbols"],
+        serde_json::json!([]),
+        "{non_rust_ws}"
+    );
+
+    // 3. Polyglot Rust + Python workspace propagates truncated + incomplete_index on hits and misses.
+    let poly_dir = tempfile::tempdir().unwrap();
+    let poly_root = poly_dir.path();
+    std::fs::create_dir_all(poly_root.join("src")).unwrap();
+    std::fs::write(
+        poly_root.join("Cargo.toml"),
+        "[package]\nname = \"poly-lsp\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(poly_root.join("src/lib.rs"), "pub fn poly_rust_sym() {}\n").unwrap();
+    std::fs::write(poly_root.join("worker.py"), "def py_worker():\n    pass\n").unwrap();
+
+    let poly_server = SelfwareLspServer::with_root_and_safety_config(
+        poly_root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+    let poly_hit = poly_server
+        .workspace_symbols(Some(&serde_json::json!({ "query": "poly_rust_sym" })))
+        .expect("polyglot hit");
+    let poly_arr = poly_hit.as_array().expect("polyglot hit array");
+    assert_eq!(poly_arr.len(), 1);
+    assert_eq!(poly_arr[0]["data"]["truncated"], true, "{poly_hit}");
+    assert_eq!(poly_arr[0]["data"]["incomplete_index"], true, "{poly_hit}");
+    assert_eq!(
+        poly_arr[0]["data"]["unsupported_symbol_files"], 1,
+        "{poly_hit}"
+    );
+
+    let poly_miss = poly_server
+        .workspace_symbols(Some(&serde_json::json!({ "query": "py_worker" })))
+        .expect("polyglot miss");
+    assert!(poly_miss.is_object(), "{poly_miss}");
+    assert_eq!(poly_miss["truncated"], true, "{poly_miss}");
+    assert_eq!(poly_miss["incomplete_index"], true, "{poly_miss}");
+    assert_eq!(poly_miss["unsupported_symbol_files"], 1, "{poly_miss}");
 }

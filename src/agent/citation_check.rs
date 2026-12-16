@@ -175,19 +175,27 @@ impl CheckedCitation {
     /// One-line human description of a problem (for directives/summary).
     pub fn describe(&self) -> String {
         let c = &self.citation;
+        let has_quote_pattern = c.quote.as_deref().and_then(QuotePattern::new).is_some();
         let what = match (&c.symbol, &c.quote) {
+            (Some(sym), Some(quote)) if has_quote_pattern => {
+                format!(
+                    "`{sym}` cited at {} quoting `{}`",
+                    c.display(),
+                    quote_display(quote)
+                )
+            }
             (Some(sym), _) => format!("`{sym}` cited at {}", c.display()),
             (None, Some(quote)) => format!("`{}` quoting `{}`", c.display(), quote_display(quote)),
             (None, None) => format!("`{}`", c.display()),
         };
         let body = match &self.verdict {
-            CitationVerdict::WrongLine { file, actual_line } if c.symbol.is_none() => {
+            CitationVerdict::WrongLine { file, actual_line } if has_quote_pattern => {
                 format!("{what} but quotes code that is at {file}:{actual_line}")
             }
             CitationVerdict::WrongLine { file, actual_line } => {
                 format!("{what} but found at {file}:{actual_line}")
             }
-            CitationVerdict::SymbolNotFound { file } if c.symbol.is_none() => {
+            CitationVerdict::SymbolNotFound { file } if has_quote_pattern => {
                 format!("{what} but none of the quoted code's names occur anywhere in {file}")
             }
             CitationVerdict::SymbolNotFound { file } => {
@@ -703,11 +711,17 @@ pub fn parse_citations_with_overflow(text: &str) -> (Vec<Citation>, usize) {
         let end = num("e").or_else(|| num("he")).unwrap_or(start);
         let path = m.as_str().trim_start_matches("./").to_string();
         let symbol = symbol_before(before);
+        let in_span = before.ends_with('`');
+        let in_parens = before
+            .strip_suffix('`')
+            .unwrap_or(before)
+            .trim_end_matches('*')
+            .ends_with('(');
         let (same_line_quote, same_line_has_trailing_prose) =
             if is_conjoined_citation_on_line(text, m.start()) {
                 (None, false)
             } else {
-                match quote_after_with_prose(&text[whole.end()..], before.ends_with('`')) {
+                match quote_after_with_prose(&text[whole.end()..], in_span, in_parens) {
                     Some((q, trailing)) => (Some(q), trailing),
                     None => (None, false),
                 }
@@ -1013,11 +1027,15 @@ fn is_conjoined_citation_on_line(text: &str, cite_start: usize) -> bool {
 /// closing backtick on the same line (so a fenced block immediately below
 /// a heading takes priority over an inline code token inside the heading's
 /// prose title).
-fn quote_after_with_prose(after: &str, in_span: bool) -> Option<(String, bool)> {
+fn quote_after_with_prose(after: &str, in_span: bool, in_parens: bool) -> Option<(String, bool)> {
     let line = &after[..after.find('\n').unwrap_or(after.len())];
     let mut rest = line;
     if in_span {
         rest = rest.strip_prefix('`')?;
+    }
+    rest = rest.trim_start_matches('*');
+    if in_parens {
+        rest = rest.strip_prefix(')').unwrap_or(rest);
     }
     rest = rest.trim_start_matches('*').trim_start();
     for sep in [":", "—", "–", "-", "→", "=>"] {
@@ -1033,6 +1051,11 @@ fn quote_after_with_prose(after: &str, in_span: bool) -> Option<(String, bool)> 
     let close = inner.find('`')?;
     let quote = inner[..close].trim();
     if quote.is_empty() || citation_regex().is_match(quote) {
+        return None;
+    }
+    if QuotePattern::new(quote).is_some_and(|q| q.bare_name)
+        && citation_regex().is_match(&inner[close + 1..])
+    {
         return None;
     }
     let trailing = inner[close + 1..].trim_matches(['*', ' ', '\t', ':', '.', ',', ';', ')']);
@@ -1329,24 +1352,34 @@ impl QuotePattern {
             && self.fragments.iter().map(String::len).sum::<usize>() >= MIN_PINNING_QUOTE_CHARS
     }
 
-    /// Every place (1-based first and last line) the quote occurs in
-    /// `lines`, fragments in order, spanning at most the quote's own line
-    /// count plus twice [`LINE_TOLERANCE`] (a `..` wildcard does not reach
-    /// across half the file). At most [`MAX_QUOTE_LOCATIONS`].
-    fn locate(&self, lines: &[String]) -> Vec<(usize, usize)> {
+    /// Every place (1-based first and last line, plus the exact 1-based lines
+    /// that contributed matched fragment characters) the quote occurs in
+    /// `lines[base_idx..end_idx]`, fragments in order, spanning at most the
+    /// quote's own line count plus twice [`LINE_TOLERANCE`].
+    fn locate_with_matched_lines(
+        &self,
+        lines: &[String],
+        base_line: usize,
+        cap_locations: bool,
+    ) -> Vec<(usize, usize, Vec<usize>)> {
         let mut squashed = String::new();
         let mut starts = Vec::with_capacity(lines.len());
         for l in lines {
             starts.push(squashed.len());
             squashed.extend(l.chars().filter(|c| !c.is_whitespace()));
         }
-        // 1-based line holding squashed byte `off`.
-        let line_at = |off: usize| starts.partition_point(|&s| s <= off);
+        // 1-based index into `lines` holding squashed byte `off`.
+        let local_line_at = |off: usize| starts.partition_point(|&s| s <= off);
+        let line_span = |local_line: usize| -> (usize, usize) {
+            let lo = starts[local_line - 1];
+            let hi = starts.get(local_line).copied().unwrap_or(squashed.len());
+            (lo, hi)
+        };
         let max_span = self.lines - 1 + 2 * LINE_TOLERANCE;
         let Some((first, rest)) = self.fragments.split_first() else {
             return Vec::new();
         };
-        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut out: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         let mut from = 0;
         let mut tries = 0;
         while let Some(at) = squashed[from..].find(first.as_str()) {
@@ -1356,17 +1389,39 @@ impl QuotePattern {
             }
             let start = from + at;
             let mut end = start + first.len();
+            let mut frag_ranges = Vec::with_capacity(self.fragments.len());
+            frag_ranges.push(start..end);
             for frag in rest {
                 match squashed[end..].find(frag.as_str()) {
-                    Some(a) => end += a + frag.len(),
+                    Some(a) => {
+                        let f_start = end + a;
+                        end = f_start + frag.len();
+                        frag_ranges.push(f_start..end);
+                    }
                     // Not after this start: not after any later one either.
                     None => return out,
                 }
             }
-            let (s, e) = (line_at(start), line_at(end - 1));
-            if e - s <= max_span && out.last().is_none_or(|&(ls, _)| ls != s) {
-                out.push((s, e));
-                if out.len() >= MAX_QUOTE_LOCATIONS {
+            let (local_s, local_e) = (local_line_at(start), local_line_at(end - 1));
+            let s = base_line + local_s - 1;
+            let e = base_line + local_e - 1;
+            if e - s <= max_span && out.last().is_none_or(|&(ls, _, _)| ls != s) {
+                let mut matched_lines = Vec::new();
+                for range in &frag_ranges {
+                    let fl_s = local_line_at(range.start);
+                    let fl_e = local_line_at(range.end - 1);
+                    for local_ln in fl_s..=fl_e {
+                        let (l_lo, l_hi) = line_span(local_ln);
+                        if l_lo < l_hi && range.start < l_hi && range.end > l_lo {
+                            let file_ln = base_line + local_ln - 1;
+                            if matched_lines.last().copied() != Some(file_ln) {
+                                matched_lines.push(file_ln);
+                            }
+                        }
+                    }
+                }
+                out.push((s, e, matched_lines));
+                if cap_locations && out.len() >= MAX_QUOTE_LOCATIONS {
                     break;
                 }
             }
@@ -1375,30 +1430,57 @@ impl QuotePattern {
         out
     }
 
-    /// The quote is at the cited range `lo..=hi` (tolerance applied by the
-    /// caller): its fragments occur in order within the window — widened by
-    /// the quote's extra lines — or one of its occurrences overlaps the
-    /// window (a block quoting the lines around a cited line in its middle).
-    fn at_range(&self, lines: &[String], lo: usize, hi: usize) -> bool {
-        let wide_hi = (hi + self.lines - 1).min(lines.len());
-        let window: String = lines[lo - 1..wide_hi]
-            .iter()
-            .flat_map(|l| l.chars())
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        self.matches(&window) || self.locate(lines).iter().any(|&(s, e)| s <= hi && e >= lo)
+    /// Every place (1-based first and last line) the quote occurs in
+    /// `lines`, fragments in order, spanning at most the quote's own line
+    /// count plus twice [`LINE_TOLERANCE`] (a `..` wildcard does not reach
+    /// across half the file). At most [`MAX_QUOTE_LOCATIONS`].
+    fn locate(&self, lines: &[String]) -> Vec<(usize, usize)> {
+        self.locate_with_matched_lines(lines, 1, true)
+            .into_iter()
+            .map(|(s, e, _)| (s, e))
+            .collect()
     }
 
-    /// The fragments occur, in order, in `hay` (whitespace already removed).
-    fn matches(&self, hay: &str) -> bool {
-        let mut from = 0;
-        for frag in &self.fragments {
-            match hay[from..].find(frag.as_str()) {
-                Some(at) => from += at + frag.len(),
-                None => return false,
+    /// Matched fragment lines of all quote occurrences overlapping `lo..=hi`.
+    fn matched_lines_overlapping(&self, lines: &[String], lo: usize, hi: usize) -> Vec<usize> {
+        if lo == 0 || hi < lo || lo > lines.len() {
+            return Vec::new();
+        }
+        let hi = hi.min(lines.len());
+        let max_span = self.lines - 1 + 2 * LINE_TOLERANCE;
+        let win_lo = lo.saturating_sub(max_span).max(1);
+        let win_hi = (hi + max_span).min(lines.len());
+        let mut hits = Vec::new();
+        for (_, _, matched) in
+            self.locate_with_matched_lines(&lines[win_lo - 1..win_hi], win_lo, false)
+        {
+            for ln in matched {
+                if (lo..=hi).contains(&ln) && !hits.contains(&ln) {
+                    hits.push(ln);
+                }
             }
         }
-        true
+        hits
+    }
+
+    /// The quote occurs with at least one matched non-empty fragment line
+    /// directly inside `lo..=hi` (never crediting an unmatched gap line
+    /// between fragments or widening past `lo..=hi`).
+    fn at_range(&self, lines: &[String], lo: usize, hi: usize) -> bool {
+        !self.matched_lines_overlapping(lines, lo, hi).is_empty()
+    }
+
+    /// The matched fragment line within `lo..=hi` nearest `target`, if any.
+    fn nearest_matched_line(
+        &self,
+        lines: &[String],
+        lo: usize,
+        hi: usize,
+        target: usize,
+    ) -> Option<usize> {
+        self.matched_lines_overlapping(lines, lo, hi)
+            .into_iter()
+            .min_by_key(|&n| (n.abs_diff(target), n))
     }
 
     /// Whether the quote confidently does not come from `lines`: it is
@@ -1562,6 +1644,10 @@ pub struct CitationResolver {
     /// Full paths mentioned anywhere in the checked text (disambiguation).
     mentioned: Vec<String>,
     index: Option<Vec<PathBuf>>,
+    /// True when building `index` stopped at `max_index_entries` with remaining
+    /// files or encountered a `WalkDir` traversal error.
+    index_incomplete: bool,
+    max_index_entries: usize,
     files: HashMap<PathBuf, Loaded>,
     /// Findings the review shard reader verified (see [`ShardEvidence`]).
     shard_evidence: std::sync::Arc<[ShardEvidence]>,
@@ -1581,6 +1667,8 @@ enum Resolution {
     Found(PathBuf),
     Ambiguous(Vec<PathBuf>),
     Missing,
+    /// Missed both `confine` and an incomplete bare-name suffix index.
+    IndexIncomplete,
     /// Fails workspace confinement or path policy.
     Refused,
 }
@@ -1612,9 +1700,17 @@ impl CitationResolver {
             given_root,
             mentioned: Vec::new(),
             index: None,
+            index_incomplete: false,
+            max_index_entries: MAX_INDEX_ENTRIES,
             files: HashMap::new(),
             shard_evidence: std::sync::Arc::from(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_index_entries(mut self, max_index_entries: usize) -> Self {
+        self.max_index_entries = max_index_entries;
+        self
     }
 
     /// Credit citations that name no content by these shard-verified
@@ -1695,6 +1791,7 @@ impl CitationResolver {
     fn index(&mut self) -> &[PathBuf] {
         if self.index.is_none() {
             let mut entries = Vec::new();
+            let mut incomplete = false;
             // `follow_links(false)`: a symlink is reported as a symlink, not
             // as its target's type, so the file filter below drops every
             // symlink — one pointing outside the root never enters the
@@ -1712,17 +1809,26 @@ impl CitationResolver {
                                 || name == "node_modules"
                                 || name == "__pycache__"))
                 });
-            for entry in walker.flatten() {
+            for entry_res in walker {
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        incomplete = true;
+                        continue;
+                    }
+                };
                 if entry.file_type().is_file()
                     && !entry.path_is_symlink()
                     && crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
                 {
-                    entries.push(entry.into_path());
-                    if entries.len() >= MAX_INDEX_ENTRIES {
+                    if entries.len() >= self.max_index_entries {
+                        incomplete = true;
                         break;
                     }
+                    entries.push(entry.into_path());
                 }
             }
+            self.index_incomplete = incomplete;
             self.index = Some(entries);
         }
         self.index.as_deref().unwrap_or(&[])
@@ -1759,7 +1865,13 @@ impl CitationResolver {
             .cloned()
             .collect();
         match candidates.len() {
-            0 => Resolution::Missing,
+            0 => {
+                if self.index_incomplete {
+                    Resolution::IndexIncomplete
+                } else {
+                    Resolution::Missing
+                }
+            }
             1 => Resolution::Found(candidates.into_iter().next().expect("one candidate")),
             _ => {
                 // Prefer a candidate whose full relative path the text names.
@@ -1863,19 +1975,16 @@ impl CitationResolver {
         let lo = c.start.saturating_sub(LINE_TOLERANCE).max(1);
         let hi = (c.end + LINE_TOLERANCE).min(line_count);
         let quote = c.quote.as_deref().and_then(QuotePattern::new);
-        let quote_in_range = || quote.as_ref().is_some_and(|q| q.at_range(lines, lo, hi));
-        if let Some(sym) = &c.symbol {
-            if (lo..=hi).any(|n| contains_word(&lines[n - 1], sym)) || quote_in_range() {
+        if let Some(q) = &quote {
+            if q.at_range(lines, c.start, c.end) {
                 return CitationVerdict::Verified { file };
             }
-            return match locate_symbol(lines, sym) {
-                Some(actual_line) => CitationVerdict::WrongLine { file, actual_line },
-                None => CitationVerdict::SymbolNotFound { file },
-            };
-        }
-        if let Some(q) = &quote {
+            // Quote matched only in the ±LINE_TOLERANCE window (or cited an
+            // unmatched gap line between matched fragments inside that window):
+            // never credit as content-verified (`R2-3` / `E2-2`), even when the
+            // citation also carries a leading symbol inside ±LINE_TOLERANCE.
             if q.at_range(lines, lo, hi) {
-                return CitationVerdict::Verified { file };
+                return CitationVerdict::LocationVerified { file };
             }
             // The quoted expression occurs exactly once in the file, and not
             // at the cited lines: the citation points somewhere else than
@@ -1894,6 +2003,15 @@ impl CitationResolver {
             // override it.
             return CitationVerdict::LocationVerified { file };
         }
+        if let Some(sym) = &c.symbol {
+            if (lo..=hi).any(|n| contains_word(&lines[n - 1], sym)) {
+                return CitationVerdict::Verified { file };
+            }
+            return match locate_symbol(lines, sym) {
+                Some(actual_line) => CitationVerdict::WrongLine { file, actual_line },
+                None => CitationVerdict::SymbolNotFound { file },
+            };
+        }
         // Nothing checkable names content at the line: credited only by a
         // shard-verified finding at this line of the unchanged file.
         match shard_credit(&evidence, &file, lines, c) {
@@ -1906,6 +2024,11 @@ impl CitationResolver {
     pub fn check(&mut self, c: &Citation) -> CitationVerdict {
         match self.resolve(&c.path) {
             Resolution::Missing => CitationVerdict::MissingFile,
+            Resolution::IndexIncomplete => CitationVerdict::Unverifiable {
+                reason:
+                    "workspace bare-name index incomplete (hit entry cap or directory read error)"
+                        .to_string(),
+            },
             Resolution::Refused => CitationVerdict::Unverifiable {
                 reason: OUTSIDE_POLICY_REASON.to_string(),
             },
@@ -2121,13 +2244,15 @@ pub(crate) fn citation_anchor(lines: &[String], c: &Citation) -> Option<usize> {
     }
     let lo = c.start.saturating_sub(LINE_TOLERANCE).max(1);
     let hi = (c.end + LINE_TOLERANCE).min(lines.len());
+    if let Some(quote) = c.quote.as_deref().and_then(QuotePattern::new) {
+        return quote.nearest_matched_line(lines, lo, hi, c.start);
+    }
     if let Some(sym) = &c.symbol {
         return (lo..=hi)
             .filter(|&n| contains_word(&lines[n - 1], sym))
             .min_by_key(|&n| (n.abs_diff(c.start), n));
     }
-    let quote = c.quote.as_deref().and_then(QuotePattern::new)?;
-    quote.at_range(lines, lo, hi).then_some(c.start)
+    None
 }
 
 /// For every line of `old` (0-based) that an edit left unchanged, its index

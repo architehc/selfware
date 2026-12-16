@@ -203,17 +203,37 @@ fn run_registry_rejects_symlinks_in_dir_get_list_and_remove() {
         reg.get("evil-1").is_err(),
         "RunRegistry::get must reject symlinked record file"
     );
-    let listed: Vec<String> = reg.list().unwrap().into_iter().map(|r| r.id).collect();
-    assert_eq!(
-        listed,
-        vec!["good-1"],
-        "RunRegistry::list must skip symlinked record files"
+    let list_err = reg
+        .list()
+        .expect_err("RunRegistry::list must fail closed when a symlink *.json record is present");
+    assert!(
+        list_err.to_string().contains("evil-1.json"),
+        "expected symlinked filename in error: {list_err:#}"
     );
     assert!(
         reg.remove("evil-1").is_err(),
         "RunRegistry::remove must refuse to unlink a symlinked record file"
     );
     assert!(outside.exists(), "outside target file must remain intact");
+
+    // Also verify a registry whose ONLY entry is a symlink (including a dangling symlink)
+    // fails closed instead of returning `Ok([])`.
+    let only_symlink_dir = dir.path().join("only_symlink_runs");
+    let only_symlink_reg = RunRegistry::with_dir(only_symlink_dir.clone()).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("missing-target.json"),
+        only_symlink_dir.join("dangling-1.json"),
+    )
+    .unwrap();
+    assert!(
+        only_symlink_reg.list().is_err(),
+        "registry with only symlinked *.json must not return Ok([])"
+    );
+
+    // Removing the symlink restores normal listing of valid records.
+    std::fs::remove_file(&linked_rec).unwrap();
+    let listed: Vec<String> = reg.list().unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(listed, vec!["good-1"]);
 }
 
 #[test]
@@ -297,5 +317,91 @@ fn rust_run_registry_matches_lean_formal_table() {
     assert_eq!(
         checked_aborts, 18,
         "all 18 SV2 run_abort rows in formal/supervision_table.json must be verified"
+    );
+}
+
+#[test]
+fn run_registry_list_fails_closed_on_corrupt_or_unreadable_json_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = RunRegistry::with_dir(dir.path().to_path_buf()).unwrap();
+
+    // 1. Corrupt regular `.json` file with no valid siblings must return `Err`, never `Ok([])`.
+    let corrupt_path = dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, "{broken-json").unwrap();
+    let err = reg
+        .list()
+        .expect_err("corrupt *.json run record must fail RunRegistry::list");
+    assert!(
+        err.to_string().contains("corrupt.json"),
+        "expected path in error: {err:#}"
+    );
+    std::fs::remove_file(&corrupt_path).unwrap();
+
+    // 2. Directory masquerading as `*.json` also fails closed.
+    let dir_json = dir.path().join("not_a_file.json");
+    std::fs::create_dir(&dir_json).unwrap();
+    let err2 = reg
+        .list()
+        .expect_err("non-regular *.json entry must fail RunRegistry::list");
+    assert!(err2.to_string().contains("not_a_file.json"), "{err2:#}");
+    std::fs::remove_dir(&dir_json).unwrap();
+
+    // 3. Once corrupt files are removed, empty directory legitimately returns `Ok([])`.
+    assert!(reg.list().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_registry_refuses_symlinked_ancestor_above_selfware() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let home_link = dir.path().join("home_link");
+    std::os::unix::fs::symlink(&real_target, &home_link).unwrap();
+
+    // 1. Neither `.selfware` nor `runs` exists yet under `real_target`.
+    let missing_runs = home_link.join(".selfware").join("runs");
+    assert!(
+        RunRegistry::with_dir(missing_runs.clone()).is_err(),
+        "with_dir must refuse create_dir_all through a symlinked ancestor"
+    );
+    assert!(
+        !real_target.join(".selfware").exists(),
+        "with_dir must not create .selfware/runs inside real_target"
+    );
+
+    let uncreated = RunRegistry {
+        dir: missing_runs.clone(),
+    };
+    assert!(
+        uncreated.list().is_err(),
+        "list() on missing leaf under symlinked ancestor must return Err, never Ok([])"
+    );
+    assert!(
+        uncreated.get("1-1").is_err(),
+        "get() on missing leaf under symlinked ancestor must return Err, never Ok(None)"
+    );
+    assert!(
+        uncreated.write(&rec("1-1", 1, "Running", 100)).is_err(),
+        "write() must refuse creating runs dir under symlinked ancestor"
+    );
+    assert!(
+        uncreated.remove("1-1").is_err(),
+        "remove() must refuse operating under symlinked ancestor"
+    );
+    assert!(!real_target.join(".selfware").exists());
+
+    // 2. Even when `real_target/.selfware` already exists as a real directory (so the first
+    //    existing ancestor is real while `home_link` above it is a symlink), load and create
+    //    still fail closed without creating `runs`.
+    std::fs::create_dir_all(real_target.join(".selfware")).unwrap();
+    assert!(RunRegistry::with_dir(missing_runs).is_err());
+    assert!(uncreated.list().is_err());
+    assert!(uncreated.get("1-1").is_err());
+    assert!(uncreated.write(&rec("1-1", 1, "Running", 100)).is_err());
+    assert!(uncreated.remove("1-1").is_err());
+    assert!(
+        !real_target.join(".selfware").join("runs").exists(),
+        "runs leaf must never be created inside real_target"
     );
 }

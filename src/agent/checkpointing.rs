@@ -1114,16 +1114,18 @@ impl Agent {
 
         // Restore estimated token count from the checkpoint so the agent's
         // memory budget awareness matches the pre-checkpoint state, unless
-        // add_raw_entry had to evict entries to fit the current memory cap.
+        // add_raw_entry had to evict entries to fit the current memory cap
+        // or the persisted count exceeds `max_memory_tokens`.
         if checkpoint.estimated_tokens > 0
+            && checkpoint.estimated_tokens <= agent.memory.max_memory_tokens()
             && (checkpoint.memory_entries.is_empty()
-                || (agent.memory.len() == checkpoint.memory_entries.len()
-                    && checkpoint.estimated_tokens <= agent.memory.max_memory_tokens()))
+                || agent.memory.len() == checkpoint.memory_entries.len())
         {
-            agent.memory.set_total_tokens(checkpoint.estimated_tokens);
+            let restored = checkpoint.estimated_tokens.max(agent.memory.total_tokens());
+            agent.memory.set_total_tokens(restored);
             info!(
                 "Restored token estimate ({}) from checkpoint",
-                checkpoint.estimated_tokens
+                agent.memory.total_tokens()
             );
         }
 
@@ -2156,7 +2158,12 @@ impl Agent {
             return false;
         };
 
-        self.apply_self_healing_checkpoint_state(&state)
+        if self.apply_self_healing_checkpoint_state(&state) {
+            self.self_healing.record_restore_applied();
+            true
+        } else {
+            false
+        }
     }
 
     #[cfg(feature = "resilience")]
@@ -2164,6 +2171,11 @@ impl Agent {
         if !self.config.continuous_work.auto_recovery {
             return false;
         }
+
+        // If a prior checkpoint restore was awaiting confirmation on the next step
+        // and another recovery error fired first, mark that prior restore failed so
+        // `SelfHealingEngine` escalates instead of repeating the same restore.
+        self.fail_pending_self_healing_recovery();
 
         // Refresh the fallback handler against the latest live `self.config`
         // so dynamically configured or already-switched profiles are evaluated accurately.
@@ -2309,7 +2321,26 @@ impl Agent {
             }
         }
 
-        if !self.confirm_self_healing_outcome(
+        let restore_only = execution.deferred_to_caller
+            && requested_restore
+            && !requested_fallback
+            && !requested_compress
+            && !requested_switch_parsing;
+        if restore_only {
+            if !execution.success || !restored || self.messages.is_empty() {
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
+                warn!(
+                    "Self-healing recovery '{}' failed structural checkpoint restore validation",
+                    execution.strategy
+                );
+                return false;
+            }
+            // Defer positive confirmation until the next execution step succeeds
+            // (or confirm `false` if another recovery error fires first).
+            self.self_healing
+                .set_pending_agent_recovery(execution.clone());
+        } else if !self.confirm_self_healing_outcome(
             &execution,
             messages_before,
             tokens_before,
@@ -2338,10 +2369,22 @@ impl Agent {
         true
     }
 
-    /// Call after a successful agent step to reset retry backoff state,
-    /// so the next failure starts with a fresh retry count.
+    /// Mark any unconfirmed checkpoint-restore recovery as failed when another
+    /// recovery error occurs before a subsequent execution step succeeds.
+    #[cfg(feature = "resilience")]
+    pub(super) fn fail_pending_self_healing_recovery(&self) {
+        if let Some(pending) = self.self_healing.take_pending_agent_recovery() {
+            self.self_healing.confirm_recovery_outcome(&pending, false);
+        }
+    }
+
+    /// Call after a successful agent step to confirm any pending checkpoint-restore
+    /// recovery and reset retry backoff state, so the next failure starts fresh.
     #[cfg(feature = "resilience")]
     pub(super) fn reset_self_healing_retry(&self) {
+        if let Some(pending) = self.self_healing.take_pending_agent_recovery() {
+            self.self_healing.confirm_recovery_outcome(&pending, true);
+        }
         self.self_healing
             .reset_retry("agent_execution_error", "run_task");
         self.self_healing
@@ -2623,6 +2666,135 @@ mod shard_e_checkpoint_tests {
         assert!(
             !healed_again,
             "second AuthError with no remaining fallback profile must return false"
+        );
+    }
+
+    #[cfg(feature = "resilience")]
+    #[tokio::test]
+    async fn try_self_healing_recovery_defers_checkpoint_confirmation_until_next_step_or_escalates()
+    {
+        let mut config = crate::config::Config::default();
+        config.continuous_work.auto_recovery = true;
+        let mut agent = Agent::new(config).await.expect("agent builds");
+
+        agent.messages.push(Message::user("initial task"));
+        agent.record_self_healing_checkpoint("deferred_confirm_test");
+        agent
+            .messages
+            .push(Message::assistant("corrupted step after checkpoint"));
+
+        // 1. First ParseError restores checkpoint, but MUST NOT confirm `true` before
+        //    the next execution step actually succeeds!
+        let healed = agent
+            .try_self_healing_recovery("invalid json: trailing comma", "run_execution_loop")
+            .await;
+        assert!(healed);
+        assert!(
+            agent.self_healing.has_pending_agent_recovery(),
+            "checkpoint restore must remain pending until the next step succeeds"
+        );
+        assert_eq!(
+            agent
+                .self_healing
+                .state_manager()
+                .summary()
+                .restores_performed,
+            0,
+            "restores_performed must stay 0 before the post-restore step succeeds"
+        );
+
+        // 2. If the next step succeeds (`reset_self_healing_retry`), the pending restore
+        //    is confirmed `true` and `restores_performed` increments to 1.
+        agent.reset_self_healing_retry();
+        assert!(!agent.self_healing.has_pending_agent_recovery());
+        assert_eq!(
+            agent
+                .self_healing
+                .state_manager()
+                .summary()
+                .restores_performed,
+            1
+        );
+
+        // 3. Now trigger another ParseError restore, then IMMEDIATELY hit a second
+        //    ParseError before any step succeeds: the pending restore is confirmed `false`
+        //    (`restores_performed` stays 1) and `SelfHealingEngine` escalates instead of
+        //    repeating `parse_restart`.
+        agent
+            .messages
+            .push(Message::assistant("second corrupted turn"));
+        let healed_restore = agent
+            .try_self_healing_recovery("invalid json: bad escape", "run_execution_loop")
+            .await;
+        assert!(healed_restore);
+        assert!(agent.self_healing.has_pending_agent_recovery());
+        assert_eq!(
+            agent
+                .self_healing
+                .state_manager()
+                .summary()
+                .restores_performed,
+            1
+        );
+
+        let escalated_attempt = agent
+            .try_self_healing_recovery("invalid json: bad escape", "run_execution_loop")
+            .await;
+        // With only 1 message (`compress_context` has nothing to drop), escalation fails closed
+        // (`false`) rather than silently repeating `parse_restart`!
+        assert!(
+            !escalated_attempt,
+            "second consecutive ParseError without step progress must confirm prior restore false and escalate rather than repeat parse_restart"
+        );
+        assert!(!agent.self_healing.has_pending_agent_recovery());
+        assert_eq!(
+            agent
+                .self_healing
+                .state_manager()
+                .summary()
+                .restores_performed,
+            1
+        );
+    }
+
+    #[cfg(feature = "resilience")]
+    #[tokio::test]
+    async fn restore_from_self_healing_checkpoint_only_counts_after_valid_apply() {
+        let config = crate::config::Config::default();
+        let mut agent = Agent::new(config).await.expect("agent builds");
+
+        // 1. Checkpoint missing `messages` cannot be applied -> returns false and leaves counter at 0.
+        agent
+            .self_healing
+            .checkpoint("bad_ckpt", serde_json::json!({"not_messages": 1}));
+        assert!(!agent.restore_from_self_healing_checkpoint());
+        assert_eq!(
+            agent
+                .self_healing
+                .state_manager()
+                .summary()
+                .restores_performed,
+            0
+        );
+
+        // 2. Valid checkpoint with deserializable `messages` applies -> increments counter to 1.
+        agent.messages.push(Message::user("valid message"));
+        let expected_len = agent.messages.len();
+        agent.record_self_healing_checkpoint("good_ckpt");
+        agent.messages.clear();
+        assert!(agent.restore_from_self_healing_checkpoint());
+        assert_eq!(agent.messages.len(), expected_len);
+        assert_eq!(
+            agent.messages.last().map(|m| m.content.text()),
+            Some("valid message")
+        );
+        assert_eq!(
+            agent
+                .self_healing
+                .state_manager()
+                .summary()
+                .restores_performed,
+            1
         );
     }
 

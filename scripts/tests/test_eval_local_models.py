@@ -163,11 +163,11 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
 
         msg_fallthrough_inkling = {
             "tool_calls": [{"function": {"name": "file_read", "arguments": '["not_an_object"]'}}],
-            "content": '<|content_invoke_tool_json|>{"name":"git_status","args":{"repo_path":"/Users/ivo/selfware"}}<|end_message|>',
+            "content": '<|content_invoke_tool_json|>{"name":"git_status","args":{"repo_path":"/Users/dev/selfware"}}<|end_message|>',
         }
         self.assertEqual(
             self.mod.parse_tool_call_from_response(msg_fallthrough_inkling),
-            ("git_status", {"repo_path": "/Users/ivo/selfware"}),
+            ("git_status", {"repo_path": "/Users/dev/selfware"}),
         )
 
         msg_fallthrough_fg = {
@@ -651,6 +651,53 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         )
         invalid_esc = '<start_function_call>call:shell_exec{command:"echo \\h"}<end_function_call>'
         self.assertEqual(self.mod.parse_all_functiongemma_calls(invalid_esc), [])
+
+    def test_symlink_output_path_and_parent_are_rejected_before_mkdir_or_banner(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            empty_boot = base / "empty_boot"
+            empty_boot.mkdir()
+            outside_dir = base / "outside_dir"
+            outside_dir.mkdir()
+            outside_target = base / "outside_report.json"
+            outside_target.write_text("SENTINEL_REPORT", encoding="utf-8")
+
+            # Even if gates pass (`check_eval_report_gates -> (True, [])`), symlinked output path,
+            # symlinked parent, and symlinked ancestor must return non-zero without printing banner
+            # or touching outside targets (G10-5).
+            real_out_dir = base / "real_reports"
+            real_out_dir.mkdir()
+            sym_file = real_out_dir / "eval.json"
+            sym_file.symlink_to(outside_target)
+
+            sym_parent = base / "sym_parent"
+            sym_parent.symlink_to(outside_dir, target_is_directory=True)
+
+            for bad_out in (
+                sym_file,
+                sym_parent / "eval.json",
+                sym_parent / "nested" / "eval.json",
+            ):
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(self.mod, "default_boot_dir", return_value=empty_boot),
+                    mock.patch.object(
+                        self.mod, "check_eval_report_gates", return_value=(True, [])
+                    ),
+                    contextlib.redirect_stdout(stdout_buf),
+                    contextlib.redirect_stderr(stderr_buf),
+                ):
+                    rc = self.mod.main(["--output", str(bad_out)])
+                self.assertNotEqual(rc, 0, f"Expected non-zero exit for {bad_out}")
+                self.assertNotIn("Saved evaluation report", stdout_buf.getvalue())
+                self.assertEqual(
+                    outside_target.read_text(encoding="utf-8"), "SENTINEL_REPORT"
+                )
+                self.assertEqual(list(outside_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -354,6 +354,8 @@ impl ChatStore {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(path)
+        .map_err(|err| anyhow::anyhow!("Invalid chat directory path {}: {err}", path.display()))?;
     match path.symlink_metadata() {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -366,6 +368,9 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(path)
                 .with_context(|| format!("Failed to create chats directory {}", path.display()))?;
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(path).map_err(
+                |err| anyhow::anyhow!("Invalid chat directory path {}: {err}", path.display()),
+            )?;
         }
         Err(error) => return Err(error).context("Failed to inspect chats directory"),
     }
@@ -501,6 +506,7 @@ fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
     result
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn set_owner_only_file_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -517,6 +523,7 @@ fn set_owner_only_file_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn sync_chat_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -538,3 +545,31 @@ fn sync_chat_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 #[path = "../../tests/unit/session/chat_store/chat_store_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod slice10_ancestor_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn ensure_private_dir_rejects_missing_leaf_under_symlinked_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let confine = tmp.path().join("confine");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&confine).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let link = confine.join("link");
+        symlink(&outside, &link).unwrap();
+
+        let target = link.join("chats");
+        assert!(
+            ensure_private_dir(&target).is_err(),
+            "missing leaf under symlinked ancestor must fail closed"
+        );
+        assert!(
+            !outside.join("chats").exists(),
+            "outside/chats must NOT be created through a symlinked ancestor"
+        );
+    }
+}

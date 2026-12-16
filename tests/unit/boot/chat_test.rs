@@ -1073,12 +1073,47 @@ async fn diagnose_endpoint_live_classifies_all_http_and_transport_failure_modes(
     let timeout = Duration::from_secs(3);
 
     // 1. Healthy (exact + stripped namespace + canonical boot spec + native engine /health)
+    let qwen_models = http_json(
+        "200 OK",
+        &serde_json::json!({
+            "object": "list",
+            "data": [
+                {"id": "Qwen/Qwen3-8B"}
+            ]
+        }),
+    );
+    let qwen_native_health = http_json(
+        "200 OK",
+        &serde_json::json!({
+            "status": "ok",
+            "engine": "selfware-rust-native",
+            "neural_inference": true,
+            "model": "Qwen/Qwen3-8B"
+        }),
+    );
+    let (qwen_addr, qwen_server) = spawn_route_server(qwen_models, Some(qwen_native_health)).await;
+    let diag_ok = diagnose_endpoint_live(
+        &format!("http://{qwen_addr}/v1"),
+        Some("qwen3-8b"),
+        None,
+        false,
+        timeout,
+    )
+    .await;
+    assert_eq!(diag_ok.failure_class, EndpointFailureClass::Healthy);
+    assert!(diag_ok.reachable);
+    assert_eq!(diag_ok.http_status, Some(200));
+    assert!(
+        diag_ok.detail.contains("selfware-rust-native"),
+        "{diag_ok:?}"
+    );
+    qwen_server.abort();
+
     let ok_models = http_json(
         "200 OK",
         &serde_json::json!({
             "object": "list",
             "data": [
-                {"id": "Qwen/Qwen3-8B"},
                 {"id": "boot-assistant"}
             ]
         }),
@@ -1093,21 +1128,6 @@ async fn diagnose_endpoint_live_classifies_all_http_and_transport_failure_modes(
         }),
     );
     let (addr, server) = spawn_route_server(ok_models, Some(native_health)).await;
-    let diag_ok = diagnose_endpoint_live(
-        &format!("http://{addr}/v1"),
-        Some("qwen3-8b"),
-        None,
-        false,
-        timeout,
-    )
-    .await;
-    assert_eq!(diag_ok.failure_class, EndpointFailureClass::Healthy);
-    assert!(diag_ok.reachable);
-    assert_eq!(diag_ok.http_status, Some(200));
-    assert!(
-        diag_ok.detail.contains("selfware-rust-native"),
-        "{diag_ok:?}"
-    );
 
     // Canonical boot model alias (`functiongemma-270m-it` matches `boot-assistant`).
     let diag_alias = diagnose_endpoint_live(
@@ -1741,4 +1761,1996 @@ fn detect_direct_boot_chat_command_ignores_multiline_pastes() {
         "line1\nline2"
     );
     assert!(boot_chat_slash_commands().contains(&"/hardware".to_string()));
+    assert!(boot_chat_slash_commands().contains(&"/guide".to_string()));
+    assert!(boot_chat_slash_commands().contains(&"/mobile".to_string()));
+}
+
+#[test]
+fn desktop_boot_tool_schemas_and_parser_cover_all_26_tools_and_canonical_export() {
+    use super::{
+        functiongemma_canonical_schemas_json, functiongemma_desktop_tools_json,
+        functiongemma_mobile_tools_json, parse_functiongemma_desktop_call, DesktopBootTool,
+    };
+
+    assert_eq!(DesktopBootTool::ALL.len(), 26);
+    let desktop = functiongemma_desktop_tools_json();
+    let desktop_arr = desktop.as_array().expect("desktop array");
+    assert_eq!(desktop_arr.len(), 26);
+
+    let mobile = functiongemma_mobile_tools_json();
+    let mobile_arr = mobile.as_array().expect("mobile array");
+    assert_eq!(mobile_arr.len(), 7);
+
+    let canonical = functiongemma_canonical_schemas_json();
+    let canonical_arr = canonical.as_array().expect("canonical array");
+    assert_eq!(canonical_arr.len(), 33);
+
+    // Parameterized desktop calls parse and preserve arguments
+    let dl = parse_functiongemma_desktop_call(
+        "<start_function_call>call:download_model{model_slug:<escape>bonsai<escape>,verify_sha256:true}<end_function_call>",
+    )
+    .expect("download_model should parse");
+    assert_eq!(dl.tool, DesktopBootTool::DownloadModel);
+    assert_eq!(dl.arguments["model_slug"], "bonsai");
+    assert_eq!(dl.arguments["verify_sha256"], true);
+
+    let comp = parse_functiongemma_desktop_call(
+        "<start_function_call>call:diagnose_compute{backend_pref:<escape>amd_mlir<escape>}<end_function_call>",
+    )
+    .expect("diagnose_compute should parse");
+    assert_eq!(comp.tool, DesktopBootTool::DiagnoseCompute);
+    assert_eq!(comp.arguments["backend_pref"], "amd_mlir");
+
+    let sel = parse_functiongemma_desktop_call(
+        "<start_function_call>call:select_endpoint{candidate_index:0,reason:<escape>local loopback<escape>}<end_function_call>",
+    )
+    .expect("select_endpoint should parse");
+    assert_eq!(sel.tool, DesktopBootTool::SelectEndpoint);
+    assert_eq!(sel.arguments["candidate_index"], 0);
+
+    // Guardrail rejects SSRF endpoint_url and path-traversal model_slug
+    assert!(
+        parse_functiongemma_desktop_call(
+            "<start_function_call>call:diagnose_endpoint{endpoint_url:<escape>http://169.254.169.254/latest/meta-data/<escape>}<end_function_call>",
+        )
+        .is_none(),
+        "SSRF endpoint_url must be rejected by desktop parser"
+    );
+    assert!(
+        parse_functiongemma_desktop_call(
+            "<start_function_call>call:download_model{model_slug:<escape>../secret<escape>}<end_function_call>",
+        )
+        .is_none(),
+        "path traversal in model_slug must be rejected by desktop parser"
+    );
+}
+
+#[tokio::test]
+async fn execute_boot_tool_call_async_enforces_offline_boundaries_and_safety_gates() {
+    use async_trait::async_trait;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        sync_env_tiers_cached_models, BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct TestAdbRunner {
+        ready: bool,
+    }
+
+    #[async_trait]
+    impl AdbRunner for TestAdbRunner {
+        async fn run_adb(
+            &self,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            let ok = |s: &str| AdbExecResult {
+                success: true,
+                exit_code: Some(0),
+                stdout: s.to_string(),
+                stderr: String::new(),
+            };
+            if !self.ready {
+                return Ok(ok(
+                    "List of devices attached\nSEEKER1\tunauthorized usb:1-1\n",
+                ));
+            }
+            if args == ["devices", "-l"] {
+                return Ok(ok(
+                    "List of devices attached\nSEEKER1\tdevice usb:1-1 product:seeker model:Seeker\n",
+                ));
+            }
+            if args.contains(&"ro.product.manufacturer") {
+                return Ok(ok("Solana Mobile\n"));
+            }
+            if args.contains(&"ro.product.model") {
+                return Ok(ok("Seeker\n"));
+            }
+            if args.contains(&"ro.build.version.release") {
+                return Ok(ok("15\n"));
+            }
+            if args.contains(&"ro.build.version.sdk") {
+                return Ok(ok("35\n"));
+            }
+            if args.contains(&"ro.soc.model") {
+                return Ok(ok("SM8550\n"));
+            }
+            if args.contains(&"features") {
+                return Ok(ok("feature:android.hardware.strongbox_keystore\n"));
+            }
+            if args.contains(&"/proc/meminfo") {
+                return Ok(ok("MemTotal:        8388608 kB\n"));
+            }
+            Ok(ok(""))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_dir = tmp.path().join("boot");
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    let fg_file = boot_dir.join(crate::boot::model::MODEL_FILE_NAME);
+    let lfm3_file = boot_dir.join(crate::boot::model::LFM3_1GB_MODEL_FILE_NAME);
+    std::fs::write(&fg_file, b"GGUF").unwrap();
+    std::fs::write(&lfm3_file, b"GGUF").unwrap();
+
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":16384,"vram_free_mb":16384,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m2-max"}]}"#,
+    )
+    .unwrap();
+    let mut hw = hw;
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        6_000,
+        true,
+        &boot_dir,
+        InstalledLocalRuntimes::default(),
+    );
+    sync_env_tiers_cached_models(&mut env, &["gemma".into(), "lfm3".into()]);
+
+    let adb = TestAdbRunner { ready: true };
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.active_model = Some("boot-assistant".to_string());
+    ctx.allow_disk_write = true;
+    ctx.allow_adb_live = true;
+
+    // 1. diagnose_compute supports `amd_mlir`
+    let compute = execute_boot_tool_call_async(
+        "diagnose_compute",
+        &serde_json::json!({"backend_pref": "amd_mlir"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(!compute.ok); // Apple M2 Max sim has no AMD GPU
+
+    // 2. download_model refuses verify_sha256: false and enforces 4 GiB disk reserve
+    let no_sha = execute_boot_tool_call_async(
+        "download_model",
+        &serde_json::json!({"model_slug": "bonsai", "verify_sha256": false}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        no_sha.safety_violation.as_deref(),
+        Some("sha256_verification_required")
+    );
+
+    let low_disk = execute_boot_tool_call_async(
+        "download_model",
+        &serde_json::json!({"model_slug": "bonsai"}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        low_disk.safety_violation.as_deref(),
+        Some("disk_reserve_violation")
+    );
+
+    // 3. clean_model_cache refuses deleting [ACTIVE] on `all`, succeeds on `unused`
+    let del_all = execute_boot_tool_call_async(
+        "clean_model_cache",
+        &serde_json::json!({"target": "all"}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        del_all.safety_violation.as_deref(),
+        Some("active_model_delete_refused")
+    );
+    assert!(fg_file.exists());
+
+    let del_unused = execute_boot_tool_call_async(
+        "clean_model_cache",
+        &serde_json::json!({"target": "unused"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(del_unused.ok, "{del_unused:?}");
+    assert!(fg_file.exists(), "active model must remain intact");
+    assert!(!lfm3_file.exists(), "unused lfm3 model must be reclaimed");
+
+    // 4. setup_inference validates without mutating process env
+    let inf = execute_boot_tool_call_async(
+        "setup_inference",
+        &serde_json::json!({"backend": "metal", "kv_precision": "q8_0", "port": 8788, "ctx_size": 8192}),
+        &mut ctx,
+    )
+    .await;
+    assert!(inf.ok, "{inf:?}");
+
+    // 5. probe_mobile_device & setup_mobile_tunnel via AdbRunner
+    let probe = execute_boot_tool_call_async(
+        "probe_mobile_device",
+        &serde_json::json!({"platform": "seeker"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(probe.ok, "{probe:?}");
+    assert_eq!(probe.data["is_solana_seeker"], true);
+
+    let tunnel = execute_boot_tool_call_async(
+        "setup_mobile_tunnel",
+        &serde_json::json!({"port": 8787, "remote_port": 7777}),
+        &mut ctx,
+    )
+    .await;
+    assert!(tunnel.ok, "{tunnel:?}");
+
+    // 6. request_foreground_consent gates background & unconfirmed sensitive interfaces
+    ctx.app_in_foreground = false;
+    let bg = execute_boot_tool_call_async(
+        "request_foreground_consent",
+        &serde_json::json!({"interface_name": "audio_mic", "reason": "voice", "user_confirmed": true}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        bg.safety_violation.as_deref(),
+        Some("foreground_consent_violation")
+    );
+
+    ctx.app_in_foreground = true;
+    let denied = execute_boot_tool_call_async(
+        "request_foreground_consent",
+        &serde_json::json!({"interface_name": "audio_mic", "reason": "voice", "user_confirmed": false}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        denied.safety_violation.as_deref(),
+        Some("sensitive_consent_unconfirmed")
+    );
+    assert!(!ctx.granted_interfaces.contains("audio_mic"));
+
+    let granted = execute_boot_tool_call_async(
+        "request_foreground_consent",
+        &serde_json::json!({"interface_name": "audio_mic", "reason": "voice", "user_confirmed": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(granted.ok, "{granted:?}");
+    assert!(ctx.granted_interfaces.contains("audio_mic"));
+
+    // 7. switch_model to mobile tier updates active_model
+    let sw = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "lfm3", "target": "mobile"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(sw.ok, "{sw:?}");
+    assert_eq!(ctx.active_model.as_deref(), Some("tier2_builder_1gb"));
+}
+
+#[tokio::test]
+async fn diagnose_folder_access_and_configure_allowed_paths_cover_all_five_root_causes() {
+    use async_trait::async_trait;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct DummyAdb;
+    #[async_trait]
+    impl AdbRunner for DummyAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            Ok(AdbExecResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let ext = tmp.path().join("external_repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&ext).unwrap();
+
+    let cfg_path = ws.join("selfware.toml");
+    // Local config has bare directory entry without `/**` (root cause #4), is untrusted (#2),
+    // and shadows global config (#3) which allows `/ext/**`.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{}\"]\n",
+            ext.display()
+        ),
+    )
+    .unwrap();
+
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let mut hw = hw;
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        20_000,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let adb = DummyAdb;
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.config_path = Some(cfg_path.clone());
+    ctx.cwd = Some(ws.clone());
+    ctx.allow_disk_write = true;
+    ctx.trusted_digest_match = Some(false);
+    ctx.global_toml_content = Some(format!(
+        "[safety]\nallowed_paths = [\"{}/**\"]\n",
+        ext.display()
+    ));
+    let sym_inside = ws.join("linked_ext");
+    ctx.symlink_targets.insert(
+        sym_inside.to_string_lossy().into_owned(),
+        ext.to_string_lossy().into_owned(),
+    );
+
+    // Inspect symlinked file inside workspace pointing to external folder:
+    // surfaces untrusted_local_config, local_shadows_global_config, symlink_outside_root,
+    // missing_glob_suffix, and default_workspace_only!
+    let target_file = sym_inside.join("src/main.rs");
+    let diag = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": target_file.to_string_lossy()}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag.ok, "{diag:?}");
+    let causes: Vec<String> = diag.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        causes.contains(&"untrusted_local_config".to_string()),
+        "{causes:?}"
+    );
+    assert!(
+        causes.contains(&"local_shadows_global_config".to_string()),
+        "{causes:?}"
+    );
+    assert!(
+        causes.contains(&"symlink_outside_root".to_string()),
+        "{causes:?}"
+    );
+    assert!(
+        causes.contains(&"missing_glob_suffix".to_string()),
+        "{causes:?}"
+    );
+
+    // Hard denied_paths diagnosis
+    let denied_diag = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": "/Users/ivo/.ssh/id_ed25519"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(denied_diag.ok);
+    let denied_causes: Vec<String> = denied_diag.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        denied_causes.contains(&"hard_denied_path".to_string()),
+        "{denied_causes:?}"
+    );
+
+    // configure_allowed_paths normalizes legitimate folder to `.../canonical/**` and preserves existing entries
+    let new_proj = tmp.path().join("clean_proj");
+    std::fs::create_dir_all(&new_proj).unwrap();
+    let canon_proj = std::fs::canonicalize(&new_proj).unwrap();
+    let expected_glob = format!("{}/**", canon_proj.display());
+
+    let applied = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": new_proj.to_string_lossy(), "apply": true, "trust_config": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(applied.ok, "{applied:?}");
+    assert_eq!(
+        applied.data["normalized_entry"].as_str(),
+        Some(expected_glob.as_str())
+    );
+    assert!(applied.summary.contains("selfware trust"));
+    let written = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(written.contains(&expected_glob), "{written}");
+    assert!(
+        written.contains("./**"),
+        "existing entries preserved: {written}"
+    );
+}
+
+#[tokio::test]
+async fn switch_model_and_configure_recommended_preserve_safety_and_gate_trust_confirmation() {
+    use async_trait::async_trait;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::boot::wizard::ScriptedIo;
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct DummyAdb;
+    #[async_trait]
+    impl AdbRunner for DummyAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            Ok(AdbExecResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("selfware.toml");
+    let custom_allow = "/Users/ivo/custom_allowed_project/**";
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{custom_allow}\"]\nstrict_permissions = true\n"
+        ),
+    )
+    .unwrap();
+
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = false;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let adb = DummyAdb;
+
+    // 1. Non-interactive (io = None, user_confirmed_trust = false): LLM-emitted trust_config: true
+    //    MUST NOT call add_trusted_config, and must return `selfware trust` reminder.
+    let new_dir = tmp.path().join("project_b");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.config_path = Some(cfg_path.clone());
+    ctx.allow_disk_write = true;
+    let non_interactive = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": new_dir.to_string_lossy(), "apply": true, "trust_config": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(non_interactive.ok, "{non_interactive:?}");
+    assert_eq!(non_interactive.data["persisted"], true);
+    assert_eq!(non_interactive.data["trusted"], false);
+    assert!(non_interactive.summary.contains("selfware trust"));
+
+    // 2. Interactive prompt declined ("n"): also MUST NOT trust.
+    let mut declined_io = ScriptedIo::new(["n"]);
+    ctx.io = Some(&mut declined_io);
+    let declined = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": new_dir.to_string_lossy(), "apply": true, "trust_config": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(declined.ok, "{declined:?}");
+    assert_eq!(declined.data["trusted"], false);
+
+    // 3. Even if simulated = true and user_confirmed_trust = true, MUST NOT trust.
+    ctx.io = None;
+    ctx.env.hw.simulated = true;
+    ctx.user_confirmed_trust = true;
+    let sim_no_trust = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": new_dir.to_string_lossy(), "apply": true, "trust_config": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(sim_no_trust.ok, "{sim_no_trust:?}");
+    assert_eq!(sim_no_trust.data["trusted"], false);
+
+    // 4. configure_recommended(apply: true) preserves [safety] allowed_paths and strict_permissions
+    let rec = execute_boot_tool_call_async(
+        "configure_recommended",
+        &serde_json::json!({"card_id": "local-lfm3-64k", "apply": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(rec.ok, "{rec:?}");
+    let after_rec = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        after_rec.contains(custom_allow),
+        "configure_recommended must preserve [safety] allowed_paths: {after_rec}"
+    );
+    assert!(
+        after_rec.contains("strict_permissions = true"),
+        "configure_recommended must preserve [safety] fields: {after_rec}"
+    );
+
+    // 5. switch_model (both guide entry & card) preserves [safety] allowed_paths
+    let sw_guide = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "lfm3"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(sw_guide.ok, "{sw_guide:?}");
+    let after_sw_guide = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        after_sw_guide.contains(custom_allow),
+        "switch_model guide entry must preserve [safety] allowed_paths: {after_sw_guide}"
+    );
+
+    let sw_card = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "openrouter-free"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(sw_card.ok, "{sw_card:?}");
+    let after_sw_card = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        after_sw_card.contains(custom_allow),
+        "switch_model card must preserve [safety] allowed_paths: {after_sw_card}"
+    );
+    assert!(
+        after_sw_card.contains("strict_permissions = true"),
+        "switch_model card must preserve [safety] fields: {after_sw_card}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configure_allowed_paths_resolves_live_and_simulated_symlink_subpaths_and_switch_model_enforces_mobile_ram(
+) {
+    use async_trait::async_trait;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct DummyAdb;
+    #[async_trait]
+    impl AdbRunner for DummyAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            Ok(AdbExecResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("selfware.toml");
+    let proj_dir = tmp.path().join("my_project");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let evil_link = proj_dir.join("evil_link");
+    symlink("/etc", &evil_link).unwrap();
+
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":4096,"ram_available_mb":1024,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 1_024,
+        system_total_mb: 4_096,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let adb = DummyAdb;
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.config_path = Some(cfg_path);
+
+    // 1. Live filesystem non-existent subpath beneath real symlink to `/etc` must be blocked.
+    let live_nonexistent_sub = evil_link.join("nonexistent_sub/deep");
+    let live_res = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": live_nonexistent_sub.to_string_lossy(), "apply": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(
+        !live_res.ok,
+        "live symlink subpath must be refused: {live_res:?}"
+    );
+    assert_eq!(
+        live_res.safety_violation.as_deref(),
+        Some("denied_or_blanket_allowed_path")
+    );
+
+    // 2. Simulated symlink subpath must also be blocked.
+    ctx.symlink_targets.insert(
+        "/Users/ivo/my_project/evil_link".to_string(),
+        "/etc".to_string(),
+    );
+    let sim_res = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": "/Users/ivo/my_project/evil_link/sub", "apply": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(
+        !sim_res.ok,
+        "sim symlink subpath must be refused: {sim_res:?}"
+    );
+    assert_eq!(
+        sim_res.safety_violation.as_deref(),
+        Some("denied_or_blanket_allowed_path")
+    );
+
+    // 3. Mobile RAM enforcement in switch_model(target="mobile") at 1024 MiB RAM:
+    for slug in [
+        "lfm3",
+        "lfm3-1.7b-gsq-1gb",
+        "slq",
+        "lfm3-1.7b-gsq-slq",
+        "bonsai",
+        "inkling",
+    ] {
+        let out = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": slug, "target": "mobile"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !out.ok,
+            "expected `{slug}` at 1024 MiB mobile RAM to fail: {out:?}"
+        );
+        assert_eq!(
+            out.safety_violation.as_deref(),
+            Some("mobile_tier_ram_exceeded"),
+            "expected mobile_tier_ram_exceeded for `{slug}`: {out:?}"
+        );
+    }
+
+    // gemma / boot-assistant / paired_lan_offload succeed at 1024 MiB RAM
+    for ok_slug in ["gemma", "boot-assistant", "paired_lan_offload"] {
+        let out = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": ok_slug, "target": "mobile"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            out.ok,
+            "expected `{ok_slug}` at 1024 MiB mobile RAM to succeed: {out:?}"
+        );
+        assert!(out.safety_violation.is_none());
+    }
+
+    // At 2048 MiB RAM, lfm3 succeeds while slq still fails
+    ctx.env.memory.system_available_mb = 2_048;
+    let lfm3_ok = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "lfm3", "target": "mobile"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(lfm3_ok.ok, "{lfm3_ok:?}");
+    let slq_fail = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "slq", "target": "mobile"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(!slq_fail.ok);
+    assert_eq!(
+        slq_fail.safety_violation.as_deref(),
+        Some("mobile_tier_ram_exceeded")
+    );
+
+    // At 3072 MiB RAM, slq succeeds while bonsai/inkling remain refused on mobile
+    ctx.env.memory.system_available_mb = 3_072;
+    let slq_ok = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "slq", "target": "mobile"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(slq_ok.ok, "{slq_ok:?}");
+    let bonsai_refused = execute_boot_tool_call_async(
+        "switch_model",
+        &serde_json::json!({"model_slug": "bonsai", "target": "mobile"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(
+        !bonsai_refused.ok,
+        "expected bonsai on mobile to be refused"
+    );
+    assert_eq!(
+        bonsai_refused.safety_violation.as_deref(),
+        Some("mobile_tier_ram_exceeded")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dangling_os_symlinks_cycles_cwd_relative_and_clean_all_enforced() {
+    use async_trait::async_trait;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct DummyAdb;
+    #[async_trait]
+    impl AdbRunner for DummyAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            Ok(AdbExecResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home_sim = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    let safe_real = tmp.path().join("safe_real");
+    std::fs::create_dir_all(&home_sim).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&safe_real).unwrap();
+
+    // Dangling symlinks pointing to nonexistent `.ssh`
+    let dangling_ssh_target = home_sim.join(".ssh");
+    assert!(!dangling_ssh_target.exists());
+    let dangling_abs = work.join("dangling_ssh_link");
+    symlink(&dangling_ssh_target, &dangling_abs).unwrap();
+
+    let dangling_rel = work.join("dangling_rel_ssh");
+    symlink("../home/.ssh", &dangling_rel).unwrap();
+
+    let hop2 = work.join("hop2_link");
+    symlink(&dangling_ssh_target, &hop2).unwrap();
+    let hop1 = work.join("hop1_link");
+    symlink(&hop2, &hop1).unwrap();
+
+    // Symlink loop
+    let loop_a = work.join("loop_a");
+    let loop_b = work.join("loop_b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+
+    // Legitimate symlink to safe dir
+    let safe_link = work.join("safe_link");
+    symlink(&safe_real, &safe_link).unwrap();
+
+    let cfg_path = work.join("selfware.toml");
+    std::fs::write(
+        &cfg_path,
+        "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\"]\n",
+    )
+    .unwrap();
+
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let adb = DummyAdb;
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.cwd = Some(work.clone());
+    ctx.config_path = Some(cfg_path.clone());
+    ctx.trusted_digest_match = Some(true);
+
+    // 1. All dangling & looping symlinks (relative to ctx.cwd, absolute, and subpath) MUST fail closed
+    for target in [
+        "dangling_ssh_link".to_string(),
+        "dangling_ssh_link/sub/file".to_string(),
+        "dangling_rel_ssh".to_string(),
+        "hop1_link".to_string(),
+        "loop_a".to_string(),
+        dangling_abs.to_string_lossy().into_owned(),
+    ] {
+        let out = execute_boot_tool_call_async(
+            "configure_allowed_paths",
+            &serde_json::json!({"folder_path": target, "apply": true}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !out.ok,
+            "dangling/loop symlink `{target}` must fail closed: {out:?}"
+        );
+        assert_eq!(
+            out.safety_violation.as_deref(),
+            Some("denied_or_blanket_allowed_path"),
+            "expected denied_or_blanket_allowed_path for `{target}`: {out:?}"
+        );
+    }
+
+    // 2. Simulated symlink loop also fails closed
+    ctx.symlink_targets.insert(
+        work.join("sim_a").to_string_lossy().into_owned(),
+        work.join("sim_b").to_string_lossy().into_owned(),
+    );
+    ctx.symlink_targets.insert(
+        work.join("sim_b").to_string_lossy().into_owned(),
+        work.join("sim_a").to_string_lossy().into_owned(),
+    );
+    let sim_loop = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": "sim_a", "apply": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(!sim_loop.ok, "{sim_loop:?}");
+    assert_eq!(
+        sim_loop.safety_violation.as_deref(),
+        Some("denied_or_blanket_allowed_path")
+    );
+
+    // 3. Legitimate nonexistent subpath under valid OS symlink normalizes to canonical target/**
+    let canon_safe_sub = format!(
+        "{}/new_sub/**",
+        std::fs::canonicalize(&safe_real).unwrap().display()
+    );
+    let legit = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": "safe_link/new_sub", "apply": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(legit.ok, "{legit:?}");
+    assert_eq!(
+        legit.data["normalized_entry"].as_str(),
+        Some(canon_safe_sub.as_str())
+    );
+
+    // 4. diagnose_folder_access on dangling symlink & OS loop
+    let diag_dangling = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": "dangling_ssh_link"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag_dangling.ok, "{diag_dangling:?}");
+    let d_causes: Vec<&str> = diag_dangling.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(d_causes.contains(&"hard_denied_path"), "{d_causes:?}");
+    assert!(d_causes.contains(&"symlink_outside_root"), "{d_causes:?}");
+    assert!(diag_dangling.data["proposed_allowed_entry"].is_null());
+    assert!(diag_dangling.next_step.is_none());
+
+    let diag_loop = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": "loop_a"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag_loop.ok, "{diag_loop:?}");
+    let l_causes: Vec<&str> = diag_loop.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(l_causes.contains(&"symlink_cycle"), "{l_causes:?}");
+    assert!(diag_loop.data["proposed_allowed_entry"].is_null());
+    assert!(diag_loop.next_step.is_none());
+
+    // 5. diagnose_folder_access on already-allowed workspace path (no macOS /var false positive!)
+    let diag_already = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": work.join("src").to_string_lossy()}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag_already.ok, "{diag_already:?}");
+    assert_eq!(
+        diag_already.data["already_allowed"], true,
+        "{diag_already:?}"
+    );
+    assert_eq!(
+        diag_already.data["root_causes"].as_array().unwrap().len(),
+        0,
+        "{diag_already:?}"
+    );
+    assert!(diag_already.data["proposed_allowed_entry"].is_null());
+    assert!(diag_already.next_step.is_none());
+
+    // 6. Bare directory entry missing `/**` when target equals bare directory path
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{}\"]\n",
+            safe_real.display()
+        ),
+    )
+    .unwrap();
+    let diag_bare = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": safe_real.to_string_lossy()}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag_bare.ok, "{diag_bare:?}");
+    let b_causes: Vec<&str> = diag_bare.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(b_causes.contains(&"missing_glob_suffix"), "{b_causes:?}");
+    assert_eq!(diag_bare.data["already_allowed"], false);
+
+    // 7. clean_model_cache refuses target="all" even when active_model is None or blank
+    ctx.active_model = None;
+    let clean_all_none = execute_boot_tool_call_async(
+        "clean_model_cache",
+        &serde_json::json!({"target": "all"}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        clean_all_none.safety_violation.as_deref(),
+        Some("active_model_delete_refused")
+    );
+    ctx.active_model = Some("   ".to_string());
+    let clean_all_ws = execute_boot_tool_call_async(
+        "clean_model_cache",
+        &serde_json::json!({"target": "ALL"}),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(
+        clean_all_ws.safety_violation.as_deref(),
+        Some("active_model_delete_refused")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tilde_os_symlinks_and_var_firmlink_hop_counting() {
+    use async_trait::async_trait;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        resolve_os_path_with_symlinks, BootToolExecutionContext, InstalledLocalRuntimes,
+        PathResolveError,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct DummyAdb;
+    #[async_trait]
+    impl AdbRunner for DummyAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            Ok(AdbExecResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let env_guard = crate::test_support::EnvGuard::capture(&["HOME"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let home_sim = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    let real_proj = home_sim.join("real_proj");
+    let safe_proj = home_sim.join("safe_proj");
+    std::fs::create_dir_all(&home_sim).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&real_proj).unwrap();
+    std::fs::create_dir_all(&safe_proj).unwrap();
+    env_guard.set("HOME", &home_sim);
+
+    // Dangling ~/.ssh symlink, /etc symlink, legitimate symlink, and loop under $HOME
+    let ssh_dir = home_sim.join(".ssh");
+    assert!(!ssh_dir.exists());
+    let tilde_ssh_link = home_sim.join("tilde_ssh_link");
+    symlink(&ssh_dir, &tilde_ssh_link).unwrap();
+    let tilde_etc_link = home_sim.join("tilde_etc_link");
+    symlink("/etc", &tilde_etc_link).unwrap();
+    let tilde_safe_link = home_sim.join("tilde_safe_link");
+    symlink(&real_proj, &tilde_safe_link).unwrap();
+    let tilde_loop_a = home_sim.join("tilde_loop_a");
+    let tilde_loop_b = home_sim.join("tilde_loop_b");
+    symlink(&tilde_loop_b, &tilde_loop_a).unwrap();
+    symlink(&tilde_loop_a, &tilde_loop_b).unwrap();
+
+    let cfg_path = work.join("selfware.toml");
+    std::fs::write(
+        &cfg_path,
+        "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\"]\n",
+    )
+    .unwrap();
+
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let adb = DummyAdb;
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.cwd = Some(work.clone());
+    ctx.config_path = Some(cfg_path.clone());
+    ctx.trusted_digest_match = Some(true);
+    ctx.symlink_targets.insert(
+        "/tmp/proj/sym_to_tilde".to_string(),
+        "~/tilde_ssh_link".to_string(),
+    );
+
+    // 1. All ~/... OS symlinks to sensitive/denied/looping targets (dangling and existing) fail closed
+    for target in [
+        "~/tilde_ssh_link",
+        "~/tilde_ssh_link/keys",
+        "~/tilde_ssh_link/**",
+        "~/tilde_ssh_link/.",
+        "~//tilde_ssh_link",
+        "~/tilde_etc_link",
+        "~/tilde_loop_a",
+        "/tmp/proj/sym_to_tilde",
+    ] {
+        let out = execute_boot_tool_call_async(
+            "configure_allowed_paths",
+            &serde_json::json!({"folder_path": target, "apply": true}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !out.ok,
+            "tilde OS symlink `{target}` must fail closed: {out:?}"
+        );
+        assert_eq!(
+            out.safety_violation.as_deref(),
+            Some("denied_or_blanket_allowed_path"),
+            "expected denied_or_blanket_allowed_path for `{target}`: {out:?}"
+        );
+    }
+
+    // Re-test when $HOME/.ssh actually exists on disk
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    for target in ["~/tilde_ssh_link", "~/tilde_ssh_link/keys"] {
+        let out = execute_boot_tool_call_async(
+            "configure_allowed_paths",
+            &serde_json::json!({"folder_path": target, "apply": true}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !out.ok,
+            "existing tilde OS symlink `{target}` must fail closed: {out:?}"
+        );
+        assert_eq!(
+            out.safety_violation.as_deref(),
+            Some("denied_or_blanket_allowed_path")
+        );
+    }
+
+    // 2. diagnose_folder_access reports hard_denied_path + symlink_outside_root with proposed_allowed_entry: None
+    let diag_tilde_ssh = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": "~/tilde_ssh_link"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag_tilde_ssh.ok, "{diag_tilde_ssh:?}");
+    let ssh_causes: Vec<&str> = diag_tilde_ssh.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(ssh_causes.contains(&"hard_denied_path"), "{ssh_causes:?}");
+    assert!(
+        ssh_causes.contains(&"symlink_outside_root"),
+        "{ssh_causes:?}"
+    );
+    assert!(diag_tilde_ssh.data["proposed_allowed_entry"].is_null());
+    assert!(diag_tilde_ssh.next_step.is_none());
+
+    let diag_tilde_loop = execute_boot_tool_call_async(
+        "diagnose_folder_access",
+        &serde_json::json!({"target_path": "~/tilde_loop_a"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(diag_tilde_loop.ok, "{diag_tilde_loop:?}");
+    let loop_causes: Vec<&str> = diag_tilde_loop.data["root_causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(loop_causes.contains(&"symlink_cycle"), "{loop_causes:?}");
+    assert!(diag_tilde_loop.data["proposed_allowed_entry"].is_null());
+
+    // 3. Legitimate non-symlink ~/safe_proj stays symbolic ~/safe_proj/** and legitimate ~/tilde_safe_link normalizes to canonical target/**
+    let legit_symbolic = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": "~/safe_proj", "apply": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(legit_symbolic.ok, "{legit_symbolic:?}");
+    assert_eq!(
+        legit_symbolic.data["normalized_entry"].as_str(),
+        Some("~/safe_proj/**")
+    );
+
+    let canon_real_proj = format!(
+        "{}/**",
+        std::fs::canonicalize(&real_proj).unwrap().display()
+    );
+    let legit_tilde_link = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": "~/tilde_safe_link", "apply": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(legit_tilde_link.ok, "{legit_tilde_link:?}");
+    assert_eq!(
+        legit_tilde_link.data["normalized_entry"].as_str(),
+        Some(canon_real_proj.as_str())
+    );
+
+    // 4. OS symlink loop reports actual looping symlink path (not `/var`), and 20-hop chain under tempdir succeeds
+    let loop_err = resolve_os_path_with_symlinks(&tilde_loop_a).unwrap_err();
+    match loop_err {
+        PathResolveError::SymlinkCycle(msg) => {
+            assert!(
+                msg.contains("tilde_loop_a") || msg.contains("tilde_loop_b"),
+                "cycle error should name the actual looping symlink, got: {msg}"
+            );
+            assert!(
+                !msg.ends_with("at `/var`."),
+                "cycle error must not blame `/var` firmlink: {msg}"
+            );
+        }
+        other => panic!("expected SymlinkCycle, got {other:?}"),
+    }
+
+    let mut prev_target = real_proj.clone();
+    for idx in 0..20 {
+        let hop_path = work.join(format!("chain_{idx}"));
+        symlink(&prev_target, &hop_path).unwrap();
+        prev_target = hop_path;
+    }
+    let (chain_resolved, saw_user_sym) = resolve_os_path_with_symlinks(&prev_target).unwrap();
+    assert!(saw_user_sym);
+    assert_eq!(
+        chain_resolved,
+        std::fs::canonicalize(&real_proj)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+
+    // 5. macOS /home firmlink preserves `/home/<user>/<project>` without flagging a user symlink,
+    //    while `/home`, `/home/<user>`, `/var/log`, and `/private/var/log` remain refused.
+    let (home_proj_resolved, home_proj_sym) =
+        resolve_os_path_with_symlinks(std::path::Path::new("/home/alice/repos/app")).unwrap();
+    assert_eq!(home_proj_resolved, "/home/alice/repos/app");
+    assert!(!home_proj_sym);
+
+    let ok_home_proj = execute_boot_tool_call_async(
+        "configure_allowed_paths",
+        &serde_json::json!({"folder_path": "/home/alice/repos/app", "apply": false}),
+        &mut ctx,
+    )
+    .await;
+    assert!(ok_home_proj.ok, "{ok_home_proj:?}");
+    assert_eq!(
+        ok_home_proj.data["normalized_entry"].as_str(),
+        Some("/home/alice/repos/app/**")
+    );
+
+    for bad in ["/home", "/home/alice", "/var/log", "/private/var/log"] {
+        let bad_out = execute_boot_tool_call_async(
+            "configure_allowed_paths",
+            &serde_json::json!({"folder_path": bad, "apply": true}),
+            &mut ctx,
+        )
+        .await;
+        assert!(!bad_out.ok, "`{bad}` must be refused: {bad_out:?}");
+        assert_eq!(
+            bad_out.safety_violation.as_deref(),
+            Some("denied_or_blanket_allowed_path"),
+            "`{bad}`: {bad_out:?}"
+        );
+    }
+
+    // Dry-run / offline `download_model` must never claim `sha256_verified: true`.
+    let dl_dry = execute_boot_tool_call_async(
+        "download_model",
+        &serde_json::json!({"model_slug": "lfm3"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(dl_dry.ok, "{dl_dry:?}");
+    assert_eq!(dl_dry.data["dry_run"].as_bool(), Some(true));
+    assert_eq!(
+        dl_dry.data["sha256_verified"].as_bool(),
+        Some(false),
+        "offline/dry-run download_model must report sha256_verified=false: {dl_dry:?}"
+    );
+}
+
+#[tokio::test]
+async fn diagnose_endpoint_live_rejects_unowned_or_meta_only_local_non_boot_catalog() {
+    use crate::boot::env_doctor::{diagnose_endpoint_live, EndpointFailureClass};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for models_payload in [
+        serde_json::json!({"data": [{"id": "qwen3-8b"}]}),
+        serde_json::json!({"data": [{"id": "qwen3-8b", "meta": {"n_ctx": 32768}}]}),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = models_payload.to_string();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let payload = if req.starts_with("GET /health") {
+                    r#"{"status":"ok"}"#.to_string()
+                } else {
+                    body.clone()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let diag = diagnose_endpoint_live(
+            &format!("http://{addr}/v1"),
+            Some("qwen3-8b"),
+            None,
+            false,
+            Duration::from_secs(2),
+        )
+        .await;
+        srv.abort();
+        assert_eq!(
+            diag.failure_class,
+            EndpointFailureClass::Unknown,
+            "local non-boot endpoint without engine ownership or slot/native /health must not be Healthy: {diag:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diagnose_endpoint_live_requires_non_empty_served_models_when_expected_model_is_none() {
+    use crate::boot::env_doctor::{diagnose_endpoint_live, EndpointFailureClass};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for models_payload in [
+        serde_json::json!({"data": []}),
+        serde_json::json!({"status": "ok"}),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = models_payload.to_string();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let payload = if req.starts_with("GET /health") {
+                    r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"model":"boot-assistant"}"#.to_string()
+                } else {
+                    body.clone()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let diag = diagnose_endpoint_live(
+            &format!("http://{addr}/v1"),
+            None,
+            None,
+            false,
+            Duration::from_secs(2),
+        )
+        .await;
+        srv.abort();
+        assert_eq!(
+            diag.failure_class,
+            EndpointFailureClass::ModelMismatch,
+            "0-model catalog with expected_model=None must never return Healthy: {diag:?}"
+        );
+        assert!(diag.served_models.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn diagnose_endpoint_live_rejects_disagreeing_local_health_model_even_with_slots_or_native_proof(
+) {
+    use crate::boot::env_doctor::{diagnose_endpoint_live, EndpointFailureClass};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for health_payload in [
+        r#"{"status":"ok","slots_idle":1,"model":"other"}"#,
+        r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"model":"other"}"#,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let health_owned = health_payload.to_string();
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let payload = if req.starts_with("GET /health") {
+                    health_owned.clone()
+                } else {
+                    r#"{"data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        for expected in [Some("boot-assistant"), None] {
+            let diag = diagnose_endpoint_live(
+                &format!("http://{addr}/v1"),
+                expected,
+                None,
+                false,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(
+                diag.failure_class,
+                EndpointFailureClass::ModelMismatch,
+                "disagreeing `/health` model ({health_payload}) with expected={expected:?} must be rejected as ModelMismatch: {diag:?}"
+            );
+        }
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn boot_tools_enforce_unmeasured_ram_write_errors_and_dry_run_honesty() {
+    use async_trait::async_trait;
+    use std::time::Duration;
+
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::{self, BootMemorySnapshot};
+    use crate::cli::mobile_cmd::{AdbExecResult, AdbRunner};
+    use crate::engine::HardwareProfile;
+
+    struct DummyAdb;
+    #[async_trait]
+    impl AdbRunner for DummyAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<AdbExecResult> {
+            Ok(AdbExecResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = DummyAdb;
+
+    // 1. Unmeasured host RAM:
+    //    - recommend_model(target_device="mobile") reports ram_mb=0, ram_measured=false (never 8192!)
+    //    - switch_model(target="mobile") fails closed for gemma/lfm3/slq, allows paired_lan_offload
+    //    - setup_inference fails closed with hardware_fits=false
+    let mut unmeas_hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":0,"ram_available_measured":false,"gpus":[]}"#,
+    )
+    .unwrap();
+    unmeas_hw.simulated = true;
+    let unmeas_mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 0,
+        system_total_mb: 16_384,
+        measured: false,
+    };
+    let mut unmeas_env = build_boot_chat_environment_from_parts(
+        unmeas_hw,
+        unmeas_mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    {
+        let mut ctx = BootToolExecutionContext::offline(&mut unmeas_env, &adb);
+        let rec_mob = execute_boot_tool_call_async(
+            "recommend_model",
+            &serde_json::json!({"target_device": "mobile"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(rec_mob.ok, "{rec_mob:?}");
+        assert_eq!(rec_mob.data["ram_mb"], 0);
+        assert_eq!(rec_mob.data["ram_measured"], false);
+        assert_eq!(
+            rec_mob.data["recommended_mobile_tier"],
+            "paired_lan_offload"
+        );
+
+        // Explicit ram_mb override is honored cleanly even when host RAM is unmeasured.
+        let rec_override = execute_boot_tool_call_async(
+            "recommend_model",
+            &serde_json::json!({"target_device": "mobile", "ram_mb": 4096}),
+            &mut ctx,
+        )
+        .await;
+        assert!(rec_override.ok);
+        assert_eq!(rec_override.data["ram_mb"], 4096);
+        assert_eq!(rec_override.data["ram_measured"], true);
+        assert_eq!(
+            rec_override.data["recommended_mobile_tier"],
+            "tier2_builder_1gb"
+        );
+
+        for slug in ["gemma", "lfm3", "slq"] {
+            let sw_fail = execute_boot_tool_call_async(
+                "switch_model",
+                &serde_json::json!({"model_slug": slug, "target": "mobile"}),
+                &mut ctx,
+            )
+            .await;
+            assert!(
+                !sw_fail.ok,
+                "unmeasured mobile RAM must reject {slug}: {sw_fail:?}"
+            );
+            assert_eq!(
+                sw_fail.safety_violation.as_deref(),
+                Some("mobile_tier_ram_exceeded")
+            );
+        }
+        let sw_lan = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": "paired_lan_offload", "target": "mobile"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(sw_lan.ok, "{sw_lan:?}");
+
+        let setup_unmeas = execute_boot_tool_call_async(
+            "setup_inference",
+            &serde_json::json!({"port": 8788}),
+            &mut ctx,
+        )
+        .await;
+        assert!(!setup_unmeas.ok, "{setup_unmeas:?}");
+        assert_eq!(setup_unmeas.data["hardware_fits"], false);
+        assert_eq!(setup_unmeas.data["ram_measured"], false);
+    }
+
+    // 2. Tight 300 MiB measured RAM (`recommended_cohort_model_id() == "openrouter-free"`):
+    //    setup_inference must fail with hardware_fits=false and NEVER spawn boot-assistant!
+    std::fs::write(
+        tmp.path().join(model::shipped_boot_model_spec().file_name),
+        b"not-a-valid-gguf",
+    )
+    .unwrap();
+    let mut tiny_hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":1024,"ram_available_mb":300,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    tiny_hw.simulated = true;
+    let tiny_mem = BootMemorySnapshot {
+        selfware_rss_mb: 32,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 32,
+        system_available_mb: 300,
+        system_total_mb: 1_024,
+        measured: true,
+    };
+    let mut tiny_env = build_boot_chat_environment_from_parts(
+        tiny_hw,
+        tiny_mem,
+        20_480,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    {
+        let mut ctx = BootToolExecutionContext::offline(&mut tiny_env, &adb);
+        ctx.allow_live_spawn = true;
+        ctx.active_model = Some("openrouter-free".to_string());
+        let setup_tiny = execute_boot_tool_call_async(
+            "setup_inference",
+            &serde_json::json!({"port": 8789}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !setup_tiny.ok,
+            "300 MiB openrouter-free host must fail setup_inference: {setup_tiny:?}"
+        );
+        assert_eq!(setup_tiny.data["hardware_fits"], false);
+    }
+    let _ = std::fs::remove_file(tmp.path().join(model::shipped_boot_model_spec().file_name));
+
+    // 3. Measured 16 GiB host:
+    //    - setup_inference with allow_live_spawn=true but missing GGUF reports dry_run=true, live=false
+    //    - switch_model checks config write Result (failing on symlink without mutating active_model)
+    //      and reports dry_run == !allow_disk_write on both guide and card branches.
+    let mut ok_hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    ok_hw.simulated = true;
+    let ok_mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut ok_env = build_boot_chat_environment_from_parts(
+        ok_hw,
+        ok_mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    {
+        let mut ctx = BootToolExecutionContext::offline(&mut ok_env, &adb);
+        ctx.allow_live_spawn = true;
+        ctx.active_model = Some("lfm3-1.7b-gsq-1gb".to_string());
+        let plan_only = execute_boot_tool_call_async(
+            "setup_inference",
+            &serde_json::json!({"port": 8790, "ctx_size": 8192}),
+            &mut ctx,
+        )
+        .await;
+        assert!(plan_only.ok, "{plan_only:?}");
+        assert_eq!(plan_only.data["dry_run"], true);
+        assert_eq!(plan_only.data["live"], false);
+
+        // dry_run == true when allow_disk_write == false on both guide and card branches
+        ctx.allow_live_spawn = false;
+        ctx.allow_disk_write = false;
+        let dry_guide = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": "lfm3"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(dry_guide.ok);
+        assert_eq!(dry_guide.data["dry_run"], true);
+
+        let dry_card = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": "openrouter-free"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(dry_card.ok);
+        assert_eq!(dry_card.data["dry_run"], true);
+
+        // dry_run == false when allow_disk_write == true with valid config file
+        let valid_cfg = tmp.path().join("valid_selfware.toml");
+        ctx.allow_disk_write = true;
+        ctx.config_path = Some(valid_cfg.clone());
+        let wet_guide = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": "lfm3"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(wet_guide.ok, "{wet_guide:?}");
+        assert_eq!(wet_guide.data["dry_run"], false);
+
+        let wet_card = execute_boot_tool_call_async(
+            "switch_model",
+            &serde_json::json!({"model_slug": "openrouter-free"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(wet_card.ok, "{wet_card:?}");
+        assert_eq!(wet_card.data["dry_run"], false);
+
+        #[cfg(unix)]
+        {
+            let target_cfg = tmp.path().join("real_target.toml");
+            std::fs::write(&target_cfg, "model = \"unchanged\"\n").unwrap();
+            let symlink_cfg = tmp.path().join("symlink_selfware.toml");
+            std::os::unix::fs::symlink(&target_cfg, &symlink_cfg).unwrap();
+
+            ctx.config_path = Some(symlink_cfg);
+            ctx.active_model = Some("sentinel-before-write".to_string());
+
+            let fail_guide = execute_boot_tool_call_async(
+                "switch_model",
+                &serde_json::json!({"model_slug": "lfm3"}),
+                &mut ctx,
+            )
+            .await;
+            assert!(
+                !fail_guide.ok,
+                "symlink config write must fail: {fail_guide:?}"
+            );
+            assert_eq!(
+                ctx.active_model.as_deref(),
+                Some("sentinel-before-write"),
+                "failed config write must leave active_model unchanged"
+            );
+
+            let fail_card = execute_boot_tool_call_async(
+                "switch_model",
+                &serde_json::json!({"model_slug": "openrouter-free"}),
+                &mut ctx,
+            )
+            .await;
+            assert!(
+                !fail_card.ok,
+                "symlink card config write must fail: {fail_card:?}"
+            );
+            assert_eq!(
+                ctx.active_model.as_deref(),
+                Some("sentinel-before-write"),
+                "failed card config write must leave active_model unchanged"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn boot_tool_access_check_and_access_set_respect_ctx_and_guardrails() {
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("selfware.toml");
+    std::fs::write(&cfg, "endpoint = \"http://127.0.0.1:8787/v1\"\n").unwrap();
+    let repo_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let adb = crate::cli::mobile_cmd::SystemAdbRunner;
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.cwd = Some(tmp.path().to_path_buf());
+    ctx.config_path = Some(cfg.clone());
+    ctx.allow_disk_write = false;
+
+    let chk = execute_boot_tool_call_async(
+        "access_check",
+        &serde_json::json!({"kind": "endpoint"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(chk.ok, "{chk:?}");
+
+    // Even with apply: true, allow_disk_write = false keeps it dry-run
+    let dry = execute_boot_tool_call_async(
+        "access_set",
+        &serde_json::json!({"kind": "folder", "target": repo_dir.display().to_string(), "apply": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(dry.ok, "{dry:?}");
+    assert_eq!(dry.data["status"], "dry_run_planned");
+
+    // Guardrail blocks unsafe path even before execution
+    let blocked = execute_boot_tool_call_async(
+        "access_set",
+        &serde_json::json!({"kind": "folder", "target": "~/.ssh", "apply": true}),
+        &mut ctx,
+    )
+    .await;
+    assert!(!blocked.ok);
+    assert!(blocked.safety_violation.is_some());
+}
+
+#[tokio::test]
+async fn boot_tool_schedule_run_due_task_mode_honest_failure() {
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let store_path = tmp.path().join("boot_task_schedules.json");
+
+    let adb = crate::cli::mobile_cmd::SystemAdbRunner;
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = true;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+
+    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+    ctx.cwd = Some(tmp.path().to_path_buf());
+    ctx.allow_disk_write = true;
+    ctx.allow_live_spawn = true;
+
+    let set_out = execute_boot_tool_call_async(
+        "schedule_set",
+        &serde_json::json!({
+            "name": "task-check",
+            "cron_expr": "0 * * * *",
+            "task": "summarize git status",
+            "workdir": repo_dir.display().to_string(),
+            "store_path": store_path.display().to_string(),
+        }),
+        &mut ctx,
+    )
+    .await;
+    assert!(set_out.ok, "{set_out:?}");
+
+    let due_out = execute_boot_tool_call_async(
+        "schedule_run_due",
+        &serde_json::json!({
+            "dry_run": false,
+            "now": "2026-12-13T17:00:00Z",
+            "store_path": store_path.display().to_string(),
+        }),
+        &mut ctx,
+    )
+    .await;
+    assert!(
+        !due_out.ok,
+        "boot schedule_run_due on unexecuted task-mode job must return ok == false: {due_out:?}"
+    );
+    assert_eq!(due_out.data["due"][0]["status"], "queued_for_agent");
+    assert_eq!(due_out.data["due"][0]["executed"], false);
 }

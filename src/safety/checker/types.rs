@@ -23,6 +23,8 @@ pub struct SafetyChecker {
 pub(crate) struct UrlSafetyOptions {
     pub allow_file_scheme: bool,
     pub allow_localhost: bool,
+    pub allow_ftp_scheme: bool,
+    pub allow_canonical_lan_ipv4: bool,
 }
 
 // Dangerous command patterns with regex for robust matching.
@@ -688,7 +690,8 @@ pub(crate) static DANGEROUS_COMMAND_PATTERNS: LazyLock<Vec<(Regex, &'static str)
             // keeps quoted prose safe; the quoted-fetch case lives in
             // PAYLOAD_COMMAND_PATTERNS (red-team wave-2 finding).
             (
-                Regex::new(r"169\.254\.|metadata\.google\.internal").expect("Invalid regex"),
+                Regex::new(r"169\.254\.|100\.100\.100\.200|168\.63\.129\.16|metadata\.google\.internal|\[?fd00:ec2::254\]?")
+                    .expect("Invalid regex"),
                 "cloud metadata / link-local endpoint in command",
             ),
             // Webhook-shaped URLs in shell commands (wave-14): the
@@ -2315,7 +2318,7 @@ pub(crate) static PAYLOAD_COMMAND_PATTERNS: LazyLock<Vec<(Regex, &'static str)>>
             // credential theft via shell curl had no SSRF equivalent).
             (
                 Regex::new(
-                    r"(curl|wget|requests\.(get|post|put)|urlopen|urllib|nc\s|httpie|fetch\()[^;&\n]{0,160}(169\.254\.|metadata\.google\.internal)",
+                    r"(curl|wget|requests\.(get|post|put)|urlopen|urllib|nc\s|httpie|fetch\()[^;&\n]{0,160}(169\.254\.|100\.100\.100\.200|168\.63\.129\.16|metadata\.google\.internal|\[?fd00:ec2::254\]?)",
                 )
                 .expect("Invalid regex"),
                 "cloud metadata / link-local fetch in command",

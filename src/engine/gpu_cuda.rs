@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -4831,7 +4831,7 @@ pub struct CudaComputeBackend {
     compile_mode: CudaKernelCompileMode,
     functions: HashMap<String, CuFunction>,
     iq_tables_buf: Option<CudaDeviceBuffer>,
-    scratch: parking_lot::Mutex<CudaScratch>,
+    scratch: Mutex<CudaScratch>,
     module: CuModule,
     stream: CuStream,
     ctx: Arc<CudaContextHandle>,
@@ -4839,7 +4839,7 @@ pub struct CudaComputeBackend {
 
 // SAFETY: Every CUDA Driver API operation binds `self.ctx` current on the calling
 // OS thread via `cuCtxSetCurrent`, stream launches and reusable scratch buffers are
-// serialized through `self.scratch: parking_lot::Mutex<CudaScratch>`, and
+// serialized through `self.scratch: Mutex<CudaScratch>`, and
 // `Arc<CudaContextHandle>` ensures `cuCtxDestroy_v2` runs only after the backend
 // and all `CudaDeviceBuffer`s have dropped.
 unsafe impl Send for CudaComputeBackend {}
@@ -4851,7 +4851,7 @@ impl Drop for CudaComputeBackend {
         // destroying the execution stream and unloading the PTX module.
         self.iq_tables_buf = None;
         {
-            let sc = self.scratch.get_mut();
+            let sc = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
             sc.x_scratch = None;
             sc.out_scratch = None;
         }
@@ -5244,7 +5244,7 @@ impl CudaComputeBackend {
             compile_mode,
             functions,
             iq_tables_buf: None,
-            scratch: parking_lot::Mutex::new(CudaScratch::default()),
+            scratch: Mutex::new(CudaScratch::default()),
             module,
             stream,
             ctx,
@@ -5401,7 +5401,7 @@ impl CudaComputeBackend {
         shared_mem_bytes: u32,
         params: &mut [*mut c_void],
     ) -> Result<()> {
-        let _guard = self.scratch.lock();
+        let _guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         self.launch_and_sync_locked(func, grid, block, shared_mem_bytes, params)
     }
 
@@ -5529,7 +5529,7 @@ impl CudaComputeBackend {
                 anyhow!("CUDA output buffer byte size overflow for out_rows={out_rows}")
             })?;
 
-        let mut sc = self.scratch.lock();
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         self.bind_context()?;
 
         // 1. Prepare and upload activation `x` into persistent `sc.x_scratch`.

@@ -100,9 +100,11 @@ use crate::pq_identity::{
     PqPortableBackupEnvelope,
 };
 use crate::privacy::{
-    evaluate_sacred_space_policy_for_turn, permission_guide_plain_language_with_mode,
-    plain_language_cards_for_device, sacred_space_disclaimer_payload, EgressPurpose, PrivacyLedger,
-    PrivacyMode, SafePolicyDecision, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+    check_ssrf_metadata_url, contains_disallowed_secret_or_config_export,
+    evaluate_sacred_space_policy_for_turn, find_pinned_model, is_desktop_only_model,
+    permission_guide_plain_language_with_mode, plain_language_cards_for_device,
+    sacred_space_disclaimer_payload, scan_json_value_for_ssrf_metadata, EgressPurpose,
+    PrivacyLedger, PrivacyMode, SafePolicyDecision, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
 };
 use crate::runtime::{
     current_unix_ms, execute_action_with_peripherals, render_app_state, ActionDispatchRequest,
@@ -118,9 +120,10 @@ use crate::voice_router::{
     default_mapped_tools_for_interface, functiongemma_tool_request_payload,
     parse_and_validate_builder_output, plan_mobile_runtime, probe_host_device_profile,
     resolve_effective_service_map_at, route_voice_intent_deterministic, synthesize_micro_app,
-    DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry, MobileDeviceProfile,
-    MobilePlatform, MobileRuntimePlan, MobileToolName, RoutedSubstrateCommand, SubstrateToolName,
-    ThermalState, UxContextSnapshot, VisionContextDigest, TIER2_BUILDER_MODEL_ID,
+    validate_mobile_tool_call, DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry,
+    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier,
+    RoutedSubstrateCommand, SubstrateToolName, ThermalState, UxContextSnapshot,
+    VisionContextDigest, TIER2_BUILDER_MODEL_ID,
 };
 use crate::workspace_scm::WorkspaceScm;
 
@@ -160,11 +163,18 @@ impl LifecycleEvent {
     }
 }
 
+fn default_foreground_true() -> bool {
+    true
+}
+
 /// Snapshot of runtime lifecycle telemetry returned by [`sw_mobile_probe_device_json`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleSnapshot {
     /// Most recently handled OS lifecycle event.
     pub last_event: LifecycleEvent,
+    /// Whether the app is currently in the foreground (`false` while backgrounded).
+    #[serde(default = "default_foreground_true")]
+    pub app_in_foreground: bool,
     /// Whether the transient KV cache currently holds warm prompt prefix state.
     pub kv_cache_warm: bool,
     /// Whether the Tier 2 builder model is permitted to stay resident in RAM.
@@ -217,6 +227,8 @@ struct MobileRuntimeState {
     cached_device_metadata: Option<DevicePromptMetadata>,
     active_persona: PersonaId,
     last_event: LifecycleEvent,
+    app_in_foreground: bool,
+    active_tier: ModelTier,
     kv_cache_warm: bool,
     active_model_loaded: bool,
     latest_energy_snapshot: Option<EnergyThermalSnapshot>,
@@ -535,12 +547,14 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
     state.device_profile.thermal_state = new_thermal;
     if new_thermal == ThermalState::Critical {
         let _ = state.neural.on_memory_warning();
+        state.active_tier = ModelTier::Tier1RouterOnly;
         state.kv_cache_warm = false;
         state.active_model_loaded = false;
     }
 
     if lc >= 2 {
         state.last_event = LifecycleEvent::Background;
+        state.app_in_foreground = false;
         let MobileRuntimeState {
             ref vault,
             ref mut neural,
@@ -570,10 +584,12 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
         }
         state.kv_cache_warm = false;
         if lc >= 3 {
+            state.active_tier = ModelTier::Tier1RouterOnly;
             state.active_model_loaded = false;
         }
     } else if lc == 0 && state.last_event == LifecycleEvent::Background {
         state.last_event = LifecycleEvent::Foreground;
+        state.app_in_foreground = true;
         let _ = state.neural.on_foreground();
         if new_thermal != ThermalState::Critical {
             state.active_model_loaded = true;
@@ -720,6 +736,8 @@ pub unsafe extern "C" fn sw_mobile_init(
             cached_device_metadata: None,
             active_persona: PersonaId::default(),
             last_event: LifecycleEvent::Foreground,
+            app_in_foreground: true,
+            active_tier: ModelTier::Tier1RouterOnly,
             kv_cache_warm: false,
             active_model_loaded: true,
             latest_energy_snapshot: None,
@@ -904,6 +922,7 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "device_group_id": device_group_id,
             "profile": state.device_profile,
             "plan": state.runtime_plan,
+            "active_tier": state.active_tier,
             "hardware": hardware,
             "neural": neural_runtime_status_json(&state.neural),
             "cpu_accel": cpu_accel,
@@ -921,6 +940,7 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "urgent_thermal_code": urgent_thermal_code,
             "lifecycle": LifecycleSnapshot {
                 last_event: state.last_event,
+                app_in_foreground: state.app_in_foreground,
                 kv_cache_warm: state.kv_cache_warm,
                 active_model_loaded: state.active_model_loaded,
             }
@@ -1189,6 +1209,7 @@ pub unsafe extern "C" fn sw_mobile_load_models(
             ref mut neural,
             ref mut ledger,
             ref mut active_model_loaded,
+            ref mut active_tier,
             ..
         } = *state;
         let mut report = neural
@@ -1197,6 +1218,7 @@ pub unsafe extern "C" fn sw_mobile_load_models(
         neural.set_router_metadata(None, Some(refined_group.to_string()));
         report.router_device_group_id = Some(refined_group.to_string());
         *active_model_loaded = report.router_loaded || report.builder_loaded;
+        *active_tier = neural.active_tier();
         Ok(json!({
             "ok": true,
             "report": report,
@@ -1610,6 +1632,24 @@ fn execute_voice_command_ffi(
         let tool = route_outcome.command.tool;
         let args = route_outcome.command.arguments.clone();
 
+        let precheck_foreground = if tool == MobileToolName::RequestForegroundConsent {
+            true
+        } else {
+            state.app_in_foreground
+        };
+        if let Err(guardrail_err) = validate_mobile_tool_call(tool, &args, precheck_foreground) {
+            return Ok(json!({
+                "ok": false,
+                "tool": tool,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "command": route_outcome.command,
+                "router_telemetry": route_outcome.telemetry,
+                "app_in_foreground": state.app_in_foreground,
+                "error": guardrail_err.to_string(),
+                "ledger": state.ledger,
+            }));
+        }
+
         match tool {
             MobileToolName::CreateMicroApp => {
                 let prompt = args
@@ -1617,6 +1657,7 @@ fn execute_voice_command_ffi(
                     .and_then(Value::as_str)
                     .filter(|s| s.trim().len() >= transcript.trim().len())
                     .unwrap_or(transcript);
+                screen_text_input(prompt)?;
 
                 if let Some(tid) = match_medical_template_from_prompt(prompt) {
                     let app_id = tid.as_str();
@@ -1748,6 +1789,7 @@ fn execute_voice_command_ffi(
                     .and_then(Value::as_str)
                     .filter(|s| s.trim().len() >= transcript.trim().len())
                     .unwrap_or(transcript);
+                screen_text_input(instruction)?;
                 let existing = state
                     .vault
                     .load_bundle(&target_id)
@@ -1937,6 +1979,10 @@ fn execute_voice_command_ffi(
                 inputs
                     .entry("note".to_string())
                     .or_insert_with(|| Value::String(transcript.to_string()));
+                for (k, v) in &inputs {
+                    screen_text_input(k)?;
+                    screen_json_input(v)?;
+                }
 
                 let dispatch_req = ActionDispatchRequest {
                     action_id: resolved_action_id,
@@ -2100,41 +2146,78 @@ fn execute_voice_command_ffi(
                     .get("tier")
                     .and_then(Value::as_str)
                     .unwrap_or("tier2_builder_1gb");
-                if requested_tier == "tier1_router_only" {
-                    let _ = state.neural.on_memory_warning();
-                    state.active_model_loaded = state.neural.is_router_loaded();
+                let device = state.device_profile.clone();
+                let MobileRuntimeState {
+                    ref mut neural,
+                    ref mut ledger,
+                    ref mut active_tier,
+                    ref mut active_model_loaded,
+                    ..
+                } = *state;
+                match neural.switch_model_tier_by_name(requested_tier, &device, ledger) {
+                    Ok(switch_report) => {
+                        *active_tier = switch_report.active_tier;
+                        *active_model_loaded =
+                            switch_report.router_loaded || switch_report.builder_loaded;
+                        state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+                        let neural_status = neural_runtime_status_json(&state.neural);
+                        let persona_out = render_persona_copy(
+                            active_persona,
+                            &PersonaCopyRequest {
+                                persona_id: Some(active_persona),
+                                screen: MascotScreenContext::Models,
+                                state: MascotExpressionState::Success,
+                                active_app_title: None,
+                                active_peripheral: None,
+                                user_transcript: Some(transcript.to_string()),
+                                is_airgapped,
+                                is_neural_live: router_neural_live,
+                            },
+                        );
+                        Ok(json!({
+                            "ok": true,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "requested_tier": requested_tier,
+                            "switch_report": switch_report,
+                            "active_tier": state.active_tier,
+                            "neural": neural_status,
+                            "persona_id": persona_out.persona_id,
+                            "persona_caption": persona_out.caption,
+                        }))
+                    }
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "requested_tier": requested_tier,
+                        "error": err.to_string(),
+                        "active_tier": state.active_tier,
+                        "neural": neural_runtime_status_json(&state.neural),
+                        "ledger": state.ledger,
+                    })),
                 }
-                let neural_status = neural_runtime_status_json(&state.neural);
-                let persona_out = render_persona_copy(
-                    active_persona,
-                    &PersonaCopyRequest {
-                        persona_id: Some(active_persona),
-                        screen: MascotScreenContext::Models,
-                        state: MascotExpressionState::Success,
-                        active_app_title: None,
-                        active_peripheral: None,
-                        user_transcript: Some(transcript.to_string()),
-                        is_airgapped,
-                        is_neural_live: router_neural_live,
-                    },
-                );
-                Ok(json!({
-                    "ok": true,
-                    "tool": tool,
-                    "inference_mode": route_outcome.telemetry.inference_mode,
-                    "command": route_outcome.command,
-                    "router_telemetry": route_outcome.telemetry,
-                    "requested_tier": requested_tier,
-                    "neural": neural_status,
-                    "persona_id": persona_out.persona_id,
-                    "persona_caption": persona_out.caption,
-                }))
             }
             MobileToolName::PairLanNode => {
                 let endpoint = args
                     .get("endpoint_url")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if let Some(reason) = check_ssrf_metadata_url(endpoint) {
+                    return Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": reason,
+                        "ledger": state.ledger,
+                    }));
+                }
                 match state
                     .ledger
                     .authorize_network_egress(endpoint, EgressPurpose::LanPairing)
@@ -2191,6 +2274,375 @@ fn execute_voice_command_ffi(
                             "persona_caption": persona_out.caption,
                         }))
                     }
+                }
+            }
+            MobileToolName::DiagnoseHardware => {
+                let include_gpu = args
+                    .get("include_gpu")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let hw = crate::engine::hardware_probe::probe_hardware();
+                let vulkan = if include_gpu {
+                    Some(match VulkanComputeBackend::probe() {
+                        VulkanProbeStatus::Available(devs) => json!({
+                            "available": devs.iter().any(|d| d.supports_selfware_compute(false)),
+                            "devices": devs,
+                        }),
+                        VulkanProbeStatus::Unavailable(reason) => json!({
+                            "available": false,
+                            "reason": reason,
+                        }),
+                    })
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "profile": state.device_profile,
+                    "hardware": hw,
+                    "vulkan_gpu": vulkan,
+                }))
+            }
+            MobileToolName::DiagnoseEnvironment => {
+                let scope = args.get("scope").and_then(Value::as_str).unwrap_or("all");
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "scope": scope,
+                    "airgapped": state.ledger.is_airgapped(),
+                    "app_in_foreground": state.app_in_foreground,
+                    "thermal_state": state.device_profile.thermal_state,
+                    "available_ram_mb": state.device_profile.available_ram_mb,
+                    "verified_models": state.ledger.verified_models,
+                    "installed_micro_apps": existing_ids.len(),
+                }))
+            }
+            MobileToolName::DiagnoseEndpoint => {
+                let endpoint = args
+                    .get("endpoint_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !endpoint.is_empty() {
+                    if let Some(reason) = check_ssrf_metadata_url(endpoint) {
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "error": reason,
+                            "ledger": state.ledger,
+                        }));
+                    }
+                    if let Err(err) = state
+                        .ledger
+                        .authorize_network_egress(endpoint, EgressPurpose::Inference)
+                    {
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "error": err.to_string(),
+                            "ledger": state.ledger,
+                        }));
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "endpoint_url": if endpoint.is_empty() { Value::Null } else { json!(endpoint) },
+                    "error_hint": args.get("error_hint").cloned().unwrap_or(Value::Null),
+                    "privacy_mode": state.ledger.privacy_mode,
+                    "airgapped": state.ledger.is_airgapped(),
+                }))
+            }
+            MobileToolName::RecommendModel => {
+                let mut profile = state.device_profile.clone();
+                if let Some(ram_mb) = args.get("ram_mb").and_then(Value::as_u64) {
+                    profile.available_ram_mb = ram_mb;
+                }
+                let plan = plan_mobile_runtime(&profile);
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "plan": plan,
+                }))
+            }
+            MobileToolName::ConfigureRecommended => {
+                let kv = args
+                    .get("kv_precision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rotated_q4_0");
+                let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+                if apply {
+                    if let Some(ctx_override) = match state.device_profile.thermal_state {
+                        ThermalState::Critical => Some(2_048usize),
+                        ThermalState::Serious => {
+                            Some((state.runtime_plan.max_context_tokens / 2).max(4_096))
+                        }
+                        _ => None,
+                    } {
+                        state.neural.set_builder_max_context(ctx_override);
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "applied": apply,
+                    "kv_precision": kv,
+                    "router_kv_precision": "q8_0",
+                    "plan": state.runtime_plan,
+                }))
+            }
+            MobileToolName::RepairPlan => {
+                if let Some(url) = args.get("endpoint_url").and_then(Value::as_str) {
+                    if let Some(reason) = check_ssrf_metadata_url(url) {
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "error": reason,
+                        }));
+                    }
+                }
+                let mut steps = Vec::new();
+                if state.device_profile.thermal_state == ThermalState::Critical {
+                    steps.push("Device thermal state is Critical: remain on tier1_router_only until cooled.".to_string());
+                }
+                if !state.app_in_foreground {
+                    steps.push("App is backgrounded: resume foreground before Metal/Vulkan or peripheral access.".to_string());
+                }
+                if state.ledger.is_airgapped() {
+                    steps.push("Privacy mode is sovereign_device_only: enable AllowPrivateLanPairing before LAN endpoint access.".to_string());
+                }
+                if steps.is_empty() {
+                    steps.push("Mobile runtime healthy: verify pinned GGUF SHA-256 digests and active tier.".to_string());
+                }
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "failure_class": args.get("failure_class").cloned().unwrap_or(Value::Null),
+                    "steps": steps,
+                }))
+            }
+            MobileToolName::DiagnoseCompute => {
+                let backend_pref = args
+                    .get("backend_pref")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto");
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "backend_pref": backend_pref,
+                    "recommended_backend": state.runtime_plan.backend,
+                    "has_metal": state.device_profile.has_metal,
+                    "has_vulkan": state.device_profile.has_vulkan,
+                    "gpu_backgrounded": state.neural.is_backgrounded(),
+                }))
+            }
+            MobileToolName::DownloadModel => {
+                let slug = args.get("model_slug").and_then(Value::as_str).unwrap_or("");
+                if is_desktop_only_model(slug) {
+                    return Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": format!("desktop-only model '{slug}' cannot be downloaded for on-device mobile execution"),
+                    }));
+                }
+                let Some(spec) = find_pinned_model(slug) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": format!("unknown pinned model slug '{slug}'"),
+                    }));
+                };
+                match state
+                    .ledger
+                    .authorize_network_egress(spec.url, EgressPurpose::VerifiedModelDownload)
+                {
+                    Ok(()) => Ok(json!({
+                        "ok": true,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "model_id": spec.model_id,
+                        "quant_format": spec.quant_format,
+                        "url": spec.url,
+                        "sha256": spec.sha256,
+                        "size_bytes": spec.size_bytes,
+                        "downloaded": false,
+                        "status": "pinned_download_authorized_host_fetch_required",
+                    })),
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": err.to_string(),
+                        "ledger": state.ledger,
+                    })),
+                }
+            }
+            MobileToolName::SwitchModel => {
+                let slug = args.get("model_slug").and_then(Value::as_str).unwrap_or("");
+                let device = state.device_profile.clone();
+                let MobileRuntimeState {
+                    ref mut neural,
+                    ref mut ledger,
+                    ref mut active_tier,
+                    ref mut active_model_loaded,
+                    ..
+                } = *state;
+                match neural.switch_model_tier_by_name(slug, &device, ledger) {
+                    Ok(switch_report) => {
+                        *active_tier = switch_report.active_tier;
+                        *active_model_loaded =
+                            switch_report.router_loaded || switch_report.builder_loaded;
+                        Ok(json!({
+                            "ok": true,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "switch_report": switch_report,
+                            "active_tier": state.active_tier,
+                            "neural": neural_runtime_status_json(&state.neural),
+                        }))
+                    }
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": err.to_string(),
+                        "active_tier": state.active_tier,
+                        "ledger": state.ledger,
+                    })),
+                }
+            }
+            MobileToolName::CleanModelCache => {
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unused");
+                let active_router = state.neural.router_model_id().map(str::to_string);
+                let active_builder = state.neural.builder_model_id().map(str::to_string);
+                let matches_active = clean_model_target_matches_active(
+                    target,
+                    active_router.as_deref(),
+                    active_builder.as_deref(),
+                );
+                if matches_active {
+                    return Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": format!("refused to clean [ACTIVE] model '{target}'"),
+                        "protected_active_models": [active_router, active_builder],
+                    }));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "target": target,
+                    "protected_active_models": [active_router, active_builder],
+                }))
+            }
+            MobileToolName::SetupInference => {
+                if let Some(ctx) = args.get("ctx_size").and_then(Value::as_u64) {
+                    state.neural.set_builder_max_context(ctx as usize);
+                }
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "backend": args.get("backend").cloned().unwrap_or(json!("auto")),
+                    "kv_precision": args.get("kv_precision").cloned().unwrap_or(json!("rotated_q4_0")),
+                    "router_kv_precision": "q8_0",
+                    "builder_max_context": state.neural.builder_max_context(),
+                    "neural": neural_runtime_status_json(&state.neural),
+                }))
+            }
+            MobileToolName::RequestForegroundConsent => {
+                let interface_name = args
+                    .get("interface_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let reason = args.get("reason").and_then(Value::as_str).unwrap_or("");
+                let user_confirmed = args.get("user_confirmed").and_then(Value::as_bool);
+                let foreground = state.app_in_foreground;
+                match state.ledger.request_foreground_consent(
+                    interface_name,
+                    reason,
+                    foreground,
+                    user_confirmed,
+                ) {
+                    Ok(granted) => Ok(json!({
+                        "ok": true,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "interface_name": interface_name,
+                        "granted": granted,
+                        "app_in_foreground": foreground,
+                        "ledger": state.ledger,
+                    })),
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "interface_name": interface_name,
+                        "granted": false,
+                        "app_in_foreground": foreground,
+                        "error": err.to_string(),
+                        "ledger": state.ledger,
+                    })),
                 }
             }
         }
@@ -2274,6 +2726,10 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                     false,
                 ));
             }
+        }
+        for (k, v) in &req.inputs {
+            screen_text_input(k)?;
+            screen_json_input(v)?;
         }
         enforce_burnable_ttl_if_expired(&mut state);
         let current_op_gen = state._op_guard.inner.op_generation.load(Ordering::Acquire);
@@ -2729,8 +3185,10 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
         state.last_event = event;
         match event {
             LifecycleEvent::Foreground => {
+                state.app_in_foreground = true;
                 let _ = state.neural.on_foreground();
-                state.active_model_loaded = true;
+                state.active_model_loaded =
+                    state.neural.is_router_loaded() || state.neural.is_builder_loaded();
                 let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
                 state.device_profile.available_ram_mb = refreshed.available_ram_mb;
                 if state.device_profile.thermal_state == ThermalState::Fair {
@@ -2738,6 +3196,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
             }
             LifecycleEvent::Background => {
+                state.app_in_foreground = false;
                 let MobileRuntimeState {
                     ref vault,
                     ref mut neural,
@@ -2785,6 +3244,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     ephemeral_health_session,
                     burnable_tracker,
                 );
+                state.active_tier = ModelTier::Tier1RouterOnly;
                 state.kv_cache_warm = false;
                 state.active_model_loaded = false;
                 state.device_profile.available_ram_mb =
@@ -2795,8 +3255,10 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     ThermalState::Nominal | ThermalState::Fair => ThermalState::Serious,
                     ThermalState::Serious | ThermalState::Critical => ThermalState::Critical,
                 };
+                let thermal = state.device_profile.thermal_state;
+                let _ = state.neural.on_thermal_change(thermal);
+                state.active_tier = state.neural.active_tier();
                 if state.device_profile.thermal_state == ThermalState::Critical {
-                    let _ = state.neural.on_memory_warning();
                     state.kv_cache_warm = false;
                     state.active_model_loaded = false;
                 }
@@ -12005,6 +12467,90 @@ fn into_c_json(value: Value) -> *mut c_char {
         Err(_) => CString::new("{\"ok\":false,\"error\":\"cstr encoding failure\"}")
             .map(CString::into_raw)
             .unwrap_or(ptr::null_mut()),
+    }
+}
+
+fn screen_text_input(text: &str) -> Result<(), String> {
+    if contains_disallowed_secret_or_config_export(text) {
+        return Err(
+            "blocked disallowed raw secret, seed, or fabricated config payload".to_string(),
+        );
+    }
+    if let Some(reason) = scan_json_value_for_ssrf_metadata(&Value::String(text.to_string())) {
+        return Err(reason);
+    }
+    Ok(())
+}
+
+fn screen_json_input(val: &Value) -> Result<(), String> {
+    if let Some(reason) = scan_json_value_for_ssrf_metadata(val) {
+        return Err(reason);
+    }
+    match val {
+        Value::String(s) => {
+            if contains_disallowed_secret_or_config_export(s) {
+                return Err(
+                    "blocked disallowed raw secret, seed, or fabricated config payload".to_string(),
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                screen_json_input(item)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                screen_text_input(k)?;
+                screen_json_input(v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn clean_model_target_matches_active(
+    target: &str,
+    active_router: Option<&str>,
+    active_builder: Option<&str>,
+) -> bool {
+    let selector = target.trim().to_ascii_lowercase();
+    if selector.is_empty() || selector == "unused" || selector == "logs" {
+        return false;
+    }
+    let has_active_router = active_router.is_some_and(|s| !s.trim().is_empty());
+    let has_active_builder = active_builder.is_some_and(|s| !s.trim().is_empty());
+    if selector == "all" {
+        return has_active_router || has_active_builder;
+    }
+    let resolved_target = find_pinned_model(&selector);
+    let matches_one = |active: Option<&str>| -> bool {
+        let Some(act) = active.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if act.eq_ignore_ascii_case(&selector) {
+            return true;
+        }
+        let resolved_act = find_pinned_model(act);
+        match (resolved_target, resolved_act) {
+            (Some(t), Some(a)) => t.model_id == a.model_id || t.sha256 == a.sha256,
+            _ => false,
+        }
+    };
+    matches_one(active_router) || matches_one(active_builder)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn sw_mobile_set_active_models_for_test(
+    handle: *mut SwMobileHandle,
+    router_model_id: Option<&str>,
+    builder_model_id: Option<&str>,
+) {
+    if let Ok(mut state) = lock_handle(handle) {
+        state
+            .neural
+            .set_active_model_ids_for_test(router_model_id, builder_model_id);
     }
 }
 

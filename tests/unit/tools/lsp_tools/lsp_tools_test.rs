@@ -451,3 +451,169 @@ async fn test_all_five_lsp_tools_error_on_oversized_file_instead_of_sending_empt
         );
     }
 }
+
+#[test]
+fn test_hover_and_definition_responses_report_partial_when_truncated_before_not_found() {
+    let mut trunc_hover = LspQueryOutcome::<Option<String>>::new(None, false);
+    trunc_hover.truncated = true;
+    let hr = hover_response(&trunc_hover);
+    assert_eq!(hr["status"], "partial", "{hr}");
+    assert_eq!(hr["truncated"], true, "{hr}");
+
+    let mut trunc_def = LspQueryOutcome::<Vec<crate::lsp::client::Location>>::new(vec![], false);
+    trunc_def.truncated = true;
+    let dr = list_response(
+        "definitions",
+        &trunc_def,
+        Some("No definition found at the given position"),
+    );
+    assert_eq!(dr["status"], "partial", "{dr}");
+    assert_eq!(dr["truncated"], true, "{dr}");
+    assert_eq!(dr["count"], 0, "{dr}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_selfware_lsp_incomplete_rpc_signal_maps_to_partial_while_complete_null_stays_not_found(
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let rs_file = root.join("src/lib.rs");
+    std::fs::write(
+        &rs_file,
+        "pub fn entry() {\n    skipped_symbol();\n    confirmed_missing();\n}\n",
+    )
+    .unwrap();
+
+    // Mock `selfware` LSP server: line 1 returns the structured incomplete JSON-RPC error,
+    // line 2 returns settled `null` for a complete index.
+    let script = root.join("mock_selfware_lsp.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("utf-8").strip()
+        if not s:
+            break
+        k, v = s.split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("utf-8") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if req_id is None:
+        if method == "exit":
+            break
+        continue
+    if method == "initialize":
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "definitionProvider": True,
+                    "hoverProvider": True,
+                },
+                "serverInfo": {"name": "selfware", "version": "0.9.18"},
+            },
+        })
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method in ("textDocument/definition", "textDocument/hover"):
+        line = msg.get("params", {}).get("position", {}).get("line", 0)
+        if line == 1:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32603,
+                    "message": "Symbol lookup missed on an incomplete workspace symbol index",
+                    "data": {"truncated": True, "incomplete": True, "incomplete_index": True},
+                },
+            })
+        else:
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    else:
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let client = LspClient::new(root)
+        .with_indexing_wait(std::time::Duration::from_millis(50))
+        .with_server_candidates(
+            crate::lsp::Language::Rust,
+            vec![(
+                "python3".to_string(),
+                vec![script.to_string_lossy().into_owned()],
+            )],
+        );
+
+    let file_str = rs_file.to_str().unwrap();
+    let content = std::fs::read_to_string(&rs_file).unwrap();
+
+    // Line 1 (incomplete index error): definition and hover must map to truncated=true ("partial").
+    let def_incomplete = client.goto_definition(file_str, 1, 6).await.unwrap();
+    assert!(def_incomplete.truncated, "{def_incomplete:?}");
+    let def_resp = list_response(
+        "definitions",
+        &def_incomplete,
+        Some("No definition found at the given position"),
+    );
+    assert_eq!(def_resp["status"], "partial", "{def_resp}");
+
+    client.did_open(file_str, &content).await.unwrap();
+    let hov_incomplete = client.hover(file_str, 1, 6).await.unwrap();
+    let _ = client.did_close(file_str).await;
+    assert!(hov_incomplete.truncated, "{hov_incomplete:?}");
+    let hov_resp = hover_response(&hov_incomplete);
+    assert_eq!(hov_resp["status"], "partial", "{hov_resp}");
+
+    // Line 2 (settled null on complete index): stays `not_found`.
+    let def_complete = client.goto_definition(file_str, 2, 6).await.unwrap();
+    assert!(!def_complete.truncated, "{def_complete:?}");
+    let def_not_found = list_response(
+        "definitions",
+        &def_complete,
+        Some("No definition found at the given position"),
+    );
+    assert_eq!(def_not_found["status"], "not_found", "{def_not_found}");
+
+    client.did_open(file_str, &content).await.unwrap();
+    let hov_complete = client.hover(file_str, 2, 6).await.unwrap();
+    let _ = client.did_close(file_str).await;
+    assert!(!hov_complete.truncated, "{hov_complete:?}");
+    assert_eq!(hover_response(&hov_complete)["status"], "not_found");
+
+    let _ = client.shutdown().await;
+}

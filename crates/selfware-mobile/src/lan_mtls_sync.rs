@@ -860,7 +860,7 @@ fn looks_like_obfuscated_numeric_ip(host: &str) -> bool {
         }
     }
     let parts: Vec<&str> = lower.split('.').collect();
-    if (2..=4).contains(&parts.len())
+    (2..=4).contains(&parts.len())
         && parts.iter().all(|part| {
             !part.is_empty()
                 && (part.bytes().all(|b| b.is_ascii_digit())
@@ -868,10 +868,6 @@ fn looks_like_obfuscated_numeric_ip(host: &str) -> bool {
                         .strip_prefix("0x")
                         .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
         })
-    {
-        return true;
-    }
-    false
 }
 
 /// Splits an authority string into `(host_or_bracketed_ipv6, Option<port>)`.

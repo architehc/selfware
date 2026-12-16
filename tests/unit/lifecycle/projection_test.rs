@@ -112,7 +112,7 @@ fn timeline_lists_transitions_with_measured_gaps() {
 fn command_outputs_say_where_they_read_and_what_they_did_not_find() {
     let dir = tempfile::tempdir().unwrap();
     let log = crate::lifecycle::EventLog::at(dir.path().join("events.jsonl"));
-    let empty = tasks_command_output(&log, 20, false);
+    let empty = tasks_command_output(&log, 20, false).unwrap();
     assert!(
         empty.starts_with("No task transitions recorded in "),
         "{empty}"
@@ -124,13 +124,13 @@ fn command_outputs_say_where_they_read_and_what_they_did_not_find() {
     for rec in sample() {
         log.append(&rec, false);
     }
-    let list = tasks_command_output(&log, 20, false);
+    let list = tasks_command_output(&log, 20, false).unwrap();
     assert!(list.contains("aaaa-1") && list.contains("bbbb-2"), "{list}");
     assert!(list.contains("(from "), "{list}");
     let shown = task_show_output(&log, "aaaa-1").unwrap();
     assert!(shown.starts_with("Task aaaa-1"), "{shown}");
 
-    let disabled = tasks_command_output(&crate::lifecycle::EventLog::disabled(), 5, false);
+    let disabled = tasks_command_output(&crate::lifecycle::EventLog::disabled(), 5, false).unwrap();
     assert!(
         disabled.contains("disabled via SELFWARE_EVENT_LOG"),
         "{disabled}"
@@ -360,7 +360,7 @@ fn the_agent_table_shows_measured_numbers_and_says_what_was_not_recorded() {
 fn agents_output_names_the_log_when_empty() {
     let dir = tempfile::tempdir().unwrap();
     let log = super::super::EventLog::at(dir.path().join("events.jsonl"));
-    let out = agents_command_output(&log, &[], &|_| true, 5);
+    let out = agents_command_output(&log, &[], &|_| true, 5).unwrap();
     assert!(
         out.starts_with("No agent transitions recorded in "),
         "{out}"
@@ -515,11 +515,11 @@ fn unreadable_event_log_surfaces_read_error_instead_of_claiming_no_transitions()
     std::fs::create_dir(&bad_path).unwrap();
     let log = crate::lifecycle::EventLog::at(&bad_path);
 
-    let tasks_out = tasks_command_output(&log, 20, false);
+    let tasks_err = tasks_command_output(&log, 20, false).unwrap_err();
     assert!(
-        tasks_out.contains("Failed to read lifecycle event log")
-            && !tasks_out.contains("No task transitions recorded"),
-        "{tasks_out}"
+        tasks_err.contains("Failed to read lifecycle event log")
+            && !tasks_err.contains("No task transitions recorded"),
+        "{tasks_err}"
     );
 
     let show_err = task_show_output(&log, "aaaa-1").unwrap_err();
@@ -529,10 +529,80 @@ fn unreadable_event_log_surfaces_read_error_instead_of_claiming_no_transitions()
         "{show_err}"
     );
 
-    let agents_out = agents_command_output(&log, &[], &|_| true, 10);
+    let agents_err = agents_command_output(&log, &[], &|_| true, 10).unwrap_err();
     assert!(
-        agents_out.contains("Failed to read lifecycle event log")
-            && !agents_out.contains("No agent transitions recorded"),
-        "{agents_out}"
+        agents_err.contains("Failed to read lifecycle event log")
+            && !agents_err.contains("No agent transitions recorded"),
+        "{agents_err}"
+    );
+}
+
+#[test]
+fn corrupt_jsonl_event_log_reports_unparseable_lines_instead_of_claiming_no_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let corrupt_path = dir.path().join("events.jsonl");
+    std::fs::write(&corrupt_path, "{not-json}\n").unwrap();
+    let log = crate::lifecycle::EventLog::at(&corrupt_path);
+
+    let tasks_err = tasks_command_output(&log, 20, false).unwrap_err();
+    assert!(
+        tasks_err.contains("Failed to read lifecycle event log")
+            && tasks_err.contains("1 unparseable JSONL line(s)")
+            && !tasks_err.contains("No task transitions recorded"),
+        "{tasks_err}"
+    );
+
+    let show_err = task_show_output(&log, "aaaa-1").unwrap_err();
+    assert!(
+        show_err.contains("Failed to read lifecycle event log")
+            && show_err.contains("1 unparseable JSONL line(s)")
+            && !show_err.contains("No task matching"),
+        "{show_err}"
+    );
+
+    let agents_err = agents_command_output(&log, &[], &|_| true, 10).unwrap_err();
+    assert!(
+        agents_err.contains("Failed to read lifecycle event log")
+            && agents_err.contains("1 unparseable JSONL line(s)")
+            && !agents_err.contains("No agent transitions recorded"),
+        "{agents_err}"
+    );
+}
+
+#[test]
+fn mixed_valid_and_corrupt_event_log_fails_closed_instead_of_showing_stale_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let log = crate::lifecycle::EventLog::at(&path);
+    for rec in sample() {
+        log.append(&rec, false);
+    }
+    // Append a corrupt trailing transition line so earlier `aaaa-1` / `bbbb-2`
+    // records still parse, simulating a truncated/corrupt terminal transition.
+    let mut raw = std::fs::read_to_string(&path).unwrap();
+    raw.push_str(
+        "{\"ts\":\"2026-09-26T10:05:00.000Z\",\"entity\":\"task\",\"id\":\"bbbb-2\",BROKEN\n",
+    );
+    std::fs::write(&path, raw).unwrap();
+
+    let tasks_err = tasks_command_output(&log, 20, false).unwrap_err();
+    assert!(
+        tasks_err.contains("Failed to read lifecycle event log")
+            && tasks_err.contains("1 unparseable JSONL line(s)"),
+        "{tasks_err}"
+    );
+
+    let show_err = task_show_output(&log, "bbbb-2").unwrap_err();
+    assert!(
+        show_err.contains("Failed to read lifecycle event log")
+            && show_err.contains("1 unparseable JSONL line(s)"),
+        "{show_err}"
+    );
+
+    let agents_err = agents_command_output(&log, &[], &|_| true, 10).unwrap_err();
+    assert!(
+        agents_err.contains("Failed to read lifecycle event log")
+            && agents_err.contains("1 unparseable JSONL line(s)"),
+        "{agents_err}"
     );
 }
