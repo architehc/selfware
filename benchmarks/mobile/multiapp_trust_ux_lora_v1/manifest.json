@@ -77,6 +77,6 @@
   "leakage_audit": {
     "exact_leaks": 0,
     "fuzzy_leaks_ge_070": 0,
-    "sealed_benchmarks_checked_count": 36
+    "sealed_benchmarks_checked_count": 37
   }
 }

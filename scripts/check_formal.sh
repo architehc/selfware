@@ -235,6 +235,7 @@ check_mobile_formal_model FrontierMicroAppAndModelSlotBounds.lean "${FORMAL}/fro
 check_mobile_formal_model FrontierWave5ShieldAndOutageBounds.lean "${FORMAL}/frontier_wave5_shield_outage_table.json" 4
 check_mobile_formal_model EndpointAndLocalStackEnablementBounds.lean "${FORMAL}/endpoint_local_stack_enablement_table.json" 4
 check_mobile_formal_model MultiModelCoResidencyAndSoupBounds.lean "${FORMAL}/multi_model_coresidency_soup_table.json" 4
+check_mobile_formal_model PhiPolicyMetaAgentSimplexBounds.lean "${FORMAL}/phi_policy_meta_agent_simplex_table.json" 4
 
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."

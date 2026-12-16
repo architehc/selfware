@@ -2029,6 +2029,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case swipeArcadeNight = "swipe_arcade_night"
     case topChartsWidgets = "top_charts_widgets"
     case topChartsNight = "top_charts_night"
+    case phiMetaAgent = "phi_meta_agent"
+    case phiMetaAgentNight = "phi_meta_agent_night"
 
     public var id: String { rawValue }
 
@@ -2061,6 +2063,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case "swipe_arcade_night", "fox_dodge_night": return .swipeArcadeNight
         case "top_charts_widgets", "top_charts", "widgy": return .topChartsWidgets
         case "top_charts_night", "widgy_night": return .topChartsNight
+        case "phi_meta_agent", "phi_meta", "simplex": return .phiMetaAgent
+        case "phi_meta_agent_night", "phi_meta_night": return .phiMetaAgentNight
         default: return Self(rawValue: raw)
         }
     }
@@ -2115,6 +2119,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .nanoBananaWait: return "Nano Banana Kinetic Wait-Screens"
         case .swipeArcade, .swipeArcadeNight: return "Swipe-Arcade & 1-Gesture Productivity"
         case .topChartsWidgets, .topChartsNight: return "Top-Charts Widgets & Micro-Productivity"
+        case .phiMetaAgent, .phiMetaAgentNight: return "Phi Policy Meta-Agent & Simplex Shield"
         }
     }
 
@@ -2146,6 +2151,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .nanoBananaWait: return "Kinetic"
         case .swipeArcade, .swipeArcadeNight: return "Arcade"
         case .topChartsWidgets, .topChartsNight: return "Widgets"
+        case .phiMetaAgent, .phiMetaAgentNight: return "Phi-Meta"
         }
     }
 
@@ -2170,6 +2176,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .nanoBananaWait: return "Fox Wax-Press · Nocturne Astrolabe · Tensor Prism Chronograph"
         case .swipeArcade, .swipeArcadeNight: return "Fox Lane Dodge · Vellum 2048 · Inbox Zero 4-Way Triage · FSRS"
         case .topChartsWidgets, .topChartsNight: return "Widgy Bento · Drafts 0ms · Mononote · Things 3 + · One Sec · PQ PDF"
+        case .phiMetaAgent, .phiMetaAgentNight: return "0-Token VoC · 18-LoRA Subspace · Portfolio Hibernate · <16KiB Bandit"
         default: return studioTitle
         }
     }
@@ -2202,6 +2209,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .nanoBananaWait: return "seal.fill"
         case .swipeArcade, .swipeArcadeNight: return "gamecontroller.fill"
         case .topChartsWidgets, .topChartsNight: return "rectangle.3.group.fill"
+        case .phiMetaAgent, .phiMetaAgentNight: return "cpu.fill"
         }
     }
 
@@ -2226,6 +2234,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .nanoBananaWait: return "120\u{00A0}HZ"
         case .swipeArcade, .swipeArcadeNight: return "8\u{00A0}APPS"
         case .topChartsWidgets, .topChartsNight: return "16\u{00A0}APPS"
+        case .phiMetaAgent, .phiMetaAgentNight: return "LEAN\u{00A0}#35"
         default: return "LOCAL"
         }
     }
@@ -3196,6 +3205,16 @@ public struct SubstrateRootView: View {
                 initialMode: .nocturneNight,
                 onClose: { activeSheet = nil }
             )
+        case .phiMetaAgent:
+            PhiPolicyMetaAgentStudioSheet(
+                initialMode: .archivalDay,
+                onClose: { activeSheet = nil }
+            )
+        case .phiMetaAgentNight:
+            PhiPolicyMetaAgentStudioSheet(
+                initialMode: .nocturneNight,
+                onClose: { activeSheet = nil }
+            )
         }
     }
 
@@ -3393,6 +3412,7 @@ public struct SubstrateRootView: View {
                     SubstrateModalSheet.nanoBananaWait,
                     SubstrateModalSheet.swipeArcade,
                     SubstrateModalSheet.topChartsWidgets,
+                    SubstrateModalSheet.phiMetaAgent,
                 ]) { extraSheet in
                     Button {
                         activeSheet = extraSheet

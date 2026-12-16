@@ -69,6 +69,10 @@
 //! - [`top_charts_widgets_and_productivity`]: 16 Famous App Store & Google Play Top-Chart
 //!   Productivity & Interactive Micro-Widget Apps + 8 Innovative UI Primitives (`Widgy`, `Drafts`,
 //!   `Mononote`, `Streaks`, `One Sec`, `Things 3 Magic-Plus`, `Fantastical NLP`, `CamScanner PQ PDF`).
+//! - [`phi_policy_meta_agent`]: Sovereign Phi Policy Meta-Agent (`Φ-Meta`) & Lean #35 Simplex
+//!   Supervisory Safety Shield (`VoC` 0-token-first compute escalation, 18-LoRA Grassmannian
+//!   `b08`-locked subspace router, focus-mode zero-popup sovereignty, multi-app portfolio
+//!   gene-splice/snapshot-hibernate governor, and `< 16 KiB` contextual trust bandit).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -107,6 +111,7 @@ pub mod multimodel_mix_orchestrator;
 pub mod neural;
 pub mod peripherals;
 pub mod persona;
+pub mod phi_policy_meta_agent;
 pub mod pq_identity;
 pub mod pq_singularity_proof;
 pub mod privacy;

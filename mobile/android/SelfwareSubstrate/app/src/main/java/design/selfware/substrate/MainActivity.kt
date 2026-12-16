@@ -204,6 +204,7 @@ import design.selfware.substrate.ui.KaleidoArchivalDayNightStudioScreen
 import design.selfware.substrate.ui.KaleidoEditionMode
 import design.selfware.substrate.ui.NanoBananaWaitScene
 import design.selfware.substrate.ui.NanoBananaWaitScreenStudioSheet
+import design.selfware.substrate.ui.PhiPolicyMetaAgentStudioSheet
 import design.selfware.substrate.ui.SingularityJourneyLauncherCard
 import design.selfware.substrate.ui.SovereignFlowyLoadingGalleryScreen
 import design.selfware.substrate.ui.SovereignFlowyLoadingScreen
@@ -326,6 +327,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var initialSwipeArcadeMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
     private var showTopChartsSheet by mutableStateOf(false)
     private var initialTopChartsMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
+    private var showPhiMetaAgentSheet by mutableStateOf(false)
+    private var initialPhiMetaMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -454,6 +457,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
         val requestedSwipeArcadeInit = intent?.getBooleanExtra(EXTRA_OPEN_SWIPE_ARCADE, false) == true
         val requestedTopChartsInit = intent?.getBooleanExtra(EXTRA_OPEN_TOP_CHARTS_WIDGETS, false) == true
+        val requestedPhiMetaInit = intent?.getBooleanExtra(EXTRA_OPEN_PHI_META_AGENT, false) == true
         if (requestedSwipeArcadeInit) {
             initialSwipeArcadeMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showSwipeArcadeSheet = true
@@ -462,7 +466,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             initialTopChartsMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showTopChartsSheet = true
         }
-        if (!requestedSwipeArcadeInit && !requestedTopChartsInit && (
+        if (requestedPhiMetaInit) {
+            initialPhiMetaMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            showPhiMetaAgentSheet = true
+        }
+        if (!requestedSwipeArcadeInit && !requestedTopChartsInit && !requestedPhiMetaInit && (
                 intent?.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) == true ||
                     !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
                 )
@@ -807,6 +815,23 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
 
+                    // Wave 8: Sovereign Phi Policy Meta-Agent & Lean #35 Simplex Governor HUD Overlay
+                    BackHandler(enabled = showPhiMetaAgentSheet) {
+                        showPhiMetaAgentSheet = false
+                    }
+                    if (showPhiMetaAgentSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_phi_meta_agent")
+                        ) {
+                            PhiPolicyMetaAgentStudioSheet(
+                                initialMode = initialPhiMetaMode,
+                                onClose = { showPhiMetaAgentSheet = false }
+                            )
+                        }
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -841,7 +866,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         )
         val requestedSwipeArcade = intent.getBooleanExtra(EXTRA_OPEN_SWIPE_ARCADE, false)
         val requestedTopCharts = intent.getBooleanExtra(EXTRA_OPEN_TOP_CHARTS_WIDGETS, false)
-        val requestedKaleido = !requestedSwipeArcade && !requestedTopCharts && (
+        val requestedPhiMeta = intent.getBooleanExtra(EXTRA_OPEN_PHI_META_AGENT, false)
+        val requestedKaleido = !requestedSwipeArcade && !requestedTopCharts && !requestedPhiMeta && (
             intent.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) ||
                 !intent.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
             )
@@ -853,6 +879,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             requestedNanoBanana ||
             requestedSwipeArcade ||
             requestedTopCharts ||
+            requestedPhiMeta ||
             intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false) ||
@@ -869,6 +896,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             showNanoBananaWaitSheet = false
             showSwipeArcadeSheet = false
             showTopChartsSheet = false
+            showPhiMetaAgentSheet = false
             showHealthDiagnosticsSheet = false
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
@@ -893,6 +921,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (requestedTopCharts) {
             initialTopChartsMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showTopChartsSheet = true
+        }
+        if (requestedPhiMeta) {
+            initialPhiMetaMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            showPhiMetaAgentSheet = true
         }
         if (requestedKaleido) {
             initialKaleidoMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
@@ -2439,6 +2471,54 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     }
                 }
 
+                // Wave 8: Sovereign Phi Policy Meta-Agent & Lean #35 Simplex Governor HUD entry card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("phi_meta_agent_entry_card")
+                        .clickable {
+                            onUserInteracted()
+                            initialPhiMetaMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            showPhiMetaAgentSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Phi Policy Meta-Agent & Simplex Shield",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "0-Token VoC · 18-LoRA Subspace · Portfolio Hibernate · <16KiB Bandit",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        if (!stackHomeCardBadges) {
+                            HonestStatusBadge("LEAN #35", HonestStatusLevel.VERIFIED)
+                        }
+                    }
+                }
+
                 // 1-Tap Unified Studio Navigation Cards (all 4 newest studios wired into main shell)
                 UnifiedStudioSwitcherSection(
                     availableWidthDp = viewportMetrics.safeContentWidthDp(),
@@ -3904,6 +3984,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         const val EXTRA_NANO_BANANA_SCENE = "nano_banana_scene"
         const val EXTRA_OPEN_SWIPE_ARCADE = "open_swipe_arcade"
         const val EXTRA_OPEN_TOP_CHARTS_WIDGETS = "open_top_charts_widgets"
+        const val EXTRA_OPEN_PHI_META_AGENT = "open_phi_meta_agent"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
         const val EXTRA_OPEN_LOADING_GALLERY = "open_loading_gallery"
         const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"

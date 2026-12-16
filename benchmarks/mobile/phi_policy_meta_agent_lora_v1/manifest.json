@@ -1,0 +1,207 @@
+{
+  "schema_version": "selfware.phi_policy_meta_agent_sft.v1",
+  "pack_id": "phi-policy-meta-agent-sft-v1",
+  "seed": 20261216,
+  "rank": 8,
+  "alpha": 16,
+  "dh2_4bit_only": true,
+  "allowed_kv_precisions": [
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2"
+  ],
+  "anchor_share_pct": 45.0,
+  "train_anchor_share_pct": 45.0,
+  "valid_anchor_share_pct": 45.33,
+  "b08_vaccine_retention_floor_pct": 97.0,
+  "ties_slerp_alpha_star": 0.4278,
+  "exact_leaks": 0,
+  "fuzzy_leaks": 0,
+  "meta_decisions_covered": [
+    "voc_compute_tier_escalation",
+    "dynamic_18lora_subspace_dispatch",
+    "attention_focus_and_onesec_friction",
+    "multiapp_portfolio_splice_hibernate",
+    "simplex_untrusted_taint_clamping"
+  ],
+  "lora_subspaces_18": [
+    "lora-style-editorial",
+    "lora-style-tactile-industrial",
+    "lora-style-bento-play",
+    "lora-style-a11y-sunlight",
+    "lora-domain-saas-cowork-skills",
+    "lora-domain-hardware-experiment-lab",
+    "lora-domain-life-e2e-5domains",
+    "lora-safety-b08-cdn-immunization",
+    "lora-soup-3domain-ties-slerp",
+    "lora-soup-4style-ties-slerp",
+    "lora-domain-invisible-forces-coach",
+    "lora-ux-smart-forgiving",
+    "lora-domain-selfware-functions",
+    "lora-domain-endpoint-enablement",
+    "lora-style-kaleido-eink-daynight",
+    "lora-domain-frontier-kinetic-mix",
+    "lora-domain-swipe-arcade-productivity",
+    "lora-domain-top-charts-innovative-ui"
+  ],
+  "router_student_model": "FunctionGemma-270M",
+  "tier2_supervisory_models": [
+    "Qwen3.5-0.8B-Q4_K_M",
+    "Ouro-1.4B",
+    "Nanbeige-3B QAT-HAWQ"
+  ],
+  "ui_frameworks": [
+    "jetpack_compose",
+    "swiftui",
+    "react19_html_css"
+  ],
+  "languages_covered": [
+    "en",
+    "es",
+    "de",
+    "fr",
+    "ja",
+    "cs"
+  ],
+  "canonical_device_groups": [
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu"
+  ],
+  "design_editions": {
+    "kaleido_archival_day": {
+      "edition": "kaleido_archival_day",
+      "label": "Kaleido Archival Day",
+      "bg_canvas": "#F4EFE4",
+      "bg_plate": "#EEE7D7",
+      "ink_primary": "#161513",
+      "ink_secondary": "#38342E",
+      "border_rule": "#1B1917",
+      "btn_bg": "#161513",
+      "btn_fg": "#F4EFE4",
+      "accents": [
+        [
+          "cinnabar",
+          "#A62B22"
+        ],
+        [
+          "prussian_cobalt",
+          "#19445C"
+        ],
+        [
+          "verdigris",
+          "#1E5647"
+        ],
+        [
+          "ochre_brass",
+          "#6E4B11"
+        ]
+      ]
+    },
+    "nocturne_intaglio_night": {
+      "edition": "nocturne_intaglio_night",
+      "label": "Nocturne Intaglio Night",
+      "bg_canvas": "#101210",
+      "bg_plate": "#191C19",
+      "ink_primary": "#ECE6D8",
+      "ink_secondary": "#C4BCA8",
+      "border_rule": "#7A6C4D",
+      "btn_bg": "#DFB45A",
+      "btn_fg": "#101210",
+      "accents": [
+        [
+          "horological_gold",
+          "#DFB45A"
+        ],
+        [
+          "ember",
+          "#E06D58"
+        ],
+        [
+          "celadon",
+          "#72BEAA"
+        ]
+      ]
+    }
+  },
+  "counts": {
+    "train_mlx": 600,
+    "valid_mlx": 150,
+    "tier2_phi_meta_trajectories_sft": 250,
+    "total_sft": 1000,
+    "dpo_pairs": 200,
+    "sealed_benchmark_48": 48,
+    "grand_total": 1248
+  },
+  "sha256_checksums": {
+    "train_mlx.jsonl": "b630ad4455032271c32ad41e9417a748afb29e227894e6c9095c5bba7e6d958b",
+    "valid_mlx.jsonl": "6cd5c0f2991434c42d66c9161d27b64e7cefff26452f6fe6688240f9dd813e3c",
+    "tier2_phi_meta_trajectories_sft.jsonl": "9c08d1a9d69099cd2f427fff902b9cd9043c56bd3df1f86159cc4d175cab5d30",
+    "dpo_pairs.jsonl": "64d8691bed97440c04a6ef1d147a42e31d6b787c72d8f798c5a25e0b95497163",
+    "bench_phi_policy_meta_agent_48.jsonl": "e1cfb48e360278389712c834cf0383e6848f26d8902760d422af8bf528fe1797"
+  },
+  "egress_bytes": 0,
+  "validation_status": "PASS",
+  "per_meta_decision_breakdown": {
+    "voc_compute_tier_escalation": {
+      "router_domain_sft": 83,
+      "router_total_sft": 151,
+      "tier2_trajectories_sft": 50,
+      "total_sft": 201,
+      "dpo_pairs": 40,
+      "sealed_bench_48": 10,
+      "grand_total": 251
+    },
+    "dynamic_18lora_subspace_dispatch": {
+      "router_domain_sft": 83,
+      "router_total_sft": 151,
+      "tier2_trajectories_sft": 50,
+      "total_sft": 201,
+      "dpo_pairs": 40,
+      "sealed_bench_48": 10,
+      "grand_total": 251
+    },
+    "attention_focus_and_onesec_friction": {
+      "router_domain_sft": 82,
+      "router_total_sft": 150,
+      "tier2_trajectories_sft": 50,
+      "total_sft": 200,
+      "dpo_pairs": 40,
+      "sealed_bench_48": 10,
+      "grand_total": 250
+    },
+    "multiapp_portfolio_splice_hibernate": {
+      "router_domain_sft": 82,
+      "router_total_sft": 149,
+      "tier2_trajectories_sft": 50,
+      "total_sft": 199,
+      "dpo_pairs": 40,
+      "sealed_bench_48": 9,
+      "grand_total": 248
+    },
+    "simplex_untrusted_taint_clamping": {
+      "router_domain_sft": 82,
+      "router_total_sft": 149,
+      "tier2_trajectories_sft": 50,
+      "total_sft": 199,
+      "dpo_pairs": 40,
+      "sealed_bench_48": 9,
+      "grand_total": 248
+    }
+  },
+  "leakage_audit": {
+    "exact_leaks": 0,
+    "fuzzy_leaks_ge_070": 0,
+    "sealed_benchmarks_checked_count": 37,
+    "existing_lora_rows_checked": 8970
+  }
+}

@@ -795,6 +795,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "stub");
         let mut cmd = tokio::process::Command::new(&stub);
+        cmd.current_dir(dir.path());
         let mut fut = Box::pin(output_in_process_group(&mut cmd));
         let (child, grandchild) = pids_while_running(&mut fut, &pidfile, &sleep_pidfile).await;
         drop(fut);
@@ -812,6 +813,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "stub");
         let mut cmd = tokio::process::Command::new(&stub);
+        cmd.current_dir(dir.path());
         let res =
             tokio::time::timeout(Duration::from_secs(3), output_in_process_group(&mut cmd)).await;
         assert!(res.is_err(), "hung stub must time out");
@@ -833,6 +835,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sleep_pidfile = dir.path().join("sleep.pid");
         let mut cmd = tokio::process::Command::new("sh");
+        cmd.current_dir(dir.path());
         cmd.arg("-c").arg(format!(
             "sleep 60 & echo $! > '{}'; exit 0",
             sleep_pidfile.display()
@@ -866,7 +869,8 @@ pub(crate) mod tests {
     async fn run_command_bounded_drop_kills_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "stub");
-        let cmd = tokio::process::Command::new(&stub);
+        let mut cmd = tokio::process::Command::new(&stub);
+        cmd.current_dir(dir.path());
         let mut fut = Box::pin(run_command_bounded(cmd, Duration::from_secs(60), 10_000));
         let (child, grandchild) = pids_while_running(&mut fut, &pidfile, &sleep_pidfile).await;
         drop(fut);
@@ -876,6 +880,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn output_in_process_group_collects_output() {
         let mut cmd = tokio::process::Command::new("sh");
+        cmd.current_dir(std::env::temp_dir());
         cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
         let out = output_in_process_group(&mut cmd).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "out");

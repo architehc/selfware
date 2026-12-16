@@ -1884,6 +1884,66 @@ _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         size_bytes=3_823_649,
         filename="merged_soup_wave7_full_18pack-fg270m-v5_1-r8.safetensors",
     ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-multiapp-trust-ux",
+        display_name="Domain-Pack LoRA: Multi-App Lifecycle Discovery, Value Delivery & Zero-Loss Hibernation Trust",
+        style_family="domain_multiapp_trust_ux",
+        description=(
+            "Rank-8 BF16 Wave 8 multi-app lifecycle & trust LoRA on FunctionGemma 270M v5.1 "
+            "(-90.78% val loss, -72.02% sealed multiapp-trust OOD NLL, 45.00% v6/v7 anchors, "
+            "PR=4.563 with PR_mlp=4.71 > PR_attn=4.45, 97.96% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="d7657df48c0989eb19da2a7e194f8ed4d0be927ad7924b2dead13d852fc16d5b",
+        size_bytes=3_823_649,
+        filename="lora_pack_multiapp_trust_ux-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-phi-policy-meta-agent",
+        display_name="Meta-Policy LoRA: Sovereign Phi Policy Meta-Agent (VoC, 18-LoRA Subspace & Lean #35 Simplex)",
+        style_family="domain_phi_policy_meta_agent",
+        description=(
+            "Rank-8 BF16 Wave 8 Phi Policy Meta-Agent LoRA on FunctionGemma 270M v5.1 "
+            "(-89.25% val loss, -72.93% sealed phi-meta-policy OOD NLL, 45.00% v6/v7 anchors, "
+            "PR=4.315, 97.94% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="4f27fa24122804f9a26c6784bf2dd12a69ba2c342e26e0d116e4db79d9fd9359",
+        size_bytes=3_823_649,
+        filename="lora_pack_phi_policy_meta_agent-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-soup-wave8-20pack-ties-slerp",
+        display_name="Unified 20-Pack TIES-SLERP Safe-Soup LoRA (Phi Meta-Agent + b08 Grassmann Lock)",
+        style_family="soup_wave8_20pack_ties_slerp",
+        description=(
+            "Rank-8 BF16 Unified 20-Pack TIES-SLERP Safe-Soup (5,040 BF16 matrices merged @ alpha*=0.4278, "
+            "-63.26% mean NLL across 5 sealed Wave 7/8 benchmarks with 100% wire-grammar validity, "
+            "PR=5.345, 98.42% variance-orthogonal to b08 safety vaccine, 99.71% cross-subspace isolation)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="6c72d878f19c6bae1418a5f604661509f934d87d2eb9c6013adf95c0e0efd3a8",
+        size_bytes=3_823_649,
+        filename="merged_soup_wave8_full_20pack-fg270m-v5_1-r8.safetensors",
+    ),
 )
 
 CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(
