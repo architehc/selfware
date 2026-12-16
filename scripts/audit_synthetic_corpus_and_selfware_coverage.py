@@ -425,6 +425,9 @@ def resolve_canonical_dataset_files(
         if (dataset_dir / cand).exists():
             tr.append(dataset_dir / cand)
             break
+    for tier2_extra in sorted(dataset_dir.glob("tier2_*_sft.jsonl")):
+        if tier2_extra not in tr:
+            tr.append(tier2_extra)
     for cand in ("valid.jsonl", "valid_mlx.jsonl", "valid_master_mlx.jsonl", "valid_rsi.jsonl", "sft_valid.jsonl"):
         if (dataset_dir / cand).exists():
             va.append(dataset_dir / cand)
@@ -694,7 +697,10 @@ def run_synthetic_corpus_census(
     mobile_bench_dir = repo_root / "benchmarks" / "mobile"
     repo_baseline_loras: List[Dict[str, Any]] = []
     if mobile_bench_dir.is_dir():
-        for lora_dir in sorted(mobile_bench_dir.glob("*_lora_v1")):
+        repo_pack_dirs = sorted(
+            set(mobile_bench_dir.glob("*_lora_v1")) | set(mobile_bench_dir.glob("*_sft_v1"))
+        )
+        for lora_dir in repo_pack_dirs:
             if not lora_dir.is_dir() or lora_dir.name in WAVE4_SELFWARE_DATASET_IDS:
                 continue
             repo_baseline_loras.append(

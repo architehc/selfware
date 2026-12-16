@@ -315,6 +315,8 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertTrue(vm.state.routing.canUndo)
         vm.undoToml()
         XCTAssertFalse(vm.state.routing.canUndo)
+        vm.verifyMultimodelMix()
+        XCTAssertTrue(vm.state.multimodelMix.verified)
 
         // Render EndpointEnablementStudioSheet across 360pt, 375pt (iPhone 16e), 704pt (iPad .page sheet), and 1024pt (13" iPad Air)
         for scheme in [ColorScheme.light, ColorScheme.dark] {
@@ -346,5 +348,67 @@ final class EndpointEnablementStudioTests: XCTestCase {
         healthRenderer.scale = 2.0
         let healthImg = try XCTUnwrap(healthRenderer.cgImage)
         XCTAssertLessThanOrEqual(CGFloat(healthImg.width) / 2.0, 376.0)
+    }
+
+    func testSection5LocalMultimodelMixAnd16LoraSoupVerifierChecksCoResidencyQuarantineAndFailClosedGuards() {
+        var state = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400)
+        XCTAssertFalse(state.multimodelMix.verified)
+        XCTAssertEqual(state.multimodelMix.layers.count, 5)
+
+        let titles = state.multimodelMix.layers.map(\.title)
+        XCTAssertTrue(titles.contains("Calm-Launch + 3 DSP 233.2 MiB"))
+        XCTAssertTrue(titles.contains("FG270M v7 + 16-LoRA Soup (alpha*=0.4278)"))
+        XCTAssertTrue(titles.contains("Qwen3.5-0.8B Q4_K_M / Ouro-1.4B 4-bit KV"))
+        XCTAssertTrue(titles.contains("Silero-VAD -> Whisper/Moonshine -> Mirage-51M Quarantine Fence"))
+        XCTAssertTrue(titles.contains("9/9 Frontier & Nano Banana Kinetic Apps Ready · 0 B Cloud"))
+
+        // 1. >= 6 GB tier (2400 MB Jetsam budget) -> Simultaneous 781.46 MiB + 16/16 LoRA receipt
+        state = EndpointEnablementEvaluator.verifyLocalMultimodelMix(state)
+        XCTAssertTrue(state.multimodelMix.verified)
+        XCTAssertEqual(state.multimodelMix.verifyCount, 1)
+        XCTAssertEqual(state.multimodelMix.coResidencyMode, .simultaneousInRam)
+        XCTAssertEqual(state.multimodelMix.activeRamMiB, 781.46, accuracy: 0.001)
+        XCTAssertEqual(state.multimodelMix.statusBadgeLabel, "VERIFIED · 16/16 LORA · 0 B")
+        XCTAssertTrue(state.multimodelMix.receiptSummary.contains("781.46 MiB"))
+        XCTAssertTrue(state.multimodelMix.receiptSummary.contains("233.17/250.00 MiB"))
+        XCTAssertTrue(state.multimodelMix.receiptSummary.contains("16/16 LoRA Soup alpha*=0.4278"))
+        XCTAssertTrue(state.multimodelMix.receiptSummary.contains("9/9 G1..G9 Ready"))
+        XCTAssertEqual(state.cloudEgressBytesInAirGap, 0)
+
+        // 2. 3-4 GB tight Jetsam non-NFC iPad/tablet (1400 MB) -> Sequential turboquant_k3v2 595.85 MiB + Ouro L=2 + Optical QR
+        var tightTablet = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 1_400)
+        tightTablet = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            tightTablet,
+            thermalLevel: 2,
+            nonNfcTablet: true
+        )
+        XCTAssertTrue(tightTablet.multimodelMix.verified)
+        XCTAssertEqual(tightTablet.multimodelMix.coResidencyMode, .sequentialDemandPaged4BitKv)
+        XCTAssertEqual(tightTablet.multimodelMix.activeRamMiB, 595.85, accuracy: 0.001)
+        XCTAssertTrue(tightTablet.multimodelMix.receiptSummary.contains("turboquant_k3v2"))
+        XCTAssertTrue(tightTablet.multimodelMix.receiptSummary.contains("Ouro L=2"))
+        XCTAssertTrue(tightTablet.multimodelMix.receiptSummary.contains("Optical QR Fallback"))
+
+        // 3. Fail-closed guards: Quarantined LFM3, < 48 kHz Nyquist, and < 700 MB HWI1 floor
+        let quarantined = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            state,
+            quarantinedSlotRequested: true
+        )
+        XCTAssertFalse(quarantined.multimodelMix.verified)
+        XCTAssertEqual(quarantined.multimodelMix.coResidencyMode, .blockedQuarantinedOrInsufficientRam)
+        XCTAssertEqual(quarantined.multimodelMix.statusBadgeLabel, EndpointEnablementConstants.quarantinedLfm3RefusalCode)
+
+        let sub48k = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            state,
+            audioSampleRateHz: 16_000
+        )
+        XCTAssertFalse(sub48k.multimodelMix.verified)
+        XCTAssertEqual(sub48k.multimodelMix.statusBadgeLabel, EndpointEnablementConstants.sub48KhzNyquistRefusalCode)
+
+        let lowRamRefused = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 640)
+        )
+        XCTAssertFalse(lowRamRefused.multimodelMix.verified)
+        XCTAssertEqual(lowRamRefused.multimodelMix.statusBadgeLabel, EndpointEnablementConstants.insufficientMixRamRefusalCode)
     }
 }

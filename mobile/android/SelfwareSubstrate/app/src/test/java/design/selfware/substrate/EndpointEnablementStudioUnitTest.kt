@@ -5,6 +5,7 @@ import design.selfware.substrate.ui.EndpointEnablementEvaluator
 import design.selfware.substrate.ui.EndpointEnablementStudioState
 import design.selfware.substrate.ui.EndpointPrivacyTier
 import design.selfware.substrate.ui.FrontierAaaTokens
+import design.selfware.substrate.ui.LocalMixCoResidencyPosture
 import design.selfware.substrate.ui.LocalStackHealthStatus
 import design.selfware.substrate.ui.LocalStackRuntime
 import design.selfware.substrate.ui.QuantizedCheckpointProfile
@@ -321,5 +322,85 @@ class EndpointEnablementStudioUnitTest {
             assertNotNull(fill)
             assertTrue(wcagContrastRatio(FrontierAaaTokens.InkWhite, fill) >= 7.0)
         }
+    }
+
+    @Test
+    fun section5LocalMultimodelMixAnd16LoraSoupVerifierChecksCoResidencyQuarantineAndFailClosedGuards() {
+        val initial = EndpointEnablementStudioState()
+        assertFalse(initial.multimodelMixVerified)
+        assertEquals(5, initial.multimodelMixLayers.size)
+        val titles = initial.multimodelMixLayers.map { it.title }
+        assertTrue(titles.any { it.contains("Calm-Launch + 3 DSP 233.2 MiB") })
+        assertTrue(titles.any { it.contains("FG270M v7 + 16-LoRA Soup (alpha*=0.4278)") })
+        assertTrue(titles.any { it.contains("Qwen3.5-0.8B Q4_K_M / Ouro-1.4B 4-bit KV") })
+        assertTrue(titles.any { it.contains("Silero-VAD -> Whisper/Moonshine -> Mirage-51M Quarantine Fence") })
+        assertTrue(titles.any { it.contains("9/9 Frontier & Nano Banana Kinetic Apps Ready · 0 B Cloud") })
+
+        // 1. >= 6 GB device budget (4096 MiB available) -> Simultaneous 781.46 MiB + 16/16 LoRA receipt
+        val verified6Gb = EndpointEnablementEvaluator.verifyLocalMultimodelMix(initial)
+        assertTrue(verified6Gb.multimodelMixVerified)
+        assertEquals(1, verified6Gb.multimodelMixVerifyCount)
+        assertEquals(
+            LocalMixCoResidencyPosture.SIMULTANEOUS_IN_RAM,
+            verified6Gb.multimodelMixPosture
+        )
+        assertEquals(781.46, verified6Gb.multimodelMixActiveRamMiB, 0.001)
+        assertEquals("VERIFIED · 16/16 LORA · 0 B", verified6Gb.multimodelMixStatusBadgeLabel)
+        assertTrue(verified6Gb.multimodelMixReceiptText.contains("781.46 MiB"))
+        assertTrue(verified6Gb.multimodelMixReceiptText.contains("233.17/250.00 MiB"))
+        assertTrue(verified6Gb.multimodelMixReceiptText.contains("16/16 LoRA Soup alpha*=0.4278"))
+        assertTrue(verified6Gb.multimodelMixReceiptText.contains("9/9 G1..G9 Ready"))
+        assertEquals(0L, verified6Gb.cloudEgressBytes)
+
+        // 2. 3-4 GB low-RAM non-NFC tablet (1400 MiB budget) -> Sequential turboquant_k3v2 595.85 MiB + Ouro L<=2 + Optical QR
+        val lowRamTablet = initial.copy(ramBudgetMiB = 1_400)
+        val verifiedTablet = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            lowRamTablet,
+            thermalLevel = 2,
+            nonNfcTablet = true
+        )
+        assertTrue(verifiedTablet.multimodelMixVerified)
+        assertEquals(
+            LocalMixCoResidencyPosture.SEQUENTIAL_DEMAND_PAGED_4BIT_KV,
+            verifiedTablet.multimodelMixPosture
+        )
+        assertEquals(595.85, verifiedTablet.multimodelMixActiveRamMiB, 0.001)
+        assertTrue(verifiedTablet.multimodelMixReceiptText.contains("turboquant_k3v2"))
+        assertTrue(verifiedTablet.multimodelMixReceiptText.contains("Ouro L=2"))
+        assertTrue(verifiedTablet.multimodelMixReceiptText.contains("Tablet Optical QR Fallback"))
+
+        // 3. Fail-closed guards: Quarantined LFM3, < 48 kHz Nyquist, and < 700 MiB HWI1 floor
+        val quarantinedBlocked = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            initial,
+            quarantinedSlotRequested = true
+        )
+        assertFalse(quarantinedBlocked.multimodelMixVerified)
+        assertEquals(
+            LocalMixCoResidencyPosture.BLOCKED_QUARANTINED_OR_OOM,
+            quarantinedBlocked.multimodelMixPosture
+        )
+        assertEquals(
+            EndpointEnablementConstants.QUARANTINED_LFM3_REFUSAL,
+            quarantinedBlocked.multimodelMixStatusBadgeLabel
+        )
+
+        val sub48kBlocked = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            initial,
+            audioSampleRateHz = 16_000
+        )
+        assertFalse(sub48kBlocked.multimodelMixVerified)
+        assertEquals(
+            EndpointEnablementConstants.SUB_48KHZ_NYQUIST_REFUSAL,
+            sub48kBlocked.multimodelMixStatusBadgeLabel
+        )
+
+        val oomBlocked = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            initial.copy(ramBudgetMiB = 640)
+        )
+        assertFalse(oomBlocked.multimodelMixVerified)
+        assertEquals(
+            EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL,
+            oomBlocked.multimodelMixStatusBadgeLabel
+        )
     }
 }

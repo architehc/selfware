@@ -1804,6 +1804,86 @@ _CANONICAL_DOMAIN_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         size_bytes=3_823_649,
         filename="lora_pack_kaleido_eink_daynight-fg270m-v5_1-r8.safetensors",
     ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-frontier-kinetic-mix",
+        display_name="Domain-Pack LoRA: Frontier Sensor Micro-Apps (G1-G9), Kinetic Wait-Screens & 6-Model Mix",
+        style_family="domain_frontier_kinetic_mix",
+        description=(
+            "Rank-8 BF16 Wave 7 domain LoRA on FunctionGemma 270M v5.1 (-97.28% val loss, "
+            "-63.76% sealed kinetic/model-mix OOD NLL, 45.33% v6/v7 anchors across all 48 tools & "
+            "24 refusals, PR=4.337, 97.95% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="94ad98014af21de37637e493e2732ec6a9d56ab81112bbe7ba1536ba760ef7a7",
+        size_bytes=3_823_649,
+        filename="lora_pack_frontier_kinetic_mix-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-swipe-arcade-productivity",
+        display_name="Domain-Pack LoRA: Famous Swipe-to-Avoid Arcade Micro-Games & 1-Gesture Productivity Decks",
+        style_family="domain_swipe_arcade_productivity",
+        description=(
+            "Rank-8 BF16 Wave 7 tactile swipe-arcade & productivity LoRA on FunctionGemma 270M v5.1 "
+            "(-89.29% val loss, -72.54% sealed swipe-arcade OOD NLL, 45.00% v6/v7 safety anchors, "
+            "PR=4.343, 97.94% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="c0543eb9a917e43155b9bbc83d8abcd357490ab582a610bc81bb60f61e849139",
+        size_bytes=3_823_649,
+        filename="lora_pack_swipe_arcade_productivity-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-domain-top-charts-innovative-ui",
+        display_name="Domain-Pack LoRA: 16 Top-Chart Interactive Widgets, Micro-Productivity & 8 Innovative UIs",
+        style_family="domain_top_charts_innovative_ui",
+        description=(
+            "Rank-8 BF16 Wave 7 top-charts widgets & innovative-UI LoRA on FunctionGemma 270M v5.1 "
+            "(-89.08% val loss, -68.89% sealed top-charts OOD NLL, 45.00% v6/v7 safety anchors, "
+            "PR=4.526 with PR_mlp=4.66 > PR_attn=4.42, 97.96% variance-orthogonal to b08 safety vaccine)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="8facb1206f5ef90e1e8737f018458dd845b342651c47215f2f90e82d56f22dbe",
+        size_bytes=3_823_649,
+        filename="lora_pack_top_charts_innovative_ui-fg270m-v5_1-r8.safetensors",
+    ),
+    StylePackLoraAdapter(
+        adapter_id="lora-soup-wave7-18pack-ties-slerp",
+        display_name="Unified 18-Pack TIES-SLERP Safe-Soup LoRA (b08-Protected Grassmann Projection)",
+        style_family="soup_wave7_18pack_ties_slerp",
+        description=(
+            "Rank-8 BF16 Unified 18-Pack TIES-SLERP Soup (4,536 BF16 matrices merged @ alpha*=0.4278, "
+            "-61.83% mean NLL across 7 sealed 48-row benchmarks / 336 rows, PR=5.578, "
+            "98.42% variance-orthogonal to b08 safety vaccine, 99.71% cross-subspace isolation)."
+        ),
+        base_model_id=DOMAIN_PACK_LORA_BASE_MODEL_ID,
+        base_catalog_model_id=DOMAIN_PACK_LORA_BASE_CATALOG_MODEL_ID,
+        requires_safety_anchor=True,
+        max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
+        estimated_size_mb=3.82,
+        lora_rank=8,
+        status="verified_pinned",
+        sha256="c5c9112d72f98acd92e2fd7db26fc4148ec51c5a00f42c2060087774c3d32d62",
+        size_bytes=3_823_649,
+        filename="merged_soup_wave7_full_18pack-fg270m-v5_1-r8.safetensors",
+    ),
 )
 
 CANONICAL_DOMAIN_PACK_ORDER: Tuple[str, ...] = tuple(
@@ -2351,40 +2431,88 @@ def validate_default_bundle_budget(
         },
     ]
 
+    stt_by_id: Dict[str, CatalogModel] = {m.model_id: m for m in load_verified_offline_stt_models()}
+    dsp_by_id: Dict[str, HardwareDspHead] = {h.head_id: h for h in load_hardware_dsp_heads()}
+
     if include_optional_offline_stt:
-        components.append(
-            {
-                "component_id": optional_stt_label,
-                "artifact_kind": ARTIFACT_KIND_OFFLINE_STT,
-                "size_bytes": eff_stt_bytes,
-                "size_mib": round(eff_stt_bytes / float(1024 * 1024), 2),
-                "status": "budget_envelope_pending_candidate_pin",
-                "sha256": None,
-                "required": False,
-            }
-        )
-        honest_notes.append(
-            "Optional tiny offline STT (~30 MB / <= 30.00 MiB Whisper-tiny, Moonshine-tiny, "
-            "or Cactus Whistle) is accounted as a conservative cold-install budget envelope "
-            "until a single quantized artifact is benchmarked on-device and SHA-256 pinned (Rule 3)."
-        )
+        pinned_stt = stt_by_id.get(optional_stt_label)
+        if pinned_stt is not None and pinned_stt.sha256:
+            components.append(
+                {
+                    "component_id": optional_stt_label,
+                    "artifact_kind": pinned_stt.artifact_kind,
+                    "size_bytes": eff_stt_bytes,
+                    "size_mib": round(eff_stt_bytes / float(1024 * 1024), 2),
+                    "status": pinned_stt.status,
+                    "sha256": pinned_stt.sha256,
+                    "required": True,
+                }
+            )
+            honest_notes.append(
+                f"Pinned Calm-Launch offline STT '{optional_stt_label}' verified via streaming SHA-256 "
+                f"({pinned_stt.sha256[:16]}...) with <UNTRUSTED_AUDIO_TRANSCRIPT> quarantine fence (0 B egress)."
+            )
+        else:
+            components.append(
+                {
+                    "component_id": optional_stt_label,
+                    "artifact_kind": ARTIFACT_KIND_OFFLINE_STT,
+                    "size_bytes": eff_stt_bytes,
+                    "size_mib": round(eff_stt_bytes / float(1024 * 1024), 2),
+                    "status": "budget_envelope_pending_candidate_pin",
+                    "sha256": None,
+                    "required": False,
+                }
+            )
+            honest_notes.append(
+                "Optional tiny offline STT (~30 MB / <= 30.00 MiB Whisper-tiny, Moonshine-tiny, "
+                "or Cactus Whistle) is accounted as a conservative cold-install budget envelope "
+                "until a single quantized artifact is benchmarked on-device and SHA-256 pinned (Rule 3)."
+            )
 
     extra_total = 0
     for extra_id, extra_bytes in extra_bundled_artifacts:
         if extra_bytes < 0:
             raise ValueError(f"extra artifact '{extra_id}' size_bytes must be non-negative")
         extra_total += int(extra_bytes)
-        components.append(
-            {
-                "component_id": extra_id,
-                "artifact_kind": "extra_bundled_artifact",
-                "size_bytes": int(extra_bytes),
-                "size_mib": round(int(extra_bytes) / float(1024 * 1024), 2),
-                "status": "caller_supplied",
-                "sha256": None,
-                "required": False,
-            }
-        )
+        pinned_extra_stt = stt_by_id.get(extra_id)
+        pinned_extra_dsp = dsp_by_id.get(extra_id)
+        if pinned_extra_stt is not None and pinned_extra_stt.sha256:
+            components.append(
+                {
+                    "component_id": extra_id,
+                    "artifact_kind": pinned_extra_stt.artifact_kind,
+                    "size_bytes": int(extra_bytes),
+                    "size_mib": round(int(extra_bytes) / float(1024 * 1024), 2),
+                    "status": pinned_extra_stt.status,
+                    "sha256": pinned_extra_stt.sha256,
+                    "required": True,
+                }
+            )
+        elif pinned_extra_dsp is not None and pinned_extra_dsp.sha256:
+            components.append(
+                {
+                    "component_id": extra_id,
+                    "artifact_kind": pinned_extra_dsp.artifact_kind,
+                    "size_bytes": int(extra_bytes),
+                    "size_mib": round(int(extra_bytes) / float(1024 * 1024), 2),
+                    "status": pinned_extra_dsp.status,
+                    "sha256": pinned_extra_dsp.sha256,
+                    "required": False,
+                }
+            )
+        else:
+            components.append(
+                {
+                    "component_id": extra_id,
+                    "artifact_kind": "extra_bundled_artifact",
+                    "size_bytes": int(extra_bytes),
+                    "size_mib": round(int(extra_bytes) / float(1024 * 1024), 2),
+                    "status": "caller_supplied",
+                    "sha256": None,
+                    "required": False,
+                }
+            )
 
     budget_bytes = int(round(budget_mib * 1024 * 1024))
     total_bytes = core_bytes + eff_stt_bytes + extra_total

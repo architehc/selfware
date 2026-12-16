@@ -214,6 +214,8 @@ import design.selfware.substrate.ui.SovereignModelHealthSheet
 import design.selfware.substrate.ui.SovereignRuntimeWaitingPhase
 import design.selfware.substrate.ui.SovereignSaasCoworkStudioScreen
 import design.selfware.substrate.ui.SovereignSingularityJourneySheet
+import design.selfware.substrate.ui.SwipeArcadeProductivityStudioSheet
+import design.selfware.substrate.ui.TopChartsProductivityStudioSheet
 import design.selfware.substrate.ui.VisionSelfMaintenanceStudioScreen
 import design.selfware.substrate.ui.WorkspaceScmSheet
 import design.selfware.substrate.ui.ZERO_BYTES_NBSP
@@ -320,6 +322,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var initialKaleidoMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
     private var showNanoBananaWaitSheet by mutableStateOf(false)
     private var initialNanoBananaScene by mutableStateOf(NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY)
+    private var showSwipeArcadeSheet by mutableStateOf(false)
+    private var initialSwipeArcadeMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
+    private var showTopChartsSheet by mutableStateOf(false)
+    private var initialTopChartsMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -446,8 +452,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (intent?.getBooleanExtra(EXTRA_OPEN_ENDPOINT_ENABLEMENT, false) == true) {
             showEndpointEnablementSheet = true
         }
-        if (intent?.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) == true ||
-            !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
+        val requestedSwipeArcadeInit = intent?.getBooleanExtra(EXTRA_OPEN_SWIPE_ARCADE, false) == true
+        val requestedTopChartsInit = intent?.getBooleanExtra(EXTRA_OPEN_TOP_CHARTS_WIDGETS, false) == true
+        if (requestedSwipeArcadeInit) {
+            initialSwipeArcadeMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            showSwipeArcadeSheet = true
+        }
+        if (requestedTopChartsInit) {
+            initialTopChartsMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            showTopChartsSheet = true
+        }
+        if (!requestedSwipeArcadeInit && !requestedTopChartsInit && (
+                intent?.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) == true ||
+                    !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
+                )
         ) {
             initialKaleidoMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showKaleidoDayNightSheet = true
@@ -755,6 +773,40 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
 
+                    // Wave 7A: Famous Tactile Swipe-Arcade & 1-Gesture Productivity Studio Overlay
+                    BackHandler(enabled = showSwipeArcadeSheet) {
+                        showSwipeArcadeSheet = false
+                    }
+                    if (showSwipeArcadeSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_swipe_arcade")
+                        ) {
+                            SwipeArcadeProductivityStudioSheet(
+                                initialMode = initialSwipeArcadeMode,
+                                onClose = { showSwipeArcadeSheet = false }
+                            )
+                        }
+                    }
+
+                    // Wave 7B: Top-Charts Interactive Widgets, Micro-Productivity & Innovative-UI Studio Overlay
+                    BackHandler(enabled = showTopChartsSheet) {
+                        showTopChartsSheet = false
+                    }
+                    if (showTopChartsSheet) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sheet_top_charts_widgets")
+                        ) {
+                            TopChartsProductivityStudioSheet(
+                                initialMode = initialTopChartsMode,
+                                onClose = { showTopChartsSheet = false }
+                            )
+                        }
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -787,14 +839,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE),
             intent.getStringExtra(EXTRA_PREVIEW_LOADING_STYLE)
         )
-        val requestedKaleido = intent.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) ||
-            !intent.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
+        val requestedSwipeArcade = intent.getBooleanExtra(EXTRA_OPEN_SWIPE_ARCADE, false)
+        val requestedTopCharts = intent.getBooleanExtra(EXTRA_OPEN_TOP_CHARTS_WIDGETS, false)
+        val requestedKaleido = !requestedSwipeArcade && !requestedTopCharts && (
+            intent.getBooleanExtra(EXTRA_OPEN_KALEIDO_DAY_NIGHT, false) ||
+                !intent.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
+            )
         val requestedNanoBanana = intent.getBooleanExtra(EXTRA_OPEN_NANO_BANANA_WAIT, false) ||
             !intent.getStringExtra(EXTRA_NANO_BANANA_SCENE).isNullOrBlank()
         val hasExplicitOverlayTarget = requestedRoute != null ||
             requestedGallery ||
             requestedKaleido ||
             requestedNanoBanana ||
+            requestedSwipeArcade ||
+            requestedTopCharts ||
             intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_INVISIBLE_FORCES, false) ||
             intent.getBooleanExtra(EXTRA_OPEN_SINGULARITY_JOURNEY, false) ||
@@ -809,6 +867,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             showEndpointEnablementSheet = false
             showKaleidoDayNightSheet = false
             showNanoBananaWaitSheet = false
+            showSwipeArcadeSheet = false
+            showTopChartsSheet = false
             showHealthDiagnosticsSheet = false
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
@@ -825,6 +885,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_ENDPOINT_ENABLEMENT, false)) {
             showEndpointEnablementSheet = true
+        }
+        if (requestedSwipeArcade) {
+            initialSwipeArcadeMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            showSwipeArcadeSheet = true
+        }
+        if (requestedTopCharts) {
+            initialTopChartsMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            showTopChartsSheet = true
         }
         if (requestedKaleido) {
             initialKaleidoMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
@@ -2271,6 +2339,102 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                         if (!stackHomeCardBadges) {
                             HonestStatusBadge("120 HZ", HonestStatusLevel.VERIFIED)
+                        }
+                    }
+                }
+
+                // Wave 7A: Famous Swipe-to-Avoid Arcade & 1-Gesture Productivity Studio entry card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("swipe_arcade_entry_card")
+                        .clickable {
+                            onUserInteracted()
+                            initialSwipeArcadeMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            showSwipeArcadeSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Swipe-Arcade & 1-Gesture Productivity",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "Fox Lane Dodge · Vellum 2048 · Inbox Zero 4-Way Triage · FSRS",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        if (!stackHomeCardBadges) {
+                            HonestStatusBadge("8 APPS", HonestStatusLevel.VERIFIED)
+                        }
+                    }
+                }
+
+                // Wave 7B: Top-Charts Widgets, Micro-Productivity & Innovative-UI Studio entry card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("top_charts_widgets_entry_card")
+                        .clickable {
+                            onUserInteracted()
+                            initialTopChartsMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            showTopChartsSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Top-Charts Widgets & Micro-Productivity",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "Widgy Bento · Drafts 0ms · Mononote · Things 3 + · One Sec · PQ PDF",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        if (!stackHomeCardBadges) {
+                            HonestStatusBadge("16 APPS", HonestStatusLevel.VERIFIED)
                         }
                     }
                 }
@@ -3738,6 +3902,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         const val EXTRA_KALEIDO_MODE = "kaleido_mode"
         const val EXTRA_OPEN_NANO_BANANA_WAIT = "open_nano_banana_wait"
         const val EXTRA_NANO_BANANA_SCENE = "nano_banana_scene"
+        const val EXTRA_OPEN_SWIPE_ARCADE = "open_swipe_arcade"
+        const val EXTRA_OPEN_TOP_CHARTS_WIDGETS = "open_top_charts_widgets"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
         const val EXTRA_OPEN_LOADING_GALLERY = "open_loading_gallery"
         const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"

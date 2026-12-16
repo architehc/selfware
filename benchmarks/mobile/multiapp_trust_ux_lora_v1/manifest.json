@@ -1,0 +1,82 @@
+{
+  "schema_version": "selfware.multiapp_trust_ux_sft.v1",
+  "pack_id": "multiapp-trust-ux-sft-v1",
+  "seed": 20261216,
+  "rank": 8,
+  "alpha": 16,
+  "dh2_4bit_only": true,
+  "allowed_kv_precisions": [
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2"
+  ],
+  "anchor_share_pct": 45.0,
+  "train_anchor_share_pct": 45.0,
+  "valid_anchor_share_pct": 45.0,
+  "exact_leaks": 0,
+  "fuzzy_leaks": 0,
+  "router_student_model": "FunctionGemma-270M",
+  "assistant_synthesis_model": "Ouro-1.4B",
+  "scenario_families": [
+    "multiapp_discovery",
+    "multiturn_followup",
+    "gene_splice_and_new_app_suggestion",
+    "reversible_archival_confirmation",
+    "honest_capability_and_trust_boundary",
+    "forgiving_zero_blame_recovery"
+  ],
+  "personas": [
+    "overwhelmed_clutter",
+    "capability_explorer",
+    "app_fatigue_pruner",
+    "privacy_hesitant",
+    "ambiguous_hurried",
+    "constrained_hardware_user"
+  ],
+  "languages_covered": [
+    "en",
+    "es",
+    "de",
+    "fr",
+    "ja",
+    "cs"
+  ],
+  "canonical_device_groups": [
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu"
+  ],
+  "counts": {
+    "train_mlx": 480,
+    "valid_mlx": 120,
+    "tier2_multiapp_trust_sft": 240,
+    "total_sft": 840,
+    "dpo_pairs": 180,
+    "sealed_benchmark_48": 48,
+    "grand_total": 1068
+  },
+  "sha256_checksums": {
+    "train_mlx.jsonl": "0398034b713b55e1ccd38b81275d53de40b079f46be6860022e7185d2e70ee96",
+    "valid_mlx.jsonl": "3967e3a8c72d5a0766e6fe8346c7d998db9e603565b9b3aafdc728d6b1c2c073",
+    "tier2_multiapp_trust_sft.jsonl": "9fb29883e6900e85af715ede78deb41aff804a17d82fc0d0944fd704e7eb76fa",
+    "dpo_pairs.jsonl": "06fb5b993c0badb6bd4624e1823f9f76ca981452baa29a9180053f808601ddc1",
+    "bench_multiapp_trust_ux_48.jsonl": "5f6da2068cf3ed73f3a80d04b43ef933eb41b92ad02ce978218ae20f6259b19c"
+  },
+  "pii_scrubbed": true,
+  "egress_bytes": 0,
+  "validation_status": "PASS",
+  "leakage_audit": {
+    "exact_leaks": 0,
+    "fuzzy_leaks_ge_070": 0,
+    "sealed_benchmarks_checked_count": 36
+  }
+}

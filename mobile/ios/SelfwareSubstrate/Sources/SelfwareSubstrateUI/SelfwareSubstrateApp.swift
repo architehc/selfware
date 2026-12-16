@@ -2025,6 +2025,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case kaleidoDayNight = "kaleido_day_night"
     case nocturneNight = "nocturne_night"
     case nanoBananaWait = "nano_banana_wait"
+    case swipeArcade = "swipe_arcade"
+    case swipeArcadeNight = "swipe_arcade_night"
+    case topChartsWidgets = "top_charts_widgets"
+    case topChartsNight = "top_charts_night"
 
     public var id: String { rawValue }
 
@@ -2053,6 +2057,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case "kaleido_day_night", "kaleido_day", "kaleido": return .kaleidoDayNight
         case "nocturne_night", "kaleido_night", "nocturne": return .nocturneNight
         case "nano_banana_wait", "nano_banana", "wait_screen": return .nanoBananaWait
+        case "swipe_arcade", "fox_dodge", "arcade": return .swipeArcade
+        case "swipe_arcade_night", "fox_dodge_night": return .swipeArcadeNight
+        case "top_charts_widgets", "top_charts", "widgy": return .topChartsWidgets
+        case "top_charts_night", "widgy_night": return .topChartsNight
         default: return Self(rawValue: raw)
         }
     }
@@ -2105,6 +2113,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .kaleidoDayNight: return "Kaleido Day & Nocturne Night Folios"
         case .nocturneNight: return "Nocturne Intaglio Night Folio"
         case .nanoBananaWait: return "Nano Banana Kinetic Wait-Screens"
+        case .swipeArcade, .swipeArcadeNight: return "Swipe-Arcade & 1-Gesture Productivity"
+        case .topChartsWidgets, .topChartsNight: return "Top-Charts Widgets & Micro-Productivity"
         }
     }
 
@@ -2134,6 +2144,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .kaleidoDayNight: return "Kaleido"
         case .nocturneNight: return "Nocturne"
         case .nanoBananaWait: return "Kinetic"
+        case .swipeArcade, .swipeArcadeNight: return "Arcade"
+        case .topChartsWidgets, .topChartsNight: return "Widgets"
         }
     }
 
@@ -2156,6 +2168,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .endpointEnablement: return "6-Tier Radar · 1-Tap Local Spawner · OpenRouter ZDR · selfware.toml"
         case .kaleidoDayNight, .nocturneNight: return "Sharp 0-2px Color E-Ink · 17.1:1 Day / 14.1:1 Night WCAG AAA"
         case .nanoBananaWait: return "Fox Wax-Press · Nocturne Astrolabe · Tensor Prism Chronograph"
+        case .swipeArcade, .swipeArcadeNight: return "Fox Lane Dodge · Vellum 2048 · Inbox Zero 4-Way Triage · FSRS"
+        case .topChartsWidgets, .topChartsNight: return "Widgy Bento · Drafts 0ms · Mononote · Things 3 + · One Sec · PQ PDF"
         default: return studioTitle
         }
     }
@@ -2186,6 +2200,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .kaleidoDayNight: return "book.pages.fill"
         case .nocturneNight: return "moon.stars.fill"
         case .nanoBananaWait: return "seal.fill"
+        case .swipeArcade, .swipeArcadeNight: return "gamecontroller.fill"
+        case .topChartsWidgets, .topChartsNight: return "rectangle.3.group.fill"
         }
     }
 
@@ -2208,6 +2224,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .endpointEnablement: return "ZDR AIRLOCK"
         case .kaleidoDayNight, .nocturneNight: return "AAA E-INK"
         case .nanoBananaWait: return "120\u{00A0}HZ"
+        case .swipeArcade, .swipeArcadeNight: return "8\u{00A0}APPS"
+        case .topChartsWidgets, .topChartsNight: return "16\u{00A0}APPS"
         default: return "LOCAL"
         }
     }
@@ -3158,6 +3176,26 @@ public struct SubstrateRootView: View {
                     activeSheet = nil
                 }
             )
+        case .swipeArcade:
+            SwipeArcadeProductivityStudioSheet(
+                initialMode: .archivalDay,
+                onClose: { activeSheet = nil }
+            )
+        case .swipeArcadeNight:
+            SwipeArcadeProductivityStudioSheet(
+                initialMode: .nocturneNight,
+                onClose: { activeSheet = nil }
+            )
+        case .topChartsWidgets:
+            TopChartsProductivityStudioSheet(
+                initialMode: .archivalDay,
+                onClose: { activeSheet = nil }
+            )
+        case .topChartsNight:
+            TopChartsProductivityStudioSheet(
+                initialMode: .nocturneNight,
+                onClose: { activeSheet = nil }
+            )
         }
     }
 
@@ -3353,6 +3391,8 @@ public struct SubstrateRootView: View {
                     SubstrateModalSheet.endpointEnablement,
                     SubstrateModalSheet.kaleidoDayNight,
                     SubstrateModalSheet.nanoBananaWait,
+                    SubstrateModalSheet.swipeArcade,
+                    SubstrateModalSheet.topChartsWidgets,
                 ]) { extraSheet in
                     Button {
                         activeSheet = extraSheet

@@ -1,0 +1,224 @@
+{
+  "schema_version": "selfware.swipe_arcade_and_productivity_sft.v1",
+  "pack_id": "swipe-arcade-and-productivity-sft-v1",
+  "seed": 20261216,
+  "rank": 8,
+  "alpha": 16,
+  "dh2_4bit_only": true,
+  "allowed_kv_precisions": [
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2"
+  ],
+  "anchor_share_pct": 45.0,
+  "train_anchor_share_pct": 45.0,
+  "valid_anchor_share_pct": 45.33,
+  "exact_leaks": 0,
+  "fuzzy_leaks": 0,
+  "apps_covered": [
+    "fox_lane_dodge_runner",
+    "orbital_meteor_shield_swipe",
+    "vellum_2048_tile_press",
+    "intaglio_brick_zen_breaker",
+    "inbox_zero_swipe_triage",
+    "timeblock_ribbon_slider",
+    "fsrs_swipe_flashcard_anvil",
+    "habit_press_streak_grid"
+  ],
+  "local_models_mixed": [
+    "FunctionGemma-270M",
+    "Qwen3.5-0.8B-Q4_K_M",
+    "Ouro-1.4B",
+    "Nanbeige-3B-QAT-HAWQ",
+    "Silero-VAD-v5-INT8",
+    "Whisper-Tiny-Q5_0",
+    "Moonshine-Tiny-INT8",
+    "Mirage-UI-51M-CACT-Q2"
+  ],
+  "router_student_model": "FunctionGemma-270M",
+  "tier2_playable_models": [
+    "Qwen3.5-0.8B-Q4_K_M",
+    "Ouro-1.4B",
+    "Nanbeige-3B-QAT-HAWQ"
+  ],
+  "ui_frameworks": [
+    "jetpack_compose",
+    "swiftui",
+    "offline_html5_canvas"
+  ],
+  "languages_covered": [
+    "en",
+    "es",
+    "de",
+    "fr",
+    "ja",
+    "cs"
+  ],
+  "canonical_device_groups": [
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu"
+  ],
+  "design_editions": {
+    "kaleido_archival_day": {
+      "edition": "kaleido_archival_day",
+      "label": "Kaleido Archival Day",
+      "bg_canvas": "#F4EFE4",
+      "bg_plate": "#EEE7D7",
+      "ink_primary": "#161513",
+      "ink_secondary": "#38342E",
+      "border_rule": "#1B1917",
+      "btn_bg": "#161513",
+      "btn_fg": "#F4EFE4",
+      "accents": [
+        [
+          "cinnabar",
+          "#A62B22"
+        ],
+        [
+          "prussian_cobalt",
+          "#19445C"
+        ],
+        [
+          "verdigris",
+          "#1E5647"
+        ],
+        [
+          "ochre_brass",
+          "#6E4B11"
+        ]
+      ]
+    },
+    "nocturne_intaglio_night": {
+      "edition": "nocturne_intaglio_night",
+      "label": "Nocturne Intaglio Night",
+      "bg_canvas": "#101210",
+      "bg_plate": "#191C19",
+      "ink_primary": "#ECE6D8",
+      "ink_secondary": "#C4BCA8",
+      "border_rule": "#7A6C4D",
+      "btn_bg": "#DFB45A",
+      "btn_fg": "#101210",
+      "accents": [
+        [
+          "horological_gold",
+          "#DFB45A"
+        ],
+        [
+          "ember",
+          "#E06D58"
+        ],
+        [
+          "celadon",
+          "#72BEAA"
+        ]
+      ]
+    }
+  },
+  "counts": {
+    "train_mlx": 600,
+    "valid_mlx": 150,
+    "tier2_playable_swipe_apps_sft": 320,
+    "total_sft": 1070,
+    "dpo_pairs": 200,
+    "sealed_benchmark_48": 48,
+    "grand_total": 1318
+  },
+  "sha256_checksums": {
+    "train_mlx.jsonl": "226a9be7cab23a09bd5da2d713e6dd11673239bc2087f39ca395796cdf7cfc35",
+    "valid_mlx.jsonl": "bb2304d628593bc76a5b0f045d2f4dffc04d73dc24191bdb7c804f2f52294575",
+    "tier2_playable_swipe_apps_sft.jsonl": "9675da82978fa46943ea569086d688d898ce5222031717a4e2c6031b776de33f",
+    "dpo_pairs.jsonl": "1ca282f02fadbcc5cc635d83c11c8ea087b755505773ec27f4f52a2e093ed7cc",
+    "bench_swipe_arcade_and_productivity_48.jsonl": "c10e2fbae2b78a7689012694c0e9b6530ad0bb8fbd5bd06788f3b400ce19acc9"
+  },
+  "egress_bytes": 0,
+  "validation_status": "PASS",
+  "per_app_breakdown": {
+    "fox_lane_dodge_runner": {
+      "router_domain_sft": 53,
+      "router_total_sft": 96,
+      "tier2_playable_sft": 40,
+      "total_sft": 136,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 167
+    },
+    "orbital_meteor_shield_swipe": {
+      "router_domain_sft": 53,
+      "router_total_sft": 96,
+      "tier2_playable_sft": 40,
+      "total_sft": 136,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 167
+    },
+    "vellum_2048_tile_press": {
+      "router_domain_sft": 51,
+      "router_total_sft": 94,
+      "tier2_playable_sft": 40,
+      "total_sft": 134,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 165
+    },
+    "intaglio_brick_zen_breaker": {
+      "router_domain_sft": 51,
+      "router_total_sft": 94,
+      "tier2_playable_sft": 40,
+      "total_sft": 134,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 165
+    },
+    "inbox_zero_swipe_triage": {
+      "router_domain_sft": 51,
+      "router_total_sft": 93,
+      "tier2_playable_sft": 40,
+      "total_sft": 133,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 164
+    },
+    "timeblock_ribbon_slider": {
+      "router_domain_sft": 51,
+      "router_total_sft": 93,
+      "tier2_playable_sft": 40,
+      "total_sft": 133,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 164
+    },
+    "fsrs_swipe_flashcard_anvil": {
+      "router_domain_sft": 51,
+      "router_total_sft": 92,
+      "tier2_playable_sft": 40,
+      "total_sft": 132,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 163
+    },
+    "habit_press_streak_grid": {
+      "router_domain_sft": 51,
+      "router_total_sft": 92,
+      "tier2_playable_sft": 40,
+      "total_sft": 132,
+      "dpo_pairs": 25,
+      "sealed_bench_48": 6,
+      "grand_total": 163
+    }
+  },
+  "leakage_audit": {
+    "exact_leaks": 0,
+    "fuzzy_leaks_ge_070": 0,
+    "sealed_benchmarks_checked_count": 33
+  }
+}

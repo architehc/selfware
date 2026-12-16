@@ -933,7 +933,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
         listed = json.loads(out)
         self.assertEqual(listed["ambient_egress_bytes"], 0)
         self.assertEqual(len(listed["models"]), 11)
-        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 9)
+        self.assertEqual(len(listed["domain_pack_lora_adapters"]), 13)
         self.assertEqual(len(listed["offline_stt_models"]), 3)
 
         # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json (quarantined LFM3-Base MUST NOT be recommended)
@@ -999,7 +999,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             manifest_stdout = json.loads(out)
             self.assertEqual(manifest_stdout["model_count"], 11)
-            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 9)
+            self.assertEqual(manifest_stdout["domain_pack_lora_count"], 13)
             self.assertEqual(manifest_stdout["offline_stt_model_count"], 3)
             self.assertEqual(manifest_stdout["privacy_posture"]["ambient_egress_bytes_idle"], 0)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier2_lfm3_min_ram_mb"], 1800)
@@ -1511,7 +1511,7 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertEqual(len(listed_all["vision_models"]), 1)
         self.assertEqual(len(listed_all["offline_stt_models"]), 3)
         self.assertEqual(len(listed_all["style_pack_lora_adapters"]), 4)
-        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 9)
+        self.assertEqual(len(listed_all["domain_pack_lora_adapters"]), 13)
         self.assertEqual(len(listed_all["hardware_dsp_heads"]), 3)
 
         # 4. --recommend --include-vision --ram-mb 1200 --disk-mb 2048 --json recommends Mirage-UI on 3 GB iPhone X
@@ -1531,7 +1531,7 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertEqual(manifest["vision_model_count"], 1)
         self.assertEqual(manifest["offline_stt_model_count"], 3)
         self.assertEqual(manifest["style_pack_lora_count"], 4)
-        self.assertEqual(manifest["domain_pack_lora_count"], 9)
+        self.assertEqual(manifest["domain_pack_lora_count"], 13)
         self.assertEqual(manifest["hardware_dsp_head_count"], 3)
         self.assertTrue(manifest["default_bundle_budget"]["within_budget"])
         self.assertTrue(manifest["pinned_calm_launch_bundle"]["within_budget"])
@@ -1696,6 +1696,10 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
                 "lora-domain-selfware-functions",
                 "lora-domain-endpoint-enablement",
                 "lora-style-kaleido-eink-daynight",
+                "lora-domain-frontier-kinetic-mix",
+                "lora-domain-swipe-arcade-productivity",
+                "lora-domain-top-charts-innovative-ui",
+                "lora-soup-wave7-18pack-ties-slerp",
             ],
         )
         for adapter in domain_loras:

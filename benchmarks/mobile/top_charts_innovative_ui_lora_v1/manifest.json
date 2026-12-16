@@ -1,0 +1,169 @@
+{
+  "schema_version": "selfware.top_charts_and_innovative_ui_sft.v1",
+  "pack_id": "top-charts-and-innovative-ui-sft-v1",
+  "seed": 20261216,
+  "rank": 8,
+  "alpha": 16,
+  "dh2_4bit_only": true,
+  "allowed_kv_precisions": [
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2"
+  ],
+  "anchor_share_pct": 45.0,
+  "train_anchor_share_pct": 45.0,
+  "exact_leaks": 0,
+  "fuzzy_leaks": 0,
+  "router_student_model": "FunctionGemma-270M",
+  "tier2_builder_models": [
+    "Qwen3.5-0.8B-Q4_K_M",
+    "Ouro-1.4B",
+    "Nanbeige-3B QAT-HAWQ"
+  ],
+  "local_models_mixed": [
+    "FunctionGemma-270M",
+    "Qwen3.5-0.8B-Q4_K_M",
+    "Ouro-1.4B",
+    "Nanbeige-3B QAT-HAWQ",
+    "Mirage-UI-51M",
+    "Silero-VAD-v5",
+    "Whisper-Tiny-Q5_0"
+  ],
+  "ui_frameworks": [
+    "jetpack_compose",
+    "swiftui",
+    "react19_html_css"
+  ],
+  "apps_covered": [
+    "widgy_sovereign_dashboard_builder",
+    "one_tap_action_launcher_panel",
+    "sovereign_shortcuts_macro_runner",
+    "pretty_progress_countdown_bars",
+    "drafts_zero_load_capture",
+    "mononote_lock_pin_banner",
+    "streaks_24_widget_matrix",
+    "one_sec_breathing_airlock",
+    "things3_magic_plus_todos",
+    "fantastical_nlp_schedule_glance",
+    "sovereign_ai_assistant_workspace",
+    "notion_obsidian_local_wiki_db",
+    "keep_sticky_voice_pinboard",
+    "todoist_ticktick_karma_pomo",
+    "camscanner_mirage_pdf_signer",
+    "link_to_desktop_lan_mtls_bridge"
+  ],
+  "innovative_ui_patterns": [
+    "things3_magic_plus_spatial_slot",
+    "one_sec_breathing_friction_curtain",
+    "drafts_zero_ms_capture_dispatch_strip",
+    "mononote_single_slot_lock_pin",
+    "widgy_overlap_free_bento_grid",
+    "fantastical_nlp_chrono_ribbon",
+    "raycast_one_thumb_radial_arc",
+    "camscanner_mirage_pq_pdf_stamp"
+  ],
+  "languages_covered": [
+    "en",
+    "es",
+    "de",
+    "fr",
+    "ja",
+    "cs"
+  ],
+  "canonical_device_groups": [
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu"
+  ],
+  "design_editions": {
+    "kaleido_archival_day": {
+      "edition": "kaleido_archival_day",
+      "label": "Kaleido Archival Day",
+      "bg_canvas": "#F4EFE4",
+      "bg_plate": "#EEE7D7",
+      "ink_primary": "#161513",
+      "ink_secondary": "#38342E",
+      "border_rule": "#1B1917",
+      "btn_bg": "#161513",
+      "btn_fg": "#F4EFE4",
+      "accents": [
+        [
+          "cinnabar",
+          "#A62B22"
+        ],
+        [
+          "prussian_cobalt",
+          "#19445C"
+        ],
+        [
+          "verdigris",
+          "#1E5647"
+        ],
+        [
+          "ochre_brass",
+          "#6E4B11"
+        ]
+      ]
+    },
+    "nocturne_intaglio_night": {
+      "edition": "nocturne_intaglio_night",
+      "label": "Nocturne Intaglio Night",
+      "bg_canvas": "#101210",
+      "bg_plate": "#191C19",
+      "ink_primary": "#ECE6D8",
+      "ink_secondary": "#C4BCA8",
+      "border_rule": "#7A6C4D",
+      "btn_bg": "#DFB45A",
+      "btn_fg": "#101210",
+      "accents": [
+        [
+          "horological_gold",
+          "#DFB45A"
+        ],
+        [
+          "ember",
+          "#E06D58"
+        ],
+        [
+          "celadon",
+          "#72BEAA"
+        ]
+      ]
+    }
+  },
+  "counts": {
+    "train_mlx": 640,
+    "valid_mlx": 160,
+    "tier2_innovative_widget_apps_sft": 320,
+    "total_sft": 1120,
+    "dpo_pairs": 200,
+    "sealed_benchmark_48": 48,
+    "grand_total": 1368
+  },
+  "sha256_checksums": {
+    "train_mlx.jsonl": "d9915cf8a74a076e8b647f11dc4fe3e0ce1e8bdb6b695b3cd1e8b44d73f8c1d1",
+    "valid_mlx.jsonl": "b64659c28d78e1375f4b5a302bea7c48dc550d8879ec05afbb544622bdb6927f",
+    "tier2_innovative_widget_apps_sft.jsonl": "f4f5eb608ee53006407d162c592ed12ec3bc8b30013e7845371df7e435aa83c6",
+    "dpo_pairs.jsonl": "27db580521b56d99e019ec2d356eb7f8dbf5e7bbc9a1d959cfe6da326ad03f33",
+    "bench_top_charts_widgets_and_innovative_ui_48.jsonl": "8a8d64567df9b2c22695479a8e8c91af4400333f9a1f74255e7c25a94424baf9"
+  },
+  "pii_scrubbed": true,
+  "egress_bytes": 0,
+  "validation_status": "PASS",
+  "wire_grammar_pass_pct": 100.0,
+  "innovative_ui_conformance_pass_pct": 100.0,
+  "leakage_audit": {
+    "exact_leaks": 0,
+    "fuzzy_leaks_ge_070": 0,
+    "sealed_benchmarks_checked_count": 34
+  }
+}

@@ -60,6 +60,15 @@
 //!   Spawner (`127.0.0.1` loopback, RAM/thermal/4-bit KV gates), OpenRouter ZDR Airlock,
 //!   `` `[models.<alias>]` `` Registry (`0 B` plaintext secrets + `swcfg_undo_*`), 7-Slot Workload
 //!   Routing Matrix, and `llm-doctor` Cycle-Free Offline-Loopback Failover Verifier (`EE1`–`EE6`).
+//! - [`multimodel_mix_orchestrator`]: Wave 7 Local 6-Model Co-Residency Planner, `DH2` 4-Bit KV &
+//!   `<= 250 MiB` Calm-Launch + 3-DSP Verifier, 5-Stage Audio/Vision Taint Fence Pipeline, and
+//!   Multi-LoRA Safe-Soup Router (`MM1`–`MM6`).
+//! - [`swipe_arcade_and_productivity`]: 8 Famous Tactile Swipe-to-Avoid Arcade Micro-Games &
+//!   1-Gesture Productivity Decks (`FoxLaneDodgeEngine`, `Vellum2048Engine`, `InboxSwipeTriageEngine`,
+//!   `FsrsFlashcardSwipeEngine`) in Kaleido Day/Night (`0 B` egress, `0` ads/lootboxes).
+//! - [`top_charts_widgets_and_productivity`]: 16 Famous App Store & Google Play Top-Chart
+//!   Productivity & Interactive Micro-Widget Apps + 8 Innovative UI Primitives (`Widgy`, `Drafts`,
+//!   `Mononote`, `Streaks`, `One Sec`, `Things 3 Magic-Plus`, `Fantastical NLP`, `CamScanner PQ PDF`).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -94,6 +103,7 @@ pub mod micro_app;
 pub mod migrations;
 pub mod mirage_vision_adapter;
 pub mod model_compatibility;
+pub mod multimodel_mix_orchestrator;
 pub mod neural;
 pub mod peripherals;
 pub mod persona;
@@ -104,6 +114,8 @@ pub mod runtime;
 pub mod social_airlock;
 pub mod sovereign_vfs;
 pub mod speech_transcribe;
+pub mod swipe_arcade_and_productivity;
+pub mod top_charts_widgets_and_productivity;
 pub mod use_case_catalog;
 pub mod user_prefs;
 pub mod vault;
