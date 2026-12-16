@@ -449,11 +449,11 @@ class TestInvisibleForcesE2EAcceptance(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["verdict"], "PASS")
-        self.assertEqual(payload["canonical_symbol_count"], 132)
+        self.assertEqual(payload["canonical_symbol_count"], 137)
         self.assertTrue(payload["swiftpm_header"]["byte_identical"])
         if so_path.is_file():
-            self.assertEqual(payload["binaries"][0]["matched_count"], 132)
-            self.assertEqual(payload["binaries"][0]["defined_count"], 132)
+            self.assertEqual(payload["binaries"][0]["matched_count"], 137)
+            self.assertEqual(payload["binaries"][0]["defined_count"], 137)
             self.assertEqual(payload["binaries"][0]["status"], "PASS")
         for required_sym in (
             "sw_mobile_invisible_forces_scan_json",
@@ -468,6 +468,11 @@ class TestInvisibleForcesE2EAcceptance(unittest.TestCase):
             "sw_mobile_dark_pattern_roachtel_shield_json",
             "sw_mobile_ultrasonic_48khz_beacon_shield_json",
             "sw_mobile_baro_mains_storm_outage_kit_json",
+            "sw_mobile_build_or_edit_micro_app_v2",
+            "sw_mobile_cancel_active",
+            "sw_mobile_notify_lifecycle_urgent",
+            "sw_mobile_voice_command_v2",
+            "sw_mobile_voice_command_with_context_v2",
             "sw_mobile_non_nfc_tablet_qr_care_checkin_json",
             "sw_mobile_imu_mag_bearing_inspector_json",
         ):

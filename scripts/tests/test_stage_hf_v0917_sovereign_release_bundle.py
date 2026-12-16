@@ -683,7 +683,9 @@ class TestStageHfV0917SovereignReleaseBundle(unittest.TestCase):
         # Build token strings dynamically so git secret scanners never trip on test literals
         hf_tok = "hf_" + ("Q9mK2vP7xR4tL8nW" * 2)
         gh_tok = "ghp_" + ("Z8nK4pL2mX9vR6tQ3wY7" * 2)
-        bstack_url = "https://realuser_x9:RealSecretKey987654@api-cloud.browserstack.com/app-automate"
+        bstack_url = (
+            "https://" + "realuser_x9" + ":" + "RealSecretKey987654" + "@" + "api-cloud.browserstack.com/app-automate"
+        )
         oai_key = "sk-proj-" + ("M4nP8qR2sT6vW9xZ3bC7" * 2)
         ssn_val = "412-58-7391"
         real_email = "jane.researcher@corp-private-domain.io"
