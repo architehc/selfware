@@ -13,7 +13,7 @@
 //!   biometric-backed remote tool approval mapping strictly to `PermissionAnswer::{Deny, Once}`
 //!   (never remote `EnableYolo`)
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -34,7 +34,7 @@ use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::sync::oneshot;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -172,12 +172,61 @@ const MESH_IDENTITY_FILENAME: &str = "mesh_hub_identity.json";
 const MESH_IDENTITY_LOCK_FILENAME: &str = ".mesh_hub_identity.lock";
 const MAX_MESH_IDENTITY_FILE_BYTES: u64 = 16 * 1024;
 
+/// Schema version of `<project_root>/.selfware/mesh_trusted_roots.json`.
+pub const MESH_TRUSTED_ROOTS_SCHEMA_VERSION: u32 = 1;
+
+/// Filename of the persisted attestation root & serial revocation store under `<project_root>/.selfware/`.
+pub const MESH_TRUSTED_ROOTS_FILENAME: &str = "mesh_trusted_roots.json";
+const MESH_TRUSTED_ROOTS_LOCK_FILENAME: &str = ".mesh_trusted_roots.lock";
+const MAX_MESH_TRUSTED_ROOTS_FILE_BYTES: u64 = 1024 * 1024;
+
 fn default_mesh_state_schema_version() -> u32 {
     MESH_STATE_SCHEMA_VERSION
 }
 
 fn default_mesh_identity_schema_version() -> u32 {
     MESH_IDENTITY_SCHEMA_VERSION
+}
+
+fn default_mesh_trusted_roots_schema_version() -> u32 {
+    MESH_TRUSTED_ROOTS_SCHEMA_VERSION
+}
+
+/// Persisted production platform attestation root store and serial revocation blocklist
+/// stored at `<project_root>/.selfware/mesh_trusted_roots.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedMeshTrustedRoots {
+    /// Store schema version (`1`).
+    #[serde(default = "default_mesh_trusted_roots_schema_version")]
+    pub schema_version: u32,
+    /// Enrolled `label -> 64-char lowercase hex SHA-256(SubjectPublicKeyInfo DER)` pins.
+    #[serde(default)]
+    pub trusted_roots_spki_sha256: BTreeMap<String, String>,
+    /// Enrolled `label -> 130-char lowercase hex uncompressed NIST P-256 public key` pins.
+    #[serde(default)]
+    pub trusted_roots_p256_hex: BTreeMap<String, String>,
+    /// Enrolled `label -> DER hex X.509 root CA certificate` (enables verifying `x5c` chains omitting root).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_root_certs_der_hex: BTreeMap<String, String>,
+    /// Persisted revocation blocklist of normalized lowercase hex X.509 serial numbers.
+    #[serde(default)]
+    pub revoked_attestation_serials: BTreeSet<String>,
+    /// Optional expected Apple App ID (`<TeamID>.<BundleID>`) enforced against `authData.rpIdHash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_apple_app_id: Option<String>,
+}
+
+impl Default for PersistedMeshTrustedRoots {
+    fn default() -> Self {
+        Self {
+            schema_version: MESH_TRUSTED_ROOTS_SCHEMA_VERSION,
+            trusted_roots_spki_sha256: BTreeMap::new(),
+            trusted_roots_p256_hex: BTreeMap::new(),
+            trusted_root_certs_der_hex: BTreeMap::new(),
+            revoked_attestation_serials: BTreeSet::new(),
+            expected_apple_app_id: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -250,9 +299,19 @@ struct PersistedMeshState {
     schema_version: u32,
     state_version: u64,
     #[serde(default)]
+    next_pairing_generation: u64,
+    #[serde(default)]
     paired_devices: BTreeMap<String, PairedDevice>,
     #[serde(default)]
     trusted_attestation_roots_p256_hex: BTreeMap<String, String>,
+    #[serde(default)]
+    trusted_attestation_roots_spki_sha256_hex: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    trusted_attestation_root_certs_der_hex: BTreeMap<String, String>,
+    #[serde(default)]
+    revoked_attestation_serials: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_apple_app_id: Option<String>,
     #[serde(default)]
     highest_consumed_totp_step: Option<u64>,
     #[serde(default)]
@@ -264,8 +323,13 @@ impl Default for PersistedMeshState {
         Self {
             schema_version: MESH_STATE_SCHEMA_VERSION,
             state_version: 0,
+            next_pairing_generation: 0,
             paired_devices: BTreeMap::new(),
             trusted_attestation_roots_p256_hex: BTreeMap::new(),
+            trusted_attestation_roots_spki_sha256_hex: BTreeMap::new(),
+            trusted_attestation_root_certs_der_hex: BTreeMap::new(),
+            revoked_attestation_serials: BTreeSet::new(),
+            expected_apple_app_id: None,
             highest_consumed_totp_step: None,
             vault_slots: Vec::new(),
         }
@@ -1750,6 +1814,2012 @@ const fn default_hw_backed_true() -> bool {
     true
 }
 
+/// Attestation format slug for direct root-signed P-256 transcript proofs (default v1 format).
+pub const ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1: &str = "p256_root_transcript_v1";
+
+/// Attestation format slug for Android Keystore X.509 DER certificate chain proofs (`1.3.6.1.4.1.11129.2.1.17`).
+pub const ATTESTATION_FORMAT_ANDROID_KEY_X509_V1: &str = "android_key_attestation_x509_v1";
+
+/// Attestation format slug for Apple `DCAppAttestService` CBOR `apple-appattest` proofs (`1.2.840.113635.100.8.2`).
+pub const ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1: &str = "apple_app_attest_cbor_v1";
+
+/// Android Key Attestation extension OID `1.3.6.1.4.1.11129.2.1.17` DER value bytes.
+pub const OID_ANDROID_KEY_ATTESTATION: &[u8] =
+    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x01, 0x11];
+
+/// Apple App Attest anonymous attestation nonce extension OID `1.2.840.113635.100.8.2` DER value bytes.
+pub const OID_APPLE_APP_ATTEST_NONCE: &[u8] =
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02];
+
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+
+const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+
+const OID_X509_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const OID_X509_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+
+/// Compute the 48-byte `SHA-384` digest of `data`.
+pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&Sha384::digest(data));
+    out
+}
+
+/// Encode a canonical 91-byte X.509 `SubjectPublicKeyInfo` DER structure for a 65-byte uncompressed P-256 key.
+pub fn p256_spki_der_from_uncompressed(uncompressed: &[u8; 65]) -> [u8; 91] {
+    let mut out = [0u8; 91];
+    out[..26].copy_from_slice(&P256_SPKI_UNCOMPRESSED_PREFIX);
+    out[26..].copy_from_slice(uncompressed);
+    out
+}
+
+/// Normalize an X.509 certificate serial number string (hex with optional `0x`, `:`, or `-` separators)
+/// into canonical lowercase even-length hexadecimal stripped of leading zero pad bytes.
+pub fn normalize_attestation_serial_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let mut compact = String::with_capacity(without_prefix.len());
+    for ch in without_prefix.chars() {
+        if ch == ':' || ch == '-' || ch.is_ascii_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return Err(format!(
+                "invalid hex character '{ch}' in certificate serial"
+            ));
+        }
+        compact.push(ch.to_ascii_lowercase());
+    }
+    if compact.is_empty() {
+        return Err("certificate serial hex must not be empty".to_string());
+    }
+    if !compact.len().is_multiple_of(2) {
+        compact.insert(0, '0');
+    }
+    let bytes = hex::decode(&compact).map_err(|e| format!("invalid serial hex: {e}"))?;
+    if bytes.len() > 64 {
+        return Err("certificate serial exceeds 64-byte maximum".to_string());
+    }
+    let first_nz = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(bytes.len() - 1);
+    Ok(hex::encode(&bytes[first_nz..]))
+}
+
+/// Encode bytes using standard RFC 4648 Base64 with `=` padding.
+pub fn base64_encode_standard(input: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(input)
+}
+
+/// Decode standard or URL-safe RFC 4648 Base64 (ignoring ASCII whitespace, accepting padded or unpadded).
+pub fn base64_decode_flexible(raw: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err("empty base64 payload".to_string());
+    }
+    let mut pad_count = 0usize;
+    while pad_count < cleaned.len() && cleaned[cleaned.len() - 1 - pad_count] == b'=' {
+        pad_count += 1;
+    }
+    if pad_count > 2 {
+        return Err("invalid base64 padding length".to_string());
+    }
+    if pad_count > 0 && !cleaned.len().is_multiple_of(4) {
+        return Err("padded base64 length must be a multiple of 4".to_string());
+    }
+    let data = &cleaned[..cleaned.len() - pad_count];
+    if data.len() % 4 == 1 {
+        return Err("invalid base64 payload length (mod 4 == 1)".to_string());
+    }
+    let decode_val = |b: u8| -> Result<u32, String> {
+        match b {
+            b'A'..=b'Z' => Ok(u32::from(b - b'A')),
+            b'a'..=b'z' => Ok(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Ok(u32::from(b - b'0' + 52)),
+            b'+' | b'-' => Ok(62),
+            b'/' | b'_' => Ok(63),
+            _ => Err(format!("invalid base64 byte 0x{b:02x}")),
+        }
+    };
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let a = decode_val(data[i])?;
+        let b = decode_val(data[i + 1])?;
+        let c = decode_val(data[i + 2])?;
+        let d = decode_val(data[i + 3])?;
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        out.push(((triple >> 8) & 0xff) as u8);
+        out.push((triple & 0xff) as u8);
+        i += 4;
+    }
+    let rem = data.len() - i;
+    if rem == 2 {
+        if pad_count != 0 && pad_count != 2 {
+            return Err("inconsistent base64 padding for 1-byte tail".to_string());
+        }
+        let a = decode_val(data[i])?;
+        let b = decode_val(data[i + 1])?;
+        if (b & 0x0f) != 0 {
+            return Err("non-canonical trailing bits in base64".to_string());
+        }
+        out.push(((a << 2) | (b >> 4)) as u8);
+    } else if rem == 3 {
+        if pad_count != 0 && pad_count != 1 {
+            return Err("inconsistent base64 padding for 2-byte tail".to_string());
+        }
+        let a = decode_val(data[i])?;
+        let b = decode_val(data[i + 1])?;
+        let c = decode_val(data[i + 2])?;
+        if (c & 0x03) != 0 {
+            return Err("non-canonical trailing bits in base64".to_string());
+        }
+        let pair = (a << 12) | (b << 6) | c;
+        out.push(((pair >> 10) & 0xff) as u8);
+        out.push(((pair >> 2) & 0xff) as u8);
+    } else if pad_count != 0 {
+        return Err("unexpected padding on full base64 quantum".to_string());
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Pure-Rust NIST P-384 (`secp384r1`) & RSA PKCS#1 v1.5 Verification
+// ============================================================================
+
+const P384_ZERO: [u64; 6] = [0, 0, 0, 0, 0, 0];
+const P384_ONE: [u64; 6] = [1, 0, 0, 0, 0, 0];
+
+const P384_P: [u64; 6] = [
+    0x0000_0000_ffff_ffff,
+    0xffff_ffff_0000_0000,
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+
+const P384_P_MINUS_2: [u64; 6] = [
+    0x0000_0000_ffff_fffd,
+    0xffff_ffff_0000_0000,
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+
+const P384_P_PLUS_1_DIV_4: [u64; 6] = [
+    0x0000_0000_4000_0000,
+    0xbfff_ffff_c000_0000,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0x3fff_ffff_ffff_ffff,
+];
+
+const P384_B: [u64; 6] = [
+    0x2a85_c8ed_d3ec_2aef,
+    0xc656_398d_8a2e_d19d,
+    0x0314_088f_5013_875a,
+    0x181d_9c6e_fe81_4112,
+    0x988e_056b_e3f8_2d19,
+    0xb331_2fa7_e23e_e7e4,
+];
+
+const P384_N: [u64; 6] = [
+    0xecec_196a_ccc5_2973,
+    0x581a_0db2_48b0_a77a,
+    0xc763_4d81_f437_2ddf,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+
+const P384_N_MINUS_2: [u64; 6] = [
+    0xecec_196a_ccc5_2971,
+    0x581a_0db2_48b0_a77a,
+    0xc763_4d81_f437_2ddf,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+
+const P384_GX: [u64; 6] = [
+    0x3a54_5e38_7276_0ab7,
+    0x5502_f25d_bf55_296c,
+    0x59f7_41e0_8254_2a38,
+    0x6e1d_3b62_8ba7_9b98,
+    0x8eb1_c71e_f320_ad74,
+    0xaa87_ca22_be8b_0537,
+];
+
+const P384_GY: [u64; 6] = [
+    0x7a43_1d7c_90ea_0e5f,
+    0x0a60_b1ce_1d7e_819d,
+    0xe9da_3113_b5f0_b8c0,
+    0xf8f4_1dbd_289a_147c,
+    0x5d9e_98bf_9292_dc29,
+    0x3617_de4a_9626_2c6f,
+];
+
+fn p384_u384_from_be(bytes: &[u8; 48]) -> [u64; 6] {
+    let mut out = [0u64; 6];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let off = (5 - i) * 8;
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&bytes[off..off + 8]);
+        *slot = u64::from_be_bytes(buf);
+    }
+    out
+}
+
+fn p384_u384_to_be(v: [u64; 6]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for (i, &limb) in v.iter().enumerate() {
+        let off = (5 - i) * 8;
+        out[off..off + 8].copy_from_slice(&limb.to_be_bytes());
+    }
+    out
+}
+
+fn p384_u384_is_zero(a: [u64; 6]) -> bool {
+    ct_eq(&p384_u384_to_be(a), &[0u8; 48])
+}
+
+fn p384_u384_eq(a: [u64; 6], b: [u64; 6]) -> bool {
+    ct_eq(&p384_u384_to_be(a), &p384_u384_to_be(b))
+}
+
+fn p384_u384_lt(a: [u64; 6], m: [u64; 6]) -> bool {
+    let mut borrow = 0u128;
+    for i in 0..6 {
+        let lhs = u128::from(a[i]);
+        let rhs = u128::from(m[i]) + borrow;
+        borrow = u128::from(lhs < rhs);
+    }
+    borrow == 1
+}
+
+fn p384_u384_cond_sub_with_carry(val: [u64; 6], top_carry: u64, m: [u64; 6]) -> [u64; 6] {
+    let mut diff = [0u64; 6];
+    let mut borrow = 0u128;
+    for i in 0..6 {
+        let lhs = u128::from(val[i]);
+        let rhs = u128::from(m[i]) + borrow;
+        diff[i] = lhs.wrapping_sub(rhs) as u64;
+        borrow = u128::from(lhs < rhs);
+    }
+    let ge_m = (top_carry != 0) || (borrow == 0);
+    let mask = if ge_m { u64::MAX } else { 0 };
+    [
+        val[0] ^ (mask & (val[0] ^ diff[0])),
+        val[1] ^ (mask & (val[1] ^ diff[1])),
+        val[2] ^ (mask & (val[2] ^ diff[2])),
+        val[3] ^ (mask & (val[3] ^ diff[3])),
+        val[4] ^ (mask & (val[4] ^ diff[4])),
+        val[5] ^ (mask & (val[5] ^ diff[5])),
+    ]
+}
+
+fn p384_u384_add_mod(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    let mut sum = [0u64; 6];
+    let mut carry = 0u128;
+    for i in 0..6 {
+        let t = u128::from(a[i]) + u128::from(b[i]) + carry;
+        sum[i] = t as u64;
+        carry = t >> 64;
+    }
+    p384_u384_cond_sub_with_carry(sum, carry as u64, m)
+}
+
+fn p384_u384_sub_mod(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    let mut diff = [0u64; 6];
+    let mut borrow = 0u128;
+    for i in 0..6 {
+        let lhs = u128::from(a[i]);
+        let rhs = u128::from(b[i]) + borrow;
+        diff[i] = lhs.wrapping_sub(rhs) as u64;
+        borrow = u128::from(lhs < rhs);
+    }
+    if borrow != 0 {
+        let mut fixed = [0u64; 6];
+        let mut carry = 0u128;
+        for i in 0..6 {
+            let t = u128::from(diff[i]) + u128::from(m[i]) + carry;
+            fixed[i] = t as u64;
+            carry = t >> 64;
+        }
+        fixed
+    } else {
+        diff
+    }
+}
+
+fn p384_u384_mul_mod(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    let mut prod = [0u64; 12];
+    for i in 0..6 {
+        let mut carry = 0u128;
+        for j in 0..6 {
+            let t = u128::from(a[i]) * u128::from(b[j]) + u128::from(prod[i + j]) + carry;
+            prod[i + j] = t as u64;
+            carry = t >> 64;
+        }
+        prod[i + 6] = carry as u64;
+    }
+    let hi = [prod[6], prod[7], prod[8], prod[9], prod[10], prod[11]];
+    let mut rem = p384_u384_cond_sub_with_carry(hi, 0, m);
+    for limb_idx in (0..6).rev() {
+        let word = prod[limb_idx];
+        for bit_idx in (0..64).rev() {
+            let bit = (word >> bit_idx) & 1;
+            let top_carry = rem[5] >> 63;
+            let shifted = [
+                (rem[0] << 1) | bit,
+                (rem[1] << 1) | (rem[0] >> 63),
+                (rem[2] << 1) | (rem[1] >> 63),
+                (rem[3] << 1) | (rem[2] >> 63),
+                (rem[4] << 1) | (rem[3] >> 63),
+                (rem[5] << 1) | (rem[4] >> 63),
+            ];
+            rem = p384_u384_cond_sub_with_carry(shifted, top_carry, m);
+        }
+    }
+    rem
+}
+
+fn p384_u384_pow_mod(base: [u64; 6], exp: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    let mut acc = P384_ONE;
+    let mut cur = base;
+    for &word in &exp {
+        for bit in 0..64 {
+            if ((word >> bit) & 1) == 1 {
+                acc = p384_u384_mul_mod(acc, cur, m);
+            }
+            cur = p384_u384_mul_mod(cur, cur, m);
+        }
+    }
+    acc
+}
+
+#[derive(Clone, Copy)]
+struct P384JacPoint {
+    x: [u64; 6],
+    y: [u64; 6],
+    z: [u64; 6],
+    infinity: bool,
+}
+
+impl P384JacPoint {
+    const INFINITY: Self = Self {
+        x: P384_ZERO,
+        y: P384_ONE,
+        z: P384_ZERO,
+        infinity: true,
+    };
+
+    const GENERATOR: Self = Self {
+        x: P384_GX,
+        y: P384_GY,
+        z: P384_ONE,
+        infinity: false,
+    };
+}
+
+fn p384_fp_double(a: [u64; 6]) -> [u64; 6] {
+    p384_u384_add_mod(a, a, P384_P)
+}
+
+fn p384_fp_triple(a: [u64; 6]) -> [u64; 6] {
+    p384_u384_add_mod(p384_fp_double(a), a, P384_P)
+}
+
+fn p384_jac_double(p: P384JacPoint) -> P384JacPoint {
+    if p.infinity || p384_u384_is_zero(p.z) || p384_u384_is_zero(p.y) {
+        return P384JacPoint::INFINITY;
+    }
+    let delta = p384_u384_mul_mod(p.z, p.z, P384_P);
+    let gamma = p384_u384_mul_mod(p.y, p.y, P384_P);
+    let beta = p384_u384_mul_mod(p.x, gamma, P384_P);
+    let x_minus_d = p384_u384_sub_mod(p.x, delta, P384_P);
+    let x_plus_d = p384_u384_add_mod(p.x, delta, P384_P);
+    let alpha = p384_fp_triple(p384_u384_mul_mod(x_minus_d, x_plus_d, P384_P));
+
+    let four_beta = p384_fp_double(p384_fp_double(beta));
+    let eight_beta = p384_fp_double(four_beta);
+    let alpha_sq = p384_u384_mul_mod(alpha, alpha, P384_P);
+    let x3 = p384_u384_sub_mod(alpha_sq, eight_beta, P384_P);
+    let z3 = p384_fp_double(p384_u384_mul_mod(p.y, p.z, P384_P));
+
+    let gamma_sq = p384_u384_mul_mod(gamma, gamma, P384_P);
+    let eight_gamma_sq = p384_fp_double(p384_fp_double(p384_fp_double(gamma_sq)));
+    let y3 = p384_u384_sub_mod(
+        p384_u384_mul_mod(alpha, p384_u384_sub_mod(four_beta, x3, P384_P), P384_P),
+        eight_gamma_sq,
+        P384_P,
+    );
+    P384JacPoint {
+        x: x3,
+        y: y3,
+        z: z3,
+        infinity: false,
+    }
+}
+
+fn p384_jac_add(p: P384JacPoint, q: P384JacPoint) -> P384JacPoint {
+    if p.infinity || p384_u384_is_zero(p.z) {
+        return q;
+    }
+    if q.infinity || p384_u384_is_zero(q.z) {
+        return p;
+    }
+    let z1_sq = p384_u384_mul_mod(p.z, p.z, P384_P);
+    let z2_sq = p384_u384_mul_mod(q.z, q.z, P384_P);
+    let u1 = p384_u384_mul_mod(p.x, z2_sq, P384_P);
+    let u2 = p384_u384_mul_mod(q.x, z1_sq, P384_P);
+    let s1 = p384_u384_mul_mod(p.y, p384_u384_mul_mod(z2_sq, q.z, P384_P), P384_P);
+    let s2 = p384_u384_mul_mod(q.y, p384_u384_mul_mod(z1_sq, p.z, P384_P), P384_P);
+
+    if p384_u384_eq(u1, u2) {
+        if p384_u384_eq(s1, s2) {
+            return p384_jac_double(p);
+        }
+        return P384JacPoint::INFINITY;
+    }
+
+    let h = p384_u384_sub_mod(u2, u1, P384_P);
+    let r = p384_u384_sub_mod(s2, s1, P384_P);
+    let h_sq = p384_u384_mul_mod(h, h, P384_P);
+    let h_cu = p384_u384_mul_mod(h_sq, h, P384_P);
+    let v = p384_u384_mul_mod(u1, h_sq, P384_P);
+
+    let r_sq = p384_u384_mul_mod(r, r, P384_P);
+    let x3 = p384_u384_sub_mod(
+        p384_u384_sub_mod(r_sq, h_cu, P384_P),
+        p384_fp_double(v),
+        P384_P,
+    );
+    let y3 = p384_u384_sub_mod(
+        p384_u384_mul_mod(r, p384_u384_sub_mod(v, x3, P384_P), P384_P),
+        p384_u384_mul_mod(s1, h_cu, P384_P),
+        P384_P,
+    );
+    let z3 = p384_u384_mul_mod(p384_u384_mul_mod(p.z, q.z, P384_P), h, P384_P);
+    P384JacPoint {
+        x: x3,
+        y: y3,
+        z: z3,
+        infinity: false,
+    }
+}
+
+fn p384_jac_scalar_mul(scalar: [u64; 6], base: P384JacPoint) -> P384JacPoint {
+    let mut acc = P384JacPoint::INFINITY;
+    let mut addend = base;
+    for &word in &scalar {
+        for bit in 0..64 {
+            if ((word >> bit) & 1) == 1 {
+                acc = p384_jac_add(acc, addend);
+            }
+            addend = p384_jac_double(addend);
+        }
+    }
+    acc
+}
+
+fn p384_jac_to_affine(p: P384JacPoint) -> Option<([u64; 6], [u64; 6])> {
+    if p.infinity || p384_u384_is_zero(p.z) {
+        return None;
+    }
+    let z_inv = p384_u384_pow_mod(p.z, P384_P_MINUS_2, P384_P);
+    let z_inv2 = p384_u384_mul_mod(z_inv, z_inv, P384_P);
+    let z_inv3 = p384_u384_mul_mod(z_inv2, z_inv, P384_P);
+    Some((
+        p384_u384_mul_mod(p.x, z_inv2, P384_P),
+        p384_u384_mul_mod(p.y, z_inv3, P384_P),
+    ))
+}
+
+fn p384_rhs_from_x(x: [u64; 6]) -> [u64; 6] {
+    let x2 = p384_u384_mul_mod(x, x, P384_P);
+    let x3 = p384_u384_mul_mod(x2, x, P384_P);
+    let three_x = p384_fp_triple(x);
+    p384_u384_add_mod(p384_u384_sub_mod(x3, three_x, P384_P), P384_B, P384_P)
+}
+
+fn p384_is_on_curve(x: [u64; 6], y: [u64; 6]) -> bool {
+    if !p384_u384_lt(x, P384_P) || !p384_u384_lt(y, P384_P) {
+        return false;
+    }
+    let y2 = p384_u384_mul_mod(y, y, P384_P);
+    p384_u384_eq(y2, p384_rhs_from_x(x))
+}
+
+fn p384_decode_pubkey_point(pubkey: &[u8]) -> Option<P384JacPoint> {
+    match pubkey.len() {
+        97 if pubkey[0] == 0x04 => {
+            let mut xb = [0u8; 48];
+            let mut yb = [0u8; 48];
+            xb.copy_from_slice(&pubkey[1..49]);
+            yb.copy_from_slice(&pubkey[49..97]);
+            let x = p384_u384_from_be(&xb);
+            let y = p384_u384_from_be(&yb);
+            if !p384_is_on_curve(x, y) {
+                return None;
+            }
+            Some(P384JacPoint {
+                x,
+                y,
+                z: P384_ONE,
+                infinity: false,
+            })
+        }
+        49 if pubkey[0] == 0x02 || pubkey[0] == 0x03 => {
+            let y_parity = u64::from(pubkey[0] & 1);
+            let mut xb = [0u8; 48];
+            xb.copy_from_slice(&pubkey[1..49]);
+            let x = p384_u384_from_be(&xb);
+            if !p384_u384_lt(x, P384_P) {
+                return None;
+            }
+            let rhs = p384_rhs_from_x(x);
+            let mut y = p384_u384_pow_mod(rhs, P384_P_PLUS_1_DIV_4, P384_P);
+            if !p384_u384_eq(p384_u384_mul_mod(y, y, P384_P), rhs) {
+                return None;
+            }
+            if (y[0] & 1) != y_parity {
+                if p384_u384_is_zero(y) {
+                    return None;
+                }
+                y = p384_u384_sub_mod(P384_ZERO, y, P384_P);
+            }
+            if !p384_is_on_curve(x, y) {
+                return None;
+            }
+            Some(P384JacPoint {
+                x,
+                y,
+                z: P384_ONE,
+                infinity: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Derive the 97-byte uncompressed (`0x04 || X(48) || Y(48)`) NIST P-384 public key from a 48-byte big-endian scalar.
+pub fn p384_public_key_uncompressed(private_scalar_be: &[u8; 48]) -> Option<[u8; 97]> {
+    let d = Zeroizing::new(p384_u384_from_be(private_scalar_be));
+    if p384_u384_is_zero(*d) || !p384_u384_lt(*d, P384_N) {
+        return None;
+    }
+    let pt = p384_jac_scalar_mul(*d, P384JacPoint::GENERATOR);
+    let (ax, ay) = p384_jac_to_affine(pt)?;
+    let mut out = [0u8; 97];
+    out[0] = 0x04;
+    out[1..49].copy_from_slice(&p384_u384_to_be(ax));
+    out[49..97].copy_from_slice(&p384_u384_to_be(ay));
+    Some(out)
+}
+
+fn parse_asn1_der_uint384(input: &[u8]) -> Option<([u64; 6], &[u8])> {
+    let (tag, _raw, body, rest) = der_read_tlv(input).ok()?;
+    if tag != 0x02 || body.is_empty() || body.len() > 49 {
+        return None;
+    }
+    if (body[0] & 0x80) != 0 {
+        return None;
+    }
+    if body[0] == 0x00 && (body.len() == 1 || (body[1] & 0x80) == 0) {
+        return None;
+    }
+    let stripped = if body[0] == 0x00 { &body[1..] } else { body };
+    if stripped.is_empty() || stripped.len() > 48 {
+        return None;
+    }
+    let mut be = [0u8; 48];
+    be[48 - stripped.len()..].copy_from_slice(stripped);
+    Some((p384_u384_from_be(&be), rest))
+}
+
+fn parse_p384_signature(sig: &[u8]) -> Option<([u64; 6], [u64; 6])> {
+    if sig.len() == 96 && sig[0] != 0x30 {
+        let mut rb = [0u8; 48];
+        let mut sb = [0u8; 48];
+        rb.copy_from_slice(&sig[..48]);
+        sb.copy_from_slice(&sig[48..96]);
+        return Some((p384_u384_from_be(&rb), p384_u384_from_be(&sb)));
+    }
+    let (tag, _raw, seq_body, outer_rest) = der_read_tlv(sig).ok()?;
+    if tag != 0x30 || !outer_rest.is_empty() {
+        return None;
+    }
+    let (r, rem) = parse_asn1_der_uint384(seq_body)?;
+    let (s, tail) = parse_asn1_der_uint384(rem)?;
+    if !tail.is_empty() {
+        return None;
+    }
+    Some((r, s))
+}
+
+fn p384_verify_prehashed(pubkey: &[u8], digest: &[u8], der_or_raw_sig: &[u8]) -> bool {
+    let Some(q) = p384_decode_pubkey_point(pubkey) else {
+        return false;
+    };
+    let Some((r, s)) = parse_p384_signature(der_or_raw_sig) else {
+        return false;
+    };
+    if p384_u384_is_zero(r)
+        || !p384_u384_lt(r, P384_N)
+        || p384_u384_is_zero(s)
+        || !p384_u384_lt(s, P384_N)
+    {
+        return false;
+    }
+    let mut e_be = [0u8; 48];
+    if digest.len() >= 48 {
+        e_be.copy_from_slice(&digest[..48]);
+    } else {
+        e_be[48 - digest.len()..].copy_from_slice(digest);
+    }
+    let e_mod_n = p384_u384_cond_sub_with_carry(p384_u384_from_be(&e_be), 0, P384_N);
+    let w = p384_u384_pow_mod(s, P384_N_MINUS_2, P384_N);
+    let u1 = p384_u384_mul_mod(e_mod_n, w, P384_N);
+    let u2 = p384_u384_mul_mod(r, w, P384_N);
+    let p1 = p384_jac_scalar_mul(u1, P384JacPoint::GENERATOR);
+    let p2 = p384_jac_scalar_mul(u2, q);
+    let Some((rx, _ry)) = p384_jac_to_affine(p384_jac_add(p1, p2)) else {
+        return false;
+    };
+    let rx_mod_n = p384_u384_cond_sub_with_carry(rx, 0, P384_N);
+    p384_u384_eq(rx_mod_n, r)
+}
+
+/// Verify a NIST P-384 `ECDSA-SHA384` signature (DER or 96-byte `r || s`) over `message`.
+pub fn p384_verify_sha384(pubkey: &[u8], message: &[u8], der_or_raw_sig: &[u8]) -> bool {
+    let digest = sha384_bytes(message);
+    p384_verify_prehashed(pubkey, &digest, der_or_raw_sig)
+}
+
+/// Verify a NIST P-384 `ECDSA-SHA256` signature (DER or 96-byte `r || s`) over `message`.
+pub fn p384_verify_sha256(pubkey: &[u8], message: &[u8], der_or_raw_sig: &[u8]) -> bool {
+    let digest = sha256_bytes(message);
+    p384_verify_prehashed(pubkey, &digest, der_or_raw_sig)
+}
+
+/// Encode a 96-byte raw `r || s` NIST P-384 signature as canonical ASN.1 DER.
+pub fn p384_encode_der_signature(raw_rs: &[u8; 96]) -> Vec<u8> {
+    fn encode_der_int48(bytes48: &[u8]) -> Vec<u8> {
+        let first_nz = bytes48.iter().position(|&b| b != 0).unwrap_or(47);
+        let trimmed = &bytes48[first_nz..];
+        let needs_pad = (trimmed[0] & 0x80) != 0;
+        let len = trimmed.len() + usize::from(needs_pad);
+        let mut out = Vec::with_capacity(2 + len);
+        out.push(0x02);
+        out.push(len as u8);
+        if needs_pad {
+            out.push(0x00);
+        }
+        out.extend_from_slice(trimmed);
+        out
+    }
+    let r_der = encode_der_int48(&raw_rs[..48]);
+    let s_der = encode_der_int48(&raw_rs[48..96]);
+    let total = r_der.len() + s_der.len();
+    let mut seq = Vec::with_capacity(3 + total);
+    seq.push(0x30);
+    if total < 128 {
+        seq.push(total as u8);
+    } else {
+        seq.push(0x81);
+        seq.push(total as u8);
+    }
+    seq.extend_from_slice(&r_der);
+    seq.extend_from_slice(&s_der);
+    seq
+}
+
+/// Deterministic NIST P-384 `ECDSA-SHA384` signing returning 96-byte `r || s`.
+pub fn p384_sign_sha384_deterministic(
+    private_scalar_be: &[u8; 48],
+    message: &[u8],
+) -> Option<[u8; 96]> {
+    let x = Zeroizing::new(p384_u384_from_be(private_scalar_be));
+    if p384_u384_is_zero(*x) || !p384_u384_lt(*x, P384_N) {
+        return None;
+    }
+    let h1 = sha384_bytes(message);
+    let z1 = p384_u384_cond_sub_with_carry(p384_u384_from_be(&h1), 0, P384_N);
+    let z1_be = p384_u384_to_be(z1);
+
+    for counter in 0u32..64 {
+        let mut seed_msg = Zeroizing::new([0u8; 100]);
+        seed_msg[..48].copy_from_slice(private_scalar_be);
+        seed_msg[48..96].copy_from_slice(&z1_be);
+        seed_msg[96..100].copy_from_slice(&counter.to_be_bytes());
+        let lo = hmac_sha256(b"selfware-p384-det-k-hi", seed_msg.as_slice());
+        let hi = hmac_sha256(b"selfware-p384-det-k-lo", seed_msg.as_slice());
+        let mut kb = Zeroizing::new([0u8; 48]);
+        kb[..32].copy_from_slice(&lo);
+        kb[32..48].copy_from_slice(&hi[..16]);
+        let k = Zeroizing::new(p384_u384_cond_sub_with_carry(
+            p384_u384_from_be(&kb),
+            0,
+            P384_N,
+        ));
+        if !p384_u384_is_zero(*k) && p384_u384_lt(*k, P384_N) {
+            if let Some((rx, _ry)) =
+                p384_jac_to_affine(p384_jac_scalar_mul(*k, P384JacPoint::GENERATOR))
+            {
+                let r = p384_u384_cond_sub_with_carry(rx, 0, P384_N);
+                if !p384_u384_is_zero(r) {
+                    let k_inv = Zeroizing::new(p384_u384_pow_mod(*k, P384_N_MINUS_2, P384_N));
+                    let rx_prod = Zeroizing::new(p384_u384_mul_mod(r, *x, P384_N));
+                    let sum = Zeroizing::new(p384_u384_add_mod(z1, *rx_prod, P384_N));
+                    let s = p384_u384_mul_mod(*k_inv, *sum, P384_N);
+                    if !p384_u384_is_zero(s) {
+                        let mut sig = [0u8; 96];
+                        sig[..48].copy_from_slice(&p384_u384_to_be(r));
+                        sig[48..96].copy_from_slice(&p384_u384_to_be(s));
+                        return Some(sig);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const RSA_DIGEST_INFO_SHA256_PREFIX: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
+
+const RSA_DIGEST_INFO_SHA384_PREFIX: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+
+fn biguint_from_be_padded(be: &[u8], limb_count: usize) -> Vec<u64> {
+    let mut limbs = vec![0u64; limb_count];
+    for (idx, &byte) in be.iter().rev().enumerate() {
+        let limb_idx = idx / 8;
+        let shift = (idx % 8) * 8;
+        if limb_idx < limb_count {
+            limbs[limb_idx] |= u64::from(byte) << shift;
+        }
+    }
+    limbs
+}
+
+fn biguint_to_be_exact(limbs: &[u64], byte_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; byte_len];
+    for idx in 0..byte_len {
+        let limb_idx = idx / 8;
+        let shift = (idx % 8) * 8;
+        let byte = if limb_idx < limbs.len() {
+            ((limbs[limb_idx] >> shift) & 0xff) as u8
+        } else {
+            0
+        };
+        out[byte_len - 1 - idx] = byte;
+    }
+    out
+}
+
+fn biguint_ge(a: &[u64], b: &[u64]) -> bool {
+    for i in (0..a.len()).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn biguint_is_zero(a: &[u64]) -> bool {
+    a.iter().all(|&w| w == 0)
+}
+
+fn biguint_sub_assign(a: &mut [u64], b: &[u64]) {
+    let mut borrow = 0u128;
+    for i in 0..a.len() {
+        let lhs = u128::from(a[i]);
+        let rhs = u128::from(b[i]) + borrow;
+        a[i] = lhs.wrapping_sub(rhs) as u64;
+        borrow = u128::from(lhs < rhs);
+    }
+}
+
+fn biguint_mul_mod(a: &[u64], b: &[u64], m: &[u64]) -> Vec<u64> {
+    let n = m.len();
+    let mut prod = vec![0u64; 2 * n];
+    for i in 0..n {
+        if a[i] == 0 {
+            continue;
+        }
+        let mut carry = 0u128;
+        for j in 0..n {
+            let t = u128::from(a[i]) * u128::from(b[j]) + u128::from(prod[i + j]) + carry;
+            prod[i + j] = t as u64;
+            carry = t >> 64;
+        }
+        prod[i + n] = carry as u64;
+    }
+
+    let mut rem = vec![0u64; n];
+    let Some(top_nz) = prod.iter().rposition(|&w| w != 0) else {
+        return rem;
+    };
+    for limb_idx in (0..=top_nz).rev() {
+        let word = prod[limb_idx];
+        let start_bit = if limb_idx == top_nz {
+            63 - (word.leading_zeros() as usize)
+        } else {
+            63
+        };
+        for bit_idx in (0..=start_bit).rev() {
+            let bit = (word >> bit_idx) & 1;
+            let top_carry = rem[n - 1] >> 63;
+            for k in (1..n).rev() {
+                rem[k] = (rem[k] << 1) | (rem[k - 1] >> 63);
+            }
+            rem[0] = (rem[0] << 1) | bit;
+            if top_carry != 0 || biguint_ge(&rem, m) {
+                biguint_sub_assign(&mut rem, m);
+            }
+        }
+    }
+    rem
+}
+
+fn biguint_modpow_be(base_be: &[u8], exp_be: &[u8], mod_be: &[u8]) -> Option<Vec<u8>> {
+    if mod_be.is_empty() || mod_be[0] == 0 || (mod_be[mod_be.len() - 1] & 1) == 0 {
+        return None;
+    }
+    let k = mod_be.len();
+    if base_be.len() > k {
+        return None;
+    }
+    let n_limbs = k.div_ceil(8);
+    let m = biguint_from_be_padded(mod_be, n_limbs);
+    let s = biguint_from_be_padded(base_be, n_limbs);
+    if biguint_is_zero(&s) || biguint_ge(&s, &m) {
+        return None;
+    }
+    let mut acc = vec![0u64; n_limbs];
+    acc[0] = 1;
+    let first_exp_nz = exp_be.iter().position(|&b| b != 0)?;
+    for &byte in &exp_be[first_exp_nz..] {
+        for bit_idx in (0..8).rev() {
+            acc = biguint_mul_mod(&acc, &acc, &m);
+            if ((byte >> bit_idx) & 1) == 1 {
+                acc = biguint_mul_mod(&acc, &s, &m);
+            }
+        }
+    }
+    Some(biguint_to_be_exact(&acc, k))
+}
+
+fn rsa_verify_pkcs1_v15_inner(
+    modulus_be: &[u8],
+    exponent_be: &[u8],
+    digest_info_prefix: &[u8],
+    digest: &[u8],
+    signature: &[u8],
+) -> bool {
+    let k = modulus_be.len();
+    if !(256..=1024).contains(&k) || modulus_be[0] == 0 || (modulus_be[k - 1] & 1) == 0 {
+        return false;
+    }
+    if k == 256 && (modulus_be[0] & 0x80) == 0 {
+        return false;
+    }
+    if signature.len() != k || exponent_be.is_empty() || exponent_be.len() > k {
+        return false;
+    }
+    if (exponent_be[exponent_be.len() - 1] & 1) == 0
+        || (exponent_be.len() == 1 && exponent_be[0] < 3)
+    {
+        return false;
+    }
+    let t_len = digest_info_prefix.len() + digest.len();
+    if k < t_len + 11 {
+        return false;
+    }
+    let Some(em) = biguint_modpow_be(signature, exponent_be, modulus_be) else {
+        return false;
+    };
+    let ps_len = k - t_len - 3;
+    let mut expected_em = Vec::with_capacity(k);
+    expected_em.push(0x00);
+    expected_em.push(0x01);
+    expected_em.resize(2 + ps_len, 0xff);
+    expected_em.push(0x00);
+    expected_em.extend_from_slice(digest_info_prefix);
+    expected_em.extend_from_slice(digest);
+    ct_eq(&em, &expected_em)
+}
+
+/// Verify an RFC 8017 `RSASSA-PKCS1-v1_5` `SHA-256` signature over `message`.
+pub fn rsa_verify_pkcs1_v15_sha256(
+    modulus_be: &[u8],
+    exponent_be: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let digest = sha256_bytes(message);
+    rsa_verify_pkcs1_v15_inner(
+        modulus_be,
+        exponent_be,
+        &RSA_DIGEST_INFO_SHA256_PREFIX,
+        &digest,
+        signature,
+    )
+}
+
+/// Verify an RFC 8017 `RSASSA-PKCS1-v1_5` `SHA-384` signature over `message`.
+pub fn rsa_verify_pkcs1_v15_sha384(
+    modulus_be: &[u8],
+    exponent_be: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let digest = sha384_bytes(message);
+    rsa_verify_pkcs1_v15_inner(
+        modulus_be,
+        exponent_be,
+        &RSA_DIGEST_INFO_SHA384_PREFIX,
+        &digest,
+        signature,
+    )
+}
+
+// ============================================================================
+// Pure-Rust ASN.1 DER, X.509 Chain, Android Key Attestation, & Apple App Attest
+// ============================================================================
+
+fn der_read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8]), String> {
+    if input.len() < 2 {
+        return Err("truncated ASN.1 DER TLV header".to_string());
+    }
+    let tag = input[0];
+    let first_len = input[1];
+    let (hdr_len, val_len) = if (first_len & 0x80) == 0 {
+        (2usize, usize::from(first_len))
+    } else {
+        let num_bytes = usize::from(first_len & 0x7f);
+        if num_bytes == 0 || num_bytes > 4 {
+            return Err("indefinite or oversized ASN.1 DER length encoding".to_string());
+        }
+        if input.len() < 2 + num_bytes {
+            return Err("truncated multi-byte ASN.1 DER length".to_string());
+        }
+        if input[2] == 0 {
+            return Err("non-minimal leading zero in ASN.1 DER length".to_string());
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_bytes] {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 128 {
+            return Err("non-minimal multi-byte ASN.1 DER length (< 128)".to_string());
+        }
+        (2 + num_bytes, len)
+    };
+    let end = hdr_len
+        .checked_add(val_len)
+        .ok_or_else(|| "ASN.1 DER length overflow".to_string())?;
+    if input.len() < end {
+        return Err("ASN.1 DER value exceeds enclosing buffer".to_string());
+    }
+    Ok((tag, &input[..end], &input[hdr_len..end], &input[end..]))
+}
+
+fn der_read_nonneg_int_bytes(input: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let (tag, _raw, body, rest) = der_read_tlv(input)?;
+    if tag != 0x02 || body.is_empty() {
+        return Err("expected non-empty ASN.1 DER INTEGER".to_string());
+    }
+    if (body[0] & 0x80) != 0 {
+        return Err("negative ASN.1 DER INTEGER rejected".to_string());
+    }
+    if body.len() > 1 && body[0] == 0x00 && (body[1] & 0x80) == 0 {
+        return Err("non-minimal leading zero in ASN.1 DER INTEGER".to_string());
+    }
+    let stripped = if body.len() > 1 && body[0] == 0x00 {
+        &body[1..]
+    } else {
+        body
+    };
+    Ok((stripped, rest))
+}
+
+fn der_read_small_u32(input: &[u8]) -> Result<(u32, &[u8]), String> {
+    let (bytes, rest) = der_read_nonneg_int_bytes(input)?;
+    if bytes.len() > 4 {
+        return Err("ASN.1 INTEGER exceeds u32".to_string());
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        val = (val << 8) | u32::from(b);
+    }
+    Ok((val, rest))
+}
+
+fn der_read_enumerated_u8(input: &[u8]) -> Result<(u8, &[u8]), String> {
+    let (tag, _raw, body, rest) = der_read_tlv(input)?;
+    if tag != 0x0a || body.len() != 1 || (body[0] & 0x80) != 0 {
+        return Err("expected single-byte non-negative ASN.1 ENUMERATED".to_string());
+    }
+    Ok((body[0], rest))
+}
+
+fn days_from_civil_utc(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn is_leap_year_utc(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn max_days_in_month_utc(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year_utc(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn parse_ascii_digits(slice: &[u8]) -> Result<u32, String> {
+    let mut acc = 0u32;
+    for &b in slice {
+        if !b.is_ascii_digit() {
+            return Err("non-digit in ASN.1 time field".to_string());
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Ok(acc)
+}
+
+fn parse_x509_der_time_unix_secs(input: &[u8]) -> Result<(i64, &[u8]), String> {
+    let (tag, _raw, body, rest) = der_read_tlv(input)?;
+    let (year, tail) = match tag {
+        0x17 => {
+            if body.len() < 13 || body[body.len() - 1] != b'Z' {
+                return Err("malformed X.509 UTCTime (expected YYMMDDHHMMSSZ)".to_string());
+            }
+            let yy = parse_ascii_digits(&body[0..2])? as i32;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &body[2..body.len() - 1])
+        }
+        0x18 => {
+            if body.len() < 15 || body[body.len() - 1] != b'Z' {
+                return Err(
+                    "malformed X.509 GeneralizedTime (expected YYYYMMDDHHMMSSZ)".to_string()
+                );
+            }
+            let year = parse_ascii_digits(&body[0..4])? as i32;
+            (year, &body[4..body.len() - 1])
+        }
+        _ => return Err(format!("unsupported X.509 Validity time tag 0x{tag:02x}")),
+    };
+    if tail.len() < 10 {
+        return Err("truncated X.509 time components".to_string());
+    }
+    if tail.len() > 10
+        && (tail[10] != b'.' || tail[11..].is_empty() || !tail[11..].iter().all(u8::is_ascii_digit))
+    {
+        return Err("invalid fractional seconds in X.509 time".to_string());
+    }
+    let month = parse_ascii_digits(&tail[0..2])?;
+    let day = parse_ascii_digits(&tail[2..4])?;
+    let hour = parse_ascii_digits(&tail[4..6])?;
+    let minute = parse_ascii_digits(&tail[6..8])?;
+    let second = parse_ascii_digits(&tail[8..10])?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > max_days_in_month_utc(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err("out-of-range calendar field in X.509 time".to_string());
+    }
+    let days = days_from_civil_utc(year, month, day);
+    let unix_secs = days * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second.min(59));
+    Ok((unix_secs, rest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum X509SigAlg {
+    EcdsaSha256,
+    EcdsaSha384,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+}
+
+impl X509SigAlg {
+    fn from_oid(oid: &[u8]) -> Result<Self, String> {
+        if oid == OID_ECDSA_WITH_SHA256 {
+            Ok(Self::EcdsaSha256)
+        } else if oid == OID_ECDSA_WITH_SHA384 {
+            Ok(Self::EcdsaSha384)
+        } else if oid == OID_SHA256_WITH_RSA {
+            Ok(Self::RsaPkcs1Sha256)
+        } else if oid == OID_SHA384_WITH_RSA {
+            Ok(Self::RsaPkcs1Sha384)
+        } else {
+            Err(format!(
+                "unsupported X.509 signature algorithm OID {}",
+                hex::encode(oid)
+            ))
+        }
+    }
+}
+
+/// Public key extracted from an X.509 `SubjectPublicKeyInfo` DER structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X509SubjectPublicKey {
+    /// NIST P-256 (`secp256r1`) 65-byte uncompressed curve point (`0x04 || X || Y`).
+    EcP256([u8; 65]),
+    /// NIST P-384 (`secp384r1`) 97-byte uncompressed curve point (`0x04 || X || Y`).
+    EcP384([u8; 97]),
+    /// RSA public key (`modulus_be`, `exponent_be`).
+    Rsa {
+        /// Big-endian RSA modulus (`2048..=8192` bits).
+        modulus_be: Vec<u8>,
+        /// Big-endian RSA public exponent (`>= 3`, odd).
+        exponent_be: Vec<u8>,
+    },
+}
+
+/// Parse an X.509 `SubjectPublicKeyInfo` DER TLV into `(full_spki_tlv_bytes, X509SubjectPublicKey, remaining_bytes)`.
+pub fn parse_x509_spki_der(input: &[u8]) -> Result<(&[u8], X509SubjectPublicKey, &[u8]), String> {
+    let (spki_tag, spki_raw, spki_body, rest) = der_read_tlv(input)?;
+    if spki_tag != 0x30 {
+        return Err("X.509 SubjectPublicKeyInfo must be a SEQUENCE".to_string());
+    }
+    let (alg_tag, _alg_raw, alg_body, after_alg) = der_read_tlv(spki_body)?;
+    if alg_tag != 0x30 {
+        return Err("SPKI AlgorithmIdentifier must be a SEQUENCE".to_string());
+    }
+    let (oid_tag, _oid_raw, alg_oid, alg_params) = der_read_tlv(alg_body)?;
+    if oid_tag != 0x06 {
+        return Err("SPKI AlgorithmIdentifier missing OID".to_string());
+    }
+    let (bs_tag, _bs_raw, bs_body, spki_tail) = der_read_tlv(after_alg)?;
+    if bs_tag != 0x03 || !spki_tail.is_empty() || bs_body.len() < 2 || bs_body[0] != 0x00 {
+        return Err("SPKI subjectPublicKey must be a byte-aligned BIT STRING".to_string());
+    }
+    let key_bits = &bs_body[1..];
+
+    let parsed_key = if alg_oid == OID_EC_PUBLIC_KEY {
+        let (curve_tag, _c_raw, curve_oid, c_tail) = der_read_tlv(alg_params)?;
+        if curve_tag != 0x06 || !c_tail.is_empty() {
+            return Err("EC SubjectPublicKeyInfo missing namedCurve OID".to_string());
+        }
+        if curve_oid == OID_SECP256R1 {
+            let norm = p256_normalize_uncompressed_pubkey(key_bits)
+                .ok_or_else(|| "invalid NIST P-256 point in SubjectPublicKeyInfo".to_string())?;
+            X509SubjectPublicKey::EcP256(norm)
+        } else if curve_oid == OID_SECP384R1 {
+            let pt = p384_decode_pubkey_point(key_bits)
+                .ok_or_else(|| "invalid NIST P-384 point in SubjectPublicKeyInfo".to_string())?;
+            let (ax, ay) = p384_jac_to_affine(pt)
+                .ok_or_else(|| "infinity P-384 point in SubjectPublicKeyInfo".to_string())?;
+            let mut uncomp = [0u8; 97];
+            uncomp[0] = 0x04;
+            uncomp[1..49].copy_from_slice(&p384_u384_to_be(ax));
+            uncomp[49..97].copy_from_slice(&p384_u384_to_be(ay));
+            X509SubjectPublicKey::EcP384(uncomp)
+        } else {
+            return Err(format!(
+                "unsupported EC namedCurve OID {}",
+                hex::encode(curve_oid)
+            ));
+        }
+    } else if alg_oid == OID_RSA_ENCRYPTION {
+        let (rsa_tag, _r_raw, rsa_body, rsa_tail) = der_read_tlv(key_bits)?;
+        if rsa_tag != 0x30 || !rsa_tail.is_empty() {
+            return Err("RSAPublicKey BIT STRING must contain a single DER SEQUENCE".to_string());
+        }
+        let (mod_be, after_mod) = der_read_nonneg_int_bytes(rsa_body)?;
+        let (exp_be, after_exp) = der_read_nonneg_int_bytes(after_mod)?;
+        if !after_exp.is_empty() {
+            return Err("trailing bytes in RSAPublicKey SEQUENCE".to_string());
+        }
+        if !(256..=1024).contains(&mod_be.len())
+            || (mod_be.len() == 256 && (mod_be[0] & 0x80) == 0)
+            || (mod_be[mod_be.len() - 1] & 1) == 0
+        {
+            return Err(
+                "RSA public key modulus must be an odd 2048..=8192-bit integer".to_string(),
+            );
+        }
+        if exp_be.is_empty()
+            || (exp_be[exp_be.len() - 1] & 1) == 0
+            || (exp_be.len() == 1 && exp_be[0] < 3)
+        {
+            return Err("RSA public key exponent must be odd and >= 3".to_string());
+        }
+        X509SubjectPublicKey::Rsa {
+            modulus_be: mod_be.to_vec(),
+            exponent_be: exp_be.to_vec(),
+        }
+    } else {
+        return Err(format!(
+            "unsupported SubjectPublicKeyInfo algorithm OID {}",
+            hex::encode(alg_oid)
+        ));
+    };
+
+    Ok((spki_raw, parsed_key, rest))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedX509Extension {
+    oid: Vec<u8>,
+    #[allow(dead_code)]
+    critical: bool,
+    value: Vec<u8>,
+}
+
+/// Parsed ASN.1 DER X.509 certificate for platform hardware attestation verification.
+#[derive(Debug, Clone)]
+pub struct ParsedX509Cert {
+    /// Raw DER `TBSCertificate` TLV signed by the issuer.
+    pub tbs_raw: Vec<u8>,
+    /// Normalized lowercase hex serial number (stripped of leading zero pad bytes).
+    pub serial_hex_normalized: String,
+    /// Raw DER integer value hex of the serial number.
+    pub serial_hex_raw: String,
+    sig_alg: X509SigAlg,
+    /// Raw DER `issuer` Name TLV.
+    pub issuer_raw: Vec<u8>,
+    /// Raw DER `subject` Name TLV.
+    pub subject_raw: Vec<u8>,
+    /// `notBefore` Validity bound in Unix seconds (UTC).
+    pub not_before_unix_s: i64,
+    /// `notAfter` Validity bound in Unix seconds (UTC).
+    pub not_after_unix_s: i64,
+    /// Raw DER `SubjectPublicKeyInfo` TLV (`SHA-256(spki_raw)` is the SPKI pin).
+    pub spki_raw: Vec<u8>,
+    /// Parsed `SubjectPublicKeyInfo` public key.
+    pub public_key: X509SubjectPublicKey,
+    basic_constraints_ca: Option<(bool, Option<u32>)>,
+    key_usage_cert_sign: Option<bool>,
+    extensions: Vec<ParsedX509Extension>,
+    signature_bytes: Vec<u8>,
+}
+
+fn parse_sig_alg_sequence(seq_input: &[u8]) -> Result<(X509SigAlg, &[u8]), String> {
+    let (tag, _raw, body, rest) = der_read_tlv(seq_input)?;
+    if tag != 0x30 {
+        return Err("AlgorithmIdentifier must be a SEQUENCE".to_string());
+    }
+    let (oid_tag, _oid_raw, oid_bytes, params) = der_read_tlv(body)?;
+    if oid_tag != 0x06 {
+        return Err("AlgorithmIdentifier missing OID".to_string());
+    }
+    if !params.is_empty() {
+        let (p_tag, _p_raw, p_val, p_tail) = der_read_tlv(params)?;
+        if p_tag != 0x05 || !p_val.is_empty() || !p_tail.is_empty() {
+            return Err("unexpected AlgorithmIdentifier parameters".to_string());
+        }
+    }
+    Ok((X509SigAlg::from_oid(oid_bytes)?, rest))
+}
+
+/// Parse a DER-encoded X.509 certificate strictly without trailing bytes.
+pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, String> {
+    let (outer_tag, _outer_raw, cert_body, outer_tail) = der_read_tlv(cert_der)?;
+    if outer_tag != 0x30 || !outer_tail.is_empty() {
+        return Err("X.509 certificate must be a single DER SEQUENCE".to_string());
+    }
+    let (tbs_tag, tbs_raw, mut cursor, after_tbs) = der_read_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return Err("TBSCertificate must be a DER SEQUENCE".to_string());
+    }
+    let (outer_sig_alg, after_outer_alg) = parse_sig_alg_sequence(after_tbs)?;
+    let (sig_tag, _sig_raw, sig_bit_str, cert_end) = der_read_tlv(after_outer_alg)?;
+    if sig_tag != 0x03 || !cert_end.is_empty() || sig_bit_str.len() < 2 || sig_bit_str[0] != 0x00 {
+        return Err("X.509 signatureValue must be a byte-aligned BIT STRING".to_string());
+    }
+    let signature_bytes = sig_bit_str[1..].to_vec();
+
+    if !cursor.is_empty() && cursor[0] == 0xa0 {
+        let (_v_tag, _v_raw, v_body, next) = der_read_tlv(cursor)?;
+        let (ver, v_tail) = der_read_small_u32(v_body)?;
+        if !v_tail.is_empty() || ver > 2 {
+            return Err("invalid X.509 TBSCertificate version".to_string());
+        }
+        cursor = next;
+    }
+
+    let (ser_tag, _ser_raw, ser_body, next) = der_read_tlv(cursor)?;
+    if ser_tag != 0x02 || ser_body.is_empty() || ser_body.len() > 65 || (ser_body[0] & 0x80) != 0 {
+        return Err("invalid or negative X.509 serialNumber".to_string());
+    }
+    if ser_body.len() > 1 && ser_body[0] == 0x00 && (ser_body[1] & 0x80) == 0 {
+        return Err("non-minimal leading zero in X.509 serialNumber".to_string());
+    }
+    let serial_hex_raw = hex::encode(ser_body);
+    let serial_hex_normalized = normalize_attestation_serial_hex(&serial_hex_raw)?;
+    cursor = next;
+
+    let (tbs_sig_alg, next) = parse_sig_alg_sequence(cursor)?;
+    if tbs_sig_alg != outer_sig_alg {
+        return Err(
+            "X.509 TBS signature algorithm mismatches outer signatureAlgorithm".to_string(),
+        );
+    }
+    cursor = next;
+
+    let (iss_tag, issuer_raw, _iss_body, next) = der_read_tlv(cursor)?;
+    if iss_tag != 0x30 || issuer_raw.len() <= 2 {
+        return Err("X.509 issuer Name must be a non-empty SEQUENCE".to_string());
+    }
+    cursor = next;
+
+    let (val_tag, _val_raw, val_body, next) = der_read_tlv(cursor)?;
+    if val_tag != 0x30 {
+        return Err("X.509 Validity must be a SEQUENCE".to_string());
+    }
+    let (not_before_unix_s, after_nb) = parse_x509_der_time_unix_secs(val_body)?;
+    let (not_after_unix_s, val_tail) = parse_x509_der_time_unix_secs(after_nb)?;
+    if !val_tail.is_empty() || not_after_unix_s < not_before_unix_s {
+        return Err("invalid X.509 Validity interval".to_string());
+    }
+    cursor = next;
+
+    let (sub_tag, subject_raw, _sub_body, next) = der_read_tlv(cursor)?;
+    if sub_tag != 0x30 || subject_raw.len() <= 2 {
+        return Err("X.509 subject Name must be a non-empty SEQUENCE".to_string());
+    }
+    cursor = next;
+
+    let (spki_raw, public_key, mut opt_cursor) = parse_x509_spki_der(cursor)?;
+
+    if !opt_cursor.is_empty() && opt_cursor[0] == 0x81 {
+        let (_, _, _, next) = der_read_tlv(opt_cursor)?;
+        opt_cursor = next;
+    }
+    if !opt_cursor.is_empty() && opt_cursor[0] == 0x82 {
+        let (_, _, _, next) = der_read_tlv(opt_cursor)?;
+        opt_cursor = next;
+    }
+
+    let mut extensions = Vec::new();
+    let mut basic_constraints_ca = None;
+    let mut key_usage_cert_sign = None;
+    if !opt_cursor.is_empty() {
+        let (ext_ctx_tag, _ext_ctx_raw, ext_ctx_body, tbs_tail) = der_read_tlv(opt_cursor)?;
+        if ext_ctx_tag != 0xa3 || !tbs_tail.is_empty() {
+            return Err("unexpected trailing field in X.509 TBSCertificate".to_string());
+        }
+        let (exts_seq_tag, _es_raw, mut exts_cursor, exts_tail) = der_read_tlv(ext_ctx_body)?;
+        if exts_seq_tag != 0x30 || !exts_tail.is_empty() {
+            return Err("X.509 Extensions [3] must wrap a single SEQUENCE".to_string());
+        }
+        while !exts_cursor.is_empty() {
+            let (e_tag, _e_raw, e_body, next_ext) = der_read_tlv(exts_cursor)?;
+            if e_tag != 0x30 {
+                return Err("X.509 Extension entry must be a SEQUENCE".to_string());
+            }
+            let (oid_t, _oid_r, oid_v, mut e_rem) = der_read_tlv(e_body)?;
+            if oid_t != 0x06 {
+                return Err("X.509 Extension missing extnID OID".to_string());
+            }
+            let mut critical = false;
+            if !e_rem.is_empty() && e_rem[0] == 0x01 {
+                let (_b_t, _b_r, b_v, after_b) = der_read_tlv(e_rem)?;
+                if b_v.len() != 1 || (b_v[0] != 0x00 && b_v[0] != 0xff) {
+                    return Err("non-DER BOOLEAN in X.509 Extension critical flag".to_string());
+                }
+                critical = b_v[0] == 0xff;
+                e_rem = after_b;
+            }
+            let (oct_t, _oct_r, oct_v, ext_end) = der_read_tlv(e_rem)?;
+            if oct_t != 0x04 || !ext_end.is_empty() {
+                return Err("X.509 Extension extnValue must be an OCTET STRING".to_string());
+            }
+            if oid_v == OID_X509_BASIC_CONSTRAINTS {
+                let (bc_t, _bc_r, mut bc_cur, bc_tail) = der_read_tlv(oct_v)?;
+                if bc_t != 0x30 || !bc_tail.is_empty() {
+                    return Err("malformed BasicConstraints extension".to_string());
+                }
+                let mut is_ca = false;
+                if !bc_cur.is_empty() && bc_cur[0] == 0x01 {
+                    let (_, _, b_v, after_ca) = der_read_tlv(bc_cur)?;
+                    if b_v.len() != 1 || (b_v[0] != 0x00 && b_v[0] != 0xff) {
+                        return Err("non-DER BOOLEAN in BasicConstraints".to_string());
+                    }
+                    is_ca = b_v[0] == 0xff;
+                    bc_cur = after_ca;
+                }
+                let mut path_len = None;
+                if !bc_cur.is_empty() {
+                    let (pl, after_pl) = der_read_small_u32(bc_cur)?;
+                    if !after_pl.is_empty() {
+                        return Err("trailing bytes in BasicConstraints".to_string());
+                    }
+                    path_len = Some(pl);
+                }
+                basic_constraints_ca = Some((is_ca, path_len));
+            } else if oid_v == OID_X509_KEY_USAGE {
+                let (ku_t, _ku_r, ku_v, ku_tail) = der_read_tlv(oct_v)?;
+                if ku_t != 0x03 || !ku_tail.is_empty() || ku_v.is_empty() || ku_v[0] > 7 {
+                    return Err("malformed KeyUsage BIT STRING".to_string());
+                }
+                let has_cert_sign = ku_v.len() >= 2 && (ku_v[1] & 0x04) != 0;
+                key_usage_cert_sign = Some(has_cert_sign);
+            }
+            extensions.push(ParsedX509Extension {
+                oid: oid_v.to_vec(),
+                critical,
+                value: oct_v.to_vec(),
+            });
+            exts_cursor = next_ext;
+        }
+    }
+
+    Ok(ParsedX509Cert {
+        tbs_raw: tbs_raw.to_vec(),
+        serial_hex_normalized,
+        serial_hex_raw,
+        sig_alg: outer_sig_alg,
+        issuer_raw: issuer_raw.to_vec(),
+        subject_raw: subject_raw.to_vec(),
+        not_before_unix_s,
+        not_after_unix_s,
+        spki_raw: spki_raw.to_vec(),
+        public_key,
+        basic_constraints_ca,
+        key_usage_cert_sign,
+        extensions,
+        signature_bytes,
+    })
+}
+
+fn verify_x509_cert_signature(child: &ParsedX509Cert, issuer_key: &X509SubjectPublicKey) -> bool {
+    match (child.sig_alg, issuer_key) {
+        (X509SigAlg::EcdsaSha256, X509SubjectPublicKey::EcP256(pk)) => {
+            p256_verify_sha256(pk, &child.tbs_raw, &child.signature_bytes)
+        }
+        (X509SigAlg::EcdsaSha384, X509SubjectPublicKey::EcP256(pk)) => {
+            let Some(q_point) = p256_decode_pubkey_point(pk) else {
+                return false;
+            };
+            let Some((r, s)) = p256_parse_sig_rs(&child.signature_bytes) else {
+                return false;
+            };
+            let d48 = sha384_bytes(&child.tbs_raw);
+            let mut left32 = [0u8; 32];
+            left32.copy_from_slice(&d48[..32]);
+            let z = p256_u256_cond_sub_with_carry(p256_u256_from_be(&left32), 0, P256_N);
+            let w = p256_u256_pow_mod(s, P256_N_MINUS_2, P256_N);
+            let u1 = p256_u256_mul_mod(z, w, P256_N);
+            let u2 = p256_u256_mul_mod(r, w, P256_N);
+            let p1 = p256_jac_scalar_mul(u1, P256JacPoint::GENERATOR);
+            let p2 = p256_jac_scalar_mul(u2, q_point);
+            let Some((rx, _ry)) = p256_jac_to_affine(p256_jac_add(p1, p2)) else {
+                return false;
+            };
+            p256_u256_eq(p256_u256_cond_sub_with_carry(rx, 0, P256_N), r)
+        }
+        (X509SigAlg::EcdsaSha256, X509SubjectPublicKey::EcP384(pk)) => {
+            p384_verify_sha256(pk, &child.tbs_raw, &child.signature_bytes)
+        }
+        (X509SigAlg::EcdsaSha384, X509SubjectPublicKey::EcP384(pk)) => {
+            p384_verify_sha384(pk, &child.tbs_raw, &child.signature_bytes)
+        }
+        (
+            X509SigAlg::RsaPkcs1Sha256,
+            X509SubjectPublicKey::Rsa {
+                modulus_be,
+                exponent_be,
+            },
+        ) => rsa_verify_pkcs1_v15_sha256(
+            modulus_be,
+            exponent_be,
+            &child.tbs_raw,
+            &child.signature_bytes,
+        ),
+        (
+            X509SigAlg::RsaPkcs1Sha384,
+            X509SubjectPublicKey::Rsa {
+                modulus_be,
+                exponent_be,
+            },
+        ) => rsa_verify_pkcs1_v15_sha384(
+            modulus_be,
+            exponent_be,
+            &child.tbs_raw,
+            &child.signature_bytes,
+        ),
+        _ => false,
+    }
+}
+
+/// Policy context for platform hardware attestation verification on [`DeviceMeshHub`].
+pub struct AttestationVerificationPolicy<'a> {
+    /// Current Unix timestamp in seconds for X.509 `Validity` (`notBefore <= now <= notAfter`).
+    pub now_unix_secs: i64,
+    /// Enrolled trusted NIST P-256 uncompressed root public keys (`65` bytes each).
+    pub trusted_roots_p256: &'a [[u8; 65]],
+    /// Enrolled trusted `SHA-256(SubjectPublicKeyInfo DER)` root pins (`32` bytes each).
+    pub trusted_roots_spki_sha256: &'a [[u8; 32]],
+    /// Optional enrolled trusted X.509 root CA certificates in DER (used when `x5c` omits the root cert).
+    pub trusted_root_certs_der: &'a [Vec<u8>],
+    /// When `true` (always `true` on `DeviceMeshHub`), fail closed unless the chain terminates at an enrolled root.
+    pub require_enrolled_root: bool,
+    /// Persisted revocation blocklist of normalized lowercase hex certificate serial numbers.
+    pub revoked_serials: &'a BTreeSet<String>,
+    /// Optional expected `SHA-256(bundle_or_app_id)` enforced against Apple App Attest `authData.rpIdHash`.
+    pub expected_apple_rp_id_hash: Option<[u8; 32]>,
+}
+
+/// Detailed verified platform attestation result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPlatformAttestation {
+    /// Canonical attestation format verified (`"p256_root_transcript_v1"`, `"android_key_attestation_x509_v1"`, or `"apple_app_attest_cbor_v1"`).
+    pub attestation_format: &'static str,
+    /// Canonical hardware key provenance (`"secure_enclave"`, `"strongbox"`, or `"hardware_tee"`).
+    pub canonical_provenance: &'static str,
+    /// Normalized `65`-byte uncompressed NIST P-256 biometric public key (`0x04 || X || Y`).
+    pub biometric_p256_uncompressed: [u8; 65],
+    /// Root NIST P-256 uncompressed public key when the root uses P-256 (`None` for P-384 / RSA roots).
+    pub root_p256_uncompressed: Option<[u8; 65]>,
+    /// `SHA-256` digest of the verified root certificate's `SubjectPublicKeyInfo` DER.
+    pub root_spki_sha256: [u8; 32],
+    /// Verified normalized certificate serial numbers from leaf `[0]` to root `[last]`.
+    pub chain_serials_hex: Vec<String>,
+}
+
+fn check_cert_validity_and_revocation(
+    cert: &ParsedX509Cert,
+    idx: usize,
+    policy: &AttestationVerificationPolicy<'_>,
+) -> Result<(), String> {
+    if policy.now_unix_secs < cert.not_before_unix_s || policy.now_unix_secs > cert.not_after_unix_s
+    {
+        return Err(format!(
+            "X.509 certificate[{idx}] (serial={}) failed Validity window check (notBefore={}, notAfter={}, now={})",
+            cert.serial_hex_normalized,
+            cert.not_before_unix_s,
+            cert.not_after_unix_s,
+            policy.now_unix_secs
+        ));
+    }
+    let raw_norm = normalize_attestation_serial_hex(&cert.serial_hex_raw).unwrap_or_default();
+    if policy.revoked_serials.contains(&cert.serial_hex_normalized)
+        || policy.revoked_serials.contains(&cert.serial_hex_raw)
+        || (!raw_norm.is_empty() && policy.revoked_serials.contains(&raw_norm))
+    {
+        return Err(format!(
+            "X.509 certificate[{idx}] serial '{}' is revoked in revoked_attestation_serials",
+            cert.serial_hex_normalized
+        ));
+    }
+    Ok(())
+}
+
+fn verify_x509_chain_against_policy(
+    certs_der: &[Vec<u8>],
+    policy: &AttestationVerificationPolicy<'_>,
+) -> Result<(Vec<ParsedX509Cert>, ParsedX509Cert), String> {
+    if certs_der.is_empty() || certs_der.len() > 8 {
+        return Err(format!(
+            "X.509 attestation certificate chain length {} must be in 1..=8",
+            certs_der.len()
+        ));
+    }
+    let mut chain = Vec::with_capacity(certs_der.len());
+    for (idx, der) in certs_der.iter().enumerate() {
+        let parsed = parse_x509_der_certificate(der)
+            .map_err(|e| format!("X.509 certificate[{idx}] DER parse error: {e}"))?;
+        check_cert_validity_and_revocation(&parsed, idx, policy)?;
+        chain.push(parsed);
+    }
+
+    if chain[0].issuer_raw == chain[0].subject_raw {
+        return Err("self-signed leaf attestation certificate rejected".to_string());
+    }
+    if let Some((true, _)) = chain[0].basic_constraints_ca {
+        return Err(
+            "leaf attestation certificate must not have BasicConstraints cA=TRUE".to_string(),
+        );
+    }
+
+    for i in 0..(chain.len() - 1) {
+        let child = &chain[i];
+        let parent = &chain[i + 1];
+        if child.issuer_raw != parent.subject_raw {
+            return Err(format!(
+                "X.509 DN chaining mismatch between certificate[{i}] issuer and certificate[{}] subject",
+                i + 1
+            ));
+        }
+        if let Some((is_ca, max_path)) = parent.basic_constraints_ca {
+            if !is_ca {
+                return Err(format!(
+                    "X.509 issuer certificate[{}] has BasicConstraints cA=FALSE",
+                    i + 1
+                ));
+            }
+            if let Some(limit) = max_path {
+                if (i as u32) > limit {
+                    return Err(format!(
+                        "X.509 issuer certificate[{}] pathLenConstraint {limit} exceeded",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        if parent.key_usage_cert_sign == Some(false) {
+            return Err(format!(
+                "X.509 issuer certificate[{}] KeyUsage lacks keyCertSign",
+                i + 1
+            ));
+        }
+        if !verify_x509_cert_signature(child, &parent.public_key) {
+            return Err(format!(
+                "X.509 signature verification failed for certificate[{i}] signed by certificate[{}]",
+                i + 1
+            ));
+        }
+    }
+
+    let top = chain.last().expect("non-empty chain");
+    if top.issuer_raw == top.subject_raw && !verify_x509_cert_signature(top, &top.public_key) {
+        return Err("X.509 root certificate self-signature verification failed".to_string());
+    }
+
+    let top_spki_sha = sha256_bytes(&top.spki_raw);
+    let direct_spki_trusted = policy
+        .trusted_roots_spki_sha256
+        .iter()
+        .any(|pin| ct_eq(pin, &top_spki_sha));
+    let direct_p256_trusted = match top.public_key {
+        X509SubjectPublicKey::EcP256(ref pk) => policy
+            .trusted_roots_p256
+            .iter()
+            .any(|trusted| ct_eq(trusted, pk)),
+        _ => false,
+    };
+
+    let mut effective_anchor: Option<ParsedX509Cert> = None;
+    if direct_spki_trusted || direct_p256_trusted {
+        if chain.len() < 2 {
+            return Err(
+                "single-certificate chain cannot directly equal an enrolled attestation root"
+                    .to_string(),
+            );
+        }
+        effective_anchor = Some(top.clone());
+    } else {
+        for root_der in policy.trusted_root_certs_der {
+            if let Ok(enrolled_root) = parse_x509_der_certificate(root_der) {
+                if top.issuer_raw == enrolled_root.subject_raw
+                    && check_cert_validity_and_revocation(&enrolled_root, chain.len(), policy)
+                        .is_ok()
+                    && verify_x509_cert_signature(top, &enrolled_root.public_key)
+                {
+                    effective_anchor = Some(enrolled_root);
+                    break;
+                }
+            }
+        }
+    }
+
+    let anchor = if policy.require_enrolled_root {
+        effective_anchor.ok_or_else(|| {
+            "X.509 attestation root is not enrolled in DeviceMeshHub trusted attestation roots"
+                .to_string()
+        })?
+    } else {
+        if chain.len() < 2 && effective_anchor.is_none() {
+            return Err("X.509 attestation chain requires at least leaf + issuer CA".to_string());
+        }
+        effective_anchor.unwrap_or_else(|| top.clone())
+    };
+
+    if ct_eq(&chain[0].spki_raw, &anchor.spki_raw) {
+        return Err("self-signed leaf SPKI matching root SPKI rejected".to_string());
+    }
+    Ok((chain, anchor))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedAndroidKeyDescription {
+    attestation_security_level: u8,
+    keymaster_security_level: u8,
+    attestation_challenge: Vec<u8>,
+}
+
+fn parse_android_key_attestation_extension(
+    ext_octets: &[u8],
+) -> Result<ParsedAndroidKeyDescription, String> {
+    let (seq_tag, _raw, seq_body, tail) = der_read_tlv(ext_octets)?;
+    if seq_tag != 0x30 || !tail.is_empty() {
+        return Err("Android KeyDescription must be a single DER SEQUENCE".to_string());
+    }
+    let (_attest_ver, cur) = der_read_nonneg_int_bytes(seq_body)?;
+    let (attestation_security_level, cur) = der_read_enumerated_u8(cur)?;
+    let (_km_ver, cur) = der_read_nonneg_int_bytes(cur)?;
+    let (keymaster_security_level, cur) = der_read_enumerated_u8(cur)?;
+    let (ch_tag, _ch_raw, ch_val, cur) = der_read_tlv(cur)?;
+    if ch_tag != 0x04 {
+        return Err("Android KeyDescription attestationChallenge must be OCTET STRING".to_string());
+    }
+    let (uid_tag, _u_raw, _u_val, cur) = der_read_tlv(cur)?;
+    if uid_tag != 0x04 {
+        return Err("Android KeyDescription uniqueId must be OCTET STRING".to_string());
+    }
+    let (sw_tag, _sw_raw, _sw_val, cur) = der_read_tlv(cur)?;
+    if sw_tag != 0x30 {
+        return Err("Android KeyDescription softwareEnforced must be SEQUENCE".to_string());
+    }
+    let (hw_tag, _hw_raw, _hw_val, end) = der_read_tlv(cur)?;
+    if hw_tag != 0x30 || !end.is_empty() {
+        return Err("Android KeyDescription hardwareEnforced must be final SEQUENCE".to_string());
+    }
+    Ok(ParsedAndroidKeyDescription {
+        attestation_security_level,
+        keymaster_security_level,
+        attestation_challenge: ch_val.to_vec(),
+    })
+}
+
+fn parse_apple_app_attest_nonce_extension(ext_octets: &[u8]) -> Result<[u8; 32], String> {
+    let (seq_tag, _raw, seq_body, tail) = der_read_tlv(ext_octets)?;
+    if seq_tag != 0x30 || !tail.is_empty() {
+        return Err(
+            "Apple App Attest 1.2.840.113635.100.8.2 extension must be SEQUENCE".to_string(),
+        );
+    }
+    let (inner_tag, _i_raw, inner_body, inner_tail) = der_read_tlv(seq_body)?;
+    if !inner_tail.is_empty() {
+        return Err("trailing fields in Apple App Attest nonce extension".to_string());
+    }
+    let nonce_slice = if inner_tag == 0xa1 {
+        let (oct_tag, _o_raw, oct_body, oct_tail) = der_read_tlv(inner_body)?;
+        if oct_tag != 0x04 || !oct_tail.is_empty() {
+            return Err(
+                "Apple App Attest [1] EXPLICIT tag must wrap single OCTET STRING".to_string(),
+            );
+        }
+        oct_body
+    } else if inner_tag == 0x04 {
+        inner_body
+    } else {
+        return Err("unexpected ASN.1 tag inside Apple App Attest nonce SEQUENCE".to_string());
+    };
+    if nonce_slice.len() != 32 {
+        return Err(format!(
+            "Apple App Attest nonce must be 32 bytes, got {}",
+            nonce_slice.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(nonce_slice);
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+enum CborItem {
+    #[allow(dead_code)]
+    Uint(u64),
+    NegInt,
+    Bytes(Vec<u8>),
+    Text(String),
+    Array(Vec<CborItem>),
+    Map(Vec<(String, CborItem)>),
+    Simple,
+}
+
+fn cbor_read_arg(input: &[u8], ai: u8) -> Result<(usize, &[u8]), String> {
+    match ai {
+        0..=23 => Ok((usize::from(ai), input)),
+        24 => {
+            if input.is_empty() {
+                return Err("truncated 1-byte CBOR length".to_string());
+            }
+            Ok((usize::from(input[0]), &input[1..]))
+        }
+        25 => {
+            if input.len() < 2 {
+                return Err("truncated 2-byte CBOR length".to_string());
+            }
+            Ok((
+                usize::from(u16::from_be_bytes([input[0], input[1]])),
+                &input[2..],
+            ))
+        }
+        26 => {
+            if input.len() < 4 {
+                return Err("truncated 4-byte CBOR length".to_string());
+            }
+            Ok((
+                u32::from_be_bytes([input[0], input[1], input[2], input[3]]) as usize,
+                &input[4..],
+            ))
+        }
+        27 => {
+            if input.len() < 8 {
+                return Err("truncated 8-byte CBOR length".to_string());
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&input[..8]);
+            let v = u64::from_be_bytes(b);
+            let u = usize::try_from(v).map_err(|_| "CBOR u64 exceeds usize".to_string())?;
+            Ok((u, &input[8..]))
+        }
+        31 => Err("indefinite-length CBOR encoding rejected".to_string()),
+        _ => Err(format!("unsupported CBOR additional info {ai}")),
+    }
+}
+
+fn cbor_decode_item(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), String> {
+    if depth > 8 {
+        return Err("CBOR nesting depth limit exceeded".to_string());
+    }
+    if input.is_empty() {
+        return Err("unexpected end of CBOR buffer".to_string());
+    }
+    let head = input[0];
+    let major = head >> 5;
+    let ai = head & 0x1f;
+    let (arg, mut cur) = cbor_read_arg(&input[1..], ai)?;
+    match major {
+        0 => Ok((CborItem::Uint(arg as u64), cur)),
+        1 => Ok((CborItem::NegInt, cur)),
+        2 => {
+            if cur.len() < arg || arg > 2 * 1024 * 1024 {
+                return Err("CBOR byte string exceeds bounds".to_string());
+            }
+            let bytes = cur[..arg].to_vec();
+            Ok((CborItem::Bytes(bytes), &cur[arg..]))
+        }
+        3 => {
+            if cur.len() < arg || arg > 256 * 1024 {
+                return Err("CBOR text string exceeds bounds".to_string());
+            }
+            let s = std::str::from_utf8(&cur[..arg])
+                .map_err(|_| "invalid UTF-8 in CBOR text string".to_string())?
+                .to_string();
+            Ok((CborItem::Text(s), &cur[arg..]))
+        }
+        4 => {
+            if arg > 64 {
+                return Err("CBOR array length exceeds maximum (64)".to_string());
+            }
+            let mut items = Vec::with_capacity(arg);
+            for _ in 0..arg {
+                let (it, next) = cbor_decode_item(cur, depth + 1)?;
+                items.push(it);
+                cur = next;
+            }
+            Ok((CborItem::Array(items), cur))
+        }
+        5 => {
+            if arg > 64 {
+                return Err("CBOR map entry count exceeds maximum (64)".to_string());
+            }
+            let mut entries: Vec<(String, CborItem)> = Vec::with_capacity(arg);
+            for _ in 0..arg {
+                let (k_item, after_k) = cbor_decode_item(cur, depth + 1)?;
+                let CborItem::Text(k_str) = k_item else {
+                    return Err("expected text key in App Attest CBOR map".to_string());
+                };
+                if entries.iter().any(|(ek, _)| ek == &k_str) {
+                    return Err(format!("duplicate CBOR map key '{k_str}'"));
+                }
+                let (v_item, after_v) = cbor_decode_item(after_k, depth + 1)?;
+                entries.push((k_str, v_item));
+                cur = after_v;
+            }
+            Ok((CborItem::Map(entries), cur))
+        }
+        7 => Ok((CborItem::Simple, cur)),
+        _ => Err(format!("unsupported CBOR major type {major}")),
+    }
+}
+
+struct ParsedAppleAppAttestCbor {
+    x5c_certs_der: Vec<Vec<u8>>,
+    auth_data: Vec<u8>,
+}
+
+fn cbor_map_find<'a>(entries: &'a [(String, CborItem)], key: &str) -> Option<&'a CborItem> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn parse_apple_app_attest_cbor(cbor_bytes: &[u8]) -> Result<ParsedAppleAppAttestCbor, String> {
+    let (root, tail) = cbor_decode_item(cbor_bytes, 0)?;
+    if !tail.is_empty() {
+        return Err("trailing bytes after top-level Apple App Attest CBOR map".to_string());
+    }
+    let CborItem::Map(top_entries) = root else {
+        return Err("Apple App Attest CBOR payload must be a map".to_string());
+    };
+    match cbor_map_find(&top_entries, "fmt") {
+        Some(CborItem::Text(fmt_str)) if fmt_str == "apple-appattest" => {}
+        Some(CborItem::Text(other)) => {
+            return Err(format!(
+                "invalid Apple App Attest CBOR fmt '{other}' (expected 'apple-appattest')"
+            ));
+        }
+        _ => return Err("Apple App Attest CBOR map missing 'fmt'".to_string()),
+    }
+    let Some(CborItem::Bytes(auth_data)) = cbor_map_find(&top_entries, "authData") else {
+        return Err("Apple App Attest CBOR map missing byte-string 'authData'".to_string());
+    };
+    let Some(CborItem::Map(att_stmt)) = cbor_map_find(&top_entries, "attStmt") else {
+        return Err("Apple App Attest CBOR map missing 'attStmt' map".to_string());
+    };
+    let Some(CborItem::Array(x5c_items)) = cbor_map_find(att_stmt, "x5c") else {
+        return Err("Apple App Attest attStmt missing 'x5c' certificate array".to_string());
+    };
+    if x5c_items.is_empty() {
+        return Err("Apple App Attest attStmt.x5c must not be empty".to_string());
+    }
+    let mut x5c_certs_der = Vec::with_capacity(x5c_items.len());
+    for item in x5c_items {
+        let CborItem::Bytes(der) = item else {
+            return Err("Apple App Attest attStmt.x5c entry must be DER byte string".to_string());
+        };
+        x5c_certs_der.push(der.clone());
+    }
+    Ok(ParsedAppleAppAttestCbor {
+        x5c_certs_der,
+        auth_data: auth_data.clone(),
+    })
+}
+
+fn decode_32byte_key_id_hex_or_b64(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(arr) = hex_decode_exact::<32>(trimmed) {
+            return Ok(arr);
+        }
+    }
+    let decoded = base64_decode_flexible(trimmed)
+        .map_err(|e| format!("invalid app_attest_key_id (expected 32B base64 or 64-hex): {e}"))?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "app_attest_key_id decoded to {} bytes (expected 32 bytes)",
+            decoded.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
 /// Build the canonical hardware attestation transcript signed by a platform hardware attestation
 /// root key (`attestation_root_pubkey_hex`) binding `(device_id, platform, biometric_pubkey_hex, hardware_backed=true)`.
 pub fn build_hardware_biometric_attestation_transcript(
@@ -1764,6 +3834,47 @@ pub fn build_hardware_biometric_attestation_transcript(
     format!("selfware-mesh-hw-attest:v1:{dev}:{plat}:{bio_pk}:hardware_backed={hardware_backed}")
 }
 
+/// Build the canonical Android `KeyGenParameterSpec.Builder.setAttestationChallenge` pre-keygen
+/// transcript (`"selfware-mesh-hw-attest:v1:<device_id>:<platform>:<challenge_nonce_hex>"`) whose
+/// 32-byte `SHA-256` digest is embedded in OID `1.3.6.1.4.1.11129.2.1.17` (`attestationChallenge`).
+pub fn build_android_key_attestation_challenge_transcript(
+    device_id: &str,
+    platform: &str,
+    challenge_nonce_hex: &str,
+) -> String {
+    let dev = device_id.trim();
+    let plat = platform.trim().to_ascii_lowercase();
+    let nonce = challenge_nonce_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-hw-attest:v1:{dev}:{plat}:{nonce}")
+}
+
+/// Build the canonical platform attestation challenge transcript binding
+/// `(device_id, platform, biometric_pubkey_hex, challenge_nonce_hex)`.
+pub fn build_platform_biometric_attestation_transcript(
+    device_id: &str,
+    platform: &str,
+    biometric_pubkey_hex: &str,
+    challenge_nonce_hex: Option<&str>,
+) -> String {
+    match challenge_nonce_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(nonce) => {
+            let dev = device_id.trim();
+            let plat = platform.trim().to_ascii_lowercase();
+            let bio_pk = biometric_pubkey_hex.trim().to_ascii_lowercase();
+            let nonce_lower = nonce.to_ascii_lowercase();
+            format!(
+                "selfware-mesh-hw-attest:v2:{dev}:{plat}:{bio_pk}:{nonce_lower}:hardware_backed=true"
+            )
+        }
+        None => build_hardware_biometric_attestation_transcript(
+            device_id,
+            platform,
+            biometric_pubkey_hex,
+            true,
+        ),
+    }
+}
+
 /// Wire envelope for platform hardware-keystore / Secure-Enclave cryptographic attestation
 /// submitted during `POST /api/mesh/pair` (`P0 #1`, 1:1 wire-compatible with `selfware_mobile::HardwareBiometricAttestationProof`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1773,36 +3884,87 @@ pub struct HardwareBiometricAttestationEnvelope {
     pub algorithm: String,
     /// Hex-encoded hardware biometric NIST P-256 public key (`65B` uncompressed, `33B` compressed, or `91B` SPKI DER).
     #[serde(
+        default,
         alias = "biometric_p256_pubkey_hex",
         alias = "p256_public_key_hex",
         alias = "biometric_p256_spki_hex"
     )]
     pub biometric_pubkey_hex: String,
-    /// Hex-encoded P-256 public key of the enrolled/pinned platform hardware attestation root.
-    #[serde(alias = "hardware_attestation_root_pubkey_hex")]
+    /// Hex-encoded P-256 public key of the enrolled/pinned platform hardware attestation root
+    /// (required for `"p256_root_transcript_v1"`, optional when X.509/CBOR chain carries root SPKI).
+    #[serde(default, alias = "hardware_attestation_root_pubkey_hex")]
     pub attestation_root_pubkey_hex: String,
     /// Hex-encoded P-256 `ECDSA-SHA256` signature (ASN.1 DER or `64B` raw `r||s`) by `attestation_root_pubkey_hex`
     /// over [`build_hardware_biometric_attestation_transcript`].
     #[serde(
+        default,
         alias = "hardware_attestation_cert_signature_hex",
         alias = "attestation_signature_hex"
     )]
     pub attestation_cert_signature_hex: String,
     /// Hardware key provenance (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`).
+    #[serde(default)]
     pub key_provenance: String,
     /// Attested hardware isolation flag (`true` required).
     #[serde(default = "default_hw_backed_true")]
     pub hardware_backed: bool,
+    /// Platform attestation format (`None` / `""` / `"p256_root_transcript_v1"`,
+    /// `"android_key_attestation_x509_v1"`, or `"apple_app_attest_cbor_v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_format: Option<String>,
+    /// DER X.509 certificate chain in hex (`leaf [0] -> intermediates -> root [last]`) for `"android_key_attestation_x509_v1"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x509_chain_der_hex: Vec<String>,
+    /// Base64-encoded CBOR attestation object from `DCAppAttestService.attestKey` for `"apple_app_attest_cbor_v1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_object_b64: Option<String>,
+    /// Base64 or 64-hex `keyId` (`SHA-256` of `credCert` uncompressed P-256 public key) for `"apple_app_attest_cbor_v1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_key_id: Option<String>,
+    /// Exact UTF-8 JSON `clientData` string hashed into `DCAppAttestService` for `"apple_app_attest_cbor_v1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_client_data_json: Option<String>,
+    /// Optional hex challenge nonce bound into Android `attestationChallenge` or Apple `clientData`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_nonce_hex: Option<String>,
+}
+
+impl Default for HardwareBiometricAttestationEnvelope {
+    fn default() -> Self {
+        Self {
+            algorithm: default_p256_alg(),
+            biometric_pubkey_hex: String::new(),
+            attestation_root_pubkey_hex: String::new(),
+            attestation_cert_signature_hex: String::new(),
+            key_provenance: String::new(),
+            hardware_backed: true,
+            attestation_format: None,
+            x509_chain_der_hex: Vec::new(),
+            app_attest_object_b64: None,
+            app_attest_key_id: None,
+            app_attest_client_data_json: None,
+            challenge_nonce_hex: None,
+        }
+    }
 }
 
 impl HardwareBiometricAttestationEnvelope {
-    /// Cryptographically verify this attestation envelope for `(device_id, platform)`,
-    /// returning `(normalized_bio_p256_65b, normalized_root_p256_65b, canonical_provenance)`.
-    pub fn verify_for_device(
+    /// Resolve the effective attestation format slug (`"p256_root_transcript_v1"` when omitted or empty).
+    pub fn effective_format(&self) -> &str {
+        self.attestation_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1)
+    }
+
+    /// Cryptographically verify this attestation envelope against an explicit [`AttestationVerificationPolicy`].
+    pub fn verify_for_device_with_policy(
         &self,
         device_id: &str,
         platform: &str,
-    ) -> Result<([u8; 65], [u8; 65], &'static str), String> {
+        policy: &AttestationVerificationPolicy<'_>,
+    ) -> Result<VerifiedPlatformAttestation, String> {
         if !self.hardware_backed {
             return Err(
                 "biometric_hardware_attestation requires hardware_backed == true".to_string(),
@@ -1826,43 +3988,499 @@ impl HardwareBiometricAttestationEnvelope {
         let bio_uncompressed = p256_normalize_uncompressed_pubkey(&bio_raw).ok_or_else(|| {
             "biometric_pubkey_hex is not a valid NIST P-256 curve point".to_string()
         })?;
-
-        let root_raw = hex::decode(self.attestation_root_pubkey_hex.trim())
-            .map_err(|e| format!("invalid attestation_root_pubkey_hex: {e}"))?;
-        let root_uncompressed = p256_normalize_uncompressed_pubkey(&root_raw).ok_or_else(|| {
-            "attestation_root_pubkey_hex is not a valid NIST P-256 curve point".to_string()
-        })?;
-        if ct_eq(&bio_uncompressed, &root_uncompressed) {
-            return Err(
-                "self-signed biometric key rejected: attestation_root_pubkey_hex must differ from biometric_pubkey_hex"
-                    .to_string(),
-            );
-        }
-
-        let cert_sig = hex::decode(self.attestation_cert_signature_hex.trim())
-            .map_err(|e| format!("invalid attestation_cert_signature_hex: {e}"))?;
-        let tx_supplied = build_hardware_biometric_attestation_transcript(
-            device_id,
-            platform,
-            &self.biometric_pubkey_hex,
-            true,
-        );
         let canonical_bio_hex = hex::encode(bio_uncompressed);
-        let tx_canonical = build_hardware_biometric_attestation_transcript(
-            device_id,
-            platform,
-            &canonical_bio_hex,
-            true,
-        );
-        let sig_ok = p256_verify_sha256(&root_uncompressed, tx_supplied.as_bytes(), &cert_sig)
-            || p256_verify_sha256(&root_uncompressed, tx_canonical.as_bytes(), &cert_sig);
-        if !sig_ok {
-            return Err(
-                "P-256 ECDSA-SHA256 signature verification failed for biometric_hardware_attestation"
-                    .to_string(),
-            );
+
+        let clean_nonce = match self
+            .challenge_nonce_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(n) => {
+                let decoded =
+                    hex::decode(n).map_err(|e| format!("invalid challenge_nonce_hex: {e}"))?;
+                if !(8..=64).contains(&decoded.len()) {
+                    return Err("challenge_nonce_hex must decode to 8..=64 bytes".to_string());
+                }
+                Some(hex::encode(&decoded))
+            }
+            None => None,
+        };
+
+        let fmt_lower = self.effective_format().to_ascii_lowercase();
+        match fmt_lower.as_str() {
+            ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1 => {
+                let root_raw = hex::decode(self.attestation_root_pubkey_hex.trim())
+                    .map_err(|e| format!("invalid attestation_root_pubkey_hex: {e}"))?;
+                let root_uncompressed =
+                    p256_normalize_uncompressed_pubkey(&root_raw).ok_or_else(|| {
+                        "attestation_root_pubkey_hex is not a valid NIST P-256 curve point"
+                            .to_string()
+                    })?;
+                if ct_eq(&bio_uncompressed, &root_uncompressed) {
+                    return Err(
+                        "self-signed biometric key rejected: attestation_root_pubkey_hex must differ from biometric_pubkey_hex"
+                            .to_string(),
+                    );
+                }
+                let root_spki_der = p256_spki_der_from_uncompressed(&root_uncompressed);
+                let root_spki_sha = sha256_bytes(&root_spki_der);
+                if policy.require_enrolled_root {
+                    let trusted = policy
+                        .trusted_roots_p256
+                        .iter()
+                        .any(|r| ct_eq(r, &root_uncompressed))
+                        || policy
+                            .trusted_roots_spki_sha256
+                            .iter()
+                            .any(|pin| ct_eq(pin, &root_spki_sha));
+                    if !trusted {
+                        return Err(
+                            "attestation_root_pubkey_hex is not enrolled in DeviceMeshHub trusted hardware attestation roots"
+                                .to_string(),
+                        );
+                    }
+                }
+
+                let cert_sig = hex::decode(self.attestation_cert_signature_hex.trim())
+                    .map_err(|e| format!("invalid attestation_cert_signature_hex: {e}"))?;
+                let tx_supplied = build_platform_biometric_attestation_transcript(
+                    device_id,
+                    platform,
+                    &self.biometric_pubkey_hex,
+                    clean_nonce.as_deref(),
+                );
+                let tx_canonical = build_platform_biometric_attestation_transcript(
+                    device_id,
+                    platform,
+                    &canonical_bio_hex,
+                    clean_nonce.as_deref(),
+                );
+                let sig_ok =
+                    p256_verify_sha256(&root_uncompressed, tx_supplied.as_bytes(), &cert_sig)
+                        || p256_verify_sha256(
+                            &root_uncompressed,
+                            tx_canonical.as_bytes(),
+                            &cert_sig,
+                        );
+                if !sig_ok {
+                    return Err(
+                        "P-256 ECDSA-SHA256 signature verification failed for biometric_hardware_attestation"
+                            .to_string(),
+                    );
+                }
+                Ok(VerifiedPlatformAttestation {
+                    attestation_format: ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1,
+                    canonical_provenance: canonical_prov,
+                    biometric_p256_uncompressed: bio_uncompressed,
+                    root_p256_uncompressed: Some(root_uncompressed),
+                    root_spki_sha256: root_spki_sha,
+                    chain_serials_hex: Vec::new(),
+                })
+            }
+            ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 => {
+                let plat_lower = platform.trim().to_ascii_lowercase();
+                if !matches!(plat_lower.as_str(), "android" | "seeker") {
+                    return Err(format!(
+                        "android_key_attestation_x509_v1 requires platform 'android' or 'seeker', got '{platform}'"
+                    ));
+                }
+                if canonical_prov == "secure_enclave" {
+                    return Err(
+                        "android_key_attestation_x509_v1 cannot claim key_provenance 'secure_enclave'"
+                            .to_string(),
+                    );
+                }
+                if self.x509_chain_der_hex.is_empty() {
+                    return Err(
+                        "android_key_attestation_x509_v1 requires non-empty x509_chain_der_hex"
+                            .to_string(),
+                    );
+                }
+                let mut chain_der = Vec::with_capacity(self.x509_chain_der_hex.len());
+                for (idx, hex_cert) in self.x509_chain_der_hex.iter().enumerate() {
+                    let der = hex::decode(hex_cert.trim())
+                        .map_err(|e| format!("invalid hex in x509_chain_der_hex[{idx}]: {e}"))?;
+                    chain_der.push(der);
+                }
+                let (chain, anchor) = verify_x509_chain_against_policy(&chain_der, policy)?;
+                let leaf = &chain[0];
+                let X509SubjectPublicKey::EcP256(leaf_p256) = leaf.public_key else {
+                    return Err(
+                        "Android Key Attestation leaf certificate SPKI must be a NIST P-256 key"
+                            .to_string(),
+                    );
+                };
+                if !ct_eq(&leaf_p256, &bio_uncompressed) {
+                    return Err(
+                        "Android Key Attestation leaf SPKI P-256 key mismatches biometric_pubkey_hex"
+                            .to_string(),
+                    );
+                }
+
+                let ext = leaf
+                    .extensions
+                    .iter()
+                    .find(|e| e.oid == OID_ANDROID_KEY_ATTESTATION)
+                    .ok_or_else(|| {
+                        "Android Key Attestation leaf certificate missing OID 1.3.6.1.4.1.11129.2.1.17"
+                            .to_string()
+                    })?;
+                let key_desc = parse_android_key_attestation_extension(&ext.value)?;
+                if !matches!(key_desc.attestation_security_level, 1 | 2) {
+                    return Err(format!(
+                        "Android attestationSecurityLevel={} rejected (Software/untrusted; expected TrustedEnvironment=1 or StrongBox=2)",
+                        key_desc.attestation_security_level
+                    ));
+                }
+                if !matches!(key_desc.keymaster_security_level, 1 | 2) {
+                    return Err(format!(
+                        "Android keymasterSecurityLevel={} rejected (Software/untrusted; expected TrustedEnvironment=1 or StrongBox=2)",
+                        key_desc.keymaster_security_level
+                    ));
+                }
+                if canonical_prov == "strongbox" && key_desc.keymaster_security_level != 2 {
+                    return Err(
+                        "key_provenance 'strongbox' requires Android keymasterSecurityLevel == StrongBox (2)"
+                            .to_string(),
+                    );
+                }
+
+                let candidate_platforms: &[&str] = if plat_lower == "seeker" {
+                    &["android", "seeker"]
+                } else {
+                    &["android"]
+                };
+                let mut challenge_matched = false;
+                for &cand_plat in candidate_platforms {
+                    if let Some(ref nonce_hex) = clean_nonce {
+                        let pre_tx = build_android_key_attestation_challenge_transcript(
+                            device_id,
+                            cand_plat,
+                            nonce_hex,
+                        );
+                        let pre_sha = sha256_bytes(pre_tx.as_bytes());
+                        if ct_eq(&key_desc.attestation_challenge, &pre_sha)
+                            || ct_eq(&key_desc.attestation_challenge, pre_tx.as_bytes())
+                        {
+                            challenge_matched = true;
+                            break;
+                        }
+                    }
+                    for cand_bio in [self.biometric_pubkey_hex.as_str(), canonical_bio_hex.as_str()]
+                    {
+                        let tx = build_platform_biometric_attestation_transcript(
+                            device_id,
+                            cand_plat,
+                            cand_bio,
+                            clean_nonce.as_deref(),
+                        );
+                        let tx_sha = sha256_bytes(tx.as_bytes());
+                        if ct_eq(&key_desc.attestation_challenge, &tx_sha)
+                            || ct_eq(&key_desc.attestation_challenge, tx.as_bytes())
+                        {
+                            challenge_matched = true;
+                            break;
+                        }
+                    }
+                    if challenge_matched {
+                        break;
+                    }
+                }
+                if !challenge_matched {
+                    return Err(
+                        "Android KeyDescription attestationChallenge does not match canonical biometric attestation transcript"
+                            .to_string(),
+                    );
+                }
+
+                let root_p256 = match anchor.public_key {
+                    X509SubjectPublicKey::EcP256(pk) => Some(pk),
+                    _ => None,
+                };
+                let serials = chain
+                    .iter()
+                    .map(|c| c.serial_hex_normalized.clone())
+                    .collect();
+                Ok(VerifiedPlatformAttestation {
+                    attestation_format: ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
+                    canonical_provenance: canonical_prov,
+                    biometric_p256_uncompressed: bio_uncompressed,
+                    root_p256_uncompressed: root_p256,
+                    root_spki_sha256: sha256_bytes(&anchor.spki_raw),
+                    chain_serials_hex: serials,
+                })
+            }
+            ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1 => {
+                if !platform.trim().eq_ignore_ascii_case("ios") {
+                    return Err(format!(
+                        "apple_app_attest_cbor_v1 requires platform 'ios', got '{platform}'"
+                    ));
+                }
+                if canonical_prov != "secure_enclave" {
+                    return Err(
+                        "apple_app_attest_cbor_v1 requires key_provenance 'secure_enclave'"
+                            .to_string(),
+                    );
+                }
+                let obj_b64 = self
+                    .app_attest_object_b64
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "apple_app_attest_cbor_v1 missing app_attest_object_b64".to_string()
+                    })?;
+                let key_id_raw = self
+                    .app_attest_key_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "apple_app_attest_cbor_v1 missing app_attest_key_id".to_string()
+                    })?;
+                let client_data_raw = self
+                    .app_attest_client_data_json
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "apple_app_attest_cbor_v1 missing app_attest_client_data_json".to_string()
+                    })?;
+
+                let key_id_32b = decode_32byte_key_id_hex_or_b64(key_id_raw)?;
+                let cbor_bytes = base64_decode_flexible(obj_b64)
+                    .map_err(|e| format!("invalid app_attest_object_b64: {e}"))?;
+                let parsed_cbor = parse_apple_app_attest_cbor(&cbor_bytes)?;
+
+                if parsed_cbor.auth_data.len() < 37 {
+                    return Err("Apple App Attest authData shorter than 37 bytes".to_string());
+                }
+                let rp_id_hash = &parsed_cbor.auth_data[0..32];
+                if ct_eq(rp_id_hash, &[0u8; 32]) {
+                    return Err("Apple App Attest authData rpIdHash is all zeros".to_string());
+                }
+                if let Some(ref expected_rp) = policy.expected_apple_rp_id_hash {
+                    if !ct_eq(rp_id_hash, expected_rp) {
+                        return Err(
+                            "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
+                                .to_string(),
+                        );
+                    }
+                }
+                let sign_count = u32::from_be_bytes([
+                    parsed_cbor.auth_data[33],
+                    parsed_cbor.auth_data[34],
+                    parsed_cbor.auth_data[35],
+                    parsed_cbor.auth_data[36],
+                ]);
+                if sign_count != 0 {
+                    return Err(format!(
+                        "Apple App Attest initial attestation requires signCount == 0, got {sign_count}"
+                    ));
+                }
+                if (parsed_cbor.auth_data[32] & 0x40) != 0 {
+                    if parsed_cbor.auth_data.len() < 87 {
+                        return Err(
+                            "Apple App Attest authData AT flag set but length < 87 bytes"
+                                .to_string(),
+                        );
+                    }
+                    let aaguid = &parsed_cbor.auth_data[37..53];
+                    if !ct_eq(aaguid, b"appattest\0\0\0\0\0\0\0")
+                        && !ct_eq(aaguid, b"appattestdevelop")
+                    {
+                        return Err(
+                            "Apple App Attest authData AAGUID rejected (expected 'appattest' or 'appattestdevelop')"
+                                .to_string(),
+                        );
+                    }
+                    let cred_len =
+                        u16::from_be_bytes([parsed_cbor.auth_data[53], parsed_cbor.auth_data[54]]);
+                    if cred_len != 32 || !ct_eq(&parsed_cbor.auth_data[55..87], &key_id_32b) {
+                        return Err(
+                            "Apple App Attest authData credentialId mismatches app_attest_key_id"
+                                .to_string(),
+                        );
+                    }
+                }
+
+                let cd_json: Value = serde_json::from_str(client_data_raw)
+                    .map_err(|e| format!("invalid app_attest_client_data_json: {e}"))?;
+                if cd_json.get("simulator").and_then(Value::as_bool) == Some(true)
+                    || cd_json
+                        .get("environment")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("simulator"))
+                {
+                    return Err(
+                        "simulator environment rejected in App Attest clientData".to_string()
+                    );
+                }
+                let cd_dev = cd_json
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if cd_dev != device_id.trim() {
+                    return Err("Apple App Attest clientData device_id mismatch".to_string());
+                }
+                let cd_plat = cd_json
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !cd_plat.eq_ignore_ascii_case("ios") {
+                    return Err("Apple App Attest clientData platform must be 'ios'".to_string());
+                }
+                let cd_bio = cd_json
+                    .get("biometric_pubkey_hex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "Apple App Attest clientData missing biometric_pubkey_hex".to_string()
+                    })?;
+                let cd_bio_bytes = hex::decode(cd_bio.trim())
+                    .map_err(|_| "invalid biometric_pubkey_hex in App Attest clientData".to_string())?;
+                let cd_bio_norm =
+                    p256_normalize_uncompressed_pubkey(&cd_bio_bytes).ok_or_else(|| {
+                        "App Attest clientData biometric_pubkey_hex is not a valid P-256 key"
+                            .to_string()
+                    })?;
+                if !ct_eq(&cd_bio_norm, &bio_uncompressed) {
+                    return Err(
+                        "Apple App Attest clientData biometric_pubkey_hex mismatches envelope"
+                            .to_string(),
+                    );
+                }
+                let cd_nonce_raw = cd_json
+                    .get("challenge_nonce_hex")
+                    .or_else(|| cd_json.get("challenge"))
+                    .or_else(|| cd_json.get("nonce"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "Apple App Attest clientData missing challenge_nonce_hex".to_string()
+                    })?;
+                let cd_nonce_bytes = hex::decode(cd_nonce_raw.trim()).map_err(|_| {
+                    "Apple App Attest clientData challenge_nonce_hex must be valid hex".to_string()
+                })?;
+                if !(8..=64).contains(&cd_nonce_bytes.len()) {
+                    return Err(
+                        "Apple App Attest clientData challenge_nonce_hex must be 8..=64 bytes"
+                            .to_string(),
+                    );
+                }
+                if let Some(ref top_nonce_hex) = clean_nonce {
+                    let cd_nonce_norm = hex::encode(&cd_nonce_bytes);
+                    if !ct_eq(cd_nonce_norm.as_bytes(), top_nonce_hex.as_bytes()) {
+                        return Err(
+                            "Apple App Attest clientData challenge_nonce_hex mismatches challenge_nonce_hex"
+                                .to_string(),
+                        );
+                    }
+                }
+
+                let (chain, anchor) =
+                    verify_x509_chain_against_policy(&parsed_cbor.x5c_certs_der, policy)?;
+                let cred_cert = &chain[0];
+                let X509SubjectPublicKey::EcP256(cred_p256) = cred_cert.public_key else {
+                    return Err(
+                        "Apple App Attest credCert SPKI must be a NIST P-256 public key"
+                            .to_string(),
+                    );
+                };
+                let cred_pub_sha = sha256_bytes(&cred_p256);
+                if !ct_eq(&cred_pub_sha, &key_id_32b) {
+                    return Err(
+                        "Apple App Attest credCert public key SHA-256 mismatches app_attest_key_id"
+                            .to_string(),
+                    );
+                }
+
+                let nonce_ext = cred_cert
+                    .extensions
+                    .iter()
+                    .find(|e| e.oid == OID_APPLE_APP_ATTEST_NONCE)
+                    .ok_or_else(|| {
+                        "Apple App Attest credCert missing nonce extension OID 1.2.840.113635.100.8.2"
+                            .to_string()
+                    })?;
+                let cert_nonce = parse_apple_app_attest_nonce_extension(&nonce_ext.value)?;
+                let client_data_hash = sha256_bytes(client_data_raw.as_bytes());
+                let mut composite =
+                    Vec::with_capacity(parsed_cbor.auth_data.len() + client_data_hash.len());
+                composite.extend_from_slice(&parsed_cbor.auth_data);
+                composite.extend_from_slice(&client_data_hash);
+                let expected_nonce = sha256_bytes(&composite);
+                if !ct_eq(&cert_nonce, &expected_nonce) {
+                    return Err(
+                        "Apple App Attest credCert 1.2.840.113635.100.8.2 nonce mismatches SHA-256(authData || SHA-256(clientData))"
+                            .to_string(),
+                    );
+                }
+
+                let root_p256 = match anchor.public_key {
+                    X509SubjectPublicKey::EcP256(pk) => Some(pk),
+                    _ => None,
+                };
+                if let Some(ref rpk) = root_p256 {
+                    if ct_eq(rpk, &bio_uncompressed) {
+                        return Err(
+                            "self-signed biometric key matching App Attest root key rejected"
+                                .to_string(),
+                        );
+                    }
+                }
+                let serials = chain
+                    .iter()
+                    .map(|c| c.serial_hex_normalized.clone())
+                    .collect();
+                Ok(VerifiedPlatformAttestation {
+                    attestation_format: ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1,
+                    canonical_provenance: canonical_prov,
+                    biometric_p256_uncompressed: bio_uncompressed,
+                    root_p256_uncompressed: root_p256,
+                    root_spki_sha256: sha256_bytes(&anchor.spki_raw),
+                    chain_serials_hex: serials,
+                })
+            }
+            other => Err(format!(
+                "unsupported biometric attestation_format '{other}' (expected '{ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1}', '{ATTESTATION_FORMAT_ANDROID_KEY_X509_V1}', or '{ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1}')"
+            )),
         }
-        Ok((bio_uncompressed, root_uncompressed, canonical_prov))
+    }
+
+    /// Cryptographically verify this attestation envelope for `(device_id, platform)`,
+    /// returning `(normalized_bio_p256_65b, root_p256_or_spki_tag_65b, canonical_provenance)`.
+    pub fn verify_for_device(
+        &self,
+        device_id: &str,
+        platform: &str,
+    ) -> Result<([u8; 65], [u8; 65], &'static str), String> {
+        let empty_revoked = BTreeSet::new();
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: (now_unix_ms() / 1000) as i64,
+            trusted_roots_p256: &[],
+            trusted_roots_spki_sha256: &[],
+            trusted_root_certs_der: &[],
+            require_enrolled_root: false,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: None,
+        };
+        let verified = self.verify_for_device_with_policy(device_id, platform, &policy)?;
+        let root_repr = match verified.root_p256_uncompressed {
+            Some(pk65) => pk65,
+            None => {
+                let mut tagged = [0u8; 65];
+                tagged[0] = 0x00;
+                tagged[1..33].copy_from_slice(&verified.root_spki_sha256);
+                tagged[33..65].copy_from_slice(&verified.root_spki_sha256);
+                tagged
+            }
+        };
+        Ok((
+            verified.biometric_p256_uncompressed,
+            root_repr,
+            verified.canonical_provenance,
+        ))
     }
 }
 
@@ -2048,6 +4666,13 @@ impl MeshBootstrap {
     }
 }
 
+const fn default_pairing_generation_one() -> u64 {
+    1
+}
+
+/// Alias for [`PairedDevice`] matching the `PairedDeviceRecord` nomenclature.
+pub type PairedDeviceRecord = PairedDevice;
+
 /// Metadata and pinned Ed25519 identity for a paired mobile device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDevice {
@@ -2057,6 +4682,12 @@ pub struct PairedDevice {
     pub device_name: String,
     /// Mobile OS / hardware platform label (e.g. `"ios"`, `"android"`, `"seeker"`).
     pub platform: String,
+    /// Monotonic pairing generation bumped whenever a device pairs, re-pairs, or is revoked (`P0 #2`).
+    #[serde(default = "default_pairing_generation_one")]
+    pub pairing_generation: u64,
+    /// True when this device record has been revoked (`P0 #2`).
+    #[serde(default)]
+    pub revoked: bool,
     /// Pinned 32-byte Ed25519 verifying key.
     pub ed25519_public_key: [u8; 32],
     /// Lowercase 64-character hex of `ed25519_public_key`.
@@ -2078,9 +4709,15 @@ pub struct PairedDevice {
     /// Verified hardware key provenance (`"secure_enclave"`, `"strongbox"`, or `"hardware_tee"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_key_provenance: Option<String>,
-    /// Verified platform attestation root P-256 public key hex that signed this device's biometric key.
+    /// Verified platform attestation format (`"p256_root_transcript_v1"`, `"android_key_attestation_x509_v1"`, or `"apple_app_attest_cbor_v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_attestation_format: Option<String>,
+    /// Verified platform attestation root P-256 public key hex that signed this device's biometric key (when P-256 root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_attestation_root_hex: Option<String>,
+    /// Verified platform attestation root `SHA-256(SubjectPublicKeyInfo DER)` hex (`64` chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_attestation_root_spki_sha256_hex: Option<String>,
     /// True ONLY when the biometric P-256 public key passed cryptographic verification against an enrolled trusted hardware attestation root (`P0 #1`).
     #[serde(default)]
     pub biometric_hardware_attested: bool,
@@ -2455,15 +5092,34 @@ fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
+#[derive(Clone, Default)]
+struct PersistedAttestationSnapshot {
+    roots_p256: BTreeMap<String, [u8; 65]>,
+    roots_spki_sha256: BTreeMap<String, [u8; 32]>,
+    root_certs_der: BTreeMap<String, Vec<u8>>,
+    revoked_serials: BTreeSet<String>,
+    expected_apple_app_id: Option<String>,
+}
+
 struct HubState {
     lan_mesh_enabled: bool,
     upstream_endpoint: String,
     configured_model: String,
     state_version: u64,
+    next_pairing_generation: u64,
     identity_load_error: Option<MeshError>,
     persisted_load_error: Option<String>,
+    trusted_roots_load_error: Option<MeshError>,
     paired_devices: BTreeMap<String, PairedDevice>,
     trusted_attestation_roots_p256: BTreeMap<String, [u8; 65]>,
+    trusted_attestation_roots_spki_sha256: BTreeMap<String, [u8; 32]>,
+    trusted_attestation_root_certs_der: BTreeMap<String, Vec<u8>>,
+    revoked_attestation_serials: BTreeSet<String>,
+    expected_apple_app_id: Option<String>,
+    disk_backed_root_labels: HashSet<String>,
+    in_memory_root_labels: HashSet<String>,
+    disk_backed_revoked_serials: HashSet<String>,
+    in_memory_revoked_serials: HashSet<String>,
     highest_consumed_totp_step: Option<u64>,
     consumed_totp_steps: HashSet<u64>,
     consumed_totp_order: VecDeque<u64>,
@@ -2482,6 +5138,18 @@ struct HubState {
     totp_replay_blocks: u64,
     toctou_blocks: u64,
     local_offload_handler: Option<LocalOffloadFn>,
+}
+
+impl HubState {
+    fn snapshot_attestation(&self) -> PersistedAttestationSnapshot {
+        PersistedAttestationSnapshot {
+            roots_p256: self.trusted_attestation_roots_p256.clone(),
+            roots_spki_sha256: self.trusted_attestation_roots_spki_sha256.clone(),
+            root_certs_der: self.trusted_attestation_root_certs_der.clone(),
+            revoked_serials: self.revoked_attestation_serials.clone(),
+            expected_apple_app_id: self.expected_apple_app_id.clone(),
+        }
+    }
 }
 
 struct HubIdentityMaterial {
@@ -2755,13 +5423,113 @@ impl DeviceMeshHub {
             }
         }
         let mut trusted_attestation_roots_p256 = BTreeMap::new();
+        let mut trusted_attestation_roots_spki_sha256 = BTreeMap::new();
+        let mut trusted_attestation_root_certs_der = BTreeMap::new();
         for (label, pk_hex) in initial_persisted.trusted_attestation_roots_p256_hex {
             if let Ok(raw) = hex::decode(pk_hex.trim()) {
                 if let Some(norm) = p256_normalize_uncompressed_pubkey(&raw) {
+                    let spki_der = p256_spki_der_from_uncompressed(&norm);
+                    trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&spki_der));
                     trusted_attestation_roots_p256.insert(label, norm);
                 }
             }
         }
+        for (label, sha_hex) in initial_persisted.trusted_attestation_roots_spki_sha256_hex {
+            if let Ok(pin) = hex_decode_exact::<32>(&sha_hex) {
+                trusted_attestation_roots_spki_sha256.insert(label, pin);
+            }
+        }
+        for (label, cert_hex) in initial_persisted.trusted_attestation_root_certs_der_hex {
+            if let Ok(der) = hex::decode(cert_hex.trim()) {
+                if let Ok(parsed) = parse_x509_der_certificate(&der) {
+                    trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                    if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                        trusted_attestation_roots_p256.insert(label.clone(), pk);
+                    }
+                    trusted_attestation_root_certs_der.insert(label, der);
+                }
+            }
+        }
+        let mut revoked_attestation_serials = BTreeSet::new();
+        for ser in initial_persisted.revoked_attestation_serials {
+            if let Ok(norm) = normalize_attestation_serial_hex(&ser) {
+                revoked_attestation_serials.insert(norm);
+            }
+        }
+        let mut expected_apple_app_id = initial_persisted
+            .expected_apple_app_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut disk_backed_root_labels = HashSet::new();
+        let mut disk_backed_revoked_serials = HashSet::new();
+        let trusted_roots_load_error = if identity_load_error.is_some() {
+            None
+        } else {
+            match read_persisted_trusted_roots_if_present(&root_path) {
+                Ok(Some(disk_roots)) => {
+                    for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
+                        if let Ok(pin) = hex_decode_exact::<32>(sha_hex) {
+                            trusted_attestation_roots_spki_sha256.insert(label.clone(), pin);
+                            disk_backed_root_labels.insert(label.clone());
+                        }
+                    }
+                    for (label, pk_hex) in &disk_roots.trusted_roots_p256_hex {
+                        if let Ok(raw) = hex::decode(pk_hex.trim()) {
+                            if let Some(norm) = p256_normalize_uncompressed_pubkey(&raw) {
+                                let spki_der = p256_spki_der_from_uncompressed(&norm);
+                                trusted_attestation_roots_spki_sha256
+                                    .insert(label.clone(), sha256_bytes(&spki_der));
+                                trusted_attestation_roots_p256.insert(label.clone(), norm);
+                                disk_backed_root_labels.insert(label.clone());
+                            }
+                        }
+                    }
+                    for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
+                        if let Ok(der) = hex::decode(cert_hex.trim()) {
+                            if let Ok(parsed) = parse_x509_der_certificate(&der) {
+                                trusted_attestation_roots_spki_sha256
+                                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                                if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                                    trusted_attestation_roots_p256.insert(label.clone(), pk);
+                                }
+                                trusted_attestation_root_certs_der.insert(label.clone(), der);
+                                disk_backed_root_labels.insert(label.clone());
+                            }
+                        }
+                    }
+                    for ser in &disk_roots.revoked_attestation_serials {
+                        if let Ok(norm) = normalize_attestation_serial_hex(ser) {
+                            revoked_attestation_serials.insert(norm.clone());
+                            disk_backed_revoked_serials.insert(norm);
+                        }
+                    }
+                    if let Some(ref app_id) = disk_roots.expected_apple_app_id {
+                        let clean = app_id.trim();
+                        if !clean.is_empty() {
+                            expected_apple_app_id = Some(clean.to_string());
+                        }
+                    }
+                    None
+                }
+                Ok(None) => None,
+                Err(err) => Some(err),
+            }
+        };
+
+        let max_dev_gen = initial_persisted
+            .paired_devices
+            .values()
+            .map(|d| d.pairing_generation)
+            .max()
+            .unwrap_or(0);
+        let initial_next_pairing_gen = initial_persisted
+            .next_pairing_generation
+            .max(max_dev_gen)
+            .max(initial_persisted.state_version);
+
         let mut consumed_totp_steps = HashSet::new();
         let mut consumed_totp_order = VecDeque::new();
         if let Some(step) = initial_persisted.highest_consumed_totp_step {
@@ -2776,10 +5544,20 @@ impl DeviceMeshHub {
             upstream_endpoint: upstream_endpoint.into(),
             configured_model: configured_model.into(),
             state_version: initial_persisted.state_version,
+            next_pairing_generation: initial_next_pairing_gen,
             identity_load_error,
             persisted_load_error,
+            trusted_roots_load_error,
             paired_devices: initial_persisted.paired_devices,
             trusted_attestation_roots_p256,
+            trusted_attestation_roots_spki_sha256,
+            trusted_attestation_root_certs_der,
+            revoked_attestation_serials,
+            expected_apple_app_id,
+            disk_backed_root_labels,
+            in_memory_root_labels: HashSet::new(),
+            disk_backed_revoked_serials,
+            in_memory_revoked_serials: HashSet::new(),
             highest_consumed_totp_step: initial_persisted.highest_consumed_totp_step,
             consumed_totp_steps,
             consumed_totp_order,
@@ -3000,7 +5778,8 @@ impl DeviceMeshHub {
     }
 
     /// Revoke a paired mobile device under the serialized mesh persistence lock,
-    /// propagating any disk persistence failure BEFORE mutating in-memory state.
+    /// propagating any disk persistence failure BEFORE mutating in-memory state
+    /// and bumping `next_pairing_generation` monotonically (`P0 #2`).
     pub fn try_revoke_device(&self, device_id: &str) -> Result<bool, MeshError> {
         self.check_identity_health()?;
         let target_id = device_id.trim();
@@ -3015,22 +5794,32 @@ impl DeviceMeshHub {
                 )));
             }
             let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
-            if !guard.paired_devices.contains_key(target_id) {
+            let Some(prev_dev) = guard.paired_devices.get(target_id) else {
                 return Ok(false);
-            }
+            };
+            let prev_gen = prev_dev.pairing_generation;
 
             let mut next_devices = guard.paired_devices.clone();
             next_devices.remove(target_id);
             let next_version = base_version.checked_add(1).ok_or_else(|| {
                 MeshError::PersistenceFailed("mesh state_version overflow".to_string())
             })?;
+            let next_gen = guard
+                .next_pairing_generation
+                .max(base_version)
+                .max(prev_gen)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    MeshError::PersistenceFailed("pairing_generation overflow".to_string())
+                })?;
 
             // Persist updated mesh_state.json when file-backed (or initialize it) before committing.
             let mesh_root = hub.ensure_mesh_vault_root()?;
             let snapshot = build_persisted_mesh_snapshot(
                 next_version,
+                next_gen,
                 &next_devices,
-                &guard.trusted_attestation_roots_p256,
+                &guard.snapshot_attestation(),
                 guard.highest_consumed_totp_step,
                 &guard.vault_versions,
                 &guard.vault_digests,
@@ -3039,6 +5828,7 @@ impl DeviceMeshHub {
 
             guard.paired_devices = next_devices;
             guard.state_version = next_version;
+            guard.next_pairing_generation = next_gen;
             Ok(true)
         })
     }
@@ -3046,6 +5836,14 @@ impl DeviceMeshHub {
     /// Revoke a paired mobile device by `device_id`, returning `true` if removed and persisted.
     pub fn revoke_device(&self, device_id: &str) -> bool {
         self.try_revoke_device(device_id).unwrap_or(false)
+    }
+
+    /// Return the current monotonic pairing generation watermark of this [`DeviceMeshHub`].
+    pub fn next_pairing_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|g| g.next_pairing_generation)
+            .unwrap_or(0)
     }
 
     /// Enroll a trusted platform hardware attestation root NIST P-256 public key (`65B` uncompressed,
@@ -3065,6 +5863,8 @@ impl DeviceMeshHub {
         }
         let normalized = p256_normalize_uncompressed_pubkey(root_pubkey)
             .ok_or_else(|| "invalid NIST P-256 attestation root public key".to_string())?;
+        let spki_der = p256_spki_der_from_uncompressed(&normalized);
+        let spki_sha = sha256_bytes(&spki_der);
         let mut guard = self
             .state
             .lock()
@@ -3072,7 +5872,108 @@ impl DeviceMeshHub {
         guard
             .trusted_attestation_roots_p256
             .insert(label.to_string(), normalized);
+        guard
+            .trusted_attestation_roots_spki_sha256
+            .insert(label.to_string(), spki_sha);
+        guard.in_memory_root_labels.insert(label.to_string());
         Ok(normalized)
+    }
+
+    /// Enroll a trusted platform hardware attestation root `SubjectPublicKeyInfo` `SHA-256` pin
+    /// (`32` raw bytes or `64`-character ASCII hex) on this [`DeviceMeshHub`] (`P0 #1`).
+    ///
+    /// Supports ECDSA P-256, ECDSA P-384 (e.g. Apple App Attest Root CA), and RSA 2048..8192
+    /// (e.g. Google Hardware Attestation Root CA / enterprise MDM roots).
+    pub fn register_trusted_attestation_root_spki_sha256(
+        &self,
+        root_label: &str,
+        spki_sha256: impl AsRef<[u8]>,
+    ) -> Result<[u8; 32], String> {
+        let label = root_label.trim();
+        if !validate_slug_id(label, 2, 64) {
+            return Err("invalid attestation root label slug".to_string());
+        }
+        let raw = spki_sha256.as_ref();
+        let pin = if raw.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(raw);
+            arr
+        } else {
+            let as_str = std::str::from_utf8(raw).map_err(|_| {
+                "expected 32-byte digest or 64-char ASCII hex SPKI SHA-256".to_string()
+            })?;
+            hex_decode_exact::<32>(as_str)?
+        };
+        if ct_eq(&pin, &[0u8; 32]) {
+            return Err("all-zero SPKI SHA-256 pin rejected".to_string());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        guard
+            .trusted_attestation_roots_spki_sha256
+            .insert(label.to_string(), pin);
+        guard.in_memory_root_labels.insert(label.to_string());
+        Ok(pin)
+    }
+
+    /// Enroll a trusted X.509 root CA DER certificate on this [`DeviceMeshHub`], registering its
+    /// `SubjectPublicKeyInfo` `SHA-256` pin (plus P-256 point when P-256) and storing the DER certificate.
+    pub fn register_trusted_attestation_root_cert_der(
+        &self,
+        root_label: &str,
+        cert_der: &[u8],
+    ) -> Result<[u8; 32], String> {
+        let label = root_label.trim();
+        if !validate_slug_id(label, 2, 64) {
+            return Err("invalid attestation root label slug".to_string());
+        }
+        let parsed = parse_x509_der_certificate(cert_der)?;
+        if parsed.issuer_raw == parsed.subject_raw
+            && !verify_x509_cert_signature(&parsed, &parsed.public_key)
+        {
+            return Err("X.509 root certificate failed self-signature verification".to_string());
+        }
+        let spki_sha = sha256_bytes(&parsed.spki_raw);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        guard
+            .trusted_attestation_roots_spki_sha256
+            .insert(label.to_string(), spki_sha);
+        if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+            guard
+                .trusted_attestation_roots_p256
+                .insert(label.to_string(), pk);
+        }
+        guard
+            .trusted_attestation_root_certs_der
+            .insert(label.to_string(), cert_der.to_vec());
+        guard.in_memory_root_labels.insert(label.to_string());
+        Ok(spki_sha)
+    }
+
+    /// Remove an enrolled trusted attestation root by `root_label`.
+    pub fn remove_trusted_attestation_root(&self, root_label: &str) -> Result<bool, String> {
+        let label = root_label.trim();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        let r1 = guard.trusted_attestation_roots_p256.remove(label).is_some();
+        let r2 = guard
+            .trusted_attestation_roots_spki_sha256
+            .remove(label)
+            .is_some();
+        let r3 = guard
+            .trusted_attestation_root_certs_der
+            .remove(label)
+            .is_some();
+        guard.in_memory_root_labels.remove(label);
+        guard.disk_backed_root_labels.remove(label);
+        Ok(r1 || r2 || r3)
     }
 
     /// List enrolled trusted hardware attestation P-256 roots (`label -> 130-char uncompressed hex`).
@@ -3086,6 +5987,288 @@ impl DeviceMeshHub {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// List enrolled trusted hardware attestation `SubjectPublicKeyInfo` `SHA-256` roots (`label -> 64-char hex`).
+    pub fn list_trusted_attestation_roots_spki_sha256(&self) -> BTreeMap<String, String> {
+        self.state
+            .lock()
+            .map(|g| {
+                g.trusted_attestation_roots_spki_sha256
+                    .iter()
+                    .map(|(k, v)| (k.clone(), hex::encode(v)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Add a certificate serial number (hex) to `revoked_attestation_serials`, returning its normalized hex.
+    pub fn revoke_attestation_serial(&self, serial_hex: &str) -> Result<String, String> {
+        let norm = normalize_attestation_serial_hex(serial_hex)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        guard.revoked_attestation_serials.insert(norm.clone());
+        guard.in_memory_revoked_serials.insert(norm.clone());
+        Ok(norm)
+    }
+
+    /// Remove a certificate serial number (hex) from `revoked_attestation_serials`.
+    pub fn unrevoke_attestation_serial(&self, serial_hex: &str) -> Result<bool, String> {
+        let norm = normalize_attestation_serial_hex(serial_hex)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        guard.in_memory_revoked_serials.remove(&norm);
+        guard.disk_backed_revoked_serials.remove(&norm);
+        Ok(guard.revoked_attestation_serials.remove(&norm))
+    }
+
+    /// Return the sorted set of revoked X.509 attestation certificate serial numbers (normalized lowercase hex).
+    pub fn list_revoked_attestation_serials(&self) -> BTreeSet<String> {
+        self.state
+            .lock()
+            .map(|g| g.revoked_attestation_serials.clone())
+            .unwrap_or_default()
+    }
+
+    /// Configure or clear the expected Apple App ID (`<TeamID>.<BundleID>`) verified against `authData.rpIdHash`.
+    pub fn set_expected_apple_app_id(&self, app_id: Option<String>) -> Result<(), String> {
+        let cleaned = match app_id {
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else if t.len() > 256 || t.chars().any(char::is_control) {
+                    return Err("invalid expected_apple_app_id".to_string());
+                } else {
+                    Some(t)
+                }
+            }
+            None => None,
+        };
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        guard.expected_apple_app_id = cleaned;
+        Ok(())
+    }
+
+    /// Return the currently configured expected Apple App ID (`<TeamID>.<BundleID>`), if any.
+    pub fn expected_apple_app_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.expected_apple_app_id.clone())
+    }
+
+    /// Onboard trusted hardware attestation roots (and optional revoked serials / Apple App ID)
+    /// from an X.509 `CERTIFICATE` / `PUBLIC KEY` PEM bundle or a JSON trusted-roots manifest (`P0 #1`).
+    pub fn load_trusted_roots_from_pem_or_json(&self, pem_or_json: &str) -> Result<usize, String> {
+        self.load_trusted_roots_from_pem_or_json_with_label(pem_or_json, None)
+    }
+
+    /// Onboard trusted hardware attestation roots from PEM or JSON using an optional `label_prefix`.
+    pub fn load_trusted_roots_from_pem_or_json_with_label(
+        &self,
+        pem_or_json: &str,
+        label_prefix: Option<&str>,
+    ) -> Result<usize, String> {
+        let parsed = parse_trusted_roots_pem_or_json(pem_or_json, label_prefix)?;
+        let mut count = 0usize;
+        for (label, cert_hex) in &parsed.trusted_root_certs_der_hex {
+            let der = hex::decode(cert_hex)
+                .map_err(|e| format!("invalid cert DER hex for '{label}': {e}"))?;
+            self.register_trusted_attestation_root_cert_der(label, &der)?;
+            count += 1;
+        }
+        for (label, pk_hex) in &parsed.trusted_roots_p256_hex {
+            if parsed.trusted_root_certs_der_hex.contains_key(label) {
+                continue;
+            }
+            let raw =
+                hex::decode(pk_hex).map_err(|e| format!("invalid P-256 hex for '{label}': {e}"))?;
+            self.register_trusted_attestation_root_p256(label, &raw)?;
+            count += 1;
+        }
+        for (label, sha_hex) in &parsed.trusted_roots_spki_sha256 {
+            if parsed.trusted_root_certs_der_hex.contains_key(label)
+                || parsed.trusted_roots_p256_hex.contains_key(label)
+            {
+                continue;
+            }
+            self.register_trusted_attestation_root_spki_sha256(label, sha_hex)?;
+            count += 1;
+        }
+        for serial in &parsed.revoked_attestation_serials {
+            self.revoke_attestation_serial(serial)?;
+            count += 1;
+        }
+        if let Some(app_id) = parsed.expected_apple_app_id {
+            self.set_expected_apple_app_id(Some(app_id))?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Export this hub's current enrolled trusted roots and revoked serials as a [`PersistedMeshTrustedRoots`] value.
+    pub fn export_trusted_roots_store(&self) -> Result<PersistedMeshTrustedRoots, MeshError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
+        Ok(PersistedMeshTrustedRoots {
+            schema_version: MESH_TRUSTED_ROOTS_SCHEMA_VERSION,
+            trusted_roots_spki_sha256: guard
+                .trusted_attestation_roots_spki_sha256
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect(),
+            trusted_roots_p256_hex: guard
+                .trusted_attestation_roots_p256
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect(),
+            trusted_root_certs_der_hex: guard
+                .trusted_attestation_root_certs_der
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect(),
+            revoked_attestation_serials: guard.revoked_attestation_serials.clone(),
+            expected_apple_app_id: guard.expected_apple_app_id.clone(),
+        })
+    }
+
+    /// Durably persist this hub's enrolled trusted roots & revoked serials to
+    /// `<project_root>/.selfware/mesh_trusted_roots.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`).
+    pub fn save_trusted_roots_to_disk(&self) -> Result<PathBuf, MeshError> {
+        let store = self.export_trusted_roots_store()?;
+        let path = write_persisted_trusted_roots(&self.project_root, &store)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.trusted_roots_load_error = None;
+            guard.disk_backed_root_labels = store
+                .trusted_roots_spki_sha256
+                .keys()
+                .chain(store.trusted_roots_p256_hex.keys())
+                .chain(store.trusted_root_certs_der_hex.keys())
+                .cloned()
+                .collect();
+            guard.disk_backed_revoked_serials =
+                store.revoked_attestation_serials.into_iter().collect();
+        }
+        Ok(path)
+    }
+
+    /// Refresh `<project_root>/.selfware/mesh_trusted_roots.json` if present on disk, failing closed
+    /// on symlink, hardlink, permission (`mode & 0o077 != 0`), or JSON/X.509 corruption.
+    pub fn refresh_trusted_roots_from_disk_if_present(&self) -> Result<(), MeshError> {
+        let disk_opt = match read_persisted_trusted_roots_if_present(&self.project_root) {
+            Ok(opt) => opt,
+            Err(err) => {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.trusted_roots_load_error = Some(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
+        guard.trusted_roots_load_error = None;
+
+        // Clear previously disk-loaded labels/serials that are not pinned in memory, then re-apply disk store.
+        let prev_disk_labels: Vec<String> = guard.disk_backed_root_labels.drain().collect();
+        for lbl in prev_disk_labels {
+            if !guard.in_memory_root_labels.contains(&lbl) {
+                guard.trusted_attestation_roots_p256.remove(&lbl);
+                guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
+                guard.trusted_attestation_root_certs_der.remove(&lbl);
+            }
+        }
+        let prev_disk_serials: Vec<String> = guard.disk_backed_revoked_serials.drain().collect();
+        for ser in prev_disk_serials {
+            if !guard.in_memory_revoked_serials.contains(&ser) {
+                guard.revoked_attestation_serials.remove(&ser);
+            }
+        }
+
+        if let Some(disk_roots) = disk_opt {
+            for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
+                let pin = hex_decode_exact::<32>(sha_hex).map_err(|e| {
+                    MeshError::PersistenceFailed(format!(
+                        "invalid SPKI SHA-256 for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                    ))
+                })?;
+                guard
+                    .trusted_attestation_roots_spki_sha256
+                    .insert(label.clone(), pin);
+                guard.disk_backed_root_labels.insert(label.clone());
+            }
+            for (label, pk_hex) in &disk_roots.trusted_roots_p256_hex {
+                let raw = hex::decode(pk_hex.trim()).map_err(|e| {
+                    MeshError::PersistenceFailed(format!(
+                        "invalid P-256 hex for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                    ))
+                })?;
+                let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
+                    MeshError::PersistenceFailed(format!(
+                        "off-curve P-256 root '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}"
+                    ))
+                })?;
+                let spki_der = p256_spki_der_from_uncompressed(&norm);
+                guard
+                    .trusted_attestation_roots_spki_sha256
+                    .insert(label.clone(), sha256_bytes(&spki_der));
+                guard
+                    .trusted_attestation_roots_p256
+                    .insert(label.clone(), norm);
+                guard.disk_backed_root_labels.insert(label.clone());
+            }
+            for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
+                let der = hex::decode(cert_hex.trim()).map_err(|e| {
+                    MeshError::PersistenceFailed(format!(
+                        "invalid cert DER hex for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                    ))
+                })?;
+                let parsed = parse_x509_der_certificate(&der).map_err(|e| {
+                    MeshError::PersistenceFailed(format!(
+                        "invalid X.509 cert for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                    ))
+                })?;
+                guard
+                    .trusted_attestation_roots_spki_sha256
+                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                    guard
+                        .trusted_attestation_roots_p256
+                        .insert(label.clone(), pk);
+                }
+                guard
+                    .trusted_attestation_root_certs_der
+                    .insert(label.clone(), der);
+                guard.disk_backed_root_labels.insert(label.clone());
+            }
+            for ser in &disk_roots.revoked_attestation_serials {
+                let norm = normalize_attestation_serial_hex(ser).map_err(|e| {
+                    MeshError::PersistenceFailed(format!(
+                        "invalid revoked serial in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                    ))
+                })?;
+                guard.revoked_attestation_serials.insert(norm.clone());
+                guard.disk_backed_revoked_serials.insert(norm);
+            }
+            if let Some(app_id) = disk_roots.expected_apple_app_id {
+                let t = app_id.trim().to_string();
+                if !t.is_empty() {
+                    guard.expected_apple_app_id = Some(t);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Unverified manual attestation override helper.
@@ -3710,6 +6893,561 @@ fn read_persisted_mesh_state_from_dir(
     Ok(Some(parsed))
 }
 
+fn sanitize_root_label_slug(
+    raw: &str,
+    fallback_hex: &str,
+    idx: usize,
+    total: usize,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let short = &fallback_hex[..fallback_hex.len().min(12)];
+        return Ok(format!("pem_root_{short}"));
+    }
+    let candidate = if total > 1 {
+        format!("{trimmed}_{}", idx + 1)
+    } else {
+        trimmed.to_string()
+    };
+    if !validate_slug_id(&candidate, 2, 64) {
+        return Err(format!("invalid attestation root label slug '{candidate}'"));
+    }
+    Ok(candidate)
+}
+
+/// Parse a PEM bundle (`CERTIFICATE` / `PUBLIC KEY`) or JSON trusted-roots manifest into a
+/// validated [`PersistedMeshTrustedRoots`] structure without mutating disk.
+pub fn parse_trusted_roots_pem_or_json(
+    pem_or_json: &str,
+    label_prefix: Option<&str>,
+) -> Result<PersistedMeshTrustedRoots, String> {
+    let trimmed = pem_or_json.trim();
+    if trimmed.is_empty() {
+        return Err("empty PEM or JSON trusted roots input".to_string());
+    }
+    let mut store = PersistedMeshTrustedRoots::default();
+
+    if trimmed.contains("-----BEGIN ") {
+        if trimmed.contains("PRIVATE KEY-----") {
+            return Err(
+                "refusing private key PEM block in trusted attestation root onboarding".to_string(),
+            );
+        }
+        let mut blocks: Vec<(&str, String)> = Vec::new();
+        let mut rest = trimmed;
+        while let Some(begin_pos) = rest.find("-----BEGIN ") {
+            let after_begin = &rest[begin_pos + "-----BEGIN ".len()..];
+            let Some(hdr_end) = after_begin.find("-----") else {
+                return Err("malformed PEM BEGIN header".to_string());
+            };
+            let kind = after_begin[..hdr_end].trim();
+            let body_start = &after_begin[hdr_end + 5..];
+            let end_marker = format!("-----END {kind}-----");
+            let Some(end_pos) = body_start.find(&end_marker) else {
+                return Err(format!("missing PEM footer '{end_marker}'"));
+            };
+            let b64_body = body_start[..end_pos].trim().to_string();
+            blocks.push((kind, b64_body));
+            rest = &body_start[end_pos + end_marker.len()..];
+        }
+        if blocks.is_empty() {
+            return Err("no PEM blocks found".to_string());
+        }
+        let total = blocks.len();
+        let prefix = label_prefix.unwrap_or("");
+        for (idx, (kind, b64)) in blocks.into_iter().enumerate() {
+            let der = base64_decode_flexible(&b64)
+                .map_err(|e| format!("invalid base64 in PEM block[{idx}] ({kind}): {e}"))?;
+            match kind {
+                "CERTIFICATE" => {
+                    let cert = parse_x509_der_certificate(&der)
+                        .map_err(|e| format!("invalid X.509 CERTIFICATE PEM block[{idx}]: {e}"))?;
+                    if cert.issuer_raw == cert.subject_raw
+                        && !verify_x509_cert_signature(&cert, &cert.public_key)
+                    {
+                        return Err(format!(
+                            "X.509 CERTIFICATE PEM block[{idx}] failed self-signature verification"
+                        ));
+                    }
+                    let spki_sha_hex = sha256_hex(&cert.spki_raw);
+                    let label = sanitize_root_label_slug(prefix, &spki_sha_hex, idx, total)?;
+                    store
+                        .trusted_roots_spki_sha256
+                        .insert(label.clone(), spki_sha_hex);
+                    if let X509SubjectPublicKey::EcP256(pk) = cert.public_key {
+                        store
+                            .trusted_roots_p256_hex
+                            .insert(label.clone(), hex::encode(pk));
+                    }
+                    store
+                        .trusted_root_certs_der_hex
+                        .insert(label, hex::encode(&der));
+                }
+                "PUBLIC KEY" => {
+                    let (spki_raw, parsed_pk, tail) = parse_x509_spki_der(&der)
+                        .map_err(|e| format!("invalid SPKI PUBLIC KEY PEM block[{idx}]: {e}"))?;
+                    if !tail.is_empty() {
+                        return Err(format!(
+                            "trailing bytes after SPKI PUBLIC KEY PEM block[{idx}]"
+                        ));
+                    }
+                    let spki_sha_hex = sha256_hex(spki_raw);
+                    let label = sanitize_root_label_slug(prefix, &spki_sha_hex, idx, total)?;
+                    store
+                        .trusted_roots_spki_sha256
+                        .insert(label.clone(), spki_sha_hex);
+                    if let X509SubjectPublicKey::EcP256(pk) = parsed_pk {
+                        store.trusted_roots_p256_hex.insert(label, hex::encode(pk));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported PEM block type '{other}' (expected CERTIFICATE or PUBLIC KEY)"
+                    ));
+                }
+            }
+        }
+        return Ok(store);
+    }
+
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid trusted roots JSON or PEM: {e}"))?;
+
+    fn ingest_entry_obj(
+        store: &mut PersistedMeshTrustedRoots,
+        label: &str,
+        entry: &serde_json::Map<String, Value>,
+    ) -> Result<(), String> {
+        let lbl = label.trim();
+        if !validate_slug_id(lbl, 2, 64) {
+            return Err(format!("invalid attestation root label slug '{lbl}'"));
+        }
+        let mut matched = false;
+        if let Some(pem_s) = entry.get("pem").and_then(Value::as_str) {
+            let sub = parse_trusted_roots_pem_or_json(pem_s, Some(lbl))?;
+            store
+                .trusted_roots_spki_sha256
+                .extend(sub.trusted_roots_spki_sha256);
+            store
+                .trusted_roots_p256_hex
+                .extend(sub.trusted_roots_p256_hex);
+            store
+                .trusted_root_certs_der_hex
+                .extend(sub.trusted_root_certs_der_hex);
+            matched = true;
+        }
+        if let Some(cert_hex) = entry.get("cert_der_hex").and_then(Value::as_str) {
+            let der = hex::decode(cert_hex.trim())
+                .map_err(|e| format!("invalid cert_der_hex for '{lbl}': {e}"))?;
+            let cert = parse_x509_der_certificate(&der)
+                .map_err(|e| format!("invalid X.509 cert_der_hex for '{lbl}': {e}"))?;
+            store
+                .trusted_roots_spki_sha256
+                .insert(lbl.to_string(), sha256_hex(&cert.spki_raw));
+            if let X509SubjectPublicKey::EcP256(pk) = cert.public_key {
+                store
+                    .trusted_roots_p256_hex
+                    .insert(lbl.to_string(), hex::encode(pk));
+            }
+            store
+                .trusted_root_certs_der_hex
+                .insert(lbl.to_string(), hex::encode(&der));
+            matched = true;
+        }
+        if let Some(p256_hex) = entry
+            .get("p256_pubkey_hex")
+            .or_else(|| entry.get("pubkey_hex"))
+            .and_then(Value::as_str)
+        {
+            let raw = hex::decode(p256_hex.trim())
+                .map_err(|e| format!("invalid p256_pubkey_hex for '{lbl}': {e}"))?;
+            let norm = p256_normalize_uncompressed_pubkey(&raw)
+                .ok_or_else(|| format!("off-curve P-256 root key for '{lbl}'"))?;
+            let spki = p256_spki_der_from_uncompressed(&norm);
+            store
+                .trusted_roots_spki_sha256
+                .insert(lbl.to_string(), sha256_hex(&spki));
+            store
+                .trusted_roots_p256_hex
+                .insert(lbl.to_string(), hex::encode(norm));
+            matched = true;
+        }
+        if let Some(spki_hex) = entry
+            .get("spki_sha256")
+            .or_else(|| entry.get("spki_sha256_hex"))
+            .and_then(Value::as_str)
+        {
+            let pin = hex_decode_exact::<32>(spki_hex)?;
+            if ct_eq(&pin, &[0u8; 32]) {
+                return Err(format!("all-zero SPKI SHA-256 rejected for '{lbl}'"));
+            }
+            store
+                .trusted_roots_spki_sha256
+                .insert(lbl.to_string(), hex::encode(pin));
+            matched = true;
+        }
+        if !matched {
+            return Err(format!(
+                "root object '{lbl}' missing pem, cert_der_hex, p256_pubkey_hex, or spki_sha256"
+            ));
+        }
+        Ok(())
+    }
+
+    if let Some(arr) = val.as_array() {
+        if arr.is_empty() {
+            return Err("trusted roots JSON array must not be empty".to_string());
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return Err(format!("roots[{idx}] must be a JSON object"));
+            };
+            let lbl = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("roots[{idx}] missing 'label'"))?;
+            ingest_entry_obj(&mut store, lbl, obj)?;
+        }
+        return Ok(store);
+    }
+
+    let Some(obj) = val.as_object() else {
+        return Err("trusted roots JSON must be an object or array".to_string());
+    };
+    if let Some(sv) = obj.get("schema_version").and_then(Value::as_u64) {
+        if sv != u64::from(MESH_TRUSTED_ROOTS_SCHEMA_VERSION) {
+            return Err(format!(
+                "unsupported mesh_trusted_roots schema_version {sv} (expected {MESH_TRUSTED_ROOTS_SCHEMA_VERSION})"
+            ));
+        }
+    }
+    let mut loaded_any = false;
+    if let Some(spki_map) = obj
+        .get("trusted_roots_spki_sha256")
+        .and_then(Value::as_object)
+    {
+        for (lbl, v) in spki_map {
+            if !validate_slug_id(lbl, 2, 64) {
+                return Err(format!("invalid attestation root label slug '{lbl}'"));
+            }
+            let hex_s = v
+                .as_str()
+                .ok_or_else(|| format!("trusted_roots_spki_sha256['{lbl}'] must be string"))?;
+            let pin = hex_decode_exact::<32>(hex_s)?;
+            if ct_eq(&pin, &[0u8; 32]) {
+                return Err(format!("all-zero SPKI SHA-256 rejected for '{lbl}'"));
+            }
+            store
+                .trusted_roots_spki_sha256
+                .insert(lbl.clone(), hex::encode(pin));
+            loaded_any = true;
+        }
+    }
+    if let Some(p256_map) = obj.get("trusted_roots_p256_hex").and_then(Value::as_object) {
+        for (lbl, v) in p256_map {
+            if !validate_slug_id(lbl, 2, 64) {
+                return Err(format!("invalid attestation root label slug '{lbl}'"));
+            }
+            let hex_s = v
+                .as_str()
+                .ok_or_else(|| format!("trusted_roots_p256_hex['{lbl}'] must be string"))?;
+            let raw = hex::decode(hex_s.trim())
+                .map_err(|e| format!("invalid hex in trusted_roots_p256_hex['{lbl}']: {e}"))?;
+            let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
+                format!("off-curve P-256 root in trusted_roots_p256_hex['{lbl}']")
+            })?;
+            let spki = p256_spki_der_from_uncompressed(&norm);
+            store
+                .trusted_roots_spki_sha256
+                .insert(lbl.clone(), sha256_hex(&spki));
+            store
+                .trusted_roots_p256_hex
+                .insert(lbl.clone(), hex::encode(norm));
+            loaded_any = true;
+        }
+    }
+    if let Some(certs_map) = obj
+        .get("trusted_root_certs_der_hex")
+        .and_then(Value::as_object)
+    {
+        for (lbl, v) in certs_map {
+            if !validate_slug_id(lbl, 2, 64) {
+                return Err(format!("invalid attestation root label slug '{lbl}'"));
+            }
+            let hex_s = v
+                .as_str()
+                .ok_or_else(|| format!("trusted_root_certs_der_hex['{lbl}'] must be string"))?;
+            let der = hex::decode(hex_s.trim())
+                .map_err(|e| format!("invalid hex in trusted_root_certs_der_hex['{lbl}']: {e}"))?;
+            let cert = parse_x509_der_certificate(&der).map_err(|e| {
+                format!("invalid X.509 cert in trusted_root_certs_der_hex['{lbl}']: {e}")
+            })?;
+            store
+                .trusted_roots_spki_sha256
+                .insert(lbl.clone(), sha256_hex(&cert.spki_raw));
+            if let X509SubjectPublicKey::EcP256(pk) = cert.public_key {
+                store
+                    .trusted_roots_p256_hex
+                    .insert(lbl.clone(), hex::encode(pk));
+            }
+            store
+                .trusted_root_certs_der_hex
+                .insert(lbl.clone(), hex::encode(&der));
+            loaded_any = true;
+        }
+    }
+    if let Some(pem_map) = obj.get("trusted_root_certs_pem").and_then(Value::as_object) {
+        for (lbl, v) in pem_map {
+            let pem_s = v
+                .as_str()
+                .ok_or_else(|| format!("trusted_root_certs_pem['{lbl}'] must be string"))?;
+            let sub = parse_trusted_roots_pem_or_json(pem_s, Some(lbl))?;
+            store
+                .trusted_roots_spki_sha256
+                .extend(sub.trusted_roots_spki_sha256);
+            store
+                .trusted_roots_p256_hex
+                .extend(sub.trusted_roots_p256_hex);
+            store
+                .trusted_root_certs_der_hex
+                .extend(sub.trusted_root_certs_der_hex);
+            loaded_any = true;
+        }
+    }
+    if let Some(roots_arr) = obj.get("roots").and_then(Value::as_array) {
+        for (idx, item) in roots_arr.iter().enumerate() {
+            let Some(r_obj) = item.as_object() else {
+                return Err(format!("roots[{idx}] must be an object"));
+            };
+            let lbl = r_obj
+                .get("label")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("roots[{idx}] missing 'label'"))?;
+            ingest_entry_obj(&mut store, lbl, r_obj)?;
+            loaded_any = true;
+        }
+    }
+    if let Some(rev_arr) = obj
+        .get("revoked_attestation_serials")
+        .and_then(Value::as_array)
+    {
+        for item in rev_arr {
+            let s = item.as_str().ok_or_else(|| {
+                "revoked_attestation_serials items must be hex strings".to_string()
+            })?;
+            let norm = normalize_attestation_serial_hex(s)?;
+            store.revoked_attestation_serials.insert(norm);
+            loaded_any = true;
+        }
+    }
+    if let Some(app_id_val) = obj.get("expected_apple_app_id") {
+        if !app_id_val.is_null() {
+            let s = app_id_val
+                .as_str()
+                .ok_or_else(|| "expected_apple_app_id must be a string or null".to_string())?
+                .trim();
+            if !s.is_empty() {
+                if s.len() > 256 || s.chars().any(char::is_control) {
+                    return Err("invalid expected_apple_app_id".to_string());
+                }
+                store.expected_apple_app_id = Some(s.to_string());
+                loaded_any = true;
+            }
+        }
+    }
+    if !loaded_any
+        && !obj.contains_key("trusted_roots_spki_sha256")
+        && !obj.contains_key("trusted_roots_p256_hex")
+        && !obj.contains_key("revoked_attestation_serials")
+    {
+        return Err(
+            "trusted roots JSON contained no recognized roots or serial fields".to_string(),
+        );
+    }
+    Ok(store)
+}
+
+/// Read and validate `<project_root>/.selfware/mesh_trusted_roots.json` via `O_NOFOLLOW` if present.
+pub fn read_persisted_trusted_roots_if_present(
+    project_root: &Path,
+) -> Result<Option<PersistedMeshTrustedRoots>, MeshError> {
+    let dot_selfware = project_root.join(".selfware");
+    match fs::symlink_metadata(project_root) {
+        Ok(sym) => {
+            if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
+                return Err(MeshError::SafetyRejected {
+                    code: "trusted_roots_storage_rejected",
+                    detail: format!(
+                        "refusing symlinked or non-directory project_root '{}'",
+                        project_root.display()
+                    ),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(MeshError::PersistenceFailed(format!(
+                "failed inspecting project_root '{}': {e}",
+                project_root.display()
+            )));
+        }
+    }
+    validate_no_symlink_ancestors(&dot_selfware)?;
+    if !check_existing_dir_no_symlink(&dot_selfware)? {
+        return Ok(None);
+    }
+    let roots_path = dot_selfware.join(MESH_TRUSTED_ROOTS_FILENAME);
+    match fs::symlink_metadata(&roots_path) {
+        Ok(sym) => {
+            if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+                return Err(MeshError::SafetyRejected {
+                    code: "trusted_roots_storage_rejected",
+                    detail: format!(
+                        "refusing symlinked or non-regular trusted roots store '{}'",
+                        roots_path.display()
+                    ),
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if sym.nlink() != 1 || sym.uid() != unsafe { libc::geteuid() } {
+                    return Err(MeshError::SafetyRejected {
+                        code: "trusted_roots_storage_rejected",
+                        detail: format!(
+                            "refusing hardlinked or foreign-owned trusted roots store '{}'",
+                            roots_path.display()
+                        ),
+                    });
+                }
+                if (sym.mode() & 0o077) != 0 {
+                    return Err(MeshError::SafetyRejected {
+                        code: "trusted_roots_permissions_rejected",
+                        detail: format!(
+                            "refusing group/world-accessible trusted roots store '{}' (mode {:04o}; expected 0600)",
+                            roots_path.display(),
+                            sym.mode() & 0o777
+                        ),
+                    });
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(MeshError::PersistenceFailed(format!(
+                "failed inspecting trusted roots store '{}': {e}",
+                roots_path.display()
+            )));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&roots_path).map_err(|e| {
+        MeshError::PersistenceFailed(format!(
+            "failed opening trusted roots store '{}': {e}",
+            roots_path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        MeshError::PersistenceFailed(format!(
+            "failed stating trusted roots store '{}': {e}",
+            roots_path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(MeshError::SafetyRejected {
+            code: "trusted_roots_storage_rejected",
+            detail: format!(
+                "refusing non-regular trusted roots store '{}'",
+                roots_path.display()
+            ),
+        });
+    }
+    if meta.len() > MAX_MESH_TRUSTED_ROOTS_FILE_BYTES {
+        return Err(MeshError::PersistenceFailed(format!(
+            "trusted roots store '{}' exceeds {} byte limit",
+            roots_path.display(),
+            MAX_MESH_TRUSTED_ROOTS_FILE_BYTES
+        )));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MESH_TRUSTED_ROOTS_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            MeshError::PersistenceFailed(format!(
+                "failed reading trusted roots store '{}': {e}",
+                roots_path.display()
+            ))
+        })?;
+    if buf.len() as u64 > MAX_MESH_TRUSTED_ROOTS_FILE_BYTES {
+        return Err(MeshError::PersistenceFailed(format!(
+            "trusted roots store '{}' grew past {} byte limit",
+            roots_path.display(),
+            MAX_MESH_TRUSTED_ROOTS_FILE_BYTES
+        )));
+    }
+    let raw_str = std::str::from_utf8(&buf).map_err(|e| {
+        MeshError::PersistenceFailed(format!(
+            "invalid UTF-8 in trusted roots store '{}': {e}",
+            roots_path.display()
+        ))
+    })?;
+    let parsed = parse_trusted_roots_pem_or_json(raw_str, None).map_err(|e| {
+        MeshError::PersistenceFailed(format!(
+            "corrupt trusted roots store '{}': {e}",
+            roots_path.display()
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+/// Atomically persist `<project_root>/.selfware/mesh_trusted_roots.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`).
+pub fn write_persisted_trusted_roots(
+    project_root: &Path,
+    store: &PersistedMeshTrustedRoots,
+) -> Result<PathBuf, MeshError> {
+    let dot_selfware = project_root.join(".selfware");
+    validate_no_symlink_ancestors(&dot_selfware)?;
+    match fs::symlink_metadata(project_root) {
+        Ok(sym) => {
+            if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
+                return Err(MeshError::SafetyRejected {
+                    code: "trusted_roots_storage_rejected",
+                    detail: format!(
+                        "refusing symlinked or non-directory project_root '{}'",
+                        project_root.display()
+                    ),
+                });
+            }
+        }
+        Err(e) => {
+            return Err(MeshError::PersistenceFailed(format!(
+                "project_root '{}' unavailable: {e}",
+                project_root.display()
+            )));
+        }
+    }
+    let proc_lock = process_mesh_op_lock(project_root)?;
+    let _proc_guard = proc_lock
+        .lock()
+        .map_err(|_| MeshError::LockPoisoned("mesh operation lock poisoned".to_string()))?;
+    ensure_no_symlink_dir(&dot_selfware)?;
+    #[cfg(unix)]
+    let _flock_guard = acquire_mesh_flock_named(&dot_selfware, MESH_TRUSTED_ROOTS_LOCK_FILENAME)?;
+
+    let mut bytes = serde_json::to_vec_pretty(store).map_err(|e| {
+        MeshError::PersistenceFailed(format!("failed serializing mesh_trusted_roots.json: {e}"))
+    })?;
+    bytes.push(b'\n');
+    atomic_write_regular_file(&dot_selfware, MESH_TRUSTED_ROOTS_FILENAME, &bytes)
+}
+
 fn persist_mesh_state_file(
     mesh_vault_dir: &Path,
     state: &PersistedMeshState,
@@ -3723,8 +7461,9 @@ fn persist_mesh_state_file(
 
 fn build_persisted_mesh_snapshot(
     state_version: u64,
+    next_pairing_generation: u64,
     paired_devices: &BTreeMap<String, PairedDevice>,
-    trusted_roots: &BTreeMap<String, [u8; 65]>,
+    attest: &PersistedAttestationSnapshot,
     highest_consumed_totp_step: Option<u64>,
     vault_versions: &BTreeMap<(String, String, String), u64>,
     vault_digests: &BTreeMap<(String, String, String), String>,
@@ -3742,15 +7481,31 @@ fn build_persisted_mesh_snapshot(
                 .unwrap_or_default(),
         })
         .collect();
-    let trusted_attestation_roots_p256_hex = trusted_roots
+    let trusted_attestation_roots_p256_hex = attest
+        .roots_p256
+        .iter()
+        .map(|(k, v)| (k.clone(), hex::encode(v)))
+        .collect();
+    let trusted_attestation_roots_spki_sha256_hex = attest
+        .roots_spki_sha256
+        .iter()
+        .map(|(k, v)| (k.clone(), hex::encode(v)))
+        .collect();
+    let trusted_attestation_root_certs_der_hex = attest
+        .root_certs_der
         .iter()
         .map(|(k, v)| (k.clone(), hex::encode(v)))
         .collect();
     PersistedMeshState {
         schema_version: MESH_STATE_SCHEMA_VERSION,
         state_version,
+        next_pairing_generation,
         paired_devices: paired_devices.clone(),
         trusted_attestation_roots_p256_hex,
+        trusted_attestation_roots_spki_sha256_hex,
+        trusted_attestation_root_certs_der_hex,
+        revoked_attestation_serials: attest.revoked_serials.clone(),
+        expected_apple_app_id: attest.expected_apple_app_id.clone(),
         highest_consumed_totp_step,
         vault_slots,
     }
@@ -3794,13 +7549,63 @@ fn reconcile_monotonic_disk_state(
     // Advance in-memory view if another locked writer on the same workspace committed a newer generation.
     if disk.state_version > guard.state_version {
         guard.paired_devices = disk.paired_devices.clone();
+        let max_dev_gen = guard
+            .paired_devices
+            .values()
+            .map(|d| d.pairing_generation)
+            .max()
+            .unwrap_or(0);
+        guard.next_pairing_generation = guard
+            .next_pairing_generation
+            .max(disk.next_pairing_generation)
+            .max(max_dev_gen)
+            .max(disk.state_version);
         for (label, pk_hex) in &disk.trusted_attestation_roots_p256_hex {
             if let Ok(raw) = hex::decode(pk_hex.trim()) {
                 if let Some(norm) = p256_normalize_uncompressed_pubkey(&raw) {
+                    let spki_der = p256_spki_der_from_uncompressed(&norm);
+                    guard
+                        .trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&spki_der));
                     guard
                         .trusted_attestation_roots_p256
                         .insert(label.clone(), norm);
                 }
+            }
+        }
+        for (label, sha_hex) in &disk.trusted_attestation_roots_spki_sha256_hex {
+            if let Ok(pin) = hex_decode_exact::<32>(sha_hex) {
+                guard
+                    .trusted_attestation_roots_spki_sha256
+                    .insert(label.clone(), pin);
+            }
+        }
+        for (label, cert_hex) in &disk.trusted_attestation_root_certs_der_hex {
+            if let Ok(der) = hex::decode(cert_hex.trim()) {
+                if let Ok(parsed) = parse_x509_der_certificate(&der) {
+                    guard
+                        .trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                    if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                        guard
+                            .trusted_attestation_roots_p256
+                            .insert(label.clone(), pk);
+                    }
+                    guard
+                        .trusted_attestation_root_certs_der
+                        .insert(label.clone(), der);
+                }
+            }
+        }
+        for ser in &disk.revoked_attestation_serials {
+            if let Ok(norm) = normalize_attestation_serial_hex(ser) {
+                guard.revoked_attestation_serials.insert(norm);
+            }
+        }
+        if let Some(ref app_id) = disk.expected_apple_app_id {
+            let t = app_id.trim();
+            if !t.is_empty() {
+                guard.expected_apple_app_id = Some(t.to_string());
             }
         }
         if let Some(disk_step) = disk.highest_consumed_totp_step {
@@ -4520,12 +8325,18 @@ async fn pair_handler(
         ));
     }
 
-    // P0 #1: Verify cryptographic P-256 hardware biometric attestation envelope when supplied,
-    // or record unattested legacy biometric keys with `biometric_hardware_attested = false`!
+    // P0 #1: Refresh `<project_root>/.selfware/mesh_trusted_roots.json` (fail closed if corrupt/symlinked)
+    // and verify platform hardware biometric attestation envelope against enrolled roots & serial blocklist!
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(MeshError::into_api_error)?;
+
     struct VerifiedPairBiometric {
         legacy_ed25519_pk: Option<[u8; 32]>,
         p256_uncompressed_pk: Option<[u8; 65]>,
         attestation_root_p256: Option<[u8; 65]>,
+        attestation_root_spki_sha256: Option<[u8; 32]>,
+        attestation_format: Option<String>,
+        chain_serials_hex: Vec<String>,
         provenance: Option<String>,
         hardware_attested: bool,
     }
@@ -4533,8 +8344,54 @@ async fn pair_handler(
     let pair_bio: VerifiedPairBiometric = if let Some(ref attest_env) =
         body.biometric_hardware_attestation
     {
-        let (bio_p256, root_p256, canonical_prov) = attest_env
-            .verify_for_device(device_id, &platform)
+        let (roots_p256_vec, roots_spki_vec, root_certs_vec, revoked_set, expected_rp_hash) = {
+            let guard = hub.state.lock().map_err(|_| {
+                mesh_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lock_poisoned",
+                    "mesh lock poisoned",
+                )
+            })?;
+            if let Some(ref err) = guard.trusted_roots_load_error {
+                return Err(err.clone().into_api_error());
+            }
+            let rp_hash = guard
+                .expected_apple_app_id
+                .as_deref()
+                .map(|id| sha256_bytes(id.trim().as_bytes()));
+            (
+                guard
+                    .trusted_attestation_roots_p256
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                guard
+                    .trusted_attestation_roots_spki_sha256
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                guard
+                    .trusted_attestation_root_certs_der
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                guard.revoked_attestation_serials.clone(),
+                rp_hash,
+            )
+        };
+
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: (now_ms / 1000) as i64,
+            trusted_roots_p256: &roots_p256_vec,
+            trusted_roots_spki_sha256: &roots_spki_vec,
+            trusted_root_certs_der: &root_certs_vec,
+            require_enrolled_root: true,
+            revoked_serials: &revoked_set,
+            expected_apple_rp_id_hash: expected_rp_hash,
+        };
+
+        let verified = attest_env
+            .verify_for_device_with_policy(device_id, &platform, &policy)
             .map_err(|e| {
                 mesh_error(
                     StatusCode::FORBIDDEN,
@@ -4542,6 +8399,7 @@ async fn pair_handler(
                     e,
                 )
             })?;
+        let bio_p256 = verified.biometric_p256_uncompressed;
 
         if let Some(raw_top_bio) = body
             .biometric_pubkey_hex
@@ -4621,8 +8479,11 @@ async fn pair_handler(
         VerifiedPairBiometric {
             legacy_ed25519_pk: None,
             p256_uncompressed_pk: Some(bio_p256),
-            attestation_root_p256: Some(root_p256),
-            provenance: Some(canonical_prov.to_string()),
+            attestation_root_p256: verified.root_p256_uncompressed,
+            attestation_root_spki_sha256: Some(verified.root_spki_sha256),
+            attestation_format: Some(verified.attestation_format.to_string()),
+            chain_serials_hex: verified.chain_serials_hex,
+            provenance: Some(verified.canonical_provenance.to_string()),
             hardware_attested: true,
         }
     } else if let Some(raw_bio_hex) = body
@@ -4685,6 +8546,9 @@ async fn pair_handler(
             legacy_ed25519_pk: Some(bio_pk),
             p256_uncompressed_pk: None,
             attestation_root_p256: None,
+            attestation_root_spki_sha256: None,
+            attestation_format: None,
+            chain_serials_hex: Vec::new(),
             provenance: None,
             hardware_attested: false,
         }
@@ -4693,34 +8557,13 @@ async fn pair_handler(
             legacy_ed25519_pk: None,
             p256_uncompressed_pk: None,
             attestation_root_p256: None,
+            attestation_root_spki_sha256: None,
+            attestation_format: None,
+            chain_serials_hex: Vec::new(),
             provenance: None,
             hardware_attested: false,
         }
     };
-
-    // Enforce trusted hardware attestation root membership BEFORE persisting pairing!
-    if let Some(root_p256) = pair_bio.attestation_root_p256 {
-        let root_trusted = {
-            let guard = hub.state.lock().map_err(|_| {
-                mesh_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "lock_poisoned",
-                    "mesh lock poisoned",
-                )
-            })?;
-            guard
-                .trusted_attestation_roots_p256
-                .values()
-                .any(|trusted| ct_eq(trusted, &root_p256))
-        };
-        if !root_trusted {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_hardware_attestation_required",
-                "attestation_root_pubkey_hex is not enrolled in DeviceMeshHub trusted hardware attestation roots",
-            ));
-        }
-    }
 
     let req_bytes = serde_json::to_vec(&body)
         .map(|v| v.len() as u64)
@@ -4742,6 +8585,41 @@ async fn pair_handler(
                     )));
                 }
                 let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
+
+                // Re-verify root membership & serial non-revocation inside exclusive lock!
+                if pair_bio.hardware_attested {
+                    for ser in &pair_bio.chain_serials_hex {
+                        if guard.revoked_attestation_serials.contains(ser) {
+                            return Err(MeshError::SafetyRejected {
+                                code: "biometric_hardware_attestation_required",
+                                detail: format!(
+                                    "attestation certificate serial '{ser}' is revoked"
+                                ),
+                            });
+                        }
+                    }
+                    let root_still_trusted = pair_bio
+                        .attestation_root_spki_sha256
+                        .is_some_and(|pin| {
+                            guard
+                                .trusted_attestation_roots_spki_sha256
+                                .values()
+                                .any(|t| ct_eq(t, &pin))
+                        })
+                        || pair_bio.attestation_root_p256.is_some_and(|rpk| {
+                            guard
+                                .trusted_attestation_roots_p256
+                                .values()
+                                .any(|t| ct_eq(t, &rpk))
+                        });
+                    if !root_still_trusted {
+                        return Err(MeshError::SafetyRejected {
+                            code: "biometric_hardware_attestation_required",
+                            detail: "attestation root is not enrolled in DeviceMeshHub trusted hardware attestation roots".to_string(),
+                        });
+                    }
+                }
+
                 if is_totp_step_already_consumed(&guard, matched_step) {
                     guard.totp_replay_blocks = guard.totp_replay_blocks.saturating_add(1);
                     return Err(MeshError::Conflict {
@@ -4755,9 +8633,14 @@ async fn pair_handler(
                     .p256_uncompressed_pk
                     .map(|_| BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string());
                 let mut effective_bio_prov = pair_bio.provenance.clone();
+                let mut effective_bio_fmt = pair_bio.attestation_format.clone();
                 let mut effective_bio_root_hex = pair_bio.attestation_root_p256.map(hex::encode);
+                let mut effective_bio_root_spki_hex =
+                    pair_bio.attestation_root_spki_sha256.map(hex::encode);
                 let mut effective_bio_attested = pair_bio.hardware_attested;
+                let mut prev_pairing_gen = 0u64;
                 if let Some(existing) = guard.paired_devices.get(&device_id_owned) {
+                    prev_pairing_gen = existing.pairing_generation;
                     if !ct_eq(&existing.ed25519_public_key, &device_pk) {
                         return Err(MeshError::Conflict {
                             code: "device_key_pin_mismatch",
@@ -4793,10 +8676,21 @@ async fn pair_handler(
                         effective_p256_pk = existing.biometric_p256_public_key.clone();
                         effective_bio_alg = existing.biometric_key_algorithm.clone();
                         effective_bio_prov = existing.biometric_key_provenance.clone();
+                        effective_bio_fmt = existing.biometric_attestation_format.clone();
                         effective_bio_root_hex = existing.biometric_attestation_root_hex.clone();
+                        effective_bio_root_spki_hex =
+                            existing.biometric_attestation_root_spki_sha256_hex.clone();
                         effective_bio_attested = existing.biometric_hardware_attested;
                     }
                 }
+                let next_pairing_gen = guard
+                    .next_pairing_generation
+                    .max(base_version)
+                    .max(prev_pairing_gen)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        MeshError::PersistenceFailed("pairing_generation overflow".to_string())
+                    })?;
                 let effective_bio_hex = effective_p256_pk
                     .as_ref()
                     .map(hex::encode)
@@ -4806,6 +8700,8 @@ async fn pair_handler(
                     device_id: device_id_owned.clone(),
                     device_name,
                     platform,
+                    pairing_generation: next_pairing_gen,
+                    revoked: false,
                     ed25519_public_key: device_pk,
                     public_key_hex: pk_hex_for_pair,
                     fingerprint_hex,
@@ -4814,7 +8710,9 @@ async fn pair_handler(
                     biometric_public_key_hex: effective_bio_hex,
                     biometric_key_algorithm: effective_bio_alg,
                     biometric_key_provenance: effective_bio_prov,
+                    biometric_attestation_format: effective_bio_fmt,
                     biometric_attestation_root_hex: effective_bio_root_hex,
+                    biometric_attestation_root_spki_sha256_hex: effective_bio_root_spki_hex,
                     biometric_hardware_attested: effective_bio_attested,
                     paired_at_ms: now_ms,
                     last_seen_ms: now_ms,
@@ -4833,8 +8731,9 @@ async fn pair_handler(
                 );
                 let snapshot = build_persisted_mesh_snapshot(
                     next_version,
+                    next_pairing_gen,
                     &next_devices,
-                    &guard.trusted_attestation_roots_p256,
+                    &guard.snapshot_attestation(),
                     next_highest_totp,
                     &guard.vault_versions,
                     &guard.vault_digests,
@@ -4846,6 +8745,7 @@ async fn pair_handler(
                 commit_consumed_totp_step(&mut guard, matched_step);
                 guard.paired_devices = next_devices;
                 guard.state_version = next_version;
+                guard.next_pairing_generation = next_pairing_gen;
                 guard.lan_bytes_received = guard.lan_bytes_received.saturating_add(req_bytes);
                 let tier = classify_endpoint_privacy_tier(&guard.upstream_endpoint);
                 Ok((record, tier, next_version))
@@ -4867,6 +8767,7 @@ async fn pair_handler(
         "status": "paired",
         "hub_id": hub.hub_id(),
         "device_id": paired.device_id,
+        "pairing_generation": paired.pairing_generation,
         "device_fingerprint_hex": paired.fingerprint_hex,
         "desktop_public_key_hex": hub.desktop_public_key_hex(),
         "desktop_fingerprint_hex": hub.desktop_fingerprint_hex(),
@@ -5049,6 +8950,13 @@ async fn offload_handler(
                 "device_id is not paired with this desktop mesh hub",
             ));
         };
+        if device.revoked {
+            return Err(mesh_error(
+                StatusCode::UNAUTHORIZED,
+                "unpaired_device",
+                "device_id pairing has been revoked",
+            ));
+        }
         if !ed25519_verify(&device.ed25519_public_key, transcript.as_bytes(), &sig) {
             return Err(mesh_error(
                 StatusCode::UNAUTHORIZED,
@@ -5230,8 +9138,9 @@ async fn vault_sync_handler(
         hub_for_io.with_exclusive_mesh_op(false, |hub_inner, disk_opt| {
             let (
                 base_version,
+                next_pairing_gen_for_snap,
                 next_devices,
-                trusted_roots_for_snap,
+                attest_for_snap,
                 highest_totp,
                 mut next_versions,
                 mut next_digests,
@@ -5252,6 +9161,12 @@ async fn vault_sync_handler(
                         detail: "device_id is not paired with this desktop mesh hub".to_string(),
                     });
                 };
+                if device.revoked {
+                    return Err(MeshError::Unauthorized {
+                        code: "unpaired_device",
+                        detail: "device_id pairing has been revoked".to_string(),
+                    });
+                }
                 if !ed25519_verify(
                     &device.ed25519_public_key,
                     transcript_owned.as_bytes(),
@@ -5295,8 +9210,9 @@ async fn vault_sync_handler(
                 }
                 (
                     base_version,
+                    guard.next_pairing_generation,
                     next_devices,
-                    guard.trusted_attestation_roots_p256.clone(),
+                    guard.snapshot_attestation(),
                     guard.highest_consumed_totp_step,
                     guard.vault_versions.clone(),
                     guard.vault_digests.clone(),
@@ -5324,8 +9240,9 @@ async fn vault_sync_handler(
             next_digests.insert(slot_key.clone(), actual_sha_for_io.clone());
             let snapshot = build_persisted_mesh_snapshot(
                 next_state_version,
+                next_pairing_gen_for_snap,
                 &next_devices,
-                &trusted_roots_for_snap,
+                &attest_for_snap,
                 highest_totp,
                 &next_versions,
                 &next_digests,
@@ -5464,6 +9381,13 @@ async fn list_approvals_handler(
                 "device_id is not paired with this desktop mesh hub",
             ));
         };
+        if device.revoked {
+            return Err(mesh_error(
+                StatusCode::UNAUTHORIZED,
+                "unpaired_device",
+                "device_id pairing has been revoked",
+            ));
+        }
         if !ed25519_verify(&device.ed25519_public_key, transcript.as_bytes(), &sig) {
             return Err(mesh_error(
                 StatusCode::UNAUTHORIZED,
@@ -5475,7 +9399,7 @@ async fn list_approvals_handler(
 
         let mut cards = Vec::new();
         for card in guard.approvals.values_mut() {
-            if card.status == ApprovalCardStatus::Pending && now_ms > card.expires_at_ms {
+            if card.status == ApprovalCardStatus::Pending && now_ms >= card.expires_at_ms {
                 card.status = ApprovalCardStatus::Expired;
             }
             if card.status == ApprovalCardStatus::Pending {
@@ -5568,7 +9492,30 @@ async fn decide_approval_handler(
         .map(|v| v.len() as u64)
         .unwrap_or(0);
 
-    let (staged_sha, card_nonce, pinned_bio_pk_hex, bio_sig_hex, closure_revalidator) = {
+    struct CapturedDecisionDeviceSnapshot {
+        device_id: String,
+        pairing_generation: u64,
+        ed25519_pubkey: [u8; 32],
+        biometric_p256_pubkey: [u8; 65],
+        biometric_hardware_attested: bool,
+    }
+
+    fn card_requires_workspace_file_toctou(tool_name: &str, risk_label: &str) -> bool {
+        matches!(
+            tool_name.trim(),
+            "file_edit" | "file_write" | "file_delete" | "file_fim_edit"
+        ) || risk_label.trim().eq_ignore_ascii_case("[writes workspace]")
+    }
+
+    let (
+        staged_sha,
+        card_nonce,
+        pinned_bio_pk_hex,
+        bio_sig_hex,
+        closure_revalidator,
+        captured_device,
+        requires_workspace_toctou,
+    ) = {
         let mut guard = hub.state.lock().map_err(|_| {
             mesh_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -5576,7 +9523,7 @@ async fn decide_approval_handler(
                 "mesh lock poisoned",
             )
         })?;
-        let (transport_pk, enrolled_p256_pk, bio_hw_attested) = {
+        let (transport_pk, enrolled_p256_pk, bio_hw_attested, captured_pairing_gen) = {
             let Some(device) = guard.paired_devices.get_mut(device_id) else {
                 return Err(mesh_error(
                     StatusCode::UNAUTHORIZED,
@@ -5584,6 +9531,13 @@ async fn decide_approval_handler(
                     "device_id is not paired with this desktop mesh hub",
                 ));
             };
+            if device.revoked {
+                return Err(mesh_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unpaired_device",
+                    "device_id pairing has been revoked",
+                ));
+            }
             if !ed25519_verify(&device.ed25519_public_key, transcript.as_bytes(), &sig) {
                 return Err(mesh_error(
                     StatusCode::UNAUTHORIZED,
@@ -5596,11 +9550,12 @@ async fn decide_approval_handler(
                 device.ed25519_public_key,
                 device.biometric_p256_public_key.clone(),
                 device.biometric_hardware_attested,
+                device.pairing_generation,
             )
         };
         guard.lan_bytes_received = guard.lan_bytes_received.saturating_add(req_bytes);
 
-        let (staged_sha, card_nonce) = {
+        let (staged_sha, card_nonce, card_tool_name, card_risk_label) = {
             let Some(card) = guard.approvals.get_mut(approval_id) else {
                 return Err(mesh_error(
                     StatusCode::NOT_FOUND,
@@ -5615,7 +9570,7 @@ async fn decide_approval_handler(
                     "approval card has already been decided",
                 ));
             }
-            if card.status == ApprovalCardStatus::Expired || now_ms > card.expires_at_ms {
+            if card.status == ApprovalCardStatus::Expired || now_ms >= card.expires_at_ms {
                 card.status = ApprovalCardStatus::Expired;
                 return Err(mesh_error(
                     StatusCode::GONE,
@@ -5626,6 +9581,8 @@ async fn decide_approval_handler(
             (
                 card.payload_sha256.clone(),
                 card.biometric_challenge_nonce.clone(),
+                card.tool_name.clone(),
+                card.risk_label.clone(),
             )
         };
 
@@ -5784,6 +9741,8 @@ async fn decide_approval_handler(
 
         let has_ws_revalidator = guard.workspace_file_revalidators.contains_key(approval_id);
         let closure_revalidator = guard.toctou_revalidators.get(approval_id).cloned();
+        let requires_ws_toctou = has_ws_revalidator
+            || card_requires_workspace_file_toctou(&card_tool_name, &card_risk_label);
         if !has_ws_revalidator && closure_revalidator.is_none() {
             guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
             return Err(mesh_toctou_error(
@@ -5792,6 +9751,22 @@ async fn decide_approval_handler(
                 "no live decision-time TOCTOU workspace revalidator is registered for this approval card",
             ));
         }
+        if requires_ws_toctou && parsed_decision == ApprovalDecision::Once && !has_ws_revalidator {
+            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_workspace_toctou_required",
+                "workspace-mutating approval requires a live O_NOFOLLOW WorkspaceFileRevalidator before releasing 'once'",
+            ));
+        }
+
+        let captured = CapturedDecisionDeviceSnapshot {
+            device_id: device_id.to_string(),
+            pairing_generation: captured_pairing_gen,
+            ed25519_pubkey: transport_pk,
+            biometric_p256_pubkey: pinned_p256,
+            biometric_hardware_attested: bio_hw_attested,
+        };
 
         (
             staged_sha,
@@ -5799,11 +9774,14 @@ async fn decide_approval_handler(
             hex::encode(pinned_p256),
             hex::encode(bio_sig_bytes),
             closure_revalidator,
+            captured,
+            requires_ws_toctou,
         )
     };
 
     // Optional generic closure revalidator runs outside the state mutex (does NOT earn `toctou_verified: true`
     // unless a `WorkspaceFileRevalidator` also re-hashes the live workspace file via `O_NOFOLLOW` under the decision lock).
+    let had_closure_revalidator = closure_revalidator.is_some();
     let closure_reval_outcome = closure_revalidator.map(|f| f());
 
     let (permission_answer, verified_sha, live_workspace_toctou_verified) = {
@@ -5814,6 +9792,50 @@ async fn decide_approval_handler(
                 "mesh lock poisoned",
             )
         })?;
+
+        // P0 #2: Re-verify under the final commit lock that the paired device is STILL present,
+        // NOT revoked, `pairing_generation` is unchanged, keys are unchanged, and
+        // `biometric_hardware_attested == true` before touching card state or releasing `approval_waiters`!
+        let Some(live_dev) = guard.paired_devices.get(&captured_device.device_id) else {
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "device_revoked_or_repaired",
+                "paired device was revoked before approval decision could commit",
+            ));
+        };
+        if live_dev.revoked {
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "device_revoked_or_repaired",
+                "paired device was revoked before approval decision could commit",
+            ));
+        }
+        if live_dev.pairing_generation != captured_device.pairing_generation
+            || !ct_eq(
+                &live_dev.ed25519_public_key,
+                &captured_device.ed25519_pubkey,
+            )
+            || !live_dev
+                .biometric_p256_public_key
+                .as_deref()
+                .and_then(p256_normalize_uncompressed_pubkey)
+                .is_some_and(|pk| ct_eq(&pk, &captured_device.biometric_p256_pubkey))
+        {
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "device_pairing_generation_mismatch",
+                "paired device pairing_generation or pinned keys changed concurrently before approval decision could commit",
+            ));
+        }
+        if !live_dev.biometric_hardware_attested || !captured_device.biometric_hardware_attested {
+            return Err(mesh_error(
+                StatusCode::FORBIDDEN,
+                "biometric_hardware_attestation_required",
+                "paired device lacks verified platform hardware biometric attestation at commit time",
+            ));
+        }
+
+        let mut closure_payload_verified = false;
         if let Some(outcome) = closure_reval_outcome {
             match outcome {
                 Ok(live_raw) => {
@@ -5826,6 +9848,7 @@ async fn decide_approval_handler(
                             "live workspace payload hash diverged from staged approval payload (TOCTOU blocked)",
                         ));
                     }
+                    closure_payload_verified = true;
                 }
                 Err(err) => {
                     guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
@@ -5873,27 +9896,36 @@ async fn decide_approval_handler(
             if !ct_eq(live_sha.as_bytes(), staged_sha.as_bytes()) {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
-                        StatusCode::CONFLICT,
-                        "approval_workspace_toctou_mismatch",
-                        "live workspace payload hash diverged from staged approval payload (TOCTOU blocked)",
-                    ));
+                    StatusCode::CONFLICT,
+                    "approval_workspace_toctou_mismatch",
+                    "live workspace payload hash diverged from staged approval payload (TOCTOU blocked)",
+                ));
             }
             true
         } else {
             false
         };
 
-        // Re-verify under the final commit lock that the paired device is STILL present and
-        // `biometric_hardware_attested == true` before marking `Decided` or releasing `approval_waiters`!
-        let still_attested = guard
-            .paired_devices
-            .get(device_id)
-            .is_some_and(|d| d.biometric_hardware_attested);
-        if !still_attested {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_hardware_attestation_required",
-                "paired device lacks verified platform hardware biometric attestation at commit time",
+        // Fail closed if workspace TOCTOU verification was required for `"once"` release and did not verify,
+        // or if neither workspace file revalidation nor payload closure revalidation verified!
+        if requires_workspace_toctou
+            && parsed_decision == ApprovalDecision::Once
+            && !live_workspace_toctou_verified
+        {
+            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_workspace_toctou_required",
+                "live O_NOFOLLOW workspace TOCTOU verification failed or missing; refusing to release 'once' approval",
+            ));
+        }
+        if !(live_workspace_toctou_verified || had_closure_revalidator && closure_payload_verified)
+        {
+            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_toctou_revalidator_missing",
+                "decision-time TOCTOU verification did not complete; refusing approval commit",
             ));
         }
 
@@ -5912,7 +9944,7 @@ async fn decide_approval_handler(
                 "approval card has already been decided",
             ));
         }
-        if card.status == ApprovalCardStatus::Expired || finish_ms > card.expires_at_ms {
+        if card.status == ApprovalCardStatus::Expired || finish_ms >= card.expires_at_ms {
             card.status = ApprovalCardStatus::Expired;
             return Err(mesh_error(
                 StatusCode::GONE,
@@ -6112,6 +10144,7 @@ mod tests {
                 attestation_cert_signature_hex: attest_sig_der_hex,
                 key_provenance: provenance.to_string(),
                 hardware_backed: true,
+                ..Default::default()
             }),
         }
     }
@@ -7646,5 +11679,1162 @@ mod tests {
             PermissionAnswer::Once
         );
         assert_eq!(hub.telemetry().cloud_bytes_sent, 0);
+    }
+
+    fn test_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let len = body.len();
+        let mut out = Vec::with_capacity(len + 5);
+        out.push(tag);
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else if len <= 0xffff {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        } else {
+            out.push(0x83);
+            out.push((len >> 16) as u8);
+            out.push(((len >> 8) & 0xff) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn test_der_uint(be: &[u8]) -> Vec<u8> {
+        let first_nz = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+        let stripped = &be[first_nz..];
+        let mut body = Vec::with_capacity(stripped.len() + 1);
+        if (stripped[0] & 0x80) != 0 {
+            body.push(0x00);
+        }
+        body.extend_from_slice(stripped);
+        test_der_tlv(0x02, &body)
+    }
+
+    fn test_der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(bytes.len() + 1);
+        body.push(0x00);
+        body.extend_from_slice(bytes);
+        test_der_tlv(0x03, &body)
+    }
+
+    fn test_der_cn_dn(cn: &str) -> Vec<u8> {
+        let mut attr = test_der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        attr.extend_from_slice(&test_der_tlv(0x0c, cn.as_bytes()));
+        let seq = test_der_tlv(0x30, &attr);
+        let set = test_der_tlv(0x31, &seq);
+        test_der_tlv(0x30, &set)
+    }
+
+    fn test_der_spki_p384(uncomp97: &[u8; 97]) -> Vec<u8> {
+        let mut alg = test_der_tlv(0x06, OID_EC_PUBLIC_KEY);
+        alg.extend_from_slice(&test_der_tlv(0x06, OID_SECP384R1));
+        let mut spki = test_der_tlv(0x30, &alg);
+        spki.extend_from_slice(&test_der_bit_string(uncomp97));
+        test_der_tlv(0x30, &spki)
+    }
+
+    fn test_der_spki_rsa(mod_be: &[u8], exp_be: &[u8]) -> Vec<u8> {
+        let mut alg = test_der_tlv(0x06, OID_RSA_ENCRYPTION);
+        alg.extend_from_slice(&test_der_tlv(0x05, &[]));
+        let mut rsa_pk = test_der_uint(mod_be);
+        rsa_pk.extend_from_slice(&test_der_uint(exp_be));
+        let rsa_seq = test_der_tlv(0x30, &rsa_pk);
+        let mut spki = test_der_tlv(0x30, &alg);
+        spki.extend_from_slice(&test_der_bit_string(&rsa_seq));
+        test_der_tlv(0x30, &spki)
+    }
+
+    fn test_der_basic_constraints_ext(is_ca: bool) -> Vec<u8> {
+        let bc = if is_ca {
+            test_der_tlv(0x30, &[0x01, 0x01, 0xff])
+        } else {
+            test_der_tlv(0x30, &[])
+        };
+        let mut ext = test_der_tlv(0x06, OID_X509_BASIC_CONSTRAINTS);
+        ext.extend_from_slice(&[0x01, 0x01, 0xff]);
+        ext.extend_from_slice(&test_der_tlv(0x04, &bc));
+        test_der_tlv(0x30, &ext)
+    }
+
+    fn test_der_android_key_desc_ext(
+        attest_sec_level: u8,
+        keymaster_sec_level: u8,
+        challenge: &[u8],
+    ) -> Vec<u8> {
+        let mut kd = Vec::new();
+        kd.extend_from_slice(&test_der_uint(&300u16.to_be_bytes()));
+        kd.extend_from_slice(&test_der_tlv(0x0a, &[attest_sec_level]));
+        kd.extend_from_slice(&test_der_uint(&300u16.to_be_bytes()));
+        kd.extend_from_slice(&test_der_tlv(0x0a, &[keymaster_sec_level]));
+        kd.extend_from_slice(&test_der_tlv(0x04, challenge));
+        kd.extend_from_slice(&test_der_tlv(0x04, &[]));
+        kd.extend_from_slice(&test_der_tlv(0x30, &[]));
+        kd.extend_from_slice(&test_der_tlv(0x30, &[]));
+        let kd_seq = test_der_tlv(0x30, &kd);
+        let mut ext = test_der_tlv(0x06, OID_ANDROID_KEY_ATTESTATION);
+        ext.extend_from_slice(&test_der_tlv(0x04, &kd_seq));
+        test_der_tlv(0x30, &ext)
+    }
+
+    fn test_der_apple_nonce_ext(nonce32: &[u8; 32]) -> Vec<u8> {
+        let oct = test_der_tlv(0x04, nonce32);
+        let ctx1 = test_der_tlv(0xa1, &oct);
+        let seq = test_der_tlv(0x30, &ctx1);
+        let mut ext = test_der_tlv(0x06, OID_APPLE_APP_ATTEST_NONCE);
+        ext.extend_from_slice(&test_der_tlv(0x04, &seq));
+        test_der_tlv(0x30, &ext)
+    }
+
+    struct TestMersenneRsaKey {
+        n_be: Vec<u8>,
+        e_be: Vec<u8>,
+        primes: [Vec<u8>; 3],
+        d_primes: [Vec<u8>; 3],
+    }
+
+    impl TestMersenneRsaKey {
+        fn mersenne_be(bits: usize) -> Vec<u8> {
+            let byte_len = bits.div_ceil(8);
+            let top_bits = bits % 8;
+            let mut out = vec![0xffu8; byte_len];
+            if top_bits != 0 {
+                out[0] = (1u8 << top_bits) - 1;
+            }
+            out
+        }
+
+        fn mul_be(a: &[u8], b: &[u8]) -> Vec<u8> {
+            let mut out = vec![0u8; a.len() + b.len()];
+            for (ia, &ba) in a.iter().rev().enumerate() {
+                let mut carry = 0u16;
+                for (ib, &bb) in b.iter().rev().enumerate() {
+                    let pos = out.len() - 1 - (ia + ib);
+                    let sum = u16::from(out[pos]) + u16::from(ba) * u16::from(bb) + carry;
+                    out[pos] = (sum & 0xff) as u8;
+                    carry = sum >> 8;
+                }
+                let pos = out.len() - 1 - (ia + b.len());
+                out[pos] = (u16::from(out[pos]) + carry) as u8;
+            }
+            let nz = out.iter().position(|&x| x != 0).unwrap_or(out.len() - 1);
+            out[nz..].to_vec()
+        }
+
+        fn add_be(a: &[u8], b: &[u8]) -> Vec<u8> {
+            let len = a.len().max(b.len()) + 1;
+            let mut out = vec![0u8; len];
+            let mut carry = 0u16;
+            for i in 0..len {
+                let av = if i < a.len() {
+                    u16::from(a[a.len() - 1 - i])
+                } else {
+                    0
+                };
+                let bv = if i < b.len() {
+                    u16::from(b[b.len() - 1 - i])
+                } else {
+                    0
+                };
+                let s = av + bv + carry;
+                out[len - 1 - i] = (s & 0xff) as u8;
+                carry = s >> 8;
+            }
+            let nz = out.iter().position(|&x| x != 0).unwrap_or(out.len() - 1);
+            out[nz..].to_vec()
+        }
+
+        fn div_mod_small(a: &[u8], d: u64) -> (Vec<u8>, u64) {
+            let mut q = Vec::with_capacity(a.len());
+            let mut rem = 0u64;
+            for &byte in a {
+                let cur = (rem << 8) | u64::from(byte);
+                q.push((cur / d) as u8);
+                rem = cur % d;
+            }
+            let nz = q.iter().position(|&x| x != 0).unwrap_or(q.len() - 1);
+            (q[nz..].to_vec(), rem)
+        }
+
+        fn mod_be(a: &[u8], m: &[u8]) -> Vec<u8> {
+            let n_limbs = m.len().div_ceil(8) + 1;
+            let m_limbs = biguint_from_be_padded(m, n_limbs);
+            let mut rem = vec![0u64; n_limbs];
+            for &byte in a {
+                for bit_idx in (0..8).rev() {
+                    let bit = u64::from((byte >> bit_idx) & 1);
+                    let top_carry = rem[n_limbs - 1] >> 63;
+                    for k in (1..n_limbs).rev() {
+                        rem[k] = (rem[k] << 1) | (rem[k - 1] >> 63);
+                    }
+                    rem[0] = (rem[0] << 1) | bit;
+                    if top_carry != 0 || biguint_ge(&rem, &m_limbs) {
+                        biguint_sub_assign(&mut rem, &m_limbs);
+                    }
+                }
+            }
+            biguint_to_be_exact(&rem, m.len())
+        }
+
+        fn sub_mod_be(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
+            let n_limbs = m.len().div_ceil(8) + 1;
+            let mut al = biguint_from_be_padded(&Self::mod_be(a, m), n_limbs);
+            let bl = biguint_from_be_padded(&Self::mod_be(b, m), n_limbs);
+            let ml = biguint_from_be_padded(m, n_limbs);
+            if !biguint_ge(&al, &bl) {
+                let mut carry = 0u128;
+                for i in 0..n_limbs {
+                    let s = u128::from(al[i]) + u128::from(ml[i]) + carry;
+                    al[i] = s as u64;
+                    carry = s >> 64;
+                }
+            }
+            biguint_sub_assign(&mut al, &bl);
+            biguint_to_be_exact(&al, m.len())
+        }
+
+        fn inv_exponent_for_mersenne(p_be: &[u8], e: u64) -> Vec<u8> {
+            let mut p_minus_1 = p_be.to_vec();
+            let last = p_minus_1.len() - 1;
+            p_minus_1[last] -= 1;
+            let (_, rem) = Self::div_mod_small(&p_minus_1, e);
+            let t = (1..e)
+                .find(|&cand| (cand * rem + 1) % e == 0)
+                .expect("coprime e=65537");
+            let t_be = (t as u32).to_be_bytes();
+            let num = Self::add_be(&Self::mul_be(&p_minus_1, &t_be), &[1]);
+            let (d, r) = Self::div_mod_small(&num, e);
+            assert_eq!(r, 0);
+            d
+        }
+
+        fn generate() -> Self {
+            let p1 = Self::mersenne_be(521);
+            let p2 = Self::mersenne_be(607);
+            let p3 = Self::mersenne_be(1279);
+            let n_be = Self::mul_be(&Self::mul_be(&p1, &p2), &p3);
+            let d1 = Self::inv_exponent_for_mersenne(&p1, 65537);
+            let d2 = Self::inv_exponent_for_mersenne(&p2, 65537);
+            let d3 = Self::inv_exponent_for_mersenne(&p3, 65537);
+            Self {
+                n_be,
+                e_be: vec![0x01, 0x00, 0x01],
+                primes: [p1, p2, p3],
+                d_primes: [d1, d2, d3],
+            }
+        }
+
+        fn modinv_prime(a: &[u8], p: &[u8]) -> Vec<u8> {
+            let mut p_minus_2 = p.to_vec();
+            let last = p_minus_2.len() - 1;
+            p_minus_2[last] -= 2;
+            let a_mod = Self::mod_be(a, p);
+            biguint_modpow_be(&a_mod, &p_minus_2, p).expect("modinv prime")
+        }
+
+        fn sign_pkcs1_v15_sha256(&self, message: &[u8]) -> Vec<u8> {
+            let k = self.n_be.len();
+            let digest = sha256_bytes(message);
+            let t_len = RSA_DIGEST_INFO_SHA256_PREFIX.len() + digest.len();
+            let ps_len = k - t_len - 3;
+            let mut em = Vec::with_capacity(k);
+            em.push(0x00);
+            em.push(0x01);
+            em.resize(2 + ps_len, 0xff);
+            em.push(0x00);
+            em.extend_from_slice(&RSA_DIGEST_INFO_SHA256_PREFIX);
+            em.extend_from_slice(&digest);
+
+            let mut s_parts: Vec<Vec<u8>> = Vec::with_capacity(3);
+            for i in 0..3 {
+                let m_i = Self::mod_be(&em, &self.primes[i]);
+                let s_i = if m_i.iter().all(|&b| b == 0) {
+                    vec![0u8; self.primes[i].len()]
+                } else {
+                    biguint_modpow_be(&m_i, &self.d_primes[i], &self.primes[i]).expect("crt pow")
+                };
+                s_parts.push(s_i);
+            }
+            let p1 = &self.primes[0];
+            let p2 = &self.primes[1];
+            let p3 = &self.primes[2];
+
+            let p1_inv_p2 = Self::modinv_prime(p1, p2);
+            let diff12 = Self::sub_mod_be(&s_parts[1], &s_parts[0], p2);
+            let h12 = Self::mod_be(&Self::mul_be(&diff12, &p1_inv_p2), p2);
+            let x12 = Self::add_be(&s_parts[0], &Self::mul_be(p1, &h12));
+
+            let p12 = Self::mul_be(p1, p2);
+            let p12_inv_p3 = Self::modinv_prime(&p12, p3);
+            let diff3 = Self::sub_mod_be(&s_parts[2], &x12, p3);
+            let h3 = Self::mod_be(&Self::mul_be(&diff3, &p12_inv_p3), p3);
+            let x123 = Self::add_be(&x12, &Self::mul_be(&p12, &h3));
+
+            let mut padded = vec![0u8; k];
+            assert!(x123.len() <= k);
+            padded[k - x123.len()..].copy_from_slice(&x123);
+            padded
+        }
+    }
+
+    enum TestCertSigner<'a> {
+        P256(&'a [u8; 32]),
+        P384(&'a [u8; 48]),
+        RsaMersenne(&'a TestMersenneRsaKey),
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_build_x509_cert_der(
+        serial_be: &[u8],
+        issuer_cn: &str,
+        subject_cn: &str,
+        not_before_gen: &str,
+        not_after_gen: &str,
+        subject_spki_der: &[u8],
+        extensions_der: &[Vec<u8>],
+        signer: TestCertSigner<'_>,
+    ) -> Vec<u8> {
+        let sig_oid: &[u8] = match signer {
+            TestCertSigner::P256(_) => OID_ECDSA_WITH_SHA256,
+            TestCertSigner::P384(_) => OID_ECDSA_WITH_SHA384,
+            TestCertSigner::RsaMersenne(_) => OID_SHA256_WITH_RSA,
+        };
+        let mut alg_body = test_der_tlv(0x06, sig_oid);
+        if matches!(signer, TestCertSigner::RsaMersenne(_)) {
+            alg_body.extend_from_slice(&test_der_tlv(0x05, &[]));
+        }
+        let sig_alg_seq = test_der_tlv(0x30, &alg_body);
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&test_der_tlv(0xa0, &test_der_uint(&[2])));
+        tbs_body.extend_from_slice(&test_der_uint(serial_be));
+        tbs_body.extend_from_slice(&sig_alg_seq);
+        tbs_body.extend_from_slice(&test_der_cn_dn(issuer_cn));
+        let mut validity = test_der_tlv(0x18, not_before_gen.as_bytes());
+        validity.extend_from_slice(&test_der_tlv(0x18, not_after_gen.as_bytes()));
+        tbs_body.extend_from_slice(&test_der_tlv(0x30, &validity));
+        tbs_body.extend_from_slice(&test_der_cn_dn(subject_cn));
+        tbs_body.extend_from_slice(subject_spki_der);
+        if !extensions_der.is_empty() {
+            let flat: Vec<u8> = extensions_der.iter().flatten().copied().collect();
+            let ext_seq = test_der_tlv(0x30, &flat);
+            tbs_body.extend_from_slice(&test_der_tlv(0xa3, &ext_seq));
+        }
+        let tbs_der = test_der_tlv(0x30, &tbs_body);
+
+        let sig_bytes = match signer {
+            TestCertSigner::P256(sk) => {
+                let raw = p256_sign_sha256_rfc6979(sk, &tbs_der).expect("p256 sign tbs");
+                p256_encode_der_signature(&raw)
+            }
+            TestCertSigner::P384(sk) => {
+                let raw = p384_sign_sha384_deterministic(sk, &tbs_der).expect("p384 sign tbs");
+                p384_encode_der_signature(&raw)
+            }
+            TestCertSigner::RsaMersenne(rsa) => rsa.sign_pkcs1_v15_sha256(&tbs_der),
+        };
+
+        let mut cert_body = tbs_der;
+        cert_body.extend_from_slice(&sig_alg_seq);
+        cert_body.extend_from_slice(&test_der_bit_string(&sig_bytes));
+        test_der_tlv(0x30, &cert_body)
+    }
+
+    fn test_cbor_head(major: u8, len: usize) -> Vec<u8> {
+        if len < 24 {
+            vec![(major << 5) | (len as u8)]
+        } else if len <= 0xff {
+            vec![(major << 5) | 24, len as u8]
+        } else if len <= 0xffff {
+            vec![(major << 5) | 25, (len >> 8) as u8, (len & 0xff) as u8]
+        } else {
+            vec![
+                (major << 5) | 26,
+                (len >> 24) as u8,
+                ((len >> 16) & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+            ]
+        }
+    }
+
+    fn test_cbor_text(s: &str) -> Vec<u8> {
+        let mut v = test_cbor_head(3, s.len());
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
+    fn test_cbor_bytes(b: &[u8]) -> Vec<u8> {
+        let mut v = test_cbor_head(2, b.len());
+        v.extend_from_slice(b);
+        v
+    }
+
+    fn test_build_signed_pair_request(
+        pairing_secret: &[u8; 32],
+        transport_seed: &[u8; 32],
+        device_id: &str,
+        platform: &str,
+        ts_ms: u64,
+        bio_pk_hex: &str,
+        attestation: HardwareBiometricAttestationEnvelope,
+    ) -> PairDeviceRequest {
+        let transport_pk = ed25519_public_key(transport_seed);
+        let transport_pk_hex = hex::encode(transport_pk);
+        let totp_code = totp_6digit(pairing_secret, ts_ms, DEFAULT_TOTP_STEP_SECS);
+        let tx = build_pair_transcript(device_id, &transport_pk_hex, &totp_code, ts_ms);
+        let hmac_hex = hex::encode(hmac_sha256(pairing_secret, tx.as_bytes()));
+        let sig_hex = hex::encode(ed25519_sign(transport_seed, tx.as_bytes()));
+        let bind_tx =
+            build_biometric_key_bind_transcript(device_id, &transport_pk_hex, bio_pk_hex, ts_ms);
+        let bind_sig_hex = hex::encode(ed25519_sign(transport_seed, bind_tx.as_bytes()));
+        PairDeviceRequest {
+            device_id: device_id.to_string(),
+            device_name: format!("Test {device_id}"),
+            platform: platform.to_string(),
+            device_public_key_hex: transport_pk_hex,
+            totp_code,
+            timestamp_ms: ts_ms,
+            hmac_hex,
+            device_signature_hex: sig_hex,
+            biometric_pubkey_hex: Some(bio_pk_hex.to_string()),
+            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+            biometric_key_bind_sig_hex: Some(bind_sig_hex),
+            biometric_hardware_attestation: Some(attestation),
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_pair_verifies_real_android_x509_and_apple_app_attest_cbor_with_disk_roots_and_serial_revocation(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0xa1u8; 32];
+        let pairing_secret = [0xa2u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let app = standalone_router(hub.clone());
+        let lan_peer: SocketAddr = "192.168.1.99:54000".parse().expect("lan peer");
+
+        // --- Part 1: Android Key Attestation X.509 (RSA Root CA -> P-256 Intermediate -> P-256 Leaf) ---
+        let rsa_root = TestMersenneRsaKey::generate();
+        let rsa_root_spki = test_der_spki_rsa(&rsa_root.n_be, &rsa_root.e_be);
+        let rsa_root_spki_sha = sha256_hex(&rsa_root_spki);
+        let rsa_root_cert = test_build_x509_cert_der(
+            &[0x11, 0x01],
+            "Google Hardware Attestation Root",
+            "Google Hardware Attestation Root",
+            "20240101000000Z",
+            "20360101000000Z",
+            &rsa_root_spki,
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::RsaMersenne(&rsa_root),
+        );
+        let inter_sk = [0xb1u8; 32];
+        let inter_pk = p256_public_key_uncompressed(&inter_sk).expect("inter pk");
+        let inter_cert = test_build_x509_cert_der(
+            &[0x22, 0x02],
+            "Google Hardware Attestation Root",
+            "Google StrongBox Intermediate",
+            "20240101000000Z",
+            "20350101000000Z",
+            &p256_spki_der_from_uncompressed(&inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::RsaMersenne(&rsa_root),
+        );
+
+        let seeker_transport = [0xb2u8; 32];
+        let seeker_bio_sk = [0xb3u8; 32];
+        let seeker_bio_pk = p256_public_key_uncompressed(&seeker_bio_sk).expect("seeker bio pk");
+        let seeker_bio_hex = hex::encode(seeker_bio_pk);
+        let nonce_hex = "11223344556677889900aabbccddeeff";
+        let chal_tx =
+            build_android_key_attestation_challenge_transcript("seeker-x509", "android", nonce_hex);
+        let chal_sha = sha256_bytes(chal_tx.as_bytes());
+
+        let strongbox_leaf = test_build_x509_cert_der(
+            &[0x33, 0xaa],
+            "Google StrongBox Intermediate",
+            "Seeker StrongBox Key",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&seeker_bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &chal_sha)],
+            TestCertSigner::P256(&inter_sk),
+        );
+
+        let valid_android_env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: seeker_bio_hex.clone(),
+            key_provenance: "strongbox".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+            x509_chain_der_hex: vec![
+                hex::encode(&strongbox_leaf),
+                hex::encode(&inter_cert),
+                hex::encode(&rsa_root_cert),
+            ],
+            challenge_nonce_hex: Some(nonce_hex.to_string()),
+            ..Default::default()
+        };
+
+        // 1a. Fail closed when no trusted roots are enrolled!
+        let ts0 = now_unix_ms();
+        let req_no_root = test_build_signed_pair_request(
+            &pairing_secret,
+            &seeker_transport,
+            "seeker-x509",
+            "android",
+            ts0,
+            &seeker_bio_hex,
+            valid_android_env.clone(),
+        );
+        let (st_no_root, body_no_root) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_no_root).unwrap()),
+        )
+        .await;
+        assert_eq!(st_no_root, StatusCode::FORBIDDEN, "{body_no_root}");
+
+        // 1b. Enroll RSA root SPKI SHA-256 and verify Software (0), expired, and wrong-challenge chains fail closed!
+        hub.register_trusted_attestation_root_spki_sha256(
+            "google_hw_attest_rsa_root",
+            &rsa_root_spki_sha,
+        )
+        .expect("register RSA SPKI pin");
+
+        let software_leaf = test_build_x509_cert_der(
+            &[0x33, 0xab],
+            "Google StrongBox Intermediate",
+            "Software Key",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&seeker_bio_pk),
+            &[test_der_android_key_desc_ext(0, 0, &chal_sha)],
+            TestCertSigner::P256(&inter_sk),
+        );
+        let mut sw_env = valid_android_env.clone();
+        sw_env.key_provenance = "hardware_tee".to_string();
+        sw_env.x509_chain_der_hex[0] = hex::encode(&software_leaf);
+        let req_sw = test_build_signed_pair_request(
+            &pairing_secret,
+            &seeker_transport,
+            "seeker-x509",
+            "android",
+            now_unix_ms(),
+            &seeker_bio_hex,
+            sw_env,
+        );
+        let (st_sw, body_sw) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_sw).unwrap()),
+        )
+        .await;
+        assert_eq!(st_sw, StatusCode::FORBIDDEN, "{body_sw}");
+
+        let expired_leaf = test_build_x509_cert_der(
+            &[0x33, 0xac],
+            "Google StrongBox Intermediate",
+            "Expired Key",
+            "20200101000000Z",
+            "20210101000000Z",
+            &p256_spki_der_from_uncompressed(&seeker_bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &chal_sha)],
+            TestCertSigner::P256(&inter_sk),
+        );
+        let mut exp_env = valid_android_env.clone();
+        exp_env.x509_chain_der_hex[0] = hex::encode(&expired_leaf);
+        let req_exp = test_build_signed_pair_request(
+            &pairing_secret,
+            &seeker_transport,
+            "seeker-x509",
+            "android",
+            now_unix_ms(),
+            &seeker_bio_hex,
+            exp_env,
+        );
+        let (st_exp, body_exp) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_exp).unwrap()),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::FORBIDDEN, "{body_exp}");
+
+        // 1c. Valid StrongBox X.509 attestation succeeds!
+        let req_ok = test_build_signed_pair_request(
+            &pairing_secret,
+            &seeker_transport,
+            "seeker-x509",
+            "android",
+            now_unix_ms(),
+            &seeker_bio_hex,
+            valid_android_env.clone(),
+        );
+        let (st_ok, body_ok) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_ok).unwrap()),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{body_ok}");
+        assert_eq!(body_ok["biometric_hardware_attested"], true);
+        assert_eq!(body_ok["pairing_generation"], 1);
+
+        // 1d. Revoke leaf serial `33aa`, persist to `.selfware/mesh_trusted_roots.json`, and verify re-pair fails closed!
+        hub.revoke_attestation_serial("0033AA")
+            .expect("revoke serial");
+        let saved_roots_path = hub
+            .save_trusted_roots_to_disk()
+            .expect("persist mesh_trusted_roots.json");
+        assert!(saved_roots_path.exists());
+
+        // Advance clock > 30s or use a fresh hub sharing disk state to avoid TOTP step replay collision.
+        let hub_reloaded = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        assert!(hub_reloaded
+            .list_revoked_attestation_serials()
+            .contains("33aa"));
+        let app_reloaded = standalone_router(hub_reloaded.clone());
+        let req_revoked = test_build_signed_pair_request(
+            &pairing_secret,
+            &[0xb9u8; 32],
+            "seeker-x509-revoked",
+            "android",
+            now_unix_ms(),
+            &seeker_bio_hex,
+            valid_android_env,
+        );
+        let (st_rev, body_rev) = send_json(
+            app_reloaded.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_revoked).unwrap()),
+        )
+        .await;
+        assert_eq!(st_rev, StatusCode::FORBIDDEN, "{body_rev}");
+        assert!(
+            body_rev["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("revoked"),
+            "{body_rev}"
+        );
+
+        // --- Part 2: Apple App Attest CBOR onboarded via X.509 PEM bundle ---
+        let apple_root_sk = [0xc1u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).expect("p384 root");
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x44, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &test_der_spki_p384(&apple_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let apple_root_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64_encode_standard(&apple_root_cert)
+        );
+        hub_reloaded
+            .load_trusted_roots_from_pem_or_json_with_label(
+                &apple_root_pem,
+                Some("apple_app_attest_root_g1"),
+            )
+            .expect("onboard Apple App Attest Root CA PEM");
+        let app_id = "TEAM777777.design.selfware.substrate";
+        hub_reloaded
+            .set_expected_apple_app_id(Some(app_id.to_string()))
+            .expect("set expected apple app id");
+        hub_reloaded
+            .save_trusted_roots_to_disk()
+            .expect("save updated roots");
+
+        let apple_inter_sk = [0xc2u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).expect("p384 inter");
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x44, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let cred_sk = [0xc3u8; 32];
+        let cred_pk = p256_public_key_uncompressed(&cred_sk).expect("cred pk");
+        let key_id_bytes = sha256_bytes(&cred_pk);
+
+        let ios_transport = [0xc4u8; 32];
+        let ios_bio_sk = [0xc5u8; 32];
+        let ios_bio_pk = p256_public_key_uncompressed(&ios_bio_sk).expect("ios bio pk");
+        let ios_bio_hex = hex::encode(ios_bio_pk);
+        let ios_nonce = "fedcba9876543210fedcba9876543210";
+        let client_data_json = format!(
+            "{{\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"{ios_nonce}\",\"device_id\":\"iphone-cbor-01\",\"platform\":\"ios\"}}"
+        );
+
+        let mut auth_data = Vec::with_capacity(87);
+        auth_data.extend_from_slice(&sha256_bytes(app_id.as_bytes()));
+        auth_data.push(0x40);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(b"appattest\0\0\0\0\0\0\0");
+        auth_data.extend_from_slice(&32u16.to_be_bytes());
+        auth_data.extend_from_slice(&key_id_bytes);
+
+        let mut nonce_composite = auth_data.clone();
+        nonce_composite.extend_from_slice(&sha256_bytes(client_data_json.as_bytes()));
+        let apple_nonce = sha256_bytes(&nonce_composite);
+
+        let cred_cert = test_build_x509_cert_der(
+            &[0x44, 0x03],
+            "Apple App Attest CA 1",
+            "Apple App Attest Credential",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&cred_pk),
+            &[test_der_apple_nonce_ext(&apple_nonce)],
+            TestCertSigner::P384(&apple_inter_sk),
+        );
+
+        let mut cbor = test_cbor_head(5, 3);
+        cbor.extend_from_slice(&test_cbor_text("fmt"));
+        cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+        cbor.extend_from_slice(&test_cbor_text("attStmt"));
+        cbor.extend_from_slice(&test_cbor_head(5, 1));
+        cbor.extend_from_slice(&test_cbor_text("x5c"));
+        cbor.extend_from_slice(&test_cbor_head(4, 2));
+        cbor.extend_from_slice(&test_cbor_bytes(&cred_cert));
+        cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        cbor.extend_from_slice(&test_cbor_text("authData"));
+        cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+
+        let ios_env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: ios_bio_hex.clone(),
+            key_provenance: "secure_enclave".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string()),
+            app_attest_object_b64: Some(base64_encode_standard(&cbor)),
+            app_attest_key_id: Some(base64_encode_standard(&key_id_bytes)),
+            app_attest_client_data_json: Some(client_data_json),
+            challenge_nonce_hex: Some(ios_nonce.to_string()),
+            ..Default::default()
+        };
+
+        // Tampered clientData must fail closed!
+        let mut bad_ios_env = ios_env.clone();
+        bad_ios_env.challenge_nonce_hex = Some("00000000000000000000000000000000".to_string());
+        bad_ios_env.app_attest_client_data_json = Some(format!(
+            "{{\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"00000000000000000000000000000000\",\"device_id\":\"iphone-cbor-01\",\"platform\":\"ios\"}}"
+        ));
+        let hub_ios = Arc::new(DeviceMeshHub::new(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let ios_secret = *hub_ios
+            .bootstrap_for_endpoint("http://127.0.0.1:7777")
+            .shared_secret();
+        let app_ios = standalone_router(hub_ios.clone());
+
+        let req_ios_bad = test_build_signed_pair_request(
+            &ios_secret,
+            &ios_transport,
+            "iphone-cbor-01",
+            "ios",
+            now_unix_ms(),
+            &ios_bio_hex,
+            bad_ios_env,
+        );
+        let (st_ios_bad, body_ios_bad) = send_json(
+            app_ios.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_ios_bad).unwrap()),
+        )
+        .await;
+        assert_eq!(st_ios_bad, StatusCode::FORBIDDEN, "{body_ios_bad}");
+
+        // Valid Apple App Attest CBOR succeeds on a fresh hub that auto-loaded `.selfware/mesh_trusted_roots.json`!
+        let req_ios_ok = test_build_signed_pair_request(
+            &ios_secret,
+            &ios_transport,
+            "iphone-cbor-01",
+            "ios",
+            now_unix_ms() + 30_000,
+            &ios_bio_hex,
+            ios_env,
+        );
+        let (st_ios_ok, body_ios_ok) = send_json(
+            app_ios,
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_ios_ok).unwrap()),
+        )
+        .await;
+        assert_eq!(st_ios_ok, StatusCode::OK, "{body_ios_ok}");
+        assert_eq!(body_ios_ok["biometric_hardware_attested"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn decide_approval_rejects_concurrent_revoke_repair_pairing_generation_race_and_unverified_file_toctou(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0xd1u8; 32];
+        let pairing_secret = [0xd2u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0xd3u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("race_root_v1", &root_pk)
+            .expect("register root");
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.77:51000".parse().expect("peer");
+
+        // Pair initial device generation.
+        let dev_seed_1 = [0xd4u8; 32];
+        let bio_sk_1 = [0xd5u8; 32];
+        let bio_pk_1 = p256_public_key_uncompressed(&bio_sk_1).expect("bio pk 1");
+        let pair_req_1 = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed_1,
+            &root_sk,
+            &bio_sk_1,
+            "race-phone-01",
+            "ios",
+            "secure_enclave",
+            now_unix_ms(),
+        );
+        let (p1_st, p1_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req_1).unwrap()),
+        )
+        .await;
+        assert_eq!(p1_st, StatusCode::OK, "{p1_body}");
+        let gen1 = p1_body["pairing_generation"].as_u64().expect("gen1");
+        assert!(gen1 >= 1);
+
+        // --- Case 1: Concurrent revoke while `/decide` is mid-flight inside closure revalidator ---
+        let payload_bytes = b"shell_exec:echo safe".to_vec();
+        let (card1, mut rx1) = hub
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_race_revoke_1".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo safe".to_string(),
+                diff_or_preview: "echo safe".to_string(),
+                canonical_payload: payload_bytes.clone(),
+                ttl_ms: 60_000,
+            })
+            .expect("stage card1");
+        let sha1 = card1.payload_sha256.clone();
+        let (entered_tx1, entered_rx1) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx1, release_rx1) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx1 = Arc::new(Mutex::new(release_rx1));
+        let sha1_cl = sha1.clone();
+        hub.register_toctou_revalidator("appr_race_revoke_1", move || {
+            let _ = entered_tx1.send(());
+            let _ = release_rx1.lock().unwrap().recv();
+            sha1_cl.clone()
+        });
+
+        let ts1 = now_unix_ms();
+        let sig1 = ed25519_sign(
+            &dev_seed_1,
+            build_approval_decision_transcript("appr_race_revoke_1", &sha1, "once", ts1, "face_id")
+                .as_bytes(),
+        );
+        let bio_sig1 = sign_p256_biometric_assertion_der_hex(
+            &bio_sk_1,
+            "race-phone-01",
+            "appr_race_revoke_1",
+            &card1.biometric_challenge_nonce,
+            &sha1,
+            "once",
+            ts1,
+            "face_id",
+        );
+        let app_task1 = app.clone();
+        let decide_fut1 = tokio::spawn(async move {
+            send_json(
+                app_task1,
+                "POST",
+                "/api/mesh/approvals/appr_race_revoke_1/decide",
+                Some(peer),
+                Some(json!({
+                    "device_id": "race-phone-01",
+                    "payload_sha256": sha1,
+                    "decision": "once",
+                    "timestamp_ms": ts1,
+                    "biometric_modality": "face_id",
+                    "signature_hex": hex::encode(sig1),
+                    "biometric_key_algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": hex::encode(bio_pk_1),
+                    "biometric_challenge_nonce": card1.biometric_challenge_nonce,
+                    "biometric_assertion_sig_hex": bio_sig1,
+                })),
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx1
+                .recv_timeout(Duration::from_secs(5))
+                .expect("decide entered revalidator");
+        })
+        .await
+        .unwrap();
+
+        // Revoke `race-phone-01` while `/decide` has released the state mutex!
+        assert!(hub.revoke_device("race-phone-01"));
+        let _ = release_tx1.send(());
+
+        let (dec1_st, dec1_body) = decide_fut1.await.expect("join decide1");
+        assert_eq!(dec1_st, StatusCode::CONFLICT, "{dec1_body}");
+        assert_eq!(dec1_body["toctou_verified"], false);
+        assert!(
+            rx1.try_recv().is_err(),
+            "revoked device must never release PermissionAnswer::Once"
+        );
+
+        // --- Case 2: Concurrent re-pair (bumping `pairing_generation`) while `/decide` is mid-flight ---
+        // Use a fresh hub so TOTP window is clean, pair `race-phone-02`, then mid-flight re-pair `race-phone-02`!
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let hub2 = Arc::new(DeviceMeshHub::with_keys(
+            dir2.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        hub2.register_trusted_attestation_root_p256("race_root_v1", &root_pk)
+            .expect("register root2");
+        let app2 = standalone_router(hub2.clone());
+
+        let pair_2a = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed_1,
+            &root_sk,
+            &bio_sk_1,
+            "race-phone-02",
+            "ios",
+            "secure_enclave",
+            now_unix_ms() - 31_000, // step T-1 so step T is free for concurrent re-pair!
+        );
+        let (p2a_st, p2a_body) = send_json(
+            app2.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_2a).unwrap()),
+        )
+        .await;
+        assert_eq!(p2a_st, StatusCode::OK, "{p2a_body}");
+        let gen_a = p2a_body["pairing_generation"].as_u64().unwrap();
+
+        let (card2, mut rx2) = hub2
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_race_repair_2".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo step2".to_string(),
+                diff_or_preview: "echo step2".to_string(),
+                canonical_payload: payload_bytes.clone(),
+                ttl_ms: 60_000,
+            })
+            .expect("stage card2");
+        let sha2 = card2.payload_sha256.clone();
+        let (entered_tx2, entered_rx2) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx2, release_rx2) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx2 = Arc::new(Mutex::new(release_rx2));
+        let sha2_cl = sha2.clone();
+        hub2.register_toctou_revalidator("appr_race_repair_2", move || {
+            let _ = entered_tx2.send(());
+            let _ = release_rx2.lock().unwrap().recv();
+            sha2_cl.clone()
+        });
+
+        let ts2 = now_unix_ms();
+        let sig2 = ed25519_sign(
+            &dev_seed_1,
+            build_approval_decision_transcript("appr_race_repair_2", &sha2, "once", ts2, "face_id")
+                .as_bytes(),
+        );
+        let bio_sig2 = sign_p256_biometric_assertion_der_hex(
+            &bio_sk_1,
+            "race-phone-02",
+            "appr_race_repair_2",
+            &card2.biometric_challenge_nonce,
+            &sha2,
+            "once",
+            ts2,
+            "face_id",
+        );
+        let app_task2 = app2.clone();
+        let decide_fut2 = tokio::spawn(async move {
+            send_json(
+                app_task2,
+                "POST",
+                "/api/mesh/approvals/appr_race_repair_2/decide",
+                Some(peer),
+                Some(json!({
+                    "device_id": "race-phone-02",
+                    "payload_sha256": sha2,
+                    "decision": "once",
+                    "timestamp_ms": ts2,
+                    "biometric_modality": "face_id",
+                    "signature_hex": hex::encode(sig2),
+                    "biometric_key_algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": hex::encode(bio_pk_1),
+                    "biometric_challenge_nonce": card2.biometric_challenge_nonce,
+                    "biometric_assertion_sig_hex": bio_sig2,
+                })),
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx2
+                .recv_timeout(Duration::from_secs(5))
+                .expect("decide2 entered revalidator");
+        })
+        .await
+        .unwrap();
+
+        // Re-pair `race-phone-02` (even with the SAME keys!) while `/decide` is mid-flight, bumping `pairing_generation`!
+        let pair_2b = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed_1,
+            &root_sk,
+            &bio_sk_1,
+            "race-phone-02",
+            "ios",
+            "secure_enclave",
+            now_unix_ms(),
+        );
+        let (p2b_st, p2b_body) = send_json(
+            app2.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_2b).unwrap()),
+        )
+        .await;
+        assert_eq!(p2b_st, StatusCode::OK, "{p2b_body}");
+        let gen_b = p2b_body["pairing_generation"].as_u64().unwrap();
+        assert!(gen_b > gen_a, "re-pair must advance pairing_generation");
+
+        let _ = release_tx2.send(());
+        let (dec2_st, dec2_body) = decide_fut2.await.expect("join decide2");
+        assert_eq!(dec2_st, StatusCode::CONFLICT, "{dec2_body}");
+        assert_eq!(dec2_body["error"], "device_pairing_generation_mismatch");
+        assert_eq!(dec2_body["toctou_verified"], false);
+        assert!(
+            rx2.try_recv().is_err(),
+            "stale pairing_generation decision must never release PermissionAnswer::Once"
+        );
+
+        // --- Case 3: Workspace-writing card without live `WorkspaceFileRevalidator` (`!live_workspace_toctou_verified`) fails closed on `"once"`! ---
+        let (card3, mut rx3) = hub2
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_ws_unverified_3".to_string(),
+                tool_name: "file_edit".to_string(),
+                risk_label: "[writes workspace]".to_string(),
+                summary: "src/lib.rs".to_string(),
+                diff_or_preview: "+unsafe {}".to_string(),
+                canonical_payload: b"static-unverified-file-payload".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .expect("stage card3");
+        let sha3 = card3.payload_sha256.clone();
+        let sha3_cl = sha3.clone();
+        hub2.register_toctou_revalidator("appr_ws_unverified_3", move || sha3_cl.clone());
+
+        let ts3 = now_unix_ms();
+        let sig3 = ed25519_sign(
+            &dev_seed_1,
+            build_approval_decision_transcript(
+                "appr_ws_unverified_3",
+                &sha3,
+                "once",
+                ts3,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_sig3 = sign_p256_biometric_assertion_der_hex(
+            &bio_sk_1,
+            "race-phone-02",
+            "appr_ws_unverified_3",
+            &card3.biometric_challenge_nonce,
+            &sha3,
+            "once",
+            ts3,
+            "face_id",
+        );
+        let (dec3_st, dec3_body) = send_json(
+            app2,
+            "POST",
+            "/api/mesh/approvals/appr_ws_unverified_3/decide",
+            Some(peer),
+            Some(json!({
+                "device_id": "race-phone-02",
+                "payload_sha256": sha3,
+                "decision": "once",
+                "timestamp_ms": ts3,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(sig3),
+                "biometric_key_algorithm": "p256_ecdsa_sha256",
+                "biometric_pubkey_hex": hex::encode(bio_pk_1),
+                "biometric_challenge_nonce": card3.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig3,
+            })),
+        )
+        .await;
+        assert_eq!(dec3_st, StatusCode::CONFLICT, "{dec3_body}");
+        assert_eq!(dec3_body["error"], "approval_workspace_toctou_required");
+        assert_eq!(dec3_body["toctou_verified"], false);
+        assert!(
+            rx3.try_recv().is_err(),
+            "workspace-writing card with toctou_verified==false must never release PermissionAnswer::Once"
+        );
     }
 }

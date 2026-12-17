@@ -13167,7 +13167,7 @@ mod tests {
         //    SSE channel, stalling generation well before 800 chunks, and socket drop aborts
         //    generation cleanly and reclaims KV cache.
         {
-            let big_chunk = "x".repeat(4096);
+            let big_chunk = "x".repeat(16 * 1024);
             let pieces: Vec<&str> = std::iter::repeat_n(big_chunk.as_str(), 800).collect();
             let model = MockNativeModel::new(pieces);
             let generated = Arc::clone(&model.generated_tokens);
@@ -13178,9 +13178,11 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port()))
-                .await
-                .unwrap();
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            let _ = sock.set_recv_buffer_size(32 * 1024);
+            let target_addr: std::net::SocketAddr =
+                format!("127.0.0.1:{}", handle.port()).parse().unwrap();
+            let mut stream = sock.connect(target_addr).await.unwrap();
             let body = serde_json::to_string(&json!({
                 "messages": [{"role": "user", "content": "Backpressure stream"}],
                 "tool_choice": "none",

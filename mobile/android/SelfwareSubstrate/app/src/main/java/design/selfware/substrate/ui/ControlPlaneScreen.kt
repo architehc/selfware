@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.TransactionalDecisionOutcome
@@ -147,11 +148,17 @@ data class MobilePendingApproval(
     val serverNonce: String = "",
     val biometricChallengeNonce: String = serverNonce,
     val createdAtMs: Long = 0L,
-    val expiresAtMs: Long = 0L,
+    val expiresAtMs: Long = System.currentTimeMillis() + DEFAULT_APPROVAL_TTL_MS,
     val isLocalPreview: Boolean = false
 ) {
+    val expiresAtUnixMs: Long
+        get() = expiresAtMs
+
     val effectiveNonce: String
         get() = serverNonce.ifBlank { biometricChallengeNonce }
+
+    fun isExpired(nowUnixMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtUnixMs <= nowUnixMs
 
     fun hasValidNonce(): Boolean {
         val clean = effectiveNonce.trim()
@@ -179,6 +186,8 @@ data class MobilePendingApproval(
     )
 
     companion object {
+        const val DEFAULT_APPROVAL_TTL_MS: Long = 300_000L
+
         fun fromRemoteCard(card: MeshRemoteApprovalCard): MobilePendingApproval = MobilePendingApproval(
             approvalId = card.approvalId,
             toolName = card.toolName,
@@ -422,6 +431,19 @@ class SovereignLanControlClient(
                 if (approvalId.isEmpty() || toolName.isEmpty()) {
                     throw SecurityException("Remote approval missing approval_id or tool_name.")
                 }
+                val createdAtMs = when {
+                    obj.has("created_at_ms") -> obj.optLong("created_at_ms", 0L)
+                    obj.has("created_at_unix_ms") -> obj.optLong("created_at_unix_ms", 0L)
+                    obj.has("createdAtMs") -> obj.optLong("createdAtMs", 0L)
+                    else -> 0L
+                }
+                val expiresAtMs = when {
+                    obj.has("expires_at_ms") -> obj.optLong("expires_at_ms", 0L)
+                    obj.has("expires_at_unix_ms") -> obj.optLong("expires_at_unix_ms", 0L)
+                    obj.has("expiresAtMs") -> obj.optLong("expiresAtMs", 0L)
+                    obj.has("expiresAtUnixMs") -> obj.optLong("expiresAtUnixMs", 0L)
+                    else -> System.currentTimeMillis() + MobilePendingApproval.DEFAULT_APPROVAL_TTL_MS
+                }
                 val candidate = MobilePendingApproval(
                     approvalId = approvalId,
                     toolName = toolName,
@@ -431,6 +453,8 @@ class SovereignLanControlClient(
                     payloadSha256 = sha,
                     serverNonce = nonce,
                     biometricChallengeNonce = nonce,
+                    createdAtMs = createdAtMs,
+                    expiresAtMs = expiresAtMs,
                     isLocalPreview = false
                 )
                 if (!candidate.hasValidNonce()) {
@@ -509,7 +533,8 @@ class RemoteApprovalTransactionCoordinator(
         onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
         onSubmitRemoteDecision: ((MobilePendingApproval, String, HardwareApprovalAssertion, String?) -> VerifiedLanHttpResponse?)? = null,
         onGuardrailHaptic: () -> Unit = {},
-        onVerifiedHaptic: () -> Unit = {}
+        onVerifiedHaptic: () -> Unit = {},
+        nowUnixMs: Long = System.currentTimeMillis()
     ): ApprovalTransactionOutcome {
         val cleanDecision = decision.trim().lowercase(Locale.US)
 
@@ -545,6 +570,10 @@ class RemoteApprovalTransactionCoordinator(
 
         if (airGapHardLock || policyController.isHardLocked) {
             return failClosed("Air-Gap Hard Lock engaged")
+        }
+
+        if (approval.isExpired(nowUnixMs)) {
+            return failClosed("approval card '${approval.approvalId}' expired (${approval.expiresAtUnixMs} <= $nowUnixMs)")
         }
 
         if (!approval.hasValidNonce()) {
@@ -601,6 +630,24 @@ class RemoteApprovalTransactionCoordinator(
             return failClosed("server returned non-2xx ($codeLabel)")
         }
 
+        val verifiedAck = try {
+            SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                json = response.bodyUtf8,
+                expectedApprovalId = approval.approvalId,
+                expectedPayloadSha256 = approval.payloadSha256,
+                requestedDecision = cleanDecision,
+                approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
+                approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
+                nowUnixMs = nowUnixMs
+            )
+        } catch (err: Throwable) {
+            return failClosed("desktop MeshDecideAckEnvelope verification failed: ${err.message ?: err.javaClass.simpleName}")
+        }
+
+        if (!verifiedAck.toctouVerified) {
+            return failClosed("desktop reported toctou_verified == false; keeping approval pending")
+        }
+
         val terminalState = if (cleanDecision == "deny" || cleanDecision == "reject") {
             LiveApprovalLifecycleState.DENIED
         } else {
@@ -610,10 +657,8 @@ class RemoteApprovalTransactionCoordinator(
         livePendingApprovals.removeAll { it.approvalId == approval.approvalId }
         blockedBanner = null
         verifiedCommitCount += 1
-        val receiptSummary = runCatching {
-            val obj = JSONObject(response.bodyUtf8)
-            obj.optString("receipt", "").takeIf { it.isNotBlank() }
-        }.getOrNull() ?: "Verified HTTP ${response.statusCode} (${terminalState.name.lowercase(Locale.US)}): ${approval.toolName} [mac:${response.transcriptMacHex.take(12)}]"
+        val receiptSummary = verifiedAck.receipt?.takeIf { it.isNotBlank() }
+            ?: "Verified HTTP ${response.statusCode} (${terminalState.name.lowercase(Locale.US)}): ${approval.toolName} [mac:${response.transcriptMacHex.take(12)}]"
         lastReceipt = receiptSummary
         onVerifiedHaptic()
 
@@ -737,7 +782,8 @@ class ControlPlaneCoordinator(
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
     initialLivePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     initialLiveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
-    initialLiveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry()
+    initialLiveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     var previewSandboxMode: Boolean = initialPreviewSandboxMode
         private set
@@ -858,14 +904,15 @@ class ControlPlaneCoordinator(
     }
 
     /**
-     * Executes an approval decision (`"once"` or `"deny"`).
-     * Returns `true` ONLY when the card should be dismissed from the sheet (committed or preview-only).
+     * Executes an approval decision (`"once"` or `"deny"`) (`P0 #2`).
+     * Requires a verified desktop [MeshDecideAckEnvelope] (`toctouVerified == true`, valid expiry & skew windows);
+     * NO legacy nonblank-receipt string fallback is permitted.
      */
     suspend fun decideApproval(
         approval: MobilePendingApproval,
         decision: String,
         onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)?,
-        legacyFallbackSigner: ((MobilePendingApproval, String) -> String?)? = null
+        nowUnixMs: Long = clockMs()
     ): Boolean {
         val canonical = decision.trim().lowercase(Locale.US)
         if (previewSandboxMode || approval.isLocalPreview) {
@@ -878,6 +925,12 @@ class ControlPlaneCoordinator(
         if (canonical != "once" && canonical != "deny") {
             liveLastReceipt = null
             liveErrorNote = "BLOCKED: Remote approvals map strictly to 'once' or 'deny'; approval kept pending."
+            return false
+        }
+        if (approval.isExpired(nowUnixMs)) {
+            liveLastReceipt = null
+            liveErrorNote =
+                "BLOCKED: Approval card '${approval.approvalId}' expired (${approval.expiresAtUnixMs} <= $nowUnixMs); approval kept pending."
             return false
         }
 
@@ -900,21 +953,43 @@ class ControlPlaneCoordinator(
                 }
                 return false
             }
-            _liveApprovals.removeAll { it.approvalId == approval.approvalId }
-            liveLastReceipt =
-                "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
-            return true
-        }
-
-        if (legacyFallbackSigner != null) {
-            val signedReceipt = runCatching { legacyFallbackSigner(approval, canonical) }.getOrNull()
-            if (signedReceipt.isNullOrBlank()) {
+            val ack = outcome.serverAck
+            if (ack == null) {
                 liveLastReceipt = null
-                liveErrorNote = "BLOCKED: Biometric signing returned null or failed; approval kept pending."
+                liveErrorNote =
+                    "BLOCKED: Missing verified desktop MeshDecideAckEnvelope; approval kept pending."
+                return false
+            }
+            if (!ack.toctouVerified) {
+                liveLastReceipt = null
+                liveErrorNote =
+                    "BLOCKED: Desktop hub reported toctou_verified == false; approval kept pending."
+                return false
+            }
+            val commitCheck = runCatching {
+                ack.verifyForCommit(
+                    expectedApprovalId = approval.approvalId,
+                    expectedPayloadSha256 = approval.payloadSha256,
+                    requestedDecision = canonical,
+                    approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
+                    approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
+                    nowUnixMs = nowUnixMs
+                )
+            }
+            if (commitCheck.isFailure) {
+                liveLastReceipt = null
+                val detail = commitCheck.exceptionOrNull()?.message
+                    ?: "Desktop MeshDecideAckEnvelope failed commit verification"
+                liveErrorNote = if (detail.startsWith("BLOCKED:", ignoreCase = true)) {
+                    detail
+                } else {
+                    "BLOCKED: $detail"
+                }
                 return false
             }
             _liveApprovals.removeAll { it.approvalId == approval.approvalId }
-            liveLastReceipt = signedReceipt
+            liveLastReceipt =
+                "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
             return true
         }
 
@@ -1077,7 +1152,6 @@ fun ControlPlaneScreen(
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
     onAbortActiveOperation: (() -> Int)? = null,
     onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)? = null,
-    onSignApprovalDecision: ((MobilePendingApproval, String) -> String?)? = null,
     onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
     lanControlClient: SovereignLanControlClient = remember { SovereignLanControlClient() },
     policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
@@ -1182,8 +1256,7 @@ fun ControlPlaneScreen(
                 val committed = coordinator.decideApproval(
                     approval = approval,
                     decision = cleanDecision,
-                    onDecideLiveApproval = onDecideLiveApproval,
-                    legacyFallbackSigner = onSignApprovalDecision
+                    onDecideLiveApproval = onDecideLiveApproval
                 )
                 if (committed) {
                     liveLifecycleStates[approval.approvalId] =
@@ -1209,14 +1282,7 @@ fun ControlPlaneScreen(
                     decision = cleanDecision,
                     airGapHardLock = airGapHardLock,
                     modifyNote = modifyNote,
-                    onSignHardwareApproval = { item, dec ->
-                        if (onSignHardwareApproval != null) {
-                            onSignHardwareApproval(item, dec)
-                        } else {
-                            onSignApprovalDecision?.invoke(item, dec)
-                            null
-                        }
-                    },
+                    onSignHardwareApproval = onSignHardwareApproval,
                     onSubmitRemoteDecision = if (!pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
                         { item, dec, assertion, note ->
                             lanControlClient.submitSignedApprovalDecision(

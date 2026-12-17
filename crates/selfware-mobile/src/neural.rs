@@ -14,11 +14,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -37,11 +38,12 @@ use crate::grammar::{
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
-    is_desktop_only_model, open_and_verify_bundled_functiongemma_fd,
+    find_pinned_model, is_desktop_only_model, open_and_verify_bundled_functiongemma_fd,
     open_and_verify_model_file_against_digest, open_and_verify_pinned_model_fd,
-    verify_functiongemma_onnx_gqa_dir, EgressPurpose, PrivacyError, PrivacyLedger, PrivacyMode,
-    VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
-    MEDGEMMA_E4B_MODEL_ID,
+    read_and_verify_model_fd_immutable, relocate_and_reverify_model_file,
+    verify_functiongemma_onnx_gqa_dir, write_and_verify_model_artifact_capped, EgressPurpose,
+    PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+    FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID, PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
 };
 use crate::voice_router::{
     build_promptless_v4_4_router_prompt, build_promptless_v4_5_router_prompt,
@@ -280,7 +282,7 @@ pub struct AppliedEngineClamp {
 impl Default for AppliedEngineClamp {
     fn default() -> Self {
         Self {
-            max_context_tokens: 8_192,
+            max_context_tokens: 32_768,
             max_decode_tokens: 2_048,
             max_loop_depth: 4,
         }
@@ -796,6 +798,20 @@ pub struct ModelTierSwitchReport {
     pub notes: String,
 }
 
+/// Process-wide model writer/relocator mutex serializing concurrent model staging, relocation,
+/// and registration operations (`P1/P2 #8`).
+static MODEL_WRITER_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Acquire the process-wide model writer lock (poison-resilient).
+pub fn acquire_model_writer_lock() -> std::sync::MutexGuard<'static, ()> {
+    MODEL_WRITER_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Mobile memory ceiling (`512 MiB`) up to which SHA-256-verified model files are retained in an
+/// immutable `Arc<[u8]>` across `SingleResidentSwap` evictions so post-hash same-inode disk writes
+/// can never mutate resident or reloaded weights.
+const IMMUTABLE_MODEL_RETENTION_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Live on-device Dual-Tier Neural Engine Orchestrator.
 pub struct MobileNeuralRuntime {
     privacy_mode: PrivacyMode,
@@ -803,6 +819,8 @@ pub struct MobileNeuralRuntime {
     active_tier: ModelTier,
     router_path: Option<PathBuf>,
     router_verified_file: Option<File>,
+    router_verified_bytes: Option<Arc<[u8]>>,
+    router_expected_sha256: Option<String>,
     router_verified_size: Option<u64>,
     router_fd_sha256_verified: bool,
     router_max_context: usize,
@@ -811,7 +829,10 @@ pub struct MobileNeuralRuntime {
     router_device_group_id: String,
     builder_path: Option<PathBuf>,
     builder_verified_file: Option<File>,
+    builder_verified_bytes: Option<Arc<[u8]>>,
+    builder_expected_sha256: Option<String>,
     builder_verified_size: Option<u64>,
+    builder_fd_sha256_verified: bool,
     builder_1gb_path: Option<PathBuf>,
     builder_slq_path: Option<PathBuf>,
     builder_model_id: Option<String>,
@@ -823,7 +844,10 @@ pub struct MobileNeuralRuntime {
     builder_engine: Option<NativeLfm3Engine>,
     health_path: Option<PathBuf>,
     health_verified_file: Option<File>,
+    health_verified_bytes: Option<Arc<[u8]>>,
+    health_expected_sha256: Option<String>,
     health_verified_size: Option<u64>,
+    health_fd_sha256_verified: bool,
     health_model_id: Option<String>,
     health_engine: Option<NativeGemma4Engine>,
     health_capability: Option<MedGemmaE4bCapability>,
@@ -881,6 +905,8 @@ impl MobileNeuralRuntime {
             active_tier: ModelTier::Tier1RouterOnly,
             router_path: None,
             router_verified_file: None,
+            router_verified_bytes: None,
+            router_expected_sha256: None,
             router_verified_size: None,
             router_fd_sha256_verified: false,
             router_max_context: ROUTER_MAX_CONTEXT,
@@ -889,7 +915,10 @@ impl MobileNeuralRuntime {
             router_device_group_id: "dg3_ios_flagship_sme2".to_string(),
             builder_path: None,
             builder_verified_file: None,
+            builder_verified_bytes: None,
+            builder_expected_sha256: None,
             builder_verified_size: None,
+            builder_fd_sha256_verified: false,
             builder_1gb_path: None,
             builder_slq_path: None,
             builder_model_id: None,
@@ -901,7 +930,10 @@ impl MobileNeuralRuntime {
             builder_engine: None,
             health_path: None,
             health_verified_file: None,
+            health_verified_bytes: None,
+            health_expected_sha256: None,
             health_verified_size: None,
+            health_fd_sha256_verified: false,
             health_model_id: None,
             health_engine: None,
             health_capability: None,
@@ -968,6 +1000,8 @@ impl MobileNeuralRuntime {
             active_tier,
             router_path: None,
             router_verified_file: None,
+            router_verified_bytes: None,
+            router_expected_sha256: None,
             router_verified_size: None,
             router_fd_sha256_verified: false,
             router_max_context,
@@ -976,7 +1010,10 @@ impl MobileNeuralRuntime {
             router_device_group_id: "dg3_ios_flagship_sme2".to_string(),
             builder_path: None,
             builder_verified_file: None,
+            builder_verified_bytes: None,
+            builder_expected_sha256: None,
             builder_verified_size: None,
+            builder_fd_sha256_verified: false,
             builder_1gb_path: None,
             builder_slq_path: None,
             builder_model_id,
@@ -994,7 +1031,10 @@ impl MobileNeuralRuntime {
             builder_engine,
             health_path: None,
             health_verified_file: None,
+            health_verified_bytes: None,
+            health_expected_sha256: None,
             health_verified_size: None,
+            health_fd_sha256_verified: false,
             health_model_id: None,
             health_engine: None,
             health_capability: None,
@@ -1006,7 +1046,7 @@ impl MobileNeuralRuntime {
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
             applied_thermal_clamp: AppliedEngineClamp {
-                max_context_tokens: builder_max_context,
+                max_context_tokens: builder_max_context.max(32_768),
                 ..AppliedEngineClamp::default()
             },
         }
@@ -1135,7 +1175,12 @@ impl MobileNeuralRuntime {
 
     /// Returns `true` iff the active Tier 2 LFM3-1.7B builder artifact passed FD-bound SHA-256 verification.
     pub const fn is_builder_fd_verified(&self) -> bool {
-        self.builder_verified_file.is_some()
+        self.builder_fd_sha256_verified
+    }
+
+    /// Returns `true` iff the active MedGemma 2 E4B health artifact passed FD-bound SHA-256 verification.
+    pub const fn is_health_fd_verified(&self) -> bool {
+        self.health_fd_sha256_verified
     }
 
     /// Current configured maximum context window for the Tier 1 router.
@@ -1191,23 +1236,61 @@ impl MobileNeuralRuntime {
         path: &Path,
         ledger: &mut PrivacyLedger,
     ) -> Result<VerifiedModelBadge, NeuralError> {
-        let (file, badge) = if model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID {
-            open_and_verify_bundled_functiongemma_fd(path)?
+        let _writer_guard = acquire_model_writer_lock();
+        let (mut file, badge, expected_sha) = if model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID {
+            let (f, b) = open_and_verify_bundled_functiongemma_fd(path)?;
+            let sha = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+                .iter()
+                .find(|v| v.quant_format == b.quant_format && v.size_bytes == b.size_bytes)
+                .map(|v| v.sha256.to_string())
+                .ok_or_else(|| {
+                    NeuralError::Privacy(PrivacyError::UnknownPinnedModel {
+                        model_id: model_id.to_string(),
+                    })
+                })?;
+            (f, b, sha)
         } else {
-            open_and_verify_pinned_model_fd(model_id, path)?
+            let spec = find_pinned_model(model_id).ok_or_else(|| {
+                NeuralError::Privacy(PrivacyError::UnknownPinnedModel {
+                    model_id: model_id.to_string(),
+                })
+            })?;
+            let (f, b) = open_and_verify_pinned_model_fd(model_id, path)?;
+            (f, b, spec.sha256.to_string())
+        };
+        let immutable_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+            let (arc_bytes, _) = read_and_verify_model_fd_immutable(
+                &badge.model_id,
+                &badge.quant_format,
+                &badge.kv_precision,
+                &mut file,
+                &expected_sha,
+                badge.size_bytes,
+            )?;
+            Some(arc_bytes)
+        } else {
+            None
         };
         let is_router = model_id == TIER1_ROUTER_MODEL_ID
             || model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID
             || badge.model_id == TIER1_ROUTER_MODEL_ID
             || badge.model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID;
-        self.install_verified_model_fd(file, &badge, path, is_router, ledger);
+        self.install_verified_model_fd(
+            file,
+            immutable_bytes,
+            Some(expected_sha),
+            &badge,
+            path,
+            is_router,
+            ledger,
+        );
         Ok(badge)
     }
 
     /// Open `path` once with `O_NOFOLLOW | O_CLOEXEC`, stream-verify its exact size and
-    /// expected SHA-256 digest over that open [`File`], register its badge in `ledger`,
-    /// and bind the open verified descriptor into the router (`is_router = true`) or
-    /// builder (`is_router = false`) slot (`P1 #7`).
+    /// expected SHA-256 digest over that open [`File`], read into an immutable `Arc<[u8]>`
+    /// (verifying exact byte count and SHA-256 over the immutable buffer itself), register its
+    /// badge in `ledger`, and bind into the router (`is_router = true`) or builder (`false`) slot.
     #[allow(clippy::too_many_arguments)]
     pub fn register_verified_model_against_digest(
         &mut self,
@@ -1220,7 +1303,8 @@ impl MobileNeuralRuntime {
         is_router: bool,
         ledger: &mut PrivacyLedger,
     ) -> Result<VerifiedModelBadge, NeuralError> {
-        let (file, badge) = open_and_verify_model_file_against_digest(
+        let _writer_guard = acquire_model_writer_lock();
+        let (mut file, badge) = open_and_verify_model_file_against_digest(
             model_id,
             quant_format,
             kv_precision,
@@ -1228,13 +1312,139 @@ impl MobileNeuralRuntime {
             expected_sha256,
             expected_size_bytes,
         )?;
-        self.install_verified_model_fd(file, &badge, path, is_router, ledger);
+        let immutable_bytes = if expected_size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+            let (arc_bytes, _) = read_and_verify_model_fd_immutable(
+                model_id,
+                quant_format,
+                kv_precision,
+                &mut file,
+                expected_sha256,
+                expected_size_bytes,
+            )?;
+            Some(arc_bytes)
+        } else {
+            None
+        };
+        self.install_verified_model_fd(
+            file,
+            immutable_bytes,
+            Some(expected_sha256.to_string()),
+            &badge,
+            path,
+            is_router,
+            ledger,
+        );
         Ok(badge)
     }
 
+    /// Serialize model staging/relocation under [`MODEL_WRITER_MUTEX`], enforce exact
+    /// `expected_size_bytes` + `expected_sha256` BOTH before relocation AND by rehashing after
+    /// relocation, load verified weights into an immutable `Arc<[u8]>`, and register in `ledger`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relocate_and_register_verified_model_against_digest(
+        &mut self,
+        model_id: &str,
+        quant_format: &str,
+        kv_precision: &str,
+        staged_path: &Path,
+        final_path: &Path,
+        expected_sha256: &str,
+        expected_size_bytes: u64,
+        is_router: bool,
+        ledger: &mut PrivacyLedger,
+    ) -> Result<VerifiedModelBadge, NeuralError> {
+        let _writer_guard = acquire_model_writer_lock();
+        let (mut file, badge) = relocate_and_reverify_model_file(
+            model_id,
+            quant_format,
+            kv_precision,
+            staged_path,
+            final_path,
+            expected_sha256,
+            expected_size_bytes,
+        )?;
+        let immutable_bytes = if expected_size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+            let (arc_bytes, _) = read_and_verify_model_fd_immutable(
+                model_id,
+                quant_format,
+                kv_precision,
+                &mut file,
+                expected_sha256,
+                expected_size_bytes,
+            )?;
+            Some(arc_bytes)
+        } else {
+            None
+        };
+        self.install_verified_model_fd(
+            file,
+            immutable_bytes,
+            Some(expected_sha256.to_string()),
+            &badge,
+            final_path,
+            is_router,
+            ledger,
+        );
+        Ok(badge)
+    }
+
+    /// Serialize streaming model writes under [`MODEL_WRITER_MUTEX`], enforce exact
+    /// `expected_size_bytes` ceiling during writes, re-verify SHA-256 after atomic rename,
+    /// retain immutable `Arc<[u8]>`, and register in `ledger`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_and_register_verified_model_against_digest<R: Read>(
+        &mut self,
+        model_id: &str,
+        quant_format: &str,
+        kv_precision: &str,
+        reader: R,
+        dest_path: &Path,
+        expected_sha256: &str,
+        expected_size_bytes: u64,
+        is_router: bool,
+        ledger: &mut PrivacyLedger,
+    ) -> Result<VerifiedModelBadge, NeuralError> {
+        let _writer_guard = acquire_model_writer_lock();
+        let (mut file, badge) = write_and_verify_model_artifact_capped(
+            model_id,
+            quant_format,
+            kv_precision,
+            reader,
+            dest_path,
+            expected_sha256,
+            expected_size_bytes,
+        )?;
+        let immutable_bytes = if expected_size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+            let (arc_bytes, _) = read_and_verify_model_fd_immutable(
+                model_id,
+                quant_format,
+                kv_precision,
+                &mut file,
+                expected_sha256,
+                expected_size_bytes,
+            )?;
+            Some(arc_bytes)
+        } else {
+            None
+        };
+        self.install_verified_model_fd(
+            file,
+            immutable_bytes,
+            Some(expected_sha256.to_string()),
+            &badge,
+            dest_path,
+            is_router,
+            ledger,
+        );
+        Ok(badge)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn install_verified_model_fd(
         &mut self,
         file: File,
+        immutable_bytes: Option<Arc<[u8]>>,
+        expected_sha256: Option<String>,
         badge: &VerifiedModelBadge,
         path: &Path,
         is_router: bool,
@@ -1248,6 +1458,8 @@ impl MobileNeuralRuntime {
             self.router_quant_format = Some(badge.quant_format.clone());
             self.router_path = Some(path.to_path_buf());
             self.router_verified_file = Some(file);
+            self.router_verified_bytes = immutable_bytes;
+            self.router_expected_sha256 = expected_sha256;
             self.router_verified_size = Some(badge.size_bytes);
             self.router_fd_sha256_verified = badge.sha256_verified;
             self.router_model_id = Some(badge.model_id.clone());
@@ -1255,7 +1467,10 @@ impl MobileNeuralRuntime {
             let _ = self.evict_builder_after_coder_swap();
             self.builder_path = Some(path.to_path_buf());
             self.builder_verified_file = Some(file);
+            self.builder_verified_bytes = immutable_bytes;
+            self.builder_expected_sha256 = expected_sha256;
             self.builder_verified_size = Some(badge.size_bytes);
+            self.builder_fd_sha256_verified = badge.sha256_verified;
             self.builder_model_id = Some(badge.model_id.clone());
         }
     }
@@ -1356,6 +1571,9 @@ impl MobileNeuralRuntime {
             let _ = prev.advise_release_weight_pages();
         }
         self.health_model_id = engine.as_ref().map(|e| e.model_id().to_string());
+        if engine.is_none() {
+            self.health_fd_sha256_verified = false;
+        }
         self.health_engine = engine;
         self.health_capability = capability;
         self.health_ephemeral_active = false;
@@ -1454,6 +1672,7 @@ impl MobileNeuralRuntime {
     /// Returns `true` when FunctionGemma 270M IT is loaded or has a verified path/descriptor ready to swap in.
     pub fn has_router(&self) -> bool {
         self.router_engine.is_some()
+            || self.router_verified_bytes.is_some()
             || self.router_verified_file.is_some()
             || self.router_path.is_some()
     }
@@ -1461,6 +1680,7 @@ impl MobileNeuralRuntime {
     /// Returns `true` when LFM3-1.7B GSQ-RCO is loaded or has a verified path/descriptor ready to load.
     pub fn has_builder(&self) -> bool {
         self.builder_engine.is_some()
+            || self.builder_verified_bytes.is_some()
             || self.builder_verified_file.is_some()
             || self.builder_path.is_some()
     }
@@ -1621,6 +1841,52 @@ impl MobileNeuralRuntime {
         self.active_tier
     }
 
+    /// Downgrade `active_tier` from [`ModelTier::PairedLanOffload`] back to
+    /// [`ModelTier::Tier1RouterOnly`] whenever no live authenticated paired LAN session
+    /// is verified (`P1 #7`, `AGENTS.md` Rule 3).
+    pub fn downgrade_from_unauthenticated_lan_offload(&mut self) -> bool {
+        if self.active_tier == ModelTier::PairedLanOffload {
+            self.active_tier = ModelTier::Tier1RouterOnly;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evict any resident router, builder, or health engine lacking FD-bound SHA-256 verification
+    /// so unverified weights can never execute as `InferenceMode::NeuralLive` (`P1 #7` / `P1 #8`).
+    pub fn evict_unverified_engines(&mut self) -> bool {
+        let mut evicted = false;
+        if self.router_engine.is_some() && !self.router_fd_sha256_verified {
+            if let Some(router) = self.router_engine.take() {
+                let _ = router.advise_release_weight_pages();
+            }
+            evicted = true;
+        }
+        if self.builder_engine.is_some() && !self.builder_fd_sha256_verified {
+            let _ = self.evict_builder_after_coder_swap();
+            if matches!(
+                self.active_tier,
+                ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+            ) {
+                self.active_tier = ModelTier::Tier1RouterOnly;
+            }
+            evicted = true;
+        }
+        if self.health_engine.is_some() && !self.health_fd_sha256_verified {
+            if let Some(mut health) = self.health_engine.take() {
+                if self.health_ephemeral_active {
+                    health.burn_ephemeral_session();
+                    health.set_ephemeral_cpu_only(false);
+                    self.health_ephemeral_active = false;
+                }
+                let _ = health.advise_release_weight_pages();
+            }
+            evicted = true;
+        }
+        evicted
+    }
+
     /// Current configured maximum context window for the Tier 2 builder.
     pub const fn builder_max_context(&self) -> usize {
         self.builder_max_context
@@ -1636,9 +1902,19 @@ impl MobileNeuralRuntime {
         self.builder_model_id.as_deref()
     }
 
-    /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds).
+    /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds AND
+    /// active thermal clamp so reloads can never bypass `applied_thermal_clamp`).
     pub fn set_builder_max_context(&mut self, ctx_size: usize) {
-        self.builder_max_context = ctx_size.clamp(2_048, 32_768);
+        let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
+        let clamped = ctx_size.clamp(64, 32_768).min(thermal_cap);
+        self.builder_max_context = clamped;
+        if self
+            .builder_engine
+            .as_ref()
+            .is_some_and(|e| NativeCausalModel::max_context(e) > clamped)
+        {
+            let _ = self.evict_builder_after_coder_swap();
+        }
     }
 
     #[cfg(test)]
@@ -1725,10 +2001,28 @@ impl MobileNeuralRuntime {
         let router_bundled_candidate = models_dir.join(ROUTER_BUNDLED_GGUF_FILENAME);
         let router_onnx_candidate = models_dir.join(ROUTER_ONNX_GQA_FILENAME);
         if router_gguf_candidate.exists() || router_gguf_candidate.symlink_metadata().is_ok() {
-            let (router_file, badge) =
+            let (mut router_file, badge) =
                 open_and_verify_pinned_model_fd(TIER1_ROUTER_MODEL_ID, &router_gguf_candidate)?;
+            let expected_sha = find_pinned_model(TIER1_ROUTER_MODEL_ID)
+                .map(|s| s.sha256.to_string())
+                .unwrap_or_default();
+            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                let (ab, _) = read_and_verify_model_fd_immutable(
+                    &badge.model_id,
+                    &badge.quant_format,
+                    &badge.kv_precision,
+                    &mut router_file,
+                    &expected_sha,
+                    badge.size_bytes,
+                )?;
+                Some(ab)
+            } else {
+                None
+            };
             self.router_quant_format = Some(badge.quant_format.clone());
             self.router_verified_file = Some(router_file);
+            self.router_verified_bytes = arc_bytes;
+            self.router_expected_sha256 = Some(expected_sha);
             self.router_verified_size = Some(badge.size_bytes);
             self.router_fd_sha256_verified = badge.sha256_verified;
             ledger.register_verified_model(badge.clone());
@@ -1738,10 +2032,30 @@ impl MobileNeuralRuntime {
         } else if router_bundled_candidate.exists()
             || router_bundled_candidate.symlink_metadata().is_ok()
         {
-            let (router_file, badge) =
+            let (mut router_file, badge) =
                 open_and_verify_bundled_functiongemma_fd(&router_bundled_candidate)?;
+            let expected_sha = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+                .iter()
+                .find(|v| v.quant_format == badge.quant_format && v.size_bytes == badge.size_bytes)
+                .map(|v| v.sha256.to_string())
+                .unwrap_or_default();
+            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                let (ab, _) = read_and_verify_model_fd_immutable(
+                    &badge.model_id,
+                    &badge.quant_format,
+                    &badge.kv_precision,
+                    &mut router_file,
+                    &expected_sha,
+                    badge.size_bytes,
+                )?;
+                Some(ab)
+            } else {
+                None
+            };
             self.router_quant_format = Some(badge.quant_format.clone());
             self.router_verified_file = Some(router_file);
+            self.router_verified_bytes = arc_bytes;
+            self.router_expected_sha256 = Some(expected_sha);
             self.router_verified_size = Some(badge.size_bytes);
             self.router_fd_sha256_verified = badge.sha256_verified;
             ledger.register_verified_model(badge.clone());
@@ -1804,9 +2118,29 @@ impl MobileNeuralRuntime {
         };
 
         if let Some((builder_id, builder_path, tier)) = chosen_builder {
-            let (builder_file, badge) = open_and_verify_pinned_model_fd(builder_id, &builder_path)?;
+            let (mut builder_file, badge) =
+                open_and_verify_pinned_model_fd(builder_id, &builder_path)?;
+            let expected_sha = find_pinned_model(builder_id)
+                .map(|s| s.sha256.to_string())
+                .unwrap_or_default();
+            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                let (ab, _) = read_and_verify_model_fd_immutable(
+                    &badge.model_id,
+                    &badge.quant_format,
+                    &badge.kv_precision,
+                    &mut builder_file,
+                    &expected_sha,
+                    badge.size_bytes,
+                )?;
+                Some(ab)
+            } else {
+                None
+            };
             self.builder_verified_file = Some(builder_file);
+            self.builder_verified_bytes = arc_bytes;
+            self.builder_expected_sha256 = Some(expected_sha);
             self.builder_verified_size = Some(badge.size_bytes);
+            self.builder_fd_sha256_verified = badge.sha256_verified;
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             if builder_id == TIER2_SLQ_BUILDER_MODEL_ID {
@@ -1940,11 +2274,34 @@ impl MobileNeuralRuntime {
                 .unwrap_or(TIER2_BUILDER_MODEL_ID)
                 .to_string()
         };
-        let gguf = load_gguf_from_verified_file(&mut file, Some(file_len))
-            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B GGUF fd read failed: {e}")))?;
+        let candidate_pinned_id = if file_name_lower.contains("q6_k_slq") {
+            Some(TIER2_SLQ_BUILDER_MODEL_ID)
+        } else if file_name_lower.contains("iq4_xs_rco") || file_name_lower.contains("gsq-1gb") {
+            Some(TIER2_BUILDER_MODEL_ID)
+        } else {
+            None
+        };
+        let (verified_sha, is_pinned_verified) = if let Some(pid) = candidate_pinned_id {
+            if let Ok((_vf, badge)) = open_and_verify_pinned_model_fd(pid, gguf_path) {
+                let sha = find_pinned_model(pid).map(|s| s.sha256.to_string());
+                (sha, badge.sha256_verified)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+
+        let (gguf, arc_bytes, actual_sha) =
+            load_gguf_immutable_from_file(&mut file, file_len, verified_sha.as_deref())
+                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B GGUF fd read failed: {e}")))?;
+        let builder_ctx = self
+            .builder_max_context
+            .min(self.applied_thermal_clamp.max_context_tokens.max(64))
+            .max(64);
         let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
             gguf,
-            self.builder_max_context,
+            builder_ctx,
             Some(kv_precision),
             initial_model_id,
             true,
@@ -1954,7 +2311,15 @@ impl MobileNeuralRuntime {
         let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
         self.builder_path = Some(gguf_path.to_path_buf());
         self.builder_verified_file = Some(file);
+        self.builder_verified_bytes = if file_len <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+            Some(arc_bytes)
+        } else {
+            None
+        };
+        self.builder_expected_sha256 = Some(actual_sha);
         self.builder_verified_size = Some(file_len);
+        self.builder_fd_sha256_verified = is_pinned_verified;
+        self.builder_max_context = builder_ctx;
         self.builder_model_id = Some(model_id);
         self.builder_kv_precision = kv_precision;
         self.builder_kv_precision_override = Some(kv_precision);
@@ -1991,20 +2356,18 @@ impl MobileNeuralRuntime {
         installed_app_ids: &[String],
         cancel: Option<&AtomicBool>,
     ) -> Result<NeuralRouteOutcome, NeuralError> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || self.is_cancelled() {
-            return Err(NeuralError::Cancelled {
-                phase: "prefill",
-                completed_tokens: 0,
-            });
-        }
-        let res = self.route_voice_with_functiongemma(transcript, active_app_id, installed_app_ids);
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(NeuralError::Cancelled {
-                phase: "decode",
-                completed_tokens: 0,
-            });
-        }
-        res
+        self.route_voice_with_functiongemma_v45_with_cancel(
+            transcript,
+            active_app_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            installed_app_ids,
+            cancel,
+        )
     }
 
     /// Route a voice transcript with optional active workspace, live SwiftUI/Compose
@@ -2048,8 +2411,43 @@ impl MobileNeuralRuntime {
         pq_id_ctx: Option<&PqIdentityContextTag>,
         installed_app_ids: &[String],
     ) -> Result<NeuralRouteOutcome, NeuralError> {
+        self.route_voice_with_functiongemma_v45_with_cancel(
+            transcript,
+            active_app_id,
+            active_ws_id,
+            ux_context,
+            vision_digest,
+            sys_telemetry,
+            user_pref,
+            pq_id_ctx,
+            installed_app_ids,
+            None,
+        )
+    }
+
+    /// Route a voice transcript with full v4.5 context AND an explicit per-operation
+    /// `op_cancel` flag synchronized immediately at entry, prefill, and decode (`P0 #4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_voice_with_functiongemma_v45_with_cancel(
+        &mut self,
+        transcript: &str,
+        active_app_id: Option<&str>,
+        active_ws_id: Option<&str>,
+        ux_context: Option<&UxContextSnapshot>,
+        vision_digest: Option<&VisionContextDigest>,
+        sys_telemetry: Option<&SystemTelemetryTag>,
+        user_pref: Option<&UserPreferenceTag>,
+        pq_id_ctx: Option<&PqIdentityContextTag>,
+        installed_app_ids: &[String],
+        op_cancel: Option<&AtomicBool>,
+    ) -> Result<NeuralRouteOutcome, NeuralError> {
         let trimmed = transcript.trim();
-        if self.is_cancelled() {
+        let runtime_cancel = Arc::clone(&self.cancel_token);
+        let is_op_cancelled = || {
+            op_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || runtime_cancel.load(Ordering::Acquire)
+        };
+        if is_op_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -2087,6 +2485,12 @@ impl MobileNeuralRuntime {
                 installed_app_ids,
                 format!("failed to load FunctionGemma router: {err}"),
             ));
+        }
+        if is_op_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
         }
 
         let is_promptless_v4 = self.is_promptless_v4_router();
@@ -2179,6 +2583,10 @@ impl MobileNeuralRuntime {
         let max_chain_steps =
             MAX_CHAIN_STEPS.min(self.applied_thermal_clamp.max_loop_depth.max(1) as usize);
         let cancel_token = Arc::clone(&self.cancel_token);
+        let combined_cancel = CombinedCancel {
+            global: &cancel_token,
+            per_op: op_cancel,
+        };
         let mut streamed = String::new();
         let mut on_piece = |piece: &str| -> bool {
             streamed.push_str(piece);
@@ -2203,7 +2611,7 @@ impl MobileNeuralRuntime {
             engine,
             &prompt,
             router_max_tokens,
-            &cancel_token,
+            &combined_cancel,
             &mut on_piece,
         );
 
@@ -2494,31 +2902,19 @@ impl MobileNeuralRuntime {
     where
         F: FnMut(&str) -> Result<bool, String>,
     {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || self.is_cancelled() {
-            return Err(NeuralError::Cancelled {
-                phase: "prefill",
-                completed_tokens: 0,
-            });
-        }
-        let prev_token = Arc::clone(&self.cancel_token);
-        let scoped_cancel = Arc::new(AtomicBool::new(false));
-        self.cancel_token = Arc::clone(&scoped_cancel);
-        let outcome = self.synthesize_micro_app_with_lfm3(prompt, existing_bundle, |piece| {
-            if prev_token.load(Ordering::Acquire)
-                || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-            {
-                scoped_cancel.store(true, Ordering::Release);
-                return;
-            }
-            match on_token_v2(piece) {
+        let callback_cancel = AtomicBool::new(false);
+        self.synthesize_micro_app_with_lfm3_with_cancel(
+            prompt,
+            existing_bundle,
+            cancel,
+            Some(&callback_cancel),
+            |piece| match on_token_v2(piece) {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
-                    scoped_cancel.store(true, Ordering::Release);
+                    callback_cancel.store(true, Ordering::Release);
                 }
-            }
-        });
-        self.cancel_token = prev_token;
-        outcome
+            },
+        )
     }
 
     /// Synthesize or edit a declarative [`MicroAppBundle`] using live resident LFM3-1.7B GGUF
@@ -2527,12 +2923,42 @@ impl MobileNeuralRuntime {
         &mut self,
         prompt: &str,
         existing_bundle: Option<&MicroAppBundle>,
+        on_token: F,
+    ) -> Result<NeuralBuildOutcome, NeuralError>
+    where
+        F: FnMut(&str),
+    {
+        self.synthesize_micro_app_with_lfm3_with_cancel(
+            prompt,
+            existing_bundle,
+            None,
+            None,
+            on_token,
+        )
+    }
+
+    /// Synthesize or edit a declarative [`MicroAppBundle`] with an explicit per-operation
+    /// cancellation flag synchronized immediately before loading/prefill AND throughout
+    /// prefill and decode (`P0 #4`), without mutating `self.cancel_token` or labelling
+    /// unverified weights as `InferenceMode::NeuralLive`.
+    pub fn synthesize_micro_app_with_lfm3_with_cancel<F>(
+        &mut self,
+        prompt: &str,
+        existing_bundle: Option<&MicroAppBundle>,
+        op_cancel: Option<&AtomicBool>,
+        aux_cancel: Option<&AtomicBool>,
         mut on_token: F,
     ) -> Result<NeuralBuildOutcome, NeuralError>
     where
         F: FnMut(&str),
     {
-        if self.is_cancelled() {
+        let runtime_cancel = Arc::clone(&self.cancel_token);
+        let is_op_cancelled = || {
+            op_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || aux_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || runtime_cancel.load(Ordering::Acquire)
+        };
+        if is_op_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -2548,7 +2974,19 @@ impl MobileNeuralRuntime {
                 "LFM3-1.7B GGUF weights not loaded".to_string(),
             ));
         }
+        if !self.builder_fd_sha256_verified {
+            return Err(NeuralError::BuilderUnavailable(
+                "BuilderUnverified: LFM3-1.7B builder artifact has not passed FD-bound SHA-256 verification"
+                    .to_string(),
+            ));
+        }
         self.ensure_builder_loaded()?;
+        if is_op_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
 
         let privacy_mode = self.privacy_mode;
         let model_label = self
@@ -2606,6 +3044,14 @@ impl MobileNeuralRuntime {
         let decode_budget = 1_400usize.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let max_loop_depth = self.applied_thermal_clamp.max_loop_depth.max(1);
         let cancel_token = Arc::clone(&self.cancel_token);
+        let combined_cancel = CombinedCancel {
+            global: &cancel_token,
+            per_op: op_cancel,
+        };
+        let combined_with_aux = CombinedCancelPair {
+            primary: &combined_cancel,
+            aux: aux_cancel,
+        };
         let engine = self
             .builder_engine
             .as_mut()
@@ -2622,7 +3068,7 @@ impl MobileNeuralRuntime {
             decode_budget,
             0.2,
             42,
-            &cancel_token,
+            &combined_with_aux,
             &mut grammar_mask,
             &mut on_token,
         )?;
@@ -2717,7 +3163,7 @@ impl MobileNeuralRuntime {
             decode_budget,
             0.0,
             43,
-            &cancel_token,
+            &combined_with_aux,
             &mut grammar_mask,
             &mut on_token,
         )?;
@@ -2784,7 +3230,29 @@ impl MobileNeuralRuntime {
         user_prompt: &str,
         max_tokens: usize,
     ) -> Result<NeuralCodePatchOutput, NeuralError> {
-        if self.is_cancelled() {
+        self.generate_delegate_coder_patch_with_lfm3_with_cancel(
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            None,
+        )
+    }
+
+    /// Generate a surgical JSON line-patch proposal with an explicit per-operation
+    /// `op_cancel` flag synchronized immediately at entry, prefill, and decode (`P0 #4`).
+    pub fn generate_delegate_coder_patch_with_lfm3_with_cancel(
+        &mut self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: usize,
+        op_cancel: Option<&AtomicBool>,
+    ) -> Result<NeuralCodePatchOutput, NeuralError> {
+        let runtime_cancel = Arc::clone(&self.cancel_token);
+        let is_op_cancelled = || {
+            op_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || runtime_cancel.load(Ordering::Acquire)
+        };
+        if is_op_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -2800,7 +3268,19 @@ impl MobileNeuralRuntime {
                 "LFM3-1.7B GGUF weights not loaded".to_string(),
             ));
         }
+        if !self.builder_fd_sha256_verified {
+            return Err(NeuralError::BuilderUnavailable(
+                "BuilderUnverified: LFM3-1.7B coder artifact has not passed FD-bound SHA-256 verification"
+                    .to_string(),
+            ));
+        }
         self.ensure_builder_loaded()?;
+        if is_op_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
 
         let messages = vec![
             NativeChatMessage::new("system", system_prompt),
@@ -2821,13 +3301,17 @@ impl MobileNeuralRuntime {
             .clamp(1, 2_048)
             .min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let cancel_token = Arc::clone(&self.cancel_token);
+        let combined_cancel = CombinedCancel {
+            global: &cancel_token,
+            per_op: op_cancel,
+        };
         let engine = self
             .builder_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("LFM3 engine missing".to_string()))?;
 
         let (stream_res, _reused_prefix) =
-            run_lfm3_coder_generation(engine, &chat_prompt, token_budget, &cancel_token)?;
+            run_lfm3_coder_generation(engine, &chat_prompt, token_budget, &combined_cancel)?;
 
         let compute_backend = NativeCausalModel::compute_backend(engine)
             .as_str()
@@ -3016,12 +3500,49 @@ impl MobileNeuralRuntime {
                         }
                         self.builder_grammar_vocab = None;
                         self.builder_verified_file = None;
+                        self.builder_verified_bytes = None;
+                        self.builder_expected_sha256 = None;
                         self.builder_verified_size = None;
+                        self.builder_fd_sha256_verified = false;
+                        let (mut vf, badge) =
+                            open_and_verify_pinned_model_fd(TIER2_BUILDER_MODEL_ID, &path)?;
+                        let expected_sha = find_pinned_model(TIER2_BUILDER_MODEL_ID)
+                            .map(|s| s.sha256.to_string())
+                            .unwrap_or_default();
+                        let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                            let (ab, _) = read_and_verify_model_fd_immutable(
+                                &badge.model_id,
+                                &badge.quant_format,
+                                &badge.kv_precision,
+                                &mut vf,
+                                &expected_sha,
+                                badge.size_bytes,
+                            )?;
+                            Some(ab)
+                        } else {
+                            None
+                        };
+                        self.builder_verified_file = Some(vf);
+                        self.builder_verified_bytes = arc_bytes;
+                        self.builder_expected_sha256 = Some(expected_sha);
+                        self.builder_verified_size = Some(badge.size_bytes);
+                        self.builder_fd_sha256_verified = badge.sha256_verified;
                     }
                     self.builder_path = Some(path);
                 }
                 self.builder_model_id = Some(TIER2_BUILDER_MODEL_ID.to_string());
-                self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+                let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
+                self.builder_max_context = plan
+                    .max_context_tokens
+                    .clamp(4_096, 32_768)
+                    .min(thermal_cap);
+                if self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::max_context(e) > self.builder_max_context)
+                {
+                    let _ = self.evict_builder_after_coder_swap();
+                }
                 self.active_tier = ModelTier::Tier2Builder1Gb;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -3073,12 +3594,49 @@ impl MobileNeuralRuntime {
                         }
                         self.builder_grammar_vocab = None;
                         self.builder_verified_file = None;
+                        self.builder_verified_bytes = None;
+                        self.builder_expected_sha256 = None;
                         self.builder_verified_size = None;
+                        self.builder_fd_sha256_verified = false;
+                        let (mut vf, badge) =
+                            open_and_verify_pinned_model_fd(TIER2_SLQ_BUILDER_MODEL_ID, &path)?;
+                        let expected_sha = find_pinned_model(TIER2_SLQ_BUILDER_MODEL_ID)
+                            .map(|s| s.sha256.to_string())
+                            .unwrap_or_default();
+                        let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                            let (ab, _) = read_and_verify_model_fd_immutable(
+                                &badge.model_id,
+                                &badge.quant_format,
+                                &badge.kv_precision,
+                                &mut vf,
+                                &expected_sha,
+                                badge.size_bytes,
+                            )?;
+                            Some(ab)
+                        } else {
+                            None
+                        };
+                        self.builder_verified_file = Some(vf);
+                        self.builder_verified_bytes = arc_bytes;
+                        self.builder_expected_sha256 = Some(expected_sha);
+                        self.builder_verified_size = Some(badge.size_bytes);
+                        self.builder_fd_sha256_verified = badge.sha256_verified;
                     }
                     self.builder_path = Some(path);
                 }
                 self.builder_model_id = Some(TIER2_SLQ_BUILDER_MODEL_ID.to_string());
-                self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+                let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
+                self.builder_max_context = plan
+                    .max_context_tokens
+                    .clamp(4_096, 32_768)
+                    .min(thermal_cap);
+                if self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::max_context(e) > self.builder_max_context)
+                {
+                    let _ = self.evict_builder_after_coder_swap();
+                }
                 self.active_tier = ModelTier::Tier2BuilderSlq1_6Gb;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -3217,19 +3775,27 @@ impl MobileNeuralRuntime {
         self.active_tier = ModelTier::Tier1RouterOnly;
         self.router_path = None;
         self.router_verified_file = None;
+        self.router_verified_bytes = None;
+        self.router_expected_sha256 = None;
         self.router_verified_size = None;
         self.router_fd_sha256_verified = false;
         self.router_model_id = None;
         self.router_quant_format = None;
         self.builder_path = None;
         self.builder_verified_file = None;
+        self.builder_verified_bytes = None;
+        self.builder_expected_sha256 = None;
         self.builder_verified_size = None;
+        self.builder_fd_sha256_verified = false;
         self.builder_1gb_path = None;
         self.builder_slq_path = None;
         self.builder_model_id = None;
         self.health_path = None;
         self.health_verified_file = None;
+        self.health_verified_bytes = None;
+        self.health_expected_sha256 = None;
         self.health_verified_size = None;
+        self.health_fd_sha256_verified = false;
         self.health_model_id = None;
         self.health_capability = None;
         self.health_ephemeral_active = false;
@@ -3264,7 +3830,7 @@ impl MobileNeuralRuntime {
             return Err(NeuralError::BuilderUnavailable(cap.reason));
         }
 
-        let (mut verified_file, verified_size) =
+        let (mut verified_file, verified_size, explicit_sha, is_sha_verified) =
             if let Some((expected_sha, expected_size)) = expected_sha256_and_size {
                 let (file, badge) = open_and_verify_model_file_against_digest(
                     MEDGEMMA_E4B_MODEL_ID,
@@ -3275,11 +3841,13 @@ impl MobileNeuralRuntime {
                     expected_size,
                 )?;
                 let sz = badge.size_bytes;
+                let ok_sha = badge.sha256_verified;
                 ledger.register_verified_model(badge);
-                (file, sz)
+                (file, sz, Some(expected_sha.to_string()), ok_sha)
             } else {
-                open_regular_gguf_nofollow(path)
-                    .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF open failed: {e}")))?
+                let (file, sz) = open_regular_gguf_nofollow(path)
+                    .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF open failed: {e}")))?;
+                (file, sz, None, false)
             };
 
         let preflight = inspect_gguf_verified_file(&mut verified_file)
@@ -3356,14 +3924,25 @@ impl MobileNeuralRuntime {
         let effective_ctx = cap
             .recommended_context
             .min(self.applied_thermal_clamp.max_context_tokens.max(512));
-        let gguf = load_gguf_from_verified_file(&mut verified_file, Some(verified_size))
-            .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B GGUF fd read failed: {e}")))?;
+        let (gguf, arc_bytes, actual_sha) = load_gguf_immutable_from_file(
+            &mut verified_file,
+            verified_size,
+            explicit_sha.as_deref(),
+        )
+        .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B GGUF fd read failed: {e}")))?;
         let engine =
             NativeGemma4Engine::from_gguf_with_kv(gguf, effective_ctx, Some(cap.kv_precision))
                 .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B load failed: {e}")))?;
         self.health_path = Some(path.to_path_buf());
         self.health_verified_file = Some(verified_file);
+        self.health_verified_bytes = if verified_size <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+            Some(arc_bytes)
+        } else {
+            None
+        };
+        self.health_expected_sha256 = Some(actual_sha);
         self.health_verified_size = Some(verified_size);
+        self.health_fd_sha256_verified = is_sha_verified;
         self.health_model_id = Some(MEDGEMMA_E4B_MODEL_ID.to_string());
         self.health_engine = Some(engine);
         self.health_ephemeral_active = false;
@@ -3460,12 +4039,18 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_health_engine_loaded(&mut self) -> Result<(), NeuralError> {
+        let (base_ctx, kv) = self
+            .health_capability
+            .as_ref()
+            .map(|c| (c.recommended_context.max(512), c.kv_precision))
+            .unwrap_or((8_192, KvPrecision::RotatedQ4_0));
+        let ctx = base_ctx.min(self.applied_thermal_clamp.max_context_tokens.max(512));
         if self.health_engine.is_some() {
             return Ok(());
         }
-        if self.health_verified_file.is_none() && self.health_path.is_none() {
+        if self.health_verified_bytes.is_none() && self.health_verified_file.is_none() {
             return Err(NeuralError::BuilderUnavailable(
-                "MedGemma 2 E4B GGUF weights not loaded".to_string(),
+                "MedGemma 2 E4B GGUF weights not loaded from a verified descriptor".to_string(),
             ));
         }
         let swap_needed = self.residency_policy == ResidencyPolicy::SingleResidentSwap
@@ -3482,39 +4067,59 @@ impl MobileNeuralRuntime {
             }
             self.builder_grammar_vocab = None;
         }
-        let (base_ctx, kv) = self
-            .health_capability
-            .as_ref()
-            .map(|c| (c.recommended_context.max(512), c.kv_precision))
-            .unwrap_or((8_192, KvPrecision::RotatedQ4_0));
-        let ctx = base_ctx.min(self.applied_thermal_clamp.max_context_tokens.max(512));
-        let engine = if let Some(file) = self.health_verified_file.as_mut() {
-            let gguf = load_gguf_from_verified_file(file, self.health_verified_size)
-                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B fd read failed: {e}")))?;
-            NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
-                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?
+        let gguf = if let Some(ref arc_bytes) = self.health_verified_bytes {
+            load_gguf_from_immutable_arc(
+                arc_bytes,
+                self.health_verified_size,
+                self.health_expected_sha256.as_deref(),
+            )
+            .map_err(|e| {
+                NeuralError::Engine(format!("MedGemma 2 E4B immutable parse failed: {e}"))
+            })?
         } else {
-            let path = self.health_path.as_ref().expect("checked health_path");
-            let (mut file, len) = open_regular_gguf_nofollow(path)
-                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B open failed: {e}")))?;
-            let gguf = load_gguf_from_verified_file(&mut file, Some(len))
-                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B fd read failed: {e}")))?;
-            self.health_verified_file = Some(file);
-            self.health_verified_size = Some(len);
-            NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
-                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?
+            let expected_size = self.health_verified_size.ok_or_else(|| {
+                NeuralError::BuilderUnavailable("missing MedGemma verified size".to_string())
+            })?;
+            let expected_sha = self.health_expected_sha256.clone();
+            let file = self.health_verified_file.as_mut().ok_or_else(|| {
+                NeuralError::BuilderUnavailable("missing MedGemma verified descriptor".to_string())
+            })?;
+            let (parsed, _, _) =
+                load_gguf_immutable_from_file(file, expected_size, expected_sha.as_deref())
+                    .map_err(|e| {
+                        NeuralError::Engine(format!("MedGemma 2 E4B fd read failed: {e}"))
+                    })?;
+            parsed
         };
+        let engine = NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
+            .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?;
         self.health_engine = Some(engine);
         Ok(())
     }
 
     fn ensure_router_loaded(&mut self) -> Result<(), NeuralError> {
-        if self.router_engine.is_some() {
-            return Ok(());
+        let router_ctx = self
+            .router_max_context
+            .min(self.applied_thermal_clamp.max_context_tokens.max(64))
+            .max(64);
+        if let Some(ref router) = self.router_engine {
+            if NativeCausalModel::max_context(router) <= router_ctx {
+                return Ok(());
+            }
+            if self.router_verified_bytes.is_some() || self.router_verified_file.is_some() {
+                if let Some(prev) = self.router_engine.take() {
+                    let _ = prev.advise_release_weight_pages();
+                }
+            } else {
+                return Ok(());
+            }
         }
-        if self.router_verified_file.is_none() && self.router_path.is_none() {
+        if !self.router_fd_sha256_verified
+            || (self.router_verified_bytes.is_none() && self.router_verified_file.is_none())
+        {
             return Err(NeuralError::Engine(
-                "no verified FunctionGemma router GGUF descriptor or path".to_string(),
+                "RouterUnverified: no SHA-256-verified FunctionGemma router descriptor or immutable buffer"
+                    .to_string(),
             ));
         }
         if self.residency_policy == ResidencyPolicy::SingleResidentSwap {
@@ -3532,40 +4137,65 @@ impl MobileNeuralRuntime {
             }
         }
         let active_router_kv = self.active_router_kv_precision();
-        let router_ctx = self.router_max_context.max(64);
-        let engine = if let Some(file) = self.router_verified_file.as_mut() {
-            let gguf = load_gguf_from_verified_file(file, self.router_verified_size)
-                .map_err(|e| NeuralError::Engine(format!("FunctionGemma fd read failed: {e}")))?;
-            NativeGemma3Engine::from_gguf_with_kv_opts(
-                gguf,
-                router_ctx,
-                Some(active_router_kv),
-                true,
+        let gguf = if let Some(ref arc_bytes) = self.router_verified_bytes {
+            load_gguf_from_immutable_arc(
+                arc_bytes,
+                self.router_verified_size,
+                self.router_expected_sha256.as_deref(),
             )
-            .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?
+            .map_err(|e| {
+                NeuralError::Engine(format!("FunctionGemma immutable parse failed: {e}"))
+            })?
         } else {
-            let path = self.router_path.as_ref().expect("checked router_path");
-            NativeGemma3Engine::load_with_kv_opts(path, router_ctx, Some(active_router_kv), true)
-                .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?
+            let expected_size = self.router_verified_size.ok_or_else(|| {
+                NeuralError::Engine("missing FunctionGemma verified size".to_string())
+            })?;
+            let expected_sha = self.router_expected_sha256.clone().ok_or_else(|| {
+                NeuralError::Engine("missing FunctionGemma expected SHA-256".to_string())
+            })?;
+            let file = self.router_verified_file.as_mut().ok_or_else(|| {
+                NeuralError::Engine("missing FunctionGemma verified descriptor".to_string())
+            })?;
+            let (parsed, _, _) =
+                load_gguf_immutable_from_file(file, expected_size, Some(&expected_sha)).map_err(
+                    |e| NeuralError::Engine(format!("FunctionGemma fd read failed: {e}")),
+                )?;
+            parsed
         };
+        let engine = NativeGemma3Engine::from_gguf_with_kv_opts(
+            gguf,
+            router_ctx,
+            Some(active_router_kv),
+            true,
+        )
+        .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
         self.router_engine = Some(engine);
         Ok(())
     }
 
     fn ensure_builder_loaded(&mut self) -> Result<(), NeuralError> {
-        if self.builder_engine.is_some() {
-            if self.builder_grammar_vocab.is_none() {
-                if let Some(engine) = &self.builder_engine {
+        let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
+        let builder_ctx = self.builder_max_context.min(thermal_cap).max(64);
+        self.builder_max_context = builder_ctx;
+
+        if let Some(ref existing) = self.builder_engine {
+            if NativeCausalModel::max_context(existing) <= builder_ctx {
+                if self.builder_grammar_vocab.is_none() {
                     self.builder_grammar_vocab = Some(Arc::new(
-                        MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()),
+                        MicroAppGrammarVocab::from_tokenizer(existing.tokenizer()),
                     ));
                 }
+                return Ok(());
             }
-            return Ok(());
+            // Active thermal/context clamp tightened below resident builder's max_context -> evict & reload clamped!
+            let _ = self.evict_builder_after_coder_swap();
         }
-        if self.builder_verified_file.is_none() && self.builder_path.is_none() {
+        if !self.builder_fd_sha256_verified
+            || (self.builder_verified_bytes.is_none() && self.builder_verified_file.is_none())
+        {
             return Err(NeuralError::BuilderUnavailable(
-                "no verified LFM3-1.7B builder GGUF descriptor or path".to_string(),
+                "BuilderUnverified: no SHA-256-verified LFM3-1.7B builder descriptor or immutable buffer"
+                    .to_string(),
             ));
         }
         if self.residency_policy == ResidencyPolicy::SingleResidentSwap {
@@ -3582,39 +4212,40 @@ impl MobileNeuralRuntime {
             }
         }
         let active_kv = self.active_builder_kv_precision();
-        let builder_ctx = self.builder_max_context.max(64);
         let model_id = self
             .builder_model_id
             .clone()
             .unwrap_or_else(|| TIER2_BUILDER_MODEL_ID.to_string());
-        let engine = if let Some(file) = self.builder_verified_file.as_mut() {
-            let gguf = load_gguf_from_verified_file(file, self.builder_verified_size)
-                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B fd read failed: {e}")))?;
-            NativeLfm3Engine::from_gguf_with_kv_opts(
-                gguf,
-                builder_ctx,
-                Some(active_kv),
-                model_id,
-                true,
+        let gguf = if let Some(ref arc_bytes) = self.builder_verified_bytes {
+            load_gguf_from_immutable_arc(
+                arc_bytes,
+                self.builder_verified_size,
+                self.builder_expected_sha256.as_deref(),
             )
-            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?
+            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B immutable parse failed: {e}")))?
         } else {
-            let path = self.builder_path.as_ref().expect("checked builder_path");
-            let (mut file, len) =
-                open_regular_gguf_nofollow(path).map_err(NeuralError::BuilderUnavailable)?;
-            let gguf = load_gguf_from_verified_file(&mut file, Some(len))
-                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B fd read failed: {e}")))?;
-            self.builder_verified_file = Some(file);
-            self.builder_verified_size = Some(len);
-            NativeLfm3Engine::from_gguf_with_kv_opts(
-                gguf,
-                builder_ctx,
-                Some(active_kv),
-                model_id,
-                true,
-            )
-            .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?
+            let expected_size = self.builder_verified_size.ok_or_else(|| {
+                NeuralError::BuilderUnavailable("missing LFM3-1.7B verified size".to_string())
+            })?;
+            let expected_sha = self.builder_expected_sha256.clone().ok_or_else(|| {
+                NeuralError::BuilderUnavailable("missing LFM3-1.7B expected SHA-256".to_string())
+            })?;
+            let file = self.builder_verified_file.as_mut().ok_or_else(|| {
+                NeuralError::BuilderUnavailable("missing LFM3-1.7B verified descriptor".to_string())
+            })?;
+            let (parsed, _, _) =
+                load_gguf_immutable_from_file(file, expected_size, Some(&expected_sha))
+                    .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B fd read failed: {e}")))?;
+            parsed
         };
+        let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
+            gguf,
+            builder_ctx,
+            Some(active_kv),
+            model_id,
+            true,
+        )
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
         let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
         self.builder_grammar_vocab = Some(grammar_vocab);
         self.builder_engine = Some(engine);
@@ -3659,7 +4290,45 @@ impl Drop for EphemeralMedGemmaGuard<'_> {
 }
 
 const PREFILL_CANCEL_CHUNK_BYTES: usize = 96;
-const FD_IN_MEMORY_GGUF_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+trait CancelSignal {
+    fn is_cancelled(&self) -> bool;
+}
+
+impl CancelSignal for AtomicBool {
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+impl CancelSignal for Arc<AtomicBool> {
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+struct CombinedCancel<'a> {
+    global: &'a AtomicBool,
+    per_op: Option<&'a AtomicBool>,
+}
+
+impl CancelSignal for CombinedCancel<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.per_op.is_some_and(|c| c.load(Ordering::Acquire))
+            || self.global.load(Ordering::Acquire)
+    }
+}
+
+struct CombinedCancelPair<'a> {
+    primary: &'a CombinedCancel<'a>,
+    aux: Option<&'a AtomicBool>,
+}
+
+impl CancelSignal for CombinedCancelPair<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.aux.is_some_and(|c| c.load(Ordering::Acquire)) || self.primary.is_cancelled()
+    }
+}
 
 fn open_regular_gguf_nofollow(path: &Path) -> Result<(File, u64), String> {
     #[cfg(not(unix))]
@@ -3707,10 +4376,40 @@ fn inspect_gguf_verified_file(file: &mut File) -> Result<GgufPreflight, String> 
     Ok(preflight)
 }
 
-fn load_gguf_from_verified_file(
-    file: &mut File,
+fn load_gguf_from_immutable_arc(
+    arc_bytes: &Arc<[u8]>,
     expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
 ) -> Result<GgufModelFile, String> {
+    if let Some(exp_sz) = expected_size {
+        if arc_bytes.len() as u64 != exp_sz {
+            return Err(format!(
+                "immutable GGUF buffer size mismatch: expected {exp_sz} bytes, got {} bytes",
+                arc_bytes.len()
+            ));
+        }
+    }
+    if let Some(exp_sha) = expected_sha256 {
+        let actual_sha = hex::encode(Sha256::digest(arc_bytes.as_ref()));
+        if actual_sha != exp_sha {
+            return Err(format!(
+                "immutable GGUF buffer SHA-256 mismatch: expected {exp_sha}, got {actual_sha}"
+            ));
+        }
+    }
+    GgufModelFile::from_bytes(arc_bytes.as_ref().to_vec())
+        .map_err(|e| format!("GGUF immutable buffer parse failed: {e}"))
+}
+
+/// Read an open `File` descriptor into an immutable `Arc<[u8]>` buffer (NEVER `mmap`ping
+/// `/dev/fd/N` so post-hash same-inode disk writes cannot mutate loaded weights!), enforcing
+/// exact `expected_size_bytes` (`take(expected_size_bytes + 1)`) and verifying `SHA-256`
+/// directly over the immutable in-memory buffer itself.
+fn load_gguf_immutable_from_file(
+    file: &mut File,
+    expected_size_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<(GgufModelFile, Arc<[u8]>, String), String> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed to seek verified GGUF fd to 0: {e}"))?;
     let meta = file
@@ -3719,37 +4418,41 @@ fn load_gguf_from_verified_file(
     if !meta.file_type().is_file() {
         return Err("refusing non-regular GGUF file descriptor".to_string());
     }
-    let len = meta.len();
-    if let Some(expected) = expected_size {
-        if len != expected {
-            return Err(format!(
-                "verified GGUF fd length changed: expected {expected} bytes, got {len} bytes"
-            ));
-        }
+    if meta.len() != expected_size_bytes {
+        return Err(format!(
+            "verified GGUF fd length changed: expected {expected_size_bytes} bytes, got {} bytes",
+            meta.len()
+        ));
     }
+    let cap_usize = usize::try_from(expected_size_bytes).map_err(|_| {
+        format!("GGUF size {expected_size_bytes} exceeds addressable memory on this target")
+    })?;
 
-    #[cfg(unix)]
-    if len > FD_IN_MEMORY_GGUF_MAX_BYTES {
-        use std::os::unix::io::AsRawFd;
-        let fd_path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
-        if let Ok(mapped) = GgufModelFile::open(&fd_path) {
-            let _ = file.seek(SeekFrom::Start(0));
-            return Ok(mapped);
-        }
-    }
-
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut bytes)
+    let mut bytes = Vec::with_capacity(cap_usize);
+    file.by_ref()
+        .take(expected_size_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed rewinding verified GGUF fd: {e}"))?;
-    if bytes.len() as u64 != len {
+    if bytes.len() as u64 != expected_size_bytes {
         return Err(format!(
-            "short read from verified GGUF fd: expected {len} bytes, read {} bytes",
+            "GGUF fd byte count mismatch: expected {expected_size_bytes} bytes, read {} bytes",
             bytes.len()
         ));
     }
-    GgufModelFile::from_bytes(bytes).map_err(|e| format!("GGUF fd parse failed: {e}"))
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if let Some(exp_sha) = expected_sha256 {
+        if actual_sha != exp_sha {
+            return Err(format!(
+                "GGUF post-open same-inode mutation or SHA-256 mismatch detected: expected {exp_sha}, got {actual_sha}"
+            ));
+        }
+    }
+    let arc_bytes: Arc<[u8]> = Arc::from(bytes);
+    let gguf = GgufModelFile::from_bytes(arc_bytes.as_ref().to_vec())
+        .map_err(|e| format!("GGUF fd parse failed: {e}"))?;
+    Ok((gguf, arc_bytes, actual_sha))
 }
 
 fn split_prompt_prefill_prefixes(
@@ -3776,17 +4479,18 @@ fn split_prompt_prefill_prefixes(
     ends
 }
 
-fn run_gemma3_cancellable_generation<F>(
+fn run_gemma3_cancellable_generation<C, F>(
     engine: &mut NativeGemma3Engine,
     prompt: &str,
     max_tokens: usize,
-    cancel_token: &AtomicBool,
+    cancel_token: &C,
     on_piece: &mut F,
 ) -> Result<(NativeStreamResult, usize), NeuralError>
 where
+    C: CancelSignal,
     F: FnMut(&str) -> bool,
 {
-    if cancel_token.load(Ordering::Acquire) {
+    if cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
             phase: "prefill",
             completed_tokens: 0,
@@ -3802,7 +4506,7 @@ where
     let prefill_wall_start = Instant::now();
     let mut initial_reused: Option<usize> = None;
     for end_idx in &chunk_ends {
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -3822,7 +4526,7 @@ where
         if initial_reused.is_none() {
             initial_reused = Some(reused);
         }
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -3834,7 +4538,7 @@ where
     let mut cancelled_in_decode = false;
     let mut clean_text = String::new();
     let mut wrapped_on_piece = |piece: &str| -> bool {
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             cancelled_in_decode = true;
             return false;
         }
@@ -3849,7 +4553,7 @@ where
             clean_text.push_str(&visible);
             on_piece(&visible)
         };
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             cancelled_in_decode = true;
             return false;
         }
@@ -3885,7 +4589,7 @@ where
         kv_stats: gen_res.kv_stats,
     };
 
-    if cancelled_in_decode || cancel_token.load(Ordering::Acquire) {
+    if cancelled_in_decode || cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
             phase: "decode",
             completed_tokens: emitted_steps.min(final_res.token_ids.len()),
@@ -3913,20 +4617,21 @@ fn force_eog_on_cancel(engine_eos_id: u32, logits: &mut [f32]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_lfm3_json_generation<F>(
+fn run_lfm3_json_generation<C, F>(
     engine: &mut NativeLfm3Engine,
     prompt: &str,
     max_tokens: usize,
     temperature: f32,
     seed: u64,
-    cancel_token: &AtomicBool,
+    cancel_token: &C,
     grammar_mask: &mut MicroAppGrammarMask,
     on_token: &mut F,
 ) -> Result<(NativeStreamResult, usize), NeuralError>
 where
+    C: CancelSignal,
     F: FnMut(&str),
 {
-    if cancel_token.load(Ordering::Acquire) {
+    if cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
             phase: "prefill",
             completed_tokens: 0,
@@ -3940,7 +4645,7 @@ where
     let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
     let mut initial_reused: Option<usize> = None;
     for end_idx in &chunk_ends {
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -3960,7 +4665,7 @@ where
         if initial_reused.is_none() {
             initial_reused = Some(reused);
         }
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -3974,13 +4679,13 @@ where
     let mut emitted_pieces = 0usize;
     let cancelled_in_decode = AtomicBool::new(false);
     let on_piece = |piece: &str| -> bool {
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             cancelled_in_decode.store(true, Ordering::Release);
             return false;
         }
         emitted_pieces += 1;
         on_token(piece);
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             cancelled_in_decode.store(true, Ordering::Release);
             return false;
         }
@@ -4001,7 +4706,7 @@ where
             seed,
             on_piece,
             |logits, last_sampled| {
-                if cancel_token.load(Ordering::Acquire) {
+                if cancel_token.is_cancelled() {
                     cancelled_in_decode.store(true, Ordering::Release);
                     force_eog_on_cancel(eos_id, logits);
                 } else {
@@ -4011,7 +4716,7 @@ where
         )
         .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}")))?;
 
-    if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.load(Ordering::Acquire) {
+    if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
             phase: "decode",
             completed_tokens: emitted_pieces.min(res.token_ids.len()),
@@ -4020,13 +4725,13 @@ where
     Ok((res, initial_reused.unwrap_or(final_reused)))
 }
 
-fn run_lfm3_coder_generation(
+fn run_lfm3_coder_generation<C: CancelSignal>(
     engine: &mut NativeLfm3Engine,
     prompt: &str,
     max_tokens: usize,
-    cancel_token: &AtomicBool,
+    cancel_token: &C,
 ) -> Result<(NativeStreamResult, usize), NeuralError> {
-    if cancel_token.load(Ordering::Acquire) {
+    if cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
             phase: "prefill",
             completed_tokens: 0,
@@ -4040,7 +4745,7 @@ fn run_lfm3_coder_generation(
     let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
     let mut initial_reused: Option<usize> = None;
     for end_idx in &chunk_ends {
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -4060,7 +4765,7 @@ fn run_lfm3_coder_generation(
         if initial_reused.is_none() {
             initial_reused = Some(reused);
         }
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -4073,7 +4778,7 @@ fn run_lfm3_coder_generation(
     let mut emitted_pieces = 0usize;
     let cancelled_in_decode = AtomicBool::new(false);
     let on_piece = |piece: &str| -> bool {
-        if cancel_token.load(Ordering::Acquire) {
+        if cancel_token.is_cancelled() {
             cancelled_in_decode.store(true, Ordering::Release);
             return false;
         }
@@ -4094,7 +4799,7 @@ fn run_lfm3_coder_generation(
             42,
             on_piece,
             |logits, _last_sampled| {
-                if cancel_token.load(Ordering::Acquire) {
+                if cancel_token.is_cancelled() {
                     cancelled_in_decode.store(true, Ordering::Release);
                     force_eog_on_cancel(eos_id, logits);
                 }
@@ -4102,7 +4807,7 @@ fn run_lfm3_coder_generation(
         )
         .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B coder generation failed: {e}")))?;
 
-    if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.load(Ordering::Acquire) {
+    if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
             phase: "decode",
             completed_tokens: emitted_pieces.min(res.token_ids.len()),
@@ -4981,8 +5686,9 @@ pub fn benchmark_local_model_with_kv(
     let messages = vec![NativeChatMessage::new("user", user_prompt)];
 
     let exec_res: Result<(f64, f64, String, String), String> =
-        load_gguf_from_verified_file(&mut verified_file, Some(spec.size_bytes)).and_then(|gguf| {
-            match spec.kind {
+        load_gguf_immutable_from_file(&mut verified_file, spec.size_bytes, Some(spec.sha256))
+            .map(|(gguf, _, _)| gguf)
+            .and_then(|gguf| match spec.kind {
                 BenchmarkModelKind::FunctionGemma270M => {
                     NativeGemma3Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
                         .map_err(|e| format!("FunctionGemma load failed: {e}"))
@@ -5093,8 +5799,7 @@ pub fn benchmark_local_model_with_kv(
                         format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
                     ))
                 }),
-            }
-        });
+            });
 
     let effective_post =
         post_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
@@ -6292,6 +6997,156 @@ mod tests {
             }
             other => panic!("expected NeuralError::Cancelled, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_6_and_p1_8_same_inode_mutation_defense_relocation_rehash_and_unverified_builder_gate() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let gguf_bytes = build_synthetic_router_gguf_bytes(4_096);
+        let expected_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let expected_size = gguf_bytes.len() as u64;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_p1_6_same_inode_reloc_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let staged_path = tmp_dir.join("staged-router.gguf");
+        let final_path = tmp_dir.join("final-router.gguf");
+
+        let mut ledger = PrivacyLedger::default();
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        rt.residency_policy = ResidencyPolicy::SingleResidentSwap;
+
+        // 1. Write capped verified staged artifact, then relocate + rehash into `final_path`.
+        let staged_badge = rt
+            .write_and_register_verified_model_against_digest(
+                TIER1_ROUTER_MODEL_ID,
+                "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+                "Q8_0",
+                std::io::Cursor::new(&gguf_bytes),
+                &staged_path,
+                &expected_sha,
+                expected_size,
+                true,
+                &mut ledger,
+            )
+            .expect("capped verified model write must succeed");
+        assert!(staged_badge.sha256_verified);
+
+        let reloc_badge = rt
+            .relocate_and_register_verified_model_against_digest(
+                TIER1_ROUTER_MODEL_ID,
+                "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+                "Q8_0",
+                &staged_path,
+                &final_path,
+                &expected_sha,
+                expected_size,
+                true,
+                &mut ledger,
+            )
+            .expect("relocate + post-relocation SHA-256 rehash must succeed");
+        assert!(reloc_badge.sha256_verified);
+        assert!(!staged_path.exists());
+        assert!(final_path.exists());
+
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&final_path).expect("meta before").ino()
+        };
+
+        // 2. Same-inode post-hash mutation attack: overwrite `final_path` IN PLACE without unlinking!
+        {
+            let mut inplace = fs::OpenOptions::new()
+                .write(true)
+                .open(&final_path)
+                .expect("open same inode for in-place overwrite");
+            inplace
+                .write_all(b"SAME-INODE-POST-HASH-CORRUPTION-OVERWRITE-NOT-GGUF!!")
+                .expect("overwrite header on same inode");
+            inplace.sync_all().expect("sync corrupt bytes");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode_after = fs::metadata(&final_path).expect("meta after").ino();
+            assert_eq!(
+                inode_before, inode_after,
+                "must mutate the exact same inode"
+            );
+        }
+
+        // Loading (and swap-reloading after eviction) parses exclusively from the verified immutable `Arc<[u8]>`!
+        rt.ensure_router_loaded()
+            .expect("router load must parse immutable verified bytes despite same-inode overwrite");
+        assert!(rt.is_router_loaded());
+        assert!(rt.evict_router_for_coder_swap());
+        assert!(!rt.is_router_loaded());
+        rt.ensure_router_loaded()
+            .expect("swap reload must remain immune to same-inode post-hash mutation");
+        assert!(rt.is_router_loaded());
+
+        // 3. Unverified builder weights (`builder_fd_sha256_verified == false`) must NEVER execute
+        //    as `InferenceMode::NeuralLive` (failing closed with `BuilderUnverified`), and unverified
+        //    resident engines are immediately evicted by `evict_unverified_engines`.
+        let unverified_builder_path = tmp_dir.join("custom-unverified-lfm3.gguf");
+        fs::write(&unverified_builder_path, &gguf_bytes).expect("write unverified builder gguf");
+        rt.builder_path = Some(unverified_builder_path);
+        rt.builder_fd_sha256_verified = false;
+        assert!(rt.has_builder());
+        assert!(!rt.is_builder_fd_verified());
+        let synth_err = rt
+            .synthesize_micro_app_with_lfm3_with_cancel(
+                "Create a private water intake tracker",
+                None,
+                None,
+                None,
+                |_tok: &str| {},
+            )
+            .expect_err("unverified builder must fail closed with BuilderUnavailable");
+        match synth_err {
+            NeuralError::BuilderUnavailable(reason) => {
+                assert!(
+                    reason.contains("BuilderUnverified"),
+                    "expected BuilderUnverified rejection, got {reason}"
+                );
+            }
+            other => panic!("expected BuilderUnavailable(BuilderUnverified), got {other:?}"),
+        }
+        rt.builder_path = None;
+
+        let unverified_gguf = GgufModelFile::from_bytes(gguf_bytes.clone()).expect("parse gguf");
+        let unverified_engine =
+            NativeGemma3Engine::from_gguf(unverified_gguf, 512).expect("build synthetic engine");
+        let mut unverified_rt = MobileNeuralRuntime::from_loaded_engines(
+            PrivacyMode::SovereignDeviceOnly,
+            ResidencyPolicy::DualResident,
+            Some(unverified_engine),
+            None,
+        );
+        assert!(unverified_rt.is_router_loaded());
+        assert!(!unverified_rt.is_router_fd_verified());
+        assert!(!unverified_rt.is_neural_live_ready());
+        assert!(unverified_rt.evict_unverified_engines());
+        assert!(!unverified_rt.is_router_loaded());
+
+        // 4. `set_builder_max_context` cannot bypass active `Critical` thermal clamp (`1_024`).
+        let clamp = rt.apply_measured_thermal_and_context_settings(3, 8_192);
+        assert_eq!(clamp.max_context_tokens, 1_024);
+        rt.set_builder_max_context(16_384);
+        assert_eq!(rt.builder_max_context(), 1_024);
+
+        // 5. `downgrade_from_unauthenticated_lan_offload` resets unauthenticated `PairedLanOffload`.
+        rt.active_tier = ModelTier::PairedLanOffload;
+        assert!(rt.downgrade_from_unauthenticated_lan_offload());
+        assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

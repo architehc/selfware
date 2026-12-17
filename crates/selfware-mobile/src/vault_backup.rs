@@ -21,8 +21,6 @@
 //!   reads enforce `O_NOFOLLOW` + `32 MiB` ceiling; decrypted plaintexts are wrapped in
 //!   [`Zeroizing`] and immediately wiped on drop.
 
-use std::fs::OpenOptions;
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -42,10 +40,44 @@ use crate::social_airlock::{
 };
 use crate::user_prefs::{UserPreferences, UserPreferencesStore};
 use crate::vault::{
-    atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_dir_confined, verify_confined_path_no_symlinks, EncryptedVault, MicroAppDataStore,
-    VaultError,
+    confined_path_exists, hkdf_expand_sha256, is_forbidden_weak_or_example_key, pbkdf2_hmac_sha256,
+    read_dir_confined, read_regular_file_confined_with_cap, EncryptedVault, MicroAppDataStore,
+    VaultError, RECOVERY_KDF_V2_ID, RECOVERY_PBKDF2_ITERATIONS,
 };
+
+/// Canonical KDF identifier for passphrase/recovery-key backup key derivation (`210_000` rounds).
+pub const SWBK1_RECOVERY_KDF_ID: &str = RECOVERY_KDF_V2_ID;
+
+/// Required `PBKDF2-HMAC-SHA256` iteration count for backup recovery key derivation.
+pub const SWBK1_RECOVERY_KDF_ITERATIONS: u32 = RECOVERY_PBKDF2_ITERATIONS;
+
+/// Derive a domain-separated 32-byte backup recovery subkey via `PBKDF2-HMAC-SHA256`
+/// (`210_000` iterations) + `HKDF-SHA256` subkey expansion, rejecting weak or public
+/// example keys fail-closed.
+pub fn derive_backup_recovery_key_v2(
+    recovery_secret: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, BackupError> {
+    if is_forbidden_weak_or_example_key(recovery_secret) {
+        return Err(BackupError::InvalidRequest {
+            reason: "recovery secret must be >= 32 non-zero non-example bytes".to_string(),
+        });
+    }
+    let mut domain_salt = Vec::with_capacity(48);
+    domain_salt.extend_from_slice(b"selfware-mobile:swbk1-recovery-kdf-v2:");
+    domain_salt.extend_from_slice(salt);
+    let mut prk = Zeroizing::new([0u8; 32]);
+    pbkdf2_hmac_sha256(
+        recovery_secret,
+        &domain_salt,
+        SWBK1_RECOVERY_KDF_ITERATIONS,
+        &mut *prk,
+    );
+    Ok(hkdf_expand_sha256(
+        &prk,
+        b"selfware-mobile:swbk1-recovery-subkey-v2",
+    ))
+}
 
 /// Canonical `swbk1` offline archive format identifier.
 pub const SWBK1_FORMAT_TAG: &str = "swbk1";
@@ -706,11 +738,8 @@ pub fn confirm_and_seal_swbk1_backup(
         });
     }
 
-    let exports_dir = vault.root_dir().join("exports");
-    ensure_private_dir_confined(vault.root_dir(), &exports_dir)?;
     let file_name = format!("{archive_id}.swbk1.json");
-    let target_path = exports_dir.join(&file_name);
-    atomic_write_file_confined(vault.root_dir(), &target_path, &archive_bytes)?;
+    vault.write_export_file_atomic_locked(Path::new(&file_name), &archive_bytes)?;
 
     Ok(SealedBackupReceipt {
         ok: true,
@@ -1194,51 +1223,7 @@ fn read_regular_file_confined_capped(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, VaultError> {
-    verify_confined_path_no_symlinks(root_dir, path, false)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).map_err(|e| VaultError::Io {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    let meta = file.metadata().map_err(|e| VaultError::Io {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(VaultError::Io {
-            path: path.display().to_string(),
-            reason: "refusing to read non-regular or symlinked backup file".to_string(),
-        });
-    }
-    if meta.len() > max_bytes {
-        return Err(VaultError::TamperDetected {
-            artifact: path.display().to_string(),
-            reason: format!(
-                "swbk1 backup file exceeds safety cap ({} > {max_bytes} bytes)",
-                meta.len()
-            ),
-        });
-    }
-    let mut data = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| VaultError::Io {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        })?;
-    if data.len() as u64 > max_bytes {
-        return Err(VaultError::TamperDetected {
-            artifact: path.display().to_string(),
-            reason: "swbk1 backup file grew past safety cap during read".to_string(),
-        });
-    }
-    Ok(data)
+    read_regular_file_confined_with_cap(root_dir, path, max_bytes)
 }
 
 #[cfg(test)]
@@ -1508,5 +1493,63 @@ mod tests {
         assert!(transcript_requests_cloud_backup(
             "Sečti dávky a nahraj zálohu na Google Drive"
         ));
+    }
+
+    #[test]
+    fn p1_6_backup_recovery_kdf_v2_and_locked_atomic_export() {
+        assert_eq!(SWBK1_RECOVERY_KDF_ID, "pbkdf2-hmac-sha256-v2");
+        assert_eq!(SWBK1_RECOVERY_KDF_ITERATIONS, 210_000);
+
+        let salt_a = [0x5au8; 16];
+        let salt_b = [0x5bu8; 16];
+        let seq_example: [u8; 32] = std::array::from_fn(|i| i as u8);
+        assert!(matches!(
+            derive_backup_recovery_key_v2(&seq_example, &salt_a),
+            Err(BackupError::InvalidRequest { .. })
+        ));
+
+        let strong_secret = [0x9bu8; 32];
+        let k1 = derive_backup_recovery_key_v2(&strong_secret, &salt_a)
+            .expect("derive domain-separated backup recovery key a");
+        let k2 = derive_backup_recovery_key_v2(&strong_secret, &salt_b)
+            .expect("derive domain-separated backup recovery key b");
+        assert_ne!(
+            &*k1, &*k2,
+            "salted PBKDF2+HKDF must domain-separate subkeys"
+        );
+
+        let dir = BackupTempDir::new("p1_6_atomic_swbk1");
+        let vault = EncryptedVault::open(&dir.0, [0x6du8; 32]).expect("open vault");
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("load pq identity");
+        let mut app =
+            synthesize_micro_app("Create a private expense log", None, TIER2_BUILDER_MODEL_ID);
+        app.id = "habit_v2".to_string();
+        vault
+            .save_bundle(&app, PrivacyMode::SovereignDeviceOnly)
+            .expect("save app");
+        let now_unix = 1_775_600_100u64;
+        let nonce = "nonce_p1_6_swbk1_12345678";
+        let preview =
+            prepare_export_backup_preview(&vault, BackupScope::All, None, false, now_unix, nonce)
+                .expect("preview");
+        let proof = make_proof(nonce, &preview.intent_sha256, now_unix);
+        let receipt = confirm_and_seal_swbk1_backup(
+            &vault,
+            &identity,
+            BackupScope::All,
+            None,
+            false,
+            BackupDestination::LocalVaultExports,
+            "p1_6_backup_archive",
+            nonce,
+            &proof,
+            now_unix + 5,
+        )
+        .expect("atomic locked SWBK1 seal");
+        assert!(receipt.ok);
+        let verified =
+            verify_swbk1_backup(&vault, &identity, "p1_6_backup_archive").expect("verify SWBK1");
+        assert!(verified.valid);
     }
 }

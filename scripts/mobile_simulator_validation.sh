@@ -33,8 +33,14 @@ EXPLICIT_SELECTION=0
 
 IOS_UDID_ARG="auto"
 ANDROID_SERIAL_ARG="auto"
+APK_RAW_ARG=""
 APK_PATH_ARG=""
+EXPLICIT_APK=0
+EXPLICIT_APK_SHA256=""
+TEST_APK_RAW_ARG=""
 TEST_APK_PATH_ARG=""
+EXPLICIT_TEST_APK=0
+EXPLICIT_TEST_APK_SHA256=""
 IPA_PATH_ARG=""
 XCFRAMEWORK_PATH_ARG=""
 EXPECTED_APK_SHA256=""
@@ -161,12 +167,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --apk)
             require_arg_value "$1" "$#"
-            APK_PATH_ARG="$(abs_path "$2")"
+            EXPLICIT_APK=1
+            APK_RAW_ARG="$2"
             shift 2
             ;;
         --test-apk)
             require_arg_value "$1" "$#"
-            TEST_APK_PATH_ARG="$(abs_path "$2")"
+            EXPLICIT_TEST_APK=1
+            TEST_APK_RAW_ARG="$2"
             shift 2
             ;;
         --ipa)
@@ -238,6 +246,167 @@ fi
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: python3 is required by scripts/mobile_simulator_validation.sh." >&2
     exit 1
+fi
+
+# ---- Explicit APK Fail-Closed Pre-Flight & SHA-256 Pinning ------------------
+# Validates an explicit `--apk` / `--test-apk` path BEFORE any stages run:
+#   - Rejects empty paths, `..` traversal segments, missing/unreadable/0-byte files,
+#     symlinked files, and symlinked parent directories escaping expected paths
+#     (allowing only standard macOS `/var`, `/tmp`, `/etc` root firmlinks).
+#   - Computes FD-bound `O_NOFOLLOW` SHA-256 and cross-verifies `shasum -a 256`
+#     when available on PATH.
+validate_and_hash_explicit_apk() {
+    local raw_input="$1"
+    local expected_hex="${2:-}"
+    local flag_label="${3:---apk}"
+    local py_out resolved_path py_sha shasum_out shasum_hex
+
+    if [[ -z "${raw_input}" ]]; then
+        echo "Error: explicit ${flag_label} path must not be empty (fail-closed)." >&2
+        return 1
+    fi
+
+    py_out="$(python3 - "${raw_input}" "${expected_hex}" "${flag_label}" <<'PY'
+import hashlib, os, pathlib, re, stat, sys
+
+raw_input, expected_raw, flag_label = sys.argv[1], sys.argv[2].strip().lower(), sys.argv[3]
+if expected_raw and (not re.match(r"^[0-9a-f]{64}$", expected_raw) or expected_raw == ("0" * 64)):
+    print(f"Error: invalid expected SHA-256 digest for {flag_label}: {expected_raw}", file=sys.stderr)
+    sys.exit(2)
+
+raw_path = pathlib.Path(raw_input)
+if ".." in raw_path.parts:
+    print(f"Error: refusing {flag_label} path containing '..' traversal: {raw_input}", file=sys.stderr)
+    sys.exit(1)
+
+if raw_path.is_absolute():
+    anchor = pathlib.Path(raw_path.anchor or "/")
+    rel_parts = list(raw_path.parts[1:])
+else:
+    cwd_path = pathlib.Path(os.getcwd())
+    anchor = pathlib.Path(cwd_path.anchor or "/")
+    rel_parts = list(cwd_path.parts[1:]) + [pt for pt in raw_path.parts if pt not in ("", ".")]
+
+firmlink_targets = {
+    "/var": ("private/var", "/private/var"),
+    "/tmp": ("private/tmp", "/private/tmp"),
+    "/etc": ("private/etc", "/private/etc"),
+}
+
+cur = anchor
+for idx, part in enumerate(rel_parts):
+    cur = cur / part
+    is_leaf = idx == (len(rel_parts) - 1)
+    try:
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        print(f"Error: explicit {flag_label} path does not exist: {raw_input}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(f"Error: explicit {flag_label} path cannot be stat'd ({raw_input}): {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if stat.S_ISLNK(st.st_mode):
+        cur_str = os.fspath(cur)
+        allowed = firmlink_targets.get(cur_str) if (sys.platform == "darwin" and not is_leaf) else None
+        link_target = os.readlink(cur)
+        if allowed is None or link_target not in allowed:
+            print(
+                f"Error: refusing symlink in explicit {flag_label} path ('{cur}' -> '{link_target}') escaping expected paths",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+target_abs = os.path.abspath(os.fspath(cur))
+real_abs = os.path.realpath(target_abs)
+allowed_real = {target_abs}
+if sys.platform == "darwin":
+    for prefix in ("/var/", "/tmp/", "/etc/"):
+        if target_abs.startswith(prefix):
+            allowed_real.add("/private" + target_abs)
+if real_abs not in allowed_real:
+    print(
+        f"Error: explicit {flag_label} resolved path '{real_abs}' escapes lexical path '{target_abs}'",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+final_st = os.lstat(target_abs)
+if stat.S_ISLNK(final_st.st_mode) or not stat.S_ISREG(final_st.st_mode):
+    print(f"Error: explicit {flag_label} must be a regular non-symlink file: {target_abs}", file=sys.stderr)
+    sys.exit(1)
+if not os.access(target_abs, os.R_OK):
+    print(f"Error: explicit {flag_label} file is not readable: {target_abs}", file=sys.stderr)
+    sys.exit(1)
+
+open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(target_abs, open_flags)
+except OSError as exc:
+    print(f"Error: explicit {flag_label} file could not be opened O_NOFOLLOW ({target_abs}): {exc}", file=sys.stderr)
+    sys.exit(1)
+
+h = hashlib.sha256()
+total = 0
+with os.fdopen(fd, "rb") as fh:
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        h.update(chunk)
+
+if total <= 0:
+    print(f"Error: refusing empty 0-byte explicit {flag_label} file: {target_abs}", file=sys.stderr)
+    sys.exit(1)
+
+digest = h.hexdigest()
+if expected_raw and digest != expected_raw:
+    print(
+        f"Error: explicit {flag_label} SHA-256 mismatch for {target_abs}: measured {digest} != pinned/expected {expected_raw}",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+print(f"{target_abs}|{digest}")
+PY
+)" || return $?
+
+    IFS='|' read -r resolved_path py_sha <<< "${py_out}"
+    if [[ -z "${resolved_path}" ]] || [[ ! "${py_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Error: internal SHA-256 measurement failure for ${flag_label} (${raw_input})." >&2
+        return 1
+    fi
+
+    if command -v shasum >/dev/null 2>&1; then
+        shasum_out="$(shasum -a 256 -- "${resolved_path}" 2>/dev/null)" || {
+            echo "Error: shasum -a 256 failed on explicit ${flag_label} (${resolved_path})." >&2
+            return 1
+        }
+        shasum_hex="$(printf '%s\n' "${shasum_out}" | awk 'NR==1 {print tolower($1)}')"
+        if [[ "${shasum_hex}" != "${py_sha}" ]]; then
+            echo "Error: shasum -a 256 (${shasum_hex}) disagreed with O_NOFOLLOW digest (${py_sha}) for ${resolved_path} (TOCTOU/tamper refused)." >&2
+            return 3
+        fi
+        if [[ -n "${expected_hex}" ]] && [[ "${shasum_hex}" != "$(printf '%s' "${expected_hex}" | tr '[:upper:]' '[:lower:]')" ]]; then
+            echo "Error: shasum -a 256 (${shasum_hex}) mismatched pinned SHA-256 (${expected_hex}) for ${resolved_path}." >&2
+            return 3
+        fi
+    fi
+
+    printf '%s|%s\n' "${resolved_path}" "${py_sha}"
+}
+
+if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+    PINNED_APK_INFO="$(validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPECTED_APK_SHA256}" "--apk")" || exit 1
+    IFS='|' read -r APK_PATH_ARG EXPLICIT_APK_SHA256 <<< "${PINNED_APK_INFO}"
+    EXPECTED_APK_SHA256="${EXPLICIT_APK_SHA256}"
+fi
+
+if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
+    PINNED_TEST_APK_INFO="$(validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPECTED_TEST_APK_SHA256}" "--test-apk")" || exit 1
+    IFS='|' read -r TEST_APK_PATH_ARG EXPLICIT_TEST_APK_SHA256 <<< "${PINNED_TEST_APK_INFO}"
+    EXPECTED_TEST_APK_SHA256="${EXPLICIT_TEST_APK_SHA256}"
 fi
 
 # ---- Environment Auto-Discovery ---------------------------------------------
@@ -1715,11 +1884,16 @@ run_stage_android() {
     s1_log="${LOGS_DIR}/android_s1_build_unit.log"
     : > "${s1_log}"
 
-    if [[ -n "${APK_PATH_ARG}" ]]; then
-        if [[ ! -f "${APK_PATH_ARG}" ]]; then
+    if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+        local s1_pinned_apk=""
+        set +e
+        s1_pinned_apk="$(validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" 2>>"${s1_log}")"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ -z "${s1_pinned_apk}" ]]; then
             t1="$(now_ms)"
             record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
-                "FAIL" "$((t1 - t0))" "Explicit --apk path does not exist: ${APK_PATH_ARG}" "" "${s1_log}"
+                "FAIL" "$((t1 - t0))" "Explicit --apk failed pinned SHA-256 verification before S1 (${APK_RAW_ARG}, rc=${rc})" "" "${s1_log}"
             record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
                 "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
@@ -1727,13 +1901,20 @@ run_stage_android() {
             return 0
         fi
         resolved_apk="${APK_PATH_ARG}"
+        echo "[android.s1] Pinned explicit --apk (${resolved_apk}, sha256=${EXPLICIT_APK_SHA256}); Gradle assemble* substitution disabled." >> "${s1_log}"
     fi
 
-    if [[ -n "${TEST_APK_PATH_ARG}" ]]; then
-        if [[ ! -f "${TEST_APK_PATH_ARG}" ]]; then
+    if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
+        local s1_pinned_test_apk=""
+        set +e
+        s1_pinned_test_apk="$(validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPLICIT_TEST_APK_SHA256}" "--test-apk" 2>>"${s1_log}")"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ -z "${s1_pinned_test_apk}" ]]; then
+            MEASURED_TEST_APK_JSON=""
             t1="$(now_ms)"
             record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
-                "FAIL" "$((t1 - t0))" "Explicit --test-apk path does not exist: ${TEST_APK_PATH_ARG}" "" "${s1_log}"
+                "FAIL" "$((t1 - t0))" "Explicit --test-apk failed pinned SHA-256 verification before S1 (${TEST_APK_RAW_ARG}, rc=${rc})" "" "${s1_log}"
             record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
                 "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
@@ -1847,7 +2028,8 @@ PY
             return 0
         fi
 
-        if [[ -z "${resolved_apk}" ]]; then
+        # NEVER invoke cargo-ndk or Gradle assemble* when an explicit `--apk` was passed!
+        if [[ "${EXPLICIT_APK}" -eq 0 ]] && [[ -z "${resolved_apk}" ]]; then
             local jni_dir="${android_proj}/app/src/main/jniLibs/arm64-v8a"
             local core_so="${jni_dir}/libselfware_mobile.so"
             if [[ ! -f "${core_so}" ]] && [[ "${has_ndk}" -eq 1 ]] && command -v cargo-ndk >/dev/null 2>&1; then
@@ -1894,6 +2076,24 @@ PY
                         "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
                     return 0
                 fi
+            fi
+        fi
+
+        if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+            set +e
+            validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s1_log}"
+            rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+                MEASURED_APK_JSON=""
+                t1="$(now_ms)"
+                record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
+                    "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 drifted or was substituted during Android S1 (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s1_log}"
+                record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
+                    "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                    "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+                return 0
             fi
         fi
 
@@ -2140,6 +2340,23 @@ PY
     adb -s "${android_serial}" logcat -c >/dev/null 2>&1 || true
     adb -s "${android_serial}" shell am force-stop design.selfware.substrate >/dev/null 2>&1 || true
 
+    # Re-verify `shasum -a 256` + O_NOFOLLOW of explicit `--apk` right before `adb install`!
+    if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+        set +e
+        validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]]; then
+            MEASURED_APK_JSON=""
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 verification failed right before adb install (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s3_log}"
+            return 0
+        fi
+        resolved_apk="${APK_PATH_ARG}"
+        echo "[android.s3] Verified explicit --apk sha256=${EXPLICIT_APK_SHA256} right before adb install." >> "${s3_log}"
+    fi
+
     # Install APK.
     set +e
     adb -s "${android_serial}" install -r "${resolved_apk}" >>"${s3_log}" 2>&1
@@ -2227,7 +2444,51 @@ else:
 PY
     }
 
-    if [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
+    if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]] || { [[ "${EXPLICIT_APK}" -eq 1 ]] && [[ -f "${test_apk}" ]]; }; then
+        if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
+            set +e
+            validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPLICIT_TEST_APK_SHA256}" "--test-apk" >/dev/null 2>>"${s3_log}"
+            rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+                MEASURED_TEST_APK_JSON=""
+                t1="$(now_ms)"
+                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                    "FAIL" "$((t1 - t0))" "Explicit --test-apk SHA-256 verification failed right before adb install (pinned=${EXPLICIT_TEST_APK_SHA256}, rc=${rc})" "" "${s3_log}"
+                return 0
+            fi
+        fi
+        echo "[android.s3] Installing & running prebuilt androidTest APK against pinned APK (no Gradle rebuild)..." >> "${s3_log}"
+        : > "${instr_run_log}"
+        set +e
+        adb -s "${android_serial}" install -r "${test_apk}" >>"${s3_log}" 2>&1
+        rc=$?
+        if [[ "${rc}" -eq 0 ]]; then
+            adb -s "${android_serial}" shell am instrument -w design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner >"${instr_run_log}" 2>&1
+            rc=$?
+            cat "${instr_run_log}" >> "${s3_log}"
+        fi
+        set -e
+        if [[ "${rc}" -ne 0 ]] || grep -q "FAILURES!!!" "${instr_run_log}"; then
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Prebuilt androidTest instrumentation failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
+            return 0
+        fi
+        local instr_parsed instr_ok instr_count instr_summary
+        instr_parsed="$(parse_android_instrumentation_results "" "${instr_run_log}")"
+        IFS='|' read -r instr_ok instr_count instr_summary <<< "${instr_parsed}"
+        if [[ "${instr_ok}" != "1" ]] || [[ "${instr_count:-0}" -le 0 ]]; then
+            instr_ran=0
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Android instrumentation executed 0 tests or emitted no test summary on ${android_serial} (${instr_summary})" "" "${s3_log}"
+            return 0
+        fi
+        instr_ran=1
+        executed_instr_tests="${instr_count}"
+        instr_note="prebuilt androidTest PASS (${instr_summary}) + MainActivity launch"
+    elif [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
         && [[ -d "${android_proj}/app/src/androidTest" ]] \
         && [[ -n "$(find "${android_proj}/app/src/androidTest" -type f \( -name '*.kt' -o -name '*.java' \) 2>/dev/null | awk 'NR==1')" ]]; then
         echo "[android.s3] Running gradle :app:connectedDebugAndroidTest..." >> "${s3_log}"
@@ -2243,6 +2504,29 @@ PY
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
                 "FAIL" "$((t1 - t0))" "gradle :app:connectedDebugAndroidTest failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
             return 0
+        fi
+        if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+            set +e
+            validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
+            rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+                MEASURED_APK_JSON=""
+                t1="$(now_ms)"
+                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                    "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 was modified/substituted during instrumentation (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s3_log}"
+                return 0
+            fi
+            set +e
+            adb -s "${android_serial}" install -r "${resolved_apk}" >>"${s3_log}" 2>&1
+            rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+                t1="$(now_ms)"
+                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                    "FAIL" "$((t1 - t0))" "Re-binding explicit --apk via adb install -r failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
+                return 0
+            fi
         fi
         local instr_parsed instr_ok instr_count instr_summary
         instr_parsed="$(parse_android_instrumentation_results "${xml_results_dir}" "${instr_run_log}")"
@@ -2446,7 +2730,39 @@ PY
 emit_reports() {
     local report_json="${ARTIFACTS_DIR}/mobile_validation_report.json"
     local report_md="${ARTIFACTS_DIR}/mobile_validation_report.md"
-    local git_sha host_os host_arch xcode_ver adb_ver
+    local git_sha host_os host_arch xcode_ver adb_ver rebind_rc
+
+    # Final fail-closed `shasum -a 256` re-verification right before artifact evidence binding!
+    if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+        set +e
+        validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null
+        rebind_rc=$?
+        if [[ "${rebind_rc}" -eq 0 ]]; then
+            MEASURED_APK_JSON="$(measure_artifact_sha256_json "${APK_PATH_ARG}" "${EXPLICIT_APK_SHA256}")"
+            rebind_rc=$?
+        fi
+        set -e
+        if [[ "${rebind_rc}" -ne 0 ]] || [[ -z "${MEASURED_APK_JSON}" ]]; then
+            MEASURED_APK_JSON=""
+            record_result "android.apk_binding" "android" "Android Explicit APK SHA-256 Evidence Binding" \
+                "FAIL" "0" "Explicit --apk SHA-256 verification failed right before receipt binding (pinned=${EXPLICIT_APK_SHA256}, rc=${rebind_rc})" "" ""
+        fi
+    fi
+    if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
+        set +e
+        validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPLICIT_TEST_APK_SHA256}" "--test-apk" >/dev/null
+        rebind_rc=$?
+        if [[ "${rebind_rc}" -eq 0 ]]; then
+            MEASURED_TEST_APK_JSON="$(measure_artifact_sha256_json "${TEST_APK_PATH_ARG}" "${EXPLICIT_TEST_APK_SHA256}")"
+            rebind_rc=$?
+        fi
+        set -e
+        if [[ "${rebind_rc}" -ne 0 ]] || [[ -z "${MEASURED_TEST_APK_JSON}" ]]; then
+            MEASURED_TEST_APK_JSON=""
+            record_result "android.test_apk_binding" "android" "Android Explicit androidTest APK SHA-256 Evidence Binding" \
+                "FAIL" "0" "Explicit --test-apk SHA-256 verification failed right before receipt binding (pinned=${EXPLICIT_TEST_APK_SHA256}, rc=${rebind_rc})" "" ""
+        fi
+    fi
 
     git_sha="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")"
     host_os="$(uname -s)"

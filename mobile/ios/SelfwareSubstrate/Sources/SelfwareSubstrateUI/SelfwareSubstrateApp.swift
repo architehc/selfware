@@ -835,7 +835,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
             airGapHardLock: airGapHardLock,
             sovereignLanPairingEnabled: sovereignLanPairingEnabled,
             cloudBytesSent: ledger.cloudBytesSent,
-            lanBytesSent: ledger.lanBytesSent + socketTelemetry.lanTxBytes,
+            lanBytesSent: PrivacyLedgerView.singleSourceLanTxBytes(
+                ledger: ledger,
+                socketTelemetry: socketTelemetry,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            ),
             uidTxBytes: deviceConditions.snapshot.uidTxBytes,
             hasLiveLedger: isNativeLedgerBacked
         )
@@ -1252,9 +1256,44 @@ public final class SubstrateAppCoordinator: ObservableObject {
         )
     }
 
-    public func signRemoteApprovalDecision(approval: MobilePendingApproval, decision: String) -> String? {
-        // Production remote approvals require transactional async hardware biometric assertion + verified HTTP 200 MeshDecideAckEnvelope.
-        nil
+    /// Validates canonical `appId` format (`1...64` ASCII `[A-Za-z0-9_-]`, starting with alphanumeric, zero traversal/separator chars).
+    nonisolated public static func isValidMicroAppId(_ rawAppId: String) -> Bool {
+        let trimmed = rawAppId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == rawAppId,
+              trimmed.count <= 64,
+              !trimmed.contains(".."),
+              let first = trimmed.unicodeScalars.first,
+              ((first.value >= 0x30 && first.value <= 0x39)
+                  || (first.value >= 0x41 && first.value <= 0x5A)
+                  || (first.value >= 0x61 && first.value <= 0x7A))
+        else {
+            return false
+        }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar.value == 0x5F
+                || scalar.value == 0x2D
+        }
+    }
+
+    /// Executes the real async transactional `POST /api/mesh/approvals/:id/decide` flow with hardware biometric
+    /// assertion and cryptographically verified `MeshDecideAckEnvelope` (`P0 #2` & `P0 #3` — replacing the legacy `nil` blocker).
+    @discardableResult
+    public func submitRemoteApprovalDecision(
+        approval: MobilePendingApproval,
+        decision: String,
+        modifyNote: String? = nil
+    ) async -> Result<MeshDecideAckEnvelope, Error> {
+        let outcome = await controlPlaneStore.submitApprovalDecision(
+            for: approval,
+            decision: decision,
+            modifyNote: modifyNote
+        )
+        refreshSocketTelemetry()
+        return outcome
     }
 
     public func refreshFromCore() {
@@ -1432,8 +1471,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
         let activeClient = client
-        _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
         activeSynthesisCancelFlag?.cancel()
+        _ = activeClient?.cancelActiveOperation()
         _ = activeClient?.cancelOperation(0)
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
@@ -1474,27 +1513,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    @discardableResult
     public func reinitializePrivacyMode(
         _ mode: PrivacyMode,
         preserveUnlockedAirGap: Bool = false
-    ) {
+    ) -> Bool {
         isVerifyingFormalAirlock = true
         activeWaitingDetail = "Verifying local privacy airlock & reinitializing sovereign vault..."
         defer {
             isVerifyingFormalAirlock = false
             activeWaitingDetail = nil
         }
-        let airGap = (mode == .sovereignDeviceOnly) && !preserveUnlockedAirGap
-        airGapHardLock = airGap
-        sovereignLanPairingEnabled = (mode == .allowPrivateLanPairing)
-        if airGap {
-            controlPlaneStore.pairedEndpoint = nil
-            airGapController.setHardLocked(true)
-            Task { @MainActor [weak self] in
-                await self?.airGapController.awaitQuiescence()
-                self?.refreshSocketTelemetry()
-            }
-        }
+
+        // Snapshot current verified UI, network gatekeeper, and policy-window state for atomic rollback on failure (`P1 #8`).
+        let previousHardLock = airGapHardLock
+        let previousLanPairing = sovereignLanPairingEnabled
+        let previousNetHardLock = airGapController.isHardLocked
+        let previousPolicySnapshot = AirGapTransferPolicyController.shared.capturePolicyWindowSnapshot()
+
+        let targetAirGap = (mode == .sovereignDeviceOnly) && !preserveUnlockedAirGap
+        let targetLanPairing = (mode == .allowPrivateLanPairing)
+
         let initResult: Result<any SelfwareSubstrateManaging, Error>
         if let clientFactory {
             initResult = clientFactory(mode)
@@ -1505,8 +1544,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 privacyMode: mode
             ).map { $0 }
         }
+
         switch initResult {
         case .success(let native):
+            airGapHardLock = targetAirGap
+            sovereignLanPairingEnabled = targetLanPairing
+            if targetAirGap {
+                controlPlaneStore.clearPairedSession()
+                airGapController.setHardLocked(true)
+                _ = AirGapTransferPolicyController.shared.engageAirGapHardLockImmediate()
+                Task { @MainActor [weak self] in
+                    await self?.airGapController.awaitQuiescence()
+                    self?.refreshSocketTelemetry()
+                }
+            } else {
+                airGapController.setHardLocked(false)
+                if targetLanPairing {
+                    AirGapTransferPolicyController.shared.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
+                } else {
+                    AirGapTransferPolicyController.shared.unlockDownloadWindow()
+                }
+            }
             client = native
             vaultKeyBackedByKeychain = native.vaultKeyBackedByKeychain
             measuredKeychainAccessibleClass = native.measuredKeychainAccessibleClass
@@ -1515,23 +1573,28 @@ public final class SubstrateAppCoordinator: ObservableObject {
             if let updated = try? native.setPersona(activePersona) {
                 activePersonaProfile = updated
             }
+            lastOperationError = nil
             statusMessage = nil
-            if !airGap {
-                airGapController.setHardLocked(false)
-            }
             wireSharedNetworkAndControlPlane()
             refreshFromCore()
             loadLocalModels()
+            return true
+
         case .failure(let error):
-            airGapController.setHardLocked(true)
-            airGapHardLock = true
-            sovereignLanPairingEnabled = false
+            // Roll back UI toggle state, network gatekeeper, and policy windows to pre-transition state.
+            airGapHardLock = previousHardLock
+            sovereignLanPairingEnabled = previousLanPairing
+            airGapController.setHardLocked(previousNetHardLock)
+            AirGapTransferPolicyController.shared.restorePolicyWindowSnapshot(previousPolicySnapshot)
             vaultKeyBackedByKeychain = client?.vaultKeyBackedByKeychain
             measuredKeychainAccessibleClass = client?.measuredKeychainAccessibleClass
             measuredBackupExcluded = client?.measuredBackupExcluded
             measuredFallbackFileModeOctal = client?.measuredFallbackFileModeOctal
             refreshSocketTelemetry()
-            statusMessage = "Failed to switch privacy mode: \(error.localizedDescription)"
+            let errMsg = "Failed to switch privacy mode: \(error.localizedDescription)"
+            lastOperationError = errMsg
+            statusMessage = errMsg
+            return false
         }
     }
 
@@ -1769,6 +1832,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
                 }
 
+                // P1 #8: Require `result.ok == true` BEFORE mutating any coordinator app/workspace/rendered state!
+                guard result.ok else {
+                    let failureReason = result.error
+                        ?? result.abstainedReason
+                        ?? "Voice command returned ok == false; state mutation refused."
+                    self.lastOperationError = failureReason
+                    self.statusMessage = failureReason
+                    self.voiceEngine.cancel()
+                    return
+                }
+
                 // 1. Fail-closed safety abstention: skeptical mascot + rose refusal banner, zero mutation.
                 if result.safetyAbstained {
                     let refusal = result.abstainedReason
@@ -1782,10 +1856,44 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     return
                 }
 
+                // Validate `appId` format and cross-field match before mutating `apps`, `activeAppId`, or `activeAppState`.
+                if let morphedBundle = result.bundle {
+                    guard Self.isValidMicroAppId(morphedBundle.appId),
+                          (result.activeAppId == nil || result.activeAppId!.isEmpty || result.activeAppId == morphedBundle.appId),
+                          (result.renderedState == nil || result.renderedState!.appId.isEmpty || result.renderedState!.appId == morphedBundle.appId)
+                    else {
+                        let invalidMsg = "Rejected voice command result: invalid or mismatched bundle appId '\(morphedBundle.appId)'."
+                        self.lastOperationError = invalidMsg
+                        self.statusMessage = invalidMsg
+                        self.voiceEngine.cancel()
+                        return
+                    }
+                } else if let targetId = result.activeAppId, !targetId.isEmpty {
+                    guard Self.isValidMicroAppId(targetId),
+                          (result.renderedState == nil || result.renderedState!.appId.isEmpty || result.renderedState!.appId == targetId)
+                    else {
+                        let invalidMsg = "Rejected voice command result: invalid or mismatched activeAppId '\(targetId)'."
+                        self.lastOperationError = invalidMsg
+                        self.statusMessage = invalidMsg
+                        self.voiceEngine.cancel()
+                        return
+                    }
+                } else if let rendered = result.renderedState {
+                    guard Self.isValidMicroAppId(rendered.appId),
+                          (self.activeAppId == nil || self.activeAppId == rendered.appId)
+                    else {
+                        let invalidMsg = "Rejected voice command result: invalid or mismatched renderedState appId '\(rendered.appId)'."
+                        self.lastOperationError = invalidMsg
+                        self.statusMessage = invalidMsg
+                        self.voiceEngine.cancel()
+                        return
+                    }
+                }
+
                 // 2. Bounded multi-step chain execution (`1..=3` steps + pre-chain snapshot).
                 if let chain = result.chainResult {
                     self.activeChainExecution = chain
-                    if let wsId = chain.lastWsId, !wsId.isEmpty {
+                    if let wsId = chain.lastWsId, !wsId.isEmpty, Self.isValidMicroAppId(wsId) {
                         self.activeWorkspaceId = wsId
                     }
                 }
@@ -2160,13 +2268,21 @@ public final class SubstrateAppCoordinator: ObservableObject {
             activeClarification = nil
             return
         }
+        guard Self.isValidMicroAppId(prompt.appId) else {
+            activeClarification = nil
+            let msg = "Rejected clarification apply: invalid appId '\(prompt.appId)'."
+            lastOperationError = msg
+            statusMessage = msg
+            return
+        }
+        let expectedAppId = prompt.appId
         activeClarification = nil
         isAppBuildingOrMigrating = true
         activeWaitingDetail = "Unfolding micro-app adjustment: \(option.label)..."
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let updated = try coreClient.applyClarification(
-                    appId: prompt.appId,
+                    appId: expectedAppId,
                     domain: prompt.domain,
                     choiceId: option.id
                 )
@@ -2174,6 +2290,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     guard let self else { return }
                     self.isAppBuildingOrMigrating = false
                     self.activeWaitingDetail = nil
+                    guard Self.isValidMicroAppId(updated.appId), updated.appId == expectedAppId else {
+                        let msg = "Rejected clarification result: mismatched appId '\(updated.appId)' != '\(expectedAppId)'."
+                        self.lastOperationError = msg
+                        self.statusMessage = msg
+                        return
+                    }
                     self.apps = self.apps.map { $0.appId == updated.appId ? updated : $0 }
                     self.statusMessage = "Updated to \(option.label) · 0 B cloud."
                 }
@@ -2182,6 +2304,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     guard let self else { return }
                     self.isAppBuildingOrMigrating = false
                     self.activeWaitingDetail = nil
+                    self.lastOperationError = error.localizedDescription
                     self.statusMessage = error.localizedDescription
                 }
             }
@@ -2240,6 +2363,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         let currentAppId = activeBundle.appId
+        guard Self.isValidMicroAppId(currentAppId) else {
+            let msg = "Cannot dispatch action: invalid active appId '\(currentAppId)'."
+            lastOperationError = msg
+            statusMessage = msg
+            widgetRollbackToken &+= 1
+            return false
+        }
         let expectedVersion = max(1, activeRenderedState?.version ?? activeBundle.version)
         nextWidgetOpGeneration &+= 1
         let fencedGen = nextWidgetOpGeneration
@@ -2259,6 +2389,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     searchQuery: searchQuery,
                     activeTab: activeTab
                 )
+            }
+
+            // P1 #8: Require `result.ok == true` and valid matching `appId` BEFORE mutating coordinator state!
+            let renderedIdMatches = result.renderedState.appId.isEmpty
+                || (Self.isValidMicroAppId(result.renderedState.appId) && result.renderedState.appId == currentAppId)
+            guard result.ok,
+                  Self.isValidMicroAppId(result.appId),
+                  result.appId == currentAppId,
+                  renderedIdMatches
+            else {
+                let reason = result.error ?? "Action dispatch returned ok == false or mismatched appId ('\(result.appId)' vs '\(currentAppId)')."
+                throw SelfwareCoreError.backendError(reason)
             }
 
             // `(opGeneration, appId, expectedVersion)` completion fence: discard stale out-of-order completions!
@@ -2304,6 +2446,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Apply a direct in-place `DirectAppEditPatch` JSON in `<2 ms` without invoking the 1.7B builder.
     @discardableResult
     public func applyDirectCustomization(appId: String, patchJson: String) -> String? {
+        guard Self.isValidMicroAppId(appId) else {
+            let msg = "Rejected direct patch: invalid appId '\(appId)'."
+            lastOperationError = msg
+            statusMessage = msg
+            return msg
+        }
         guard let coreClient = client as? SelfwareCoreClient else {
             return "Native Selfware core handle unavailable."
         }
@@ -2314,8 +2462,22 @@ public final class SubstrateAppCoordinator: ObservableObject {
             activeWaitingDetail = nil
         }
         do {
-            _ = try coreClient.editMicroAppDirectJson(appId: appId, patchJson: patchJson)
+            let rawEdit = try coreClient.editMicroAppDirectJson(appId: appId, patchJson: patchJson)
+            if let editData = rawEdit.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: editData) as? [String: Any]
+            {
+                if (obj["ok"] as? Bool) == false {
+                    let errMsg = (obj["error"] as? String) ?? "Direct patch returned ok == false."
+                    throw SelfwareCoreError.backendError(errMsg)
+                }
+                if let returnedId = obj["app_id"] as? String, returnedId != appId {
+                    throw SelfwareCoreError.backendError("Direct patch app_id mismatch ('\(returnedId)' != '\(appId)').")
+                }
+            }
             let updated = try coreClient.getMicroApp(appId: appId)
+            guard Self.isValidMicroAppId(updated.appId), updated.appId == appId else {
+                throw SelfwareCoreError.backendError("Loaded micro-app appId mismatch ('\(updated.appId)' != '\(appId)').")
+            }
             let updatedApps = try coreClient.listMicroApps()
             apps = updatedApps
             controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
@@ -2332,6 +2494,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     /// Synchronously rolls back `appId` to its previous encrypted vault snapshot (`SelfwareSubstrateE2ETests` contract).
     public func rollbackApp(appId: String) {
+        guard Self.isValidMicroAppId(appId) else {
+            let msg = "Rejected rollback: invalid appId '\(appId)'."
+            lastOperationError = msg
+            statusMessage = msg
+            return
+        }
         guard let client else { return }
         isAppBuildingOrMigrating = true
         activeWaitingDetail = "Unfolding previous verified micro-app snapshot..."
@@ -2341,6 +2509,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         do {
             let reverted = try client.rollbackMicroApp(appId: appId)
+            guard Self.isValidMicroAppId(reverted.appId), reverted.appId == appId else {
+                throw SelfwareCoreError.backendError("Rollback bundle appId mismatch ('\(reverted.appId)' != '\(appId)').")
+            }
             let updatedApps = try client.listMicroApps()
             apps = updatedApps
             controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
@@ -2358,6 +2529,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Async off-`@MainActor` rollback entry point used by `ControlPlaneStore` checkpoint recovery.
     @discardableResult
     public func rollbackAppAsync(appId: String) async -> Result<MicroAppBundle, Error> {
+        guard Self.isValidMicroAppId(appId) else {
+            let err = SelfwareCoreError.backendError("Rejected rollback: invalid appId '\(appId)'.")
+            lastOperationError = err.localizedDescription
+            statusMessage = err.localizedDescription
+            return .failure(err)
+        }
         guard let client else {
             return .failure(SelfwareCoreError.handleDestroyed)
         }
@@ -2367,6 +2544,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 let rev = try client.rollbackMicroApp(appId: appId)
                 let all = try client.listMicroApps()
                 return (rev, all)
+            }
+            guard Self.isValidMicroAppId(reverted.appId), reverted.appId == appId else {
+                throw SelfwareCoreError.backendError("Rollback bundle appId mismatch ('\(reverted.appId)' != '\(appId)').")
             }
             apps = updatedApps
             controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
@@ -3965,6 +4145,12 @@ public struct SubstrateRootView: View {
                         coordinator.runPrivacyAirlockVerification()
                     },
                     onPrivacyModeChanged: { nextMode in
+                        _ = coordinator.reinitializePrivacyMode(
+                            nextMode,
+                            preserveUnlockedAirGap: !coordinator.airGapHardLock
+                        )
+                    },
+                    onPrivacyModeTransition: { nextMode in
                         coordinator.reinitializePrivacyMode(
                             nextMode,
                             preserveUnlockedAirGap: !coordinator.airGapHardLock
@@ -5496,8 +5682,12 @@ public struct SubstrateRootView: View {
                 ControlPlaneView(
                     store: coordinator.controlPlane,
                     airGapHardLock: coordinator.airGapHardLock,
-                    onSignApprovalDecision: { approval, decision in
-                        coordinator.signRemoteApprovalDecision(approval: approval, decision: decision)
+                    onSubmitApprovalDecision: { approval, decision, note in
+                        await coordinator.submitRemoteApprovalDecision(
+                            approval: approval,
+                            decision: decision,
+                            modifyNote: note
+                        )
                     }
                 )
             }
@@ -5520,7 +5710,13 @@ public struct SubstrateRootView: View {
                     measuredFallbackFileModeOctal: coordinator.measuredFallbackFileModeOctal,
                     socketTelemetry: coordinator.socketTelemetry,
                     onRefresh: { coordinator.refreshFromCore() },
-                    onPrivacyModeChanged: { coordinator.reinitializePrivacyMode($0) }
+                    onPrivacyModeChanged: { _ = coordinator.reinitializePrivacyMode($0) },
+                    onPrivacyModeTransition: { nextMode in
+                        coordinator.reinitializePrivacyMode(
+                            nextMode,
+                            preserveUnlockedAirGap: !coordinator.airGapHardLock
+                        )
+                    }
                 )
             }
             .tabItem {

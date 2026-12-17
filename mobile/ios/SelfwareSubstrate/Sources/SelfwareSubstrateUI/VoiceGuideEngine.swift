@@ -335,6 +335,10 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     /// Measured STT/TTS capabilities, platform/simulator limits, and utterance lifecycle counters.
     @Published public private(set) var capabilityDiagnostics: VoiceCapabilityDiagnostics
 
+    /// Monotonic TTS generation counter (`P1 #8`) fencing `AVSpeechSynthesizerDelegate` callbacks
+    /// so `didFinish` / `didCancel` from a superseded utterance can never reset `.speaking` of a newer utterance.
+    @Published public private(set) var speechGeneration: UInt64 = 0
+
     private let locale: Locale
     private var speechRecognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
@@ -344,6 +348,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     private let speechSynthesizer = AVSpeechSynthesizer()
     private let verificationSynthesizer = AVSpeechSynthesizer()
     private var activeSpeechBatchIds: Set<ObjectIdentifier> = []
+    private var utteranceGenerationById: [ObjectIdentifier: UInt64] = [:]
     private var finalUtteranceId: ObjectIdentifier?
     private var silenceCommitTask: Task<Void, Never>?
     private var visemeStepTask: Task<Void, Never>?
@@ -381,9 +386,40 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         captureMode = mode
     }
 
+    @discardableResult
+    private func advanceSpeechGeneration() -> UInt64 {
+        speechGeneration &+= 1
+        activeSpeechBatchIds.removeAll(keepingCapacity: true)
+        utteranceGenerationById.removeAll(keepingCapacity: true)
+        finalUtteranceId = nil
+        return speechGeneration
+    }
+
+    /// Deterministic registration hook associating an `AVSpeechUtterance` with the active `speechGeneration`.
+    @discardableResult
+    public func registerUtteranceForCurrentGeneration(
+        _ utterance: AVSpeechUtterance,
+        isFinal: Bool = true
+    ) -> UInt64 {
+        if speechGeneration == 0 {
+            speechGeneration = 1
+        }
+        let id = ObjectIdentifier(utterance)
+        utteranceGenerationById[id] = speechGeneration
+        activeSpeechBatchIds.insert(id)
+        if isFinal {
+            finalUtteranceId = id
+        }
+        return speechGeneration
+    }
+
     /// Requests permissions and begins strictly on-device speech recognition, or honest local 16 kHz PCM
     /// preview capture when OS on-device STT is unavailable (e.g. iOS Simulator). Never calls cloud STT.
     public func startListening(mode: VoiceCaptureMode? = nil, seedPrompt: String? = nil) {
+        _ = advanceSpeechGeneration()
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
         let activeMode = mode ?? captureMode
         captureMode = activeMode
         shouldFocusComposer = false
@@ -463,6 +499,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
     /// Cancels active listening or speech synthesis immediately and zeroes live spectrum state.
     public func cancel() {
+        _ = advanceSpeechGeneration()
         silenceCommitTask?.cancel()
         silenceCommitTask = nil
         resetSpeechVisemes()
@@ -1977,6 +2014,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         let clauses = Self.planNaturalSpeechClauses(ack)
         guard !clauses.isEmpty else { return }
 
+        let generation = advanceSpeechGeneration()
         if !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest, speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
@@ -1987,7 +2025,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         guard !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest else { return }
 
         let voice = selectLocalVoice(for: locale)
-        enqueueOfflineUtterances(clauses: clauses, voice: voice)
+        enqueueOfflineUtterances(clauses: clauses, voice: voice, generation: generation)
     }
 
     /// Speaks a concise single-sentence progress update while background work runs (F5).
@@ -1997,6 +2035,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         let clauses = Self.planNaturalSpeechClauses(shaped)
         guard !clauses.isEmpty else { return }
 
+        let generation = advanceSpeechGeneration()
         if !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest, speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
@@ -2007,7 +2046,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         guard !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest else { return }
 
         let voice = selectLocalVoice(for: locale)
-        enqueueOfflineUtterances(clauses: clauses, voice: voice)
+        enqueueOfflineUtterances(clauses: clauses, voice: voice, generation: generation)
     }
 
     /// Speaks a reply using strictly on-device `AVSpeechSynthesizer` voices with natural clause-paced prosody.
@@ -2019,11 +2058,13 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     public func speakLocalReply(_ text: String, mode: VoiceResponseMode) {
         let shaped = Self.shapeReply(text, for: mode)
         guard !shaped.isEmpty else {
+            _ = advanceSpeechGeneration()
             resetSpeechVisemes()
             state = .idle
             return
         }
 
+        let generation = advanceSpeechGeneration()
         latestSpokenReply = shaped
         speakingTranscript = shaped
         state = .speaking(reply: shaped)
@@ -2037,11 +2078,16 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
         let voice = selectLocalVoice(for: locale)
         let clauses = Self.planNaturalSpeechClauses(shaped)
-        enqueueOfflineUtterances(clauses: clauses, voice: voice)
+        enqueueOfflineUtterances(clauses: clauses, voice: voice, generation: generation)
     }
 
-    private func enqueueOfflineUtterances(clauses: [SpokenClause], voice: AVSpeechSynthesisVoice?) {
+    private func enqueueOfflineUtterances(
+        clauses: [SpokenClause],
+        voice: AVSpeechSynthesisVoice?,
+        generation: UInt64
+    ) {
         activeSpeechBatchIds.removeAll(keepingCapacity: true)
+        utteranceGenerationById.removeAll(keepingCapacity: true)
         finalUtteranceId = nil
         guard !clauses.isEmpty else { return }
 
@@ -2055,7 +2101,9 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
             utterance.preUtteranceDelay = clause.preDelaySeconds
             utterance.postUtteranceDelay = clause.postDelaySeconds
             utterances.append(utterance)
-            activeSpeechBatchIds.insert(ObjectIdentifier(utterance))
+            let id = ObjectIdentifier(utterance)
+            activeSpeechBatchIds.insert(id)
+            utteranceGenerationById[id] = generation
         }
         if let last = utterances.last {
             finalUtteranceId = ObjectIdentifier(last)
@@ -2642,23 +2690,25 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 }
 
 extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
-    nonisolated public func speechSynthesizer(
-        _ synthesizer: AVSpeechSynthesizer,
-        didStart utterance: AVSpeechUtterance
-    ) {
-        let spokenText = utterance.speechString
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.speakingTranscript = spokenText
-            self.capabilityDiagnostics.ttsStartedUtteranceCount += 1
+    @MainActor
+    public func handleSpeechUtteranceDidStart(_ utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
+        guard let recordedGen = utteranceGenerationById[id], recordedGen == speechGeneration else {
+            return
         }
+        speakingTranscript = utterance.speechString
+        capabilityDiagnostics.ttsStartedUtteranceCount += 1
     }
 
-    nonisolated public func speechSynthesizer(
-        _ synthesizer: AVSpeechSynthesizer,
-        willSpeakRangeOfSpeechString characterRange: NSRange,
+    @MainActor
+    public func handleSpeechUtteranceWillSpeakRange(
+        _ characterRange: NSRange,
         utterance: AVSpeechUtterance
     ) {
+        let id = ObjectIdentifier(utterance)
+        guard let recordedGen = utteranceGenerationById[id], recordedGen == speechGeneration else {
+            return
+        }
         let fullText = utterance.speechString
         let nsText = fullText as NSString
         guard characterRange.location != NSNotFound,
@@ -2671,12 +2721,70 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         guard safeLength > 0 else { return }
         let wordSlice = nsText.substring(with: NSRange(location: characterRange.location, length: safeLength))
         let estimatedDurationMs = max(120.0, min(360.0, Double(safeLength) * 46.0))
+        speakingTranscript = fullText
+        capabilityDiagnostics.ttsVisemeCallbackCount += 1
+        animateVisemes(forSpokenWord: wordSlice, estimatedDurationMs: estimatedDurationMs)
+    }
 
+    @MainActor
+    public func handleSpeechUtteranceDidFinish(_ utterance: AVSpeechUtterance) {
+        let finishedId = ObjectIdentifier(utterance)
+        guard let recordedGen = utteranceGenerationById.removeValue(forKey: finishedId),
+              recordedGen == speechGeneration
+        else {
+            // Superseded utterance from an older `speechGeneration`: ignore so newer `.speaking` is preserved!
+            return
+        }
+        activeSpeechBatchIds.remove(finishedId)
+        capabilityDiagnostics.ttsFinishedUtteranceCount += 1
+        if finishedId == finalUtteranceId || activeSpeechBatchIds.isEmpty {
+            finalUtteranceId = nil
+            activeSpeechBatchIds.removeAll(keepingCapacity: true)
+            utteranceGenerationById.removeAll(keepingCapacity: true)
+            resetSpeechVisemes()
+            if case .speaking = state {
+                state = .idle
+            }
+        }
+    }
+
+    @MainActor
+    public func handleSpeechUtteranceDidCancel(_ utterance: AVSpeechUtterance) {
+        let cancelledId = ObjectIdentifier(utterance)
+        guard let recordedGen = utteranceGenerationById.removeValue(forKey: cancelledId),
+              recordedGen == speechGeneration
+        else {
+            // Superseded utterance cancelled when newer utterance started: never reset newer `.speaking` state!
+            return
+        }
+        activeSpeechBatchIds.remove(cancelledId)
+        if cancelledId == finalUtteranceId || activeSpeechBatchIds.isEmpty {
+            finalUtteranceId = nil
+            activeSpeechBatchIds.removeAll(keepingCapacity: true)
+            utteranceGenerationById.removeAll(keepingCapacity: true)
+            resetSpeechVisemes()
+            if case .speaking = state {
+                state = .idle
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didStart utterance: AVSpeechUtterance
+    ) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.speakingTranscript = fullText
-            self.capabilityDiagnostics.ttsVisemeCallbackCount += 1
-            self.animateVisemes(forSpokenWord: wordSlice, estimatedDurationMs: estimatedDurationMs)
+            self?.handleSpeechUtteranceDidStart(utterance)
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        willSpeakRangeOfSpeechString characterRange: NSRange,
+        utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor [weak self] in
+            self?.handleSpeechUtteranceWillSpeakRange(characterRange, utterance: utterance)
         }
     }
 
@@ -2684,19 +2792,8 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
-        let finishedId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.activeSpeechBatchIds.remove(finishedId)
-            self.capabilityDiagnostics.ttsFinishedUtteranceCount += 1
-            if finishedId == self.finalUtteranceId || self.activeSpeechBatchIds.isEmpty {
-                self.finalUtteranceId = nil
-                self.activeSpeechBatchIds.removeAll(keepingCapacity: true)
-                self.resetSpeechVisemes()
-                if case .speaking = self.state {
-                    self.state = .idle
-                }
-            }
+            self?.handleSpeechUtteranceDidFinish(utterance)
         }
     }
 
@@ -2704,18 +2801,8 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         _ synthesizer: AVSpeechSynthesizer,
         didCancel utterance: AVSpeechUtterance
     ) {
-        let cancelledId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.activeSpeechBatchIds.remove(cancelledId)
-            if cancelledId == self.finalUtteranceId || self.activeSpeechBatchIds.isEmpty {
-                self.finalUtteranceId = nil
-                self.activeSpeechBatchIds.removeAll(keepingCapacity: true)
-                self.resetSpeechVisemes()
-                if case .speaking = self.state {
-                    self.state = .idle
-                }
-            }
+            self?.handleSpeechUtteranceDidCancel(utterance)
         }
     }
 }

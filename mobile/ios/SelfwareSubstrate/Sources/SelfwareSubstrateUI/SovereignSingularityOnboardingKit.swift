@@ -935,7 +935,7 @@ public enum NextBestUnlockRecommender {
             quests.append(NextBestUnlockQuest(
                 kind: .linkHardwarePeripheral,
                 title: "Link a Local Sensor or LAN Peer",
-                guidanceText: "Connect an offline sensor, Bluetooth tool, or paired mTLS desktop node whenever useful.",
+                guidanceText: "Connect an offline sensor, Bluetooth tool, or RFC-1918 LAN Ed25519 + Hardware-Attested Pairing desktop node whenever useful.",
                 axisBadge: "BUILDER AGENCY",
                 pointsGainLabel: "+8 Agency",
                 ctaTitle: "Link Hardware"

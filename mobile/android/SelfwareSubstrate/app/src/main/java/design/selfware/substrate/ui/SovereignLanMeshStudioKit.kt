@@ -1415,7 +1415,7 @@ private fun LanMeshPqAttestationCard(
                     color = tokens.verifiedInkColor
                 )
                 Text(
-                    text = "TABLET PEER: ${SovereignLanMeshConstants.TABLET_PEER_LAN_IP} (13\" Folio Host · Mutual mTLS)",
+                    text = "TABLET PEER: ${SovereignLanMeshConstants.TABLET_PEER_LAN_IP} (13\" Folio Host · RFC-1918 LAN Ed25519 + Hardware-Attested Pairing)",
                     style = LanMeshMonospaceStyle,
                     fontSize = 11.sp,
                     color = tokens.verifiedInkColor
@@ -1877,7 +1877,7 @@ private fun LanMeshDuoFolioCompanionCard(
                     modifier = Modifier.semantics { heading() }
                 )
                 Text(
-                    text = "mTLS + ML-KEM-768",
+                    text = "RFC-1918 LAN Ed25519 + Hardware-Attested Pairing",
                     style = LanMeshMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,

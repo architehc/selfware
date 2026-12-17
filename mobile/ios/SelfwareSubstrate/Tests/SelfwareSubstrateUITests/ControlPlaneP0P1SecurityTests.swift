@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 @testable import SelfwareCoreBridge
@@ -97,6 +98,30 @@ private final class HangingTransferUrlProtocol: URLProtocol {
 
 final class ControlPlaneP0P1SecurityTests: XCTestCase {
     private let testSessionSecret = Data("selfware-paired-lan-secret-32byt".utf8)
+    private let testDesktopPubkeyHex = String(repeating: "ab", count: 32)
+
+    private func makeVerifiedDecideAckData(
+        for approval: MobilePendingApproval,
+        decision: String = "once",
+        toctouVerified: Bool = true,
+        decidedAtMs: UInt64? = nil,
+        cloudBytesSent: UInt64 = 0
+    ) throws -> Data {
+        let ack = MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: approval.approvalId,
+            decision: decision,
+            permissionAnswer: decision,
+            payloadSha256: approval.payloadSha256,
+            toctouVerified: toctouVerified,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: decidedAtMs ?? UInt64(Date().timeIntervalSince1970 * 1000),
+            cloudBytesSent: cloudBytesSent
+        )
+        return try JSONEncoder().encode(ack)
+    }
 
     override func tearDown() {
         MockSovereignLanUrlProtocol.reset()
@@ -584,7 +609,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             transport: transport,
             hardwareApprovalSigner: { _, _, _ in nil } // Simulates biometric cancel / nil signature
         )
-        try store.setVerifiedPairedSession(endpoint: "http://192.168.1.42:8080", sessionSecret: testSessionSecret)
+        try store.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
 
         let liveApproval = makeValidLiveApproval()
         store.livePendingApprovals = [liveApproval]
@@ -637,7 +666,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 )
             }
         )
-        try storeUnattested.setVerifiedPairedSession(endpoint: "http://192.168.1.42:8080", sessionSecret: testSessionSecret)
+        try storeUnattested.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
         storeUnattested.livePendingApprovals = [liveApproval]
         let outA = await storeUnattested.submitLiveApprovalDecision(
             for: liveApproval,
@@ -666,7 +699,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 )
             }
         )
-        try storeSeedInjected.setVerifiedPairedSession(endpoint: "http://192.168.1.42:8080", sessionSecret: testSessionSecret)
+        try storeSeedInjected.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
         storeSeedInjected.livePendingApprovals = [liveApproval]
         let outB = await storeSeedInjected.submitLiveApprovalDecision(
             for: liveApproval,
@@ -702,7 +739,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 )
             }
         )
-        try store.setVerifiedPairedSession(endpoint: "http://192.168.1.42:8080", sessionSecret: testSessionSecret)
+        try store.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
         let liveApproval = makeValidLiveApproval()
         store.livePendingApprovals = [liveApproval]
 
@@ -784,7 +825,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 )
             }
         )
-        try store.setVerifiedPairedSession(endpoint: "http://workstation.local:8080", sessionSecret: testSessionSecret)
+        try store.setVerifiedPairedSession(
+            endpoint: "http://workstation.local:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
         let liveApproval = makeValidLiveApproval()
         store.livePendingApprovals = [liveApproval]
         store.activeApprovalSheet = liveApproval
@@ -794,7 +839,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             // Verify socket URL was rewritten to literal IP 192.168.1.42 while preserving Host header!
             XCTAssertEqual(req.url?.host, "192.168.1.42")
             XCTAssertEqual(req.value(forHTTPHeaderField: "Host"), "workstation.local:8080")
-            let body = Data(#"{"ok":true,"status":"accepted"}"#.utf8)
+            let body = try self!.makeVerifiedDecideAckData(for: liveApproval, decision: "once")
             let resp = self!.makeAuthenticatedHttpResponse(
                 for: req,
                 statusCode: 200,
@@ -839,7 +884,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 return try? self.makeSignedHardwareAssertion(privateKey: key, approval: appr, decision: dec, modifyNote: note)
             }
         )
-        try store.setVerifiedPairedSession(endpoint: "http://192.168.1.42:8080", sessionSecret: testSessionSecret)
+        try store.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
 
         let sharedNonce = "abcdef0123456789abcdef0123456789"
         let first = makeValidLiveApproval(id: "appr_1", nonce: sharedNonce)
@@ -847,7 +896,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
 
         let secret = testSessionSecret
         MockSovereignLanUrlProtocol.configure { [weak self] req in
-            let body = Data(#"{"ok":true}"#.utf8)
+            let body = try self!.makeVerifiedDecideAckData(for: first, decision: "once")
             let resp = self!.makeAuthenticatedHttpResponse(
                 for: req,
                 statusCode: 200,
@@ -1135,7 +1184,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             protocolClasses: [MockSovereignLanUrlProtocol.self]
         )
         let store = ControlPlaneStore(transferPolicy: policy, transport: transport)
-        try store.setVerifiedPairedSession(endpoint: "http://192.168.1.42:8080", sessionSecret: testSessionSecret)
+        try store.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
 
         // Wire JSON contains valid server MAC, but approval item has wrong payload_sha256!
         let badItemJson = """
@@ -1170,7 +1223,16 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             protocolClasses: [MockSovereignLanUrlProtocol.self]
         )
         let store = ControlPlaneStore(transferPolicy: policy, transport: transport)
-        let pairingUri = "selfware://mesh/pair?v=1&endpoint=http%3A%2F%2Fmacbox.local%3A8080"
+        let unpinnedUri = "selfware://mesh/pair?v=1&endpoint=http%3A%2F%2Fmacbox.local%3A8080"
+        let unpinnedResult = await store.pairWithDesktopLanNode(
+            pairingUri: unpinnedUri,
+            preSharedSecret: testSessionSecret,
+            airGapHardLock: false
+        )
+        XCTAssertEqual(unpinnedResult, .failure(.missingQrPinnedSession))
+        XCTAssertNil(store.pairedEndpoint)
+
+        let pairingUri = "selfware://mesh/pair?v=1&endpoint=http%3A%2F%2Fmacbox.local%3A8080&pk=\(testDesktopPubkeyHex)"
 
         // 1. Server returns unauthenticated response -> pairing MUST fail and pairedEndpoint stays nil!
         MockSovereignLanUrlProtocol.configure { req in
@@ -1212,6 +1274,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
     // MARK: - 7. P1 #5: dlsym Lookup, Lock-Free Urgent Lifecycle & Off-Main-Thread Worker
 
     func testP1_5_DynamicDlsymLookupLockFreeUrgentLifecycleAndCancelDoNotBlock() throws {
+        XCTAssertEqual(SelfwareDynamicFfiSymbols.retainLinkedCAbiSymbols(), 9)
         let probed = SelfwareDynamicFfiSymbols.probedSymbolNames()
         XCTAssertEqual(
             Set(probed.keys),
@@ -1221,7 +1284,15 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 "sw_mobile_voice_command_v2",
                 "sw_mobile_voice_command_with_context_v2",
                 "sw_mobile_build_or_edit_micro_app_v2",
+                "sw_mobile_cancel_operation",
+                "sw_mobile_sign_mesh_poll_headers",
+                "sw_mobile_record_network_outcome",
+                "sw_mobile_build_widget_action_json",
             ])
+        )
+        XCTAssertTrue(
+            SelfwareDynamicFfiSymbols.verifyAllLinkedSymbolsResolved(),
+            "All 9 force-linked sw_mobile_* dlsym symbols must resolve to non-nil function pointers"
         )
 
         let tempDir = FileManager.default.temporaryDirectory
@@ -1517,5 +1588,924 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             modelsRenderer.scale = 1.0
             XCTAssertNotNil(modelsRenderer.cgImage, "ModelManagerView failed render at width \(width)")
         }
+    }
+
+    // MARK: - 11. P0 #1: Real DCAppAttestService Platform Attestation & Honest Fail-Closed Behavior
+
+    private struct UnsupportedMockAppAttestProvider: AppAttestProviding {
+        var isSupported: Bool { false }
+        func generateAndAttestKey(clientDataHash: Data, clientDataJson: String) async throws -> AppleAppAttestArtifact {
+            throw MeshProtocolError.appAttestUnsupported("Mock runtime does not support DCAppAttestService")
+        }
+    }
+
+    private struct DeterministicMockAppAttestProvider: AppAttestProviding {
+        let keyId: String
+        let attestationObject: Data
+        var isSupported: Bool { true }
+
+        func generateAndAttestKey(clientDataHash: Data, clientDataJson: String) async throws -> AppleAppAttestArtifact {
+            let expected = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+            guard clientDataHash.count == 32, clientDataHash == expected else {
+                throw MeshProtocolError.appAttestFailed("clientDataHash != SHA256(canonicalClientDataJson)")
+            }
+            return AppleAppAttestArtifact(
+                keyId: keyId,
+                attestationObjectBase64: attestationObject.base64EncodedString(),
+                clientDataJson: clientDataJson,
+                clientDataSha256Hex: MeshHexCodec.encodeHex(clientDataHash)
+            )
+        }
+    }
+
+    private struct DeterministicEnclaveKeyProvider: BiometricEnclaveKeyProviding {
+        let privateKey: P256.Signing.PrivateKey
+        let provenance: KeyOriginProvenance
+        let modality: String
+
+        func enrollAndSignBiometricChallenge(
+            reason: String,
+            buildChallenge: @Sendable (String, String, String) throws -> Data
+        ) async throws -> (
+            provenance: KeyOriginProvenance,
+            modality: String,
+            p256PublicKeyX963Hex: String,
+            p256PublicKeyDerHex: String,
+            signatureDer: Data
+        ) {
+            _ = reason
+            let x963Hex = MeshHexCodec.encodeHex(privateKey.publicKey.x963Representation)
+            let derHex = MeshHexCodec.encodeHex(privateKey.publicKey.derRepresentation)
+            let challengeData = try buildChallenge(x963Hex, derHex, modality)
+            let sig = try privateKey.signature(for: challengeData)
+            return (
+                provenance: provenance,
+                modality: modality,
+                p256PublicKeyX963Hex: x963Hex,
+                p256PublicKeyDerHex: derHex,
+                signatureDer: sig.derRepresentation
+            )
+        }
+    }
+
+    func testP0_1_AppAttestUnsupportedFailsClosedHonestlyWithoutSelfSignedRootFabrication() async {
+        let key = P256.Signing.PrivateKey()
+        let manager = SecureEnclaveBiometricKeyManager(
+            keyTag: "design.selfware.tests.p01.unsupported",
+            appAttestProvider: UnsupportedMockAppAttestProvider(),
+            enclaveKeyProvider: DeterministicEnclaveKeyProvider(
+                privateKey: key,
+                provenance: .secureEnclaveHardware,
+                modality: "face_id"
+            )
+        )
+
+        do {
+            _ = try await manager.enrollHardwareBiometricKey(
+                deviceId: "ios-selfware-mobile",
+                timestampMs: 1_765_900_000_000,
+                challengeNonceHex: "0123456789abcdef0123456789abcdef"
+            )
+            XCTFail("Expected unsupported DCAppAttestService runtime to fail closed without self-signed root fabrication")
+        } catch let err as MeshProtocolError {
+            if case .appAttestUnsupported = err {
+                // Expected honest fail-closed error
+            } else {
+                XCTFail("Expected .appAttestUnsupported, got \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        // Legacy self-signed enrollment format must also be rejected fail-closed by verifyPlatformAppAttestBinding.
+        let x963Hex = MeshHexCodec.encodeHex(key.publicKey.x963Representation)
+        let derHex = MeshHexCodec.encodeHex(key.publicKey.derRepresentation)
+        let transcript = "selfware-legacy-self-signed"
+        let sigHex = MeshHexCodec.encodeHex((try? key.signature(for: Data(transcript.utf8)).derRepresentation) ?? Data())
+        let selfSignedEnrollment = BiometricHardwareEnrollment(
+            keyTag: "legacy-self-signed",
+            provenance: .secureEnclaveHardware,
+            p256PublicKeyX963Hex: x963Hex,
+            p256PublicKeyDerHex: derHex,
+            attestationFormat: "self_signed_root_v1",
+            biometricEnrollmentSignatureHex: sigHex,
+            attestationChallengeTranscript: transcript,
+            biometricModality: "face_id"
+        )
+        XCTAssertThrowsError(
+            try selfSignedEnrollment.verifyPlatformAppAttestBinding(
+                expectedDeviceId: "ios-selfware-mobile",
+                expectedPlatform: "ios"
+            )
+        )
+    }
+
+    func testP0_1_DeterministicAppAttestAndEnclaveProvidersBindCanonicalClientDataAndEnvelopeFields() async throws {
+        let key = P256.Signing.PrivateKey()
+        let fakeCborAttest = Data([0xA3, 0x63, 0x66, 0x6D, 0x74, 0x6E, 0x61, 0x70, 0x70, 0x6C, 0x65, 0x2D, 0x61, 0x70, 0x70, 0x61, 0x74, 0x74, 0x65, 0x73, 0x74])
+        let manager = SecureEnclaveBiometricKeyManager(
+            keyTag: "design.selfware.tests.p01.attested",
+            appAttestProvider: DeterministicMockAppAttestProvider(
+                keyId: "apple-app-attest-key-id-001",
+                attestationObject: fakeCborAttest
+            ),
+            enclaveKeyProvider: DeterministicEnclaveKeyProvider(
+                privateKey: key,
+                provenance: .secureEnclaveHardware,
+                modality: "face_id"
+            )
+        )
+
+        let nonceHex = "deadbeefcafebabe0123456789abcdef"
+        let enrollment = try await manager.enrollHardwareBiometricKey(
+            deviceId: "ios-selfware-mobile",
+            timestampMs: 1_765_900_123_000,
+            challengeNonceHex: nonceHex
+        )
+
+        XCTAssertEqual(enrollment.attestationFormat, "apple_app_attest_cbor_v1")
+        XCTAssertEqual(enrollment.appAttestKeyId, "apple-app-attest-key-id-001")
+        XCTAssertEqual(enrollment.appAttestObjectB64, fakeCborAttest.base64EncodedString())
+        XCTAssertEqual(enrollment.challengeNonceHex, nonceHex)
+        XCTAssertFalse(enrollment.biometricEnrollmentSignatureHex.isEmpty)
+
+        let clientJson = try XCTUnwrap(enrollment.appAttestClientDataJson)
+        let parsed = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(clientJson.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(parsed["device_id"] as? String, "ios-selfware-mobile")
+        XCTAssertEqual(parsed["platform"] as? String, "ios")
+        XCTAssertEqual(parsed["biometric_pubkey_hex"] as? String, enrollment.p256PublicKeyX963Hex.lowercased())
+        XCTAssertEqual(parsed["challenge_nonce_hex"] as? String, nonceHex)
+        XCTAssertNil(parsed["attestation_root_pubkey_hex"], "Must never attach fabricated self-signed root pubkey")
+
+        try enrollment.verifyPlatformAppAttestBinding(
+            expectedDeviceId: "ios-selfware-mobile",
+            expectedPlatform: "ios"
+        )
+    }
+
+    // MARK: - 12. P0 #2 & P0 #3: verifyForCommit (toctouVerified + Expiry), No String-Receipt Fallback, No nil Blocker
+
+    @MainActor
+    func testP0_2_VerifyForCommitRequiresToctouVerifiedAndTimeWindowAndCoordinatorHasNoNilBlocker() async throws {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let payloadSha = MobilePendingApproval.computeCanonicalPayloadSha256(
+            toolName: "shell_exec",
+            diffOrPreview: "cargo test --lib"
+        )
+        let validApproval = MobilePendingApproval(
+            approvalId: "appr_commit_01",
+            toolName: "shell_exec",
+            riskLabel: "[exec]",
+            summary: "Run cargo test",
+            diffOrPreview: "cargo test --lib",
+            payloadSha256: payloadSha,
+            biometricChallengeNonce: "11223344556677889900aabbccddeeff",
+            createdAtMs: nowMs - 2_000,
+            expiresAtMs: nowMs + 120_000,
+            isLocalPreview: false
+        )
+
+        // 1. toctouVerified == false MUST throw .toctouUnverified
+        let unverifiedAck = MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: validApproval.approvalId,
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: payloadSha,
+            toctouVerified: false,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: nowMs,
+            cloudBytesSent: 0
+        )
+        XCTAssertThrowsError(
+            try unverifiedAck.verifyForCommit(
+                expectedApproval: validApproval,
+                requestedDecision: "once",
+                nowUnixMs: nowMs
+            )
+        ) { err in
+            XCTAssertEqual(err as? MeshProtocolError, .toctouUnverified)
+        }
+
+        // 2. Expired approval (expiresAtMs <= nowMs) MUST throw .approvalExpired
+        let expiredApproval = MobilePendingApproval(
+            approvalId: "appr_expired_01",
+            toolName: "shell_exec",
+            riskLabel: "[exec]",
+            summary: "Expired approval",
+            diffOrPreview: "cargo test --lib",
+            payloadSha256: payloadSha,
+            biometricChallengeNonce: "ffeeddccbbaa99887766554433221100",
+            createdAtMs: nowMs - 300_000,
+            expiresAtMs: nowMs - 1_000,
+            isLocalPreview: false
+        )
+        let expiredAck = MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: expiredApproval.approvalId,
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: payloadSha,
+            toctouVerified: true,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: nowMs,
+            cloudBytesSent: 0
+        )
+        XCTAssertThrowsError(
+            try expiredAck.verifyForCommit(
+                expectedApproval: expiredApproval,
+                requestedDecision: "once",
+                nowUnixMs: nowMs
+            )
+        ) { err in
+            if case .approvalExpired = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .approvalExpired, got \(err)")
+            }
+        }
+
+        // 3. decidedAtUnixMs outside bounded skew or >= expiresAtUnixMs MUST throw .decisionTimestampOutOfWindow
+        let outOfWindowAck = MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: validApproval.approvalId,
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: payloadSha,
+            toctouVerified: true,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: nowMs + 600_000,
+            cloudBytesSent: 0
+        )
+        XCTAssertThrowsError(
+            try outOfWindowAck.verifyForCommit(
+                expectedApproval: validApproval,
+                requestedDecision: "once",
+                nowUnixMs: nowMs
+            )
+        ) { err in
+            if case .decisionTimestampOutOfWindow = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .decisionTimestampOutOfWindow, got \(err)")
+            }
+        }
+
+        // 4. Bare {"ok":true,"status":"accepted"} or toctou_verified:false on live transport MUST NOT pop approval!
+        let key = P256.Signing.PrivateKey()
+        let policy = AirGapTransferPolicyController(initialHardLocked: false, initialLanControlUnlocked: true)
+        let transport = SovereignLanPinnedTransport(
+            transferPolicy: policy,
+            resolver: { _ in ["192.168.1.42"] },
+            protocolClasses: [MockSovereignLanUrlProtocol.self]
+        )
+        let store = ControlPlaneStore(
+            transferPolicy: policy,
+            transport: transport,
+            hardwareApprovalSigner: { [weak self] appr, dec, note in
+                try? self?.makeSignedHardwareAssertion(privateKey: key, approval: appr, decision: dec, modifyNote: note)
+            }
+        )
+        try store.setVerifiedPairedSession(
+            endpoint: "http://192.168.1.42:8080",
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
+        store.livePendingApprovals = [validApproval]
+
+        let secret = testSessionSecret
+        MockSovereignLanUrlProtocol.configure { [weak self] req in
+            let bareBody = Data(#"{"ok":true,"status":"accepted"}"#.utf8)
+            let resp = self!.makeAuthenticatedHttpResponse(
+                for: req,
+                statusCode: 200,
+                body: bareBody,
+                secret: secret,
+                approvalId: validApproval.approvalId,
+                decision: "once"
+            )
+            return (resp, bareBody, nil)
+        }
+        let bareOutcome = await store.submitLiveApprovalDecision(
+            for: validApproval,
+            decision: "once",
+            modifyNote: nil,
+            airGapHardLock: false
+        )
+        if case .rejectedByServer = bareOutcome {} else {
+            XCTFail("Bare receipt without verified MeshDecideAckEnvelope must be rejected, got \(bareOutcome)")
+        }
+        XCTAssertEqual(store.livePendingApprovals.count, 1, "Bare receipt must NEVER remove pending approval")
+        XCTAssertNil(store.lastDecisionReceipt)
+
+        // 5. SubstrateAppCoordinator exposes async submitRemoteApprovalDecision (no nil blocker!)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p02-coord-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = SubstrateAppCoordinator(
+            modelsDirectory: tempDir.appendingPathComponent("models", isDirectory: true),
+            vaultDirectory: tempDir.appendingPathComponent("vault", isDirectory: true),
+            clientFactory: { _ in .failure(SelfwareCoreError.backendError("uninitialized test stub")) }
+        )
+        // Without a QR-pinned session, submitRemoteApprovalDecision reaches the real async mesh decision gate
+        // and returns a typed failure (never silently dropping via a hardcoded nil closure).
+        let unpinnedDecision = await coordinator.submitRemoteApprovalDecision(
+            approval: validApproval,
+            decision: "once"
+        )
+        if case .failure = unpinnedDecision {
+            // Expected fail-closed error when unpinned / air-gapped
+        } else {
+            XCTFail("Expected fail-closed error when coordinator has no QR-pinned session")
+        }
+    }
+
+    // MARK: - 13. P0 #3: Validated Per-Hop Hugging Face Redirects, Streaming expectedSizeBytes Cap & Serialized Writers
+
+    func testP0_3_HuggingFaceRedirectValidatorEnforces3HopCapAllowlistHeaderStrippingDnsAndHardLock() throws {
+        final class LockedFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Bool = false
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+            func set(_ newValue: Bool) { lock.lock(); value = newValue; lock.unlock() }
+        }
+        let hardLocked = LockedFlag()
+        let validator = HuggingFaceRedirectValidator(
+            isHardLocked: { hardLocked.get() },
+            dnsResolver: { host in
+                switch host {
+                case "huggingface.co":
+                    return ["18.160.200.50"]
+                case "cas-bridge.xethub.hf.co":
+                    return ["18.160.200.51"]
+                case "cdn-lfs.hf.co":
+                    return ["18.160.200.52"]
+                case "lfs.huggingface.co":
+                    return ["18.160.200.53"]
+                case "rebinding.hf.co":
+                    return ["169.254.169.254"]
+                case "private.hf.co":
+                    return ["192.168.1.99"]
+                default:
+                    return ["93.184.216.34"]
+                }
+            }
+        )
+
+        let hop0Url = URL(string: "https://huggingface.co/unsloth/model/resolve/main/model.gguf")!
+        let hop1Url = URL(string: "https://cas-bridge.xethub.hf.co/xet-bridge/12345")!
+        let hop2Url = URL(string: "https://cdn-lfs.hf.co/repos/ab/cd/blob")!
+        let hop3Url = URL(string: "https://lfs.huggingface.co/final/model.gguf")!
+        let hop4Url = URL(string: "https://cdn-lfs-us-1.hf.co/overflow/model.gguf")!
+
+        var req1 = URLRequest(url: hop1Url)
+        req1.setValue("Bearer hf_secret_token", forHTTPHeaderField: "Authorization")
+        req1.setValue("session=secret_cookie", forHTTPHeaderField: "Cookie")
+        req1.setValue("secret_api_key", forHTTPHeaderField: "X-Api-Key")
+        req1.setValue("mesh_secret", forHTTPHeaderField: "X-Selfware-Transcript-MAC")
+        req1.setValue("huggingface.co", forHTTPHeaderField: "Host")
+        req1.setValue("bytes=0-", forHTTPHeaderField: "Range")
+
+        let resp302 = HTTPURLResponse(url: hop0Url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let validated1 = try validator.validateRedirectHop(
+            currentHopCount: 0,
+            response: resp302,
+            previousUrl: hop0Url,
+            newRequest: req1
+        )
+        XCTAssertEqual(validated1.nextHopCount, 1)
+        // Canonical HTTPS hostname preserved for TLS SNI + ServerTrust verification!
+        XCTAssertEqual(validated1.sanitizedRequest.url?.host, "cas-bridge.xethub.hf.co")
+        // Sensitive headers stripped across host change, non-sensitive Range header preserved!
+        XCTAssertNil(validated1.sanitizedRequest.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(validated1.sanitizedRequest.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(validated1.sanitizedRequest.value(forHTTPHeaderField: "X-Api-Key"))
+        XCTAssertNil(validated1.sanitizedRequest.value(forHTTPHeaderField: "X-Selfware-Transcript-MAC"))
+        XCTAssertNil(validated1.sanitizedRequest.value(forHTTPHeaderField: "Host"))
+        XCTAssertEqual(validated1.sanitizedRequest.value(forHTTPHeaderField: "Range"), "bytes=0-")
+
+        // Hop 2 & Hop 3 succeed
+        let resp307 = HTTPURLResponse(url: hop1Url, statusCode: 307, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let validated2 = try validator.validateRedirectHop(
+            currentHopCount: validated1.nextHopCount,
+            response: resp307,
+            previousUrl: hop1Url,
+            newRequest: URLRequest(url: hop2Url)
+        )
+        XCTAssertEqual(validated2.nextHopCount, 2)
+
+        let resp308 = HTTPURLResponse(url: hop2Url, statusCode: 308, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let validated3 = try validator.validateRedirectHop(
+            currentHopCount: validated2.nextHopCount,
+            response: resp308,
+            previousUrl: hop2Url,
+            newRequest: URLRequest(url: hop3Url)
+        )
+        XCTAssertEqual(validated3.nextHopCount, 3)
+
+        // 4th hop rejected with .tooManyRedirects(maxRedirects: 3)
+        let resp4 = HTTPURLResponse(url: hop3Url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+        XCTAssertThrowsError(
+            try validator.validateRedirectHop(
+                currentHopCount: validated3.nextHopCount,
+                response: resp4,
+                previousUrl: hop3Url,
+                newRequest: URLRequest(url: hop4Url)
+            )
+        ) { err in
+            XCTAssertEqual(err as? AirGapNetworkError, .tooManyRedirects(maxRedirects: 3))
+        }
+
+        // HTTP scheme downgrade rejected
+        XCTAssertThrowsError(
+            try validator.validateRedirectHop(
+                currentHopCount: 0,
+                response: resp302,
+                previousUrl: hop0Url,
+                newRequest: URLRequest(url: URL(string: "http://cdn-lfs.hf.co/model.gguf")!)
+            )
+        )
+
+        // Untrusted host rejected
+        XCTAssertThrowsError(
+            try validator.validateRedirectHop(
+                currentHopCount: 0,
+                response: resp302,
+                previousUrl: hop0Url,
+                newRequest: URLRequest(url: URL(string: "https://evil-huggingface.co/model.gguf")!)
+            )
+        )
+
+        // IMDS / RFC-1918 DNS rebinding on redirect hop rejected
+        XCTAssertThrowsError(
+            try validator.validateRedirectHop(
+                currentHopCount: 0,
+                response: resp302,
+                previousUrl: hop0Url,
+                newRequest: URLRequest(url: URL(string: "https://rebinding.hf.co/model.gguf")!)
+            )
+        ) { err in
+            XCTAssertEqual(err as? AirGapNetworkError, .disallowedResolvedIp(host: "rebinding.hf.co", ip: "169.254.169.254"))
+        }
+        XCTAssertThrowsError(
+            try validator.validateRedirectHop(
+                currentHopCount: 0,
+                response: resp302,
+                previousUrl: hop0Url,
+                newRequest: URLRequest(url: URL(string: "https://private.hf.co/model.gguf")!)
+            )
+        ) { err in
+            XCTAssertEqual(err as? AirGapNetworkError, .disallowedResolvedIp(host: "private.hf.co", ip: "192.168.1.99"))
+        }
+
+        // Direct IP classifier checks across loopback, RFC-1918, CGNAT, IMDS, ULA, multicast, and public unicast
+        for forbiddenIp in [
+            "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254",
+            "100.64.0.1", "100.100.100.200", "224.0.0.1", "::1", "fc00::1", "fd00:ec2::254", "fe80::1",
+        ] {
+            XCTAssertFalse(
+                HuggingFaceRedirectValidator.isGloballyRoutablePublicIp(forbiddenIp),
+                "IP \(forbiddenIp) MUST be rejected on public HF download hops"
+            )
+        }
+        XCTAssertTrue(HuggingFaceRedirectValidator.isGloballyRoutablePublicIp("18.160.200.50"))
+
+        // Mid-redirect Air-Gap Hard Lock engagement rejected immediately
+        hardLocked.set(true)
+        XCTAssertThrowsError(
+            try validator.validateRedirectHop(
+                currentHopCount: 0,
+                response: resp302,
+                previousUrl: hop0Url,
+                newRequest: URLRequest(url: hop1Url)
+            )
+        ) { err in
+            XCTAssertEqual(err as? AirGapNetworkError, .cancelledByHardLock)
+        }
+    }
+
+    func testP0_3_StreamingModelDownloadFollowsValidatedRedirectsEnforcesExpectedSizeAndSerializesWriters() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p03-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockSovereignLanUrlProtocol.self]
+
+        final class LockedOutcomesBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [NetworkSocketOutcome] = []
+            func append(_ outcome: NetworkSocketOutcome) {
+                lock.lock(); items.append(outcome); lock.unlock()
+            }
+            func last() -> NetworkSocketOutcome? {
+                lock.lock(); defer { lock.unlock() }; return items.last
+            }
+        }
+        let outcomesBox = LockedOutcomesBox()
+        let net = AirGapNetworkController(
+            initiallyHardLocked: false,
+            configuration: cfg,
+            dnsResolver: { host in
+                switch host {
+                case "huggingface.co": return ["18.160.200.50"]
+                case "cas-bridge.xethub.hf.co": return ["18.160.200.51"]
+                case "cdn-lfs.hf.co": return ["18.160.200.52"]
+                default: return ["18.160.200.53"]
+                }
+            },
+            outcomeSink: { outcome in
+                outcomesBox.append(outcome)
+            }
+        )
+
+        let startUrl = URL(string: "https://huggingface.co/unsloth/test/resolve/main/test-q4.gguf")!
+        let hop1Url = URL(string: "https://cas-bridge.xethub.hf.co/bridge/test-q4.gguf")!
+        let hop2Url = URL(string: "https://cdn-lfs.hf.co/blob/test-q4.gguf")!
+        let payload = Data("GGUF-VERIFIED-STREAM-PAYLOAD-32B".utf8)
+        XCTAssertEqual(payload.count, 32)
+
+        // 1. Valid 2-hop HTTPS redirect with exact expectedSizeBytes == 32 succeeds & records header-estimated TX
+        MockSovereignLanUrlProtocol.configure { req in
+            switch req.url?.host {
+            case "huggingface.co":
+                let r = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": hop1Url.absoluteString]
+                )!
+                return (r, Data(), URLRequest(url: hop1Url))
+            case "cas-bridge.xethub.hf.co":
+                let r = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 307,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": hop2Url.absoluteString]
+                )!
+                return (r, Data(), URLRequest(url: hop2Url))
+            default:
+                let r = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Length": "32"]
+                )!
+                return (r, payload, nil)
+            }
+        }
+
+        let goodPart = tempDir.appendingPathComponent("good.gguf.part")
+        let finishedData: Data = try await withCheckedThrowingContinuation { cont in
+            do {
+                _ = try net.startModelDownload(
+                    modelId: "test-good",
+                    url: startUrl,
+                    expectedSizeBytes: 32,
+                    partFileURL: goodPart,
+                    callbacks: AirGapNetworkController.DownloadCallbacks(
+                        onProgress: { _, _ in },
+                        onFinishedFile: { url, rx in
+                            XCTAssertEqual(rx, 32)
+                            let bytes = (try? Data(contentsOf: url)) ?? Data()
+                            cont.resume(returning: bytes)
+                        },
+                        onCompleteError: { err, _, _ in
+                            cont.resume(throwing: err ?? AirGapNetworkError.transportFailed("unexpected nil error"))
+                        }
+                    )
+                )
+            } catch {
+                cont.resume(throwing: error)
+            }
+        }
+        XCTAssertEqual(finishedData, payload)
+        let snap = net.telemetrySnapshot
+        XCTAssertEqual(snap.modelDownloadRxBytes, 32)
+        XCTAssertGreaterThan(snap.modelDownloadTxBytes, 0, "Model download HTTP request header/line TX across hops must be accounted")
+        XCTAssertEqual(snap.txAccountingBasis, NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis)
+        let lastOutcome = outcomesBox.last()
+        XCTAssertEqual(lastOutcome?.txAccountingBasis, "estimated_headers_measured_body")
+
+        // 2. Streaming payload exceeding expectedSizeBytes (33 > 32) immediately aborts and unlinks .part!
+        let oversizedPayload = Data(repeating: 0x41, count: 64)
+        MockSovereignLanUrlProtocol.configure { req in
+            // Omit Content-Length so streaming chunk overflow path is exercised directly
+            let r = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (r, oversizedPayload, nil)
+        }
+        let overflowPart = tempDir.appendingPathComponent("overflow.gguf.part")
+        let overflowErr: Error? = await withCheckedContinuation { cont in
+            do {
+                _ = try net.startModelDownload(
+                    modelId: "test-overflow",
+                    url: startUrl,
+                    expectedSizeBytes: 32,
+                    partFileURL: overflowPart,
+                    callbacks: AirGapNetworkController.DownloadCallbacks(
+                        onProgress: { _, _ in },
+                        onFinishedFile: { _, _ in
+                            cont.resume(returning: nil)
+                        },
+                        onCompleteError: { err, _, _ in
+                            cont.resume(returning: err)
+                        }
+                    )
+                )
+            } catch {
+                cont.resume(returning: error)
+            }
+        }
+        XCTAssertNotNil(overflowErr, "Oversized stream MUST fail closed")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: overflowPart.path),
+            "Oversized .part file MUST be immediately unlinked"
+        )
+
+        // 3. Final Content-Length mismatching expectedSizeBytes (99 != 32) immediately aborts and unlinks .part!
+        MockSovereignLanUrlProtocol.configure { req in
+            let r = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "99"]
+            )!
+            return (r, payload, nil)
+        }
+        let badLenPart = tempDir.appendingPathComponent("badlen.gguf.part")
+        let badLenErr: Error? = await withCheckedContinuation { cont in
+            do {
+                _ = try net.startModelDownload(
+                    modelId: "test-badlen",
+                    url: startUrl,
+                    expectedSizeBytes: 32,
+                    partFileURL: badLenPart,
+                    callbacks: AirGapNetworkController.DownloadCallbacks(
+                        onProgress: { _, _ in },
+                        onFinishedFile: { _, _ in
+                            cont.resume(returning: nil)
+                        },
+                        onCompleteError: { err, _, _ in
+                            cont.resume(returning: err)
+                        }
+                    )
+                )
+            } catch {
+                cont.resume(returning: error)
+            }
+        }
+        XCTAssertNotNil(badLenErr, "Mismatched Content-Length MUST fail closed")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: badLenPart.path),
+            "Mismatched Content-Length .part file MUST be immediately unlinked"
+        )
+
+        // 4. ModelInstallWriteCoordinator serializes concurrent writers targeting the same key (zero overlap)
+        final class OverlapCounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var currentActive = 0
+            private(set) var maxConcurrent = 0
+            func enter() {
+                lock.lock()
+                currentActive += 1
+                maxConcurrent = max(maxConcurrent, currentActive)
+                lock.unlock()
+            }
+            func leave() {
+                lock.lock()
+                currentActive -= 1
+                lock.unlock()
+            }
+        }
+        let writeCoord = ModelInstallWriteCoordinator()
+        let overlapBox = OverlapCounterBox()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    await writeCoord.runSerialized(key: "/models/shared.gguf") {
+                        overlapBox.enter()
+                        try? await Task.sleep(nanoseconds: 10_000_000)
+                        overlapBox.leave()
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(overlapBox.maxConcurrent, 1, "ModelInstallWriteCoordinator MUST strictly serialize writers on the same path")
+    }
+
+    // MARK: - 14. P1 #5: QR-Pinned Session Requirement, Single-Source Accounting, TLS SNI Preservation & Remove mTLS Claim
+
+    @MainActor
+    func testP1_5_QrPinnedSessionRequiredSingleSourceAccountingHttpsTlsSniPreservedAndMtlsClaimRemoved() async throws {
+        // 1. Refuse session setup, polling, and approval decisions without QR-pinned desktopPubkeyHex
+        let policy = AirGapTransferPolicyController(initialHardLocked: false, initialLanControlUnlocked: true)
+        let transport = SovereignLanPinnedTransport(
+            transferPolicy: policy,
+            resolver: { _ in ["192.168.1.42"] },
+            protocolClasses: [MockSovereignLanUrlProtocol.self]
+        )
+        let store = ControlPlaneStore(transferPolicy: policy, transport: transport)
+        XCTAssertThrowsError(
+            try store.setVerifiedPairedSession(
+                endpoint: "http://192.168.1.42:8080",
+                sessionSecret: testSessionSecret,
+                desktopPubkeyHex: ""
+            )
+        ) { err in
+            XCTAssertEqual(err as? SovereignLanTransportError, .missingQrPinnedSession)
+        }
+        let pollUnpinned = await store.refreshFromDesktopMeshAsync(airGapHardLock: false)
+        XCTAssertEqual(pollUnpinned, .failure(.missingQrPinnedSession))
+
+        // 2. Authoritative single-source LAN & egress-block accounting (never double-adds native ledger + socketTelemetry)
+        let ledger = PrivacyLedger(
+            privacyMode: .allowPrivateLanPairing,
+            airGapLocked: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 1_024,
+            egressBlocks: 3,
+            activeModels: []
+        )
+        let sock = SocketTelemetrySnapshot(
+            lanTxBytes: 1_024,
+            lanRxBytes: 2_048,
+            modelDownloadTxBytes: 380,
+            modelDownloadRxBytes: 4_096,
+            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+            blockedRequests: 3,
+            cancelledTasks: 0,
+            activeTaskCount: 0,
+            hardLocked: false
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.singleSourceLanTxBytes(
+                ledger: ledger,
+                socketTelemetry: sock,
+                isNativeLedgerBacked: true
+            ),
+            1_024,
+            "Native-backed ledger MUST NOT double-add ledger.lanBytesSent + socketTelemetry.lanTxBytes (would be 2048)"
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.singleSourceEgressBlocks(
+                ledger: ledger,
+                socketTelemetry: sock,
+                isNativeLedgerBacked: true
+            ),
+            3,
+            "Native-backed ledger MUST NOT double-add ledger.egressBlocks + socketTelemetry.blockedRequests (would be 6)"
+        )
+
+        // 3. Preserve canonical hostname in https://<hostname> URLs for TLS SNI + X.509 ServerTrust verification
+        let httpsLanUrl = URL(string: "https://workstation.local:8443/api/mesh/approvals")!
+        let httpsPlanResult = SovereignLanPinningValidator.validateAndResolve(
+            url: httpsLanUrl,
+            resolver: { _ in ["192.168.1.42"] }
+        )
+        guard case .success(let httpsPlan) = httpsPlanResult else {
+            XCTFail("Expected https://workstation.local:8443 with RFC-1918 DNS to validate cleanly")
+            return
+        }
+        XCTAssertEqual(
+            httpsPlan.pinnedUrl.host,
+            "workstation.local",
+            "HTTPS URL.host MUST NEVER be rewritten to a raw IP literal so TLS SNI and X.509 hostname verification succeed"
+        )
+        XCTAssertEqual(httpsPlan.verifiedPrimaryIp, "192.168.1.42")
+        let httpsReq = httpsPlan.makePinnedUrlRequest(method: "GET")
+        XCTAssertNil(httpsReq.value(forHTTPHeaderField: "Host"), "HTTPS URLRequest relies on canonical URL authority for SNI")
+
+        let net = AirGapNetworkController(
+            initiallyHardLocked: false,
+            dnsResolver: { _ in ["192.168.1.42"] }
+        )
+        let netResolved = try net.resolveAndPinMeshUrl(httpsLanUrl)
+        XCTAssertEqual(netResolved.pinnedUrl.host, "workstation.local")
+        XCTAssertEqual(netResolved.resolvedIp, "192.168.1.42")
+
+        // 4. Unsupported "mTLS" claim removed across PrivacyMode & Info.plist
+        XCTAssertFalse(PrivacyMode.allowPrivateLanPairing.displayName.localizedCaseInsensitiveContains("mTLS"))
+        XCTAssertTrue(
+            PrivacyMode.allowPrivateLanPairing.displayName.contains("RFC-1918 LAN Ed25519 + Hardware-Attested Pairing")
+        )
+        let infoPlistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("SelfwareSubstrateApp/Info.plist")
+        if FileManager.default.fileExists(atPath: infoPlistURL.path) {
+            let plistText = try String(contentsOf: infoPlistURL, encoding: .utf8)
+            XCTAssertFalse(plistText.localizedCaseInsensitiveContains("mTLS"), "Info.plist must not claim unsupported mTLS")
+            XCTAssertTrue(plistText.contains("RFC-1918 LAN Ed25519 + Hardware-Attested Pairing"))
+        }
+    }
+
+    // MARK: - 15. P1/P2 #8: Transactional Privacy Rollback, Result ok/appId Validation & Voice TTS speechGeneration Fencing
+
+    @MainActor
+    func testP1_8_TransactionalPrivacyToggleRollbackMicroAppIdValidationAndVoiceSpeechGenerationFencing() {
+        // 1. Transactional privacy/pairing toggle rolls back UI bindings, networkController, and transferPolicy on core failure
+        let policy = AirGapTransferPolicyController(initialHardLocked: true, initialLanControlUnlocked: false)
+        let net = AirGapNetworkController(initiallyHardLocked: true)
+        var uiHardLock = true
+        var uiLanPairing = false
+
+        let failedCommit = PrivacyLedgerView.applyTransactionalPrivacyToggle(
+            newHardLock: false,
+            newLanPairingEnabled: true,
+            airGapHardLock: &uiHardLock,
+            sovereignLanPairingEnabled: &uiLanPairing,
+            transferPolicy: policy,
+            networkController: net,
+            commitCoreTransition: { _ in false }
+        )
+        XCTAssertFalse(failedCommit)
+        XCTAssertTrue(uiHardLock, "airGapHardLock MUST roll back to true when core transition fails")
+        XCTAssertFalse(uiLanPairing, "sovereignLanPairingEnabled MUST roll back to false when core transition fails")
+        XCTAssertTrue(net.isHardLocked, "AirGapNetworkController.isHardLocked MUST roll back to true")
+        XCTAssertTrue(policy.airGapHardLocked, "AirGapTransferPolicyController.airGapHardLocked MUST roll back to true")
+        XCTAssertFalse(policy.lanControlExplicitlyUnlocked)
+
+        // Coordinator reinitializePrivacyMode also rolls back cleanly when clientFactory fails
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p18-tx-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = SubstrateAppCoordinator(
+            modelsDirectory: tempDir.appendingPathComponent("models", isDirectory: true),
+            vaultDirectory: tempDir.appendingPathComponent("vault", isDirectory: true),
+            airGapController: AirGapNetworkController(initiallyHardLocked: true),
+            clientFactory: { _ in .failure(SelfwareCoreError.backendError("simulated core failure")) }
+        )
+        XCTAssertTrue(coordinator.airGapHardLock)
+        XCTAssertFalse(coordinator.sovereignLanPairingEnabled)
+        let transitioned = coordinator.reinitializePrivacyMode(.allowPrivateLanPairing)
+        XCTAssertFalse(transitioned)
+        XCTAssertTrue(coordinator.airGapHardLock, "Coordinator airGapHardLock must roll back on failed transition")
+        XCTAssertFalse(coordinator.sovereignLanPairingEnabled, "Coordinator sovereignLanPairingEnabled must roll back")
+        XCTAssertTrue(coordinator.airGapController.isHardLocked)
+
+        // 2. Micro-app ID format validator rejects empty, path traversal, slashes, whitespace, leading punctuation, and >64 chars
+        XCTAssertTrue(SubstrateAppCoordinator.isValidMicroAppId("app_pomodoro_01"))
+        XCTAssertTrue(SubstrateAppCoordinator.isValidMicroAppId("focus-timer-v2"))
+        for badId in [
+            "",
+            "   ",
+            "../vault_escape",
+            "app/../../etc",
+            "-leading-dash",
+            "_leading_underscore",
+            "has space",
+            " app_padded ",
+            String(repeating: "a", count: 65),
+        ] {
+            XCTAssertFalse(
+                SubstrateAppCoordinator.isValidMicroAppId(badId),
+                "Malformed micro-app ID '\(badId)' MUST be rejected"
+            )
+        }
+
+        // 3. Monotonic VoiceGuideEngine.speechGeneration fences superseded didFinish/didCancel callbacks
+        let voice = VoiceGuideEngine()
+        XCTAssertEqual(voice.speechGeneration, 0)
+
+        voice.speakLocalReply("First utterance")
+        let u1 = AVSpeechUtterance(string: "First utterance")
+        let gen1 = voice.registerUtteranceForCurrentGeneration(u1, isFinal: true)
+        XCTAssertEqual(gen1, 1)
+        if case .speaking = voice.state {} else {
+            XCTFail("Expected .speaking after first utterance, got \(voice.state)")
+        }
+
+        // Newer utterance supersedes utterance 1 and advances speechGeneration monotonically to 2
+        voice.speakLocalReply("Second newer utterance")
+        let u2 = AVSpeechUtterance(string: "Second newer utterance")
+        let gen2 = voice.registerUtteranceForCurrentGeneration(u2, isFinal: true)
+        XCTAssertEqual(gen2, 2)
+        XCTAssertGreaterThan(gen2, gen1)
+
+        // Late didCancel / didFinish callbacks from superseded utterance u1 MUST NOT reset .speaking of u2!
+        voice.handleSpeechUtteranceDidCancel(u1)
+        if case .speaking(let activeReply) = voice.state {
+            XCTAssertTrue(activeReply.contains("Second newer utterance"))
+        } else {
+            XCTFail("Superseded didCancel MUST NOT clobber newer .speaking state, got \(voice.state)")
+        }
+
+        voice.handleSpeechUtteranceDidFinish(u1)
+        if case .speaking(let activeReply) = voice.state {
+            XCTAssertTrue(activeReply.contains("Second newer utterance"))
+        } else {
+            XCTFail("Superseded didFinish MUST NOT clobber newer .speaking state, got \(voice.state)")
+        }
+
+        // Current-generation didFinish from u2 cleanly transitions state to .idle!
+        voice.handleSpeechUtteranceDidFinish(u2)
+        XCTAssertEqual(voice.state, .idle)
     }
 }

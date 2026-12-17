@@ -1995,19 +1995,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(err_info, indent=2))
         return 1
     if args.dry_run:
-        selfware_bin = train_mod.discover_selfware_bin(args.selfware_bin)
-        llama_server_bin = train_mod.discover_llama_server_bin(args.llama_server_bin)
+        bin_errors = []
+        try:
+            selfware_bin_val: Optional[str] = str(train_mod.discover_selfware_bin(args.selfware_bin))
+        except (FileNotFoundError, ValueError) as exc:
+            selfware_bin_val = None
+            bin_errors.append(str(exc))
+        try:
+            llama_server_bin_val: Optional[str] = str(train_mod.discover_llama_server_bin(args.llama_server_bin))
+        except (FileNotFoundError, ValueError) as exc:
+            llama_server_bin_val = None
+            bin_errors.append(str(exc))
         symlinked = [str(p) for _, p in specs if p.is_symlink()]
         missing = [str(p) for _, p in specs if not p.is_file() and not p.is_symlink()]
         heldout_ok = (args.data_dir / "eval_heldout.jsonl").is_file()
         hammer_ok = (args.data_dir / "eval_hammer_ood.jsonl").is_file()
         sm_eval_ok = (args.sm_data_dir / "eval_sm_50_124.jsonl").is_file()
+        all_ok = bool(not missing and not symlinked and heldout_ok and hammer_ok and not bin_errors)
         dry_info = {
             "dry_run": True,
             "track": args.track,
-            "ok": not missing and not symlinked and heldout_ok and hammer_ok,
-            "selfware_bin": str(selfware_bin),
-            "llama_server_bin": str(llama_server_bin),
+            "ok": all_ok,
+            "selfware_bin": selfware_bin_val,
+            "llama_server_bin": llama_server_bin_val,
+            "binary_errors": bin_errors,
             "models": {vid: str(p) for vid, p in specs},
             "missing_models": missing,
             "symlinked_models": symlinked,
@@ -2017,7 +2028,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "output": str(args.output),
         }
         print(json.dumps(dry_info, indent=2))
-        return 0 if (not missing and not symlinked and heldout_ok and hammer_ok) else 1
+        return 0 if all_ok else 1
 
     disk_before = {"free_disk_mb": None}
     if not args.skip_disk_guard:

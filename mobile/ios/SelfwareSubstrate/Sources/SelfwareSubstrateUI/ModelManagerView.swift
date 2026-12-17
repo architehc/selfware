@@ -15,6 +15,7 @@ public struct MobileModelCatalogItem: Identifiable, Equatable, Sendable {
     public let role: String
     public let quantization: String
     public let approximateBytes: UInt64
+    public let expectedSizeBytes: UInt64
     public let minRamGiB: Int
     public let expectedSha256: String
     public let downloadURL: URL
@@ -26,6 +27,7 @@ public struct MobileModelCatalogItem: Identifiable, Equatable, Sendable {
         role: String,
         quantization: String,
         approximateBytes: UInt64,
+        expectedSizeBytes: UInt64? = nil,
         minRamGiB: Int,
         expectedSha256: String,
         downloadURL: URL
@@ -36,6 +38,7 @@ public struct MobileModelCatalogItem: Identifiable, Equatable, Sendable {
         self.role = role
         self.quantization = quantization
         self.approximateBytes = approximateBytes
+        self.expectedSizeBytes = expectedSizeBytes ?? approximateBytes
         self.minRamGiB = minRamGiB
         self.expectedSha256 = expectedSha256
         self.downloadURL = downloadURL
@@ -221,7 +224,73 @@ public enum ModelInstallState: Equatable, Sendable {
     case failed(reason: String)
 }
 
-/// Resumable, SHA-256 verified GGUF installer managed through both `AirGapNetworkController` (`P0 #4`)
+/// Actor + per-path lock coordinator serializing concurrent model `.part` staging and atomic GGUF installations (`P0 #3`).
+public actor ModelInstallWriteCoordinator {
+    public static let shared = ModelInstallWriteCoordinator()
+
+    private var activeKeys: Set<String> = []
+    private var waitersByKey: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    public init() {}
+
+    public func runSerialized<T: Sendable>(
+        key: String,
+        operation: @Sendable () async throws -> T
+    ) async rethrows -> T {
+        await acquire(key: key)
+        defer { release(key: key) }
+        return try await operation()
+    }
+
+    private func acquire(key: String) async {
+        if !activeKeys.contains(key) {
+            activeKeys.insert(key)
+            return
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            waitersByKey[key, default: []].append(cont)
+        }
+    }
+
+    private func release(key: String) {
+        if var queue = waitersByKey[key], !queue.isEmpty {
+            let next = queue.removeFirst()
+            if queue.isEmpty {
+                waitersByKey.removeValue(forKey: key)
+            } else {
+                waitersByKey[key] = queue
+            }
+            next.resume(returning: ())
+        } else {
+            activeKeys.remove(key)
+        }
+    }
+}
+
+private enum ModelWriterLockTable {
+    private static let tableLock = NSLock()
+    private static var pathLocks: [String: NSLock] = [:]
+
+    static func withExclusivePathLock<T>(for url: URL, _ body: () throws -> T) rethrows -> T {
+        let key = url.standardizedFileURL.path
+        tableLock.lock()
+        let lock: NSLock
+        if let existing = pathLocks[key] {
+            lock = existing
+        } else {
+            let created = NSLock()
+            pathLocks[key] = created
+            lock = created
+        }
+        tableLock.unlock()
+
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+}
+
+/// Resumable, SHA-256 verified GGUF installer managed through both `AirGapNetworkController` (`P0 #3` / `P0 #4`)
 /// and `AirGapTransferPolicyController` (`P0 #2`) so engaging Air-Gap Hard Lock cancels all in-flight
 /// downloads and invalidates sessions immediately.
 @MainActor
@@ -241,7 +310,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     private let enforcesTransferPolicyGate: Bool
     private var hardLockObserverId: UUID?
     private var resumeDataByModelId: [String: Data] = [:]
-    private var activeTasks: [String: URLSessionDownloadTask] = [:]
+    private var activeTasks: [String: URLSessionTask] = [:]
     private var activeTransferTokens: [String: UUID] = [:]
     private var pausedByUserModelIds: Set<String> = []
 
@@ -406,9 +475,14 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
 
         let modelId = item.id
+        if activeTasks[modelId] != nil {
+            return
+        }
         pausedByUserModelIds.remove(modelId)
         let resumeData = resumeDataByModelId.removeValue(forKey: modelId)
         networkController.setHardLocked(false)
+        let streamingPartURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-stream-\(modelId)-\(UUID().uuidString).gguf.part")
 
         let callbacks = AirGapNetworkController.DownloadCallbacks(
             onProgress: { [weak self] totalWritten, totalExpected in
@@ -423,17 +497,24 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 }
             },
             onFinishedFile: { [weak self] location, _ in
-                let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
-                do {
-                    try Self.stageIncomingDownload(from: location, to: partURL)
-                    Task { @MainActor [weak self] in
-                        self?.activeTasks.removeValue(forKey: modelId)
-                        self?.handleCompletedDownload(modelId: modelId, tempLocation: partURL)
+                Task { @MainActor [weak self] in
+                    let stageResult: Result<URL, Error> = await ModelInstallWriteCoordinator.shared.runSerialized(key: modelId) {
+                        let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
+                        do {
+                            try Self.stageIncomingDownload(from: location, to: partURL)
+                            Self.deleteRegularFileNoFollow(at: location)
+                            return .success(partURL)
+                        } catch {
+                            Self.deleteRegularFileNoFollow(at: location)
+                            return .failure(error)
+                        }
                     }
-                } catch {
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.activeTasks.removeValue(forKey: modelId)
+                    guard let self else { return }
+                    self.activeTasks.removeValue(forKey: modelId)
+                    switch stageResult {
+                    case .success(let partURL):
+                        self.handleCompletedDownload(for: item, tempLocation: partURL)
+                    case .failure(let error):
                         if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
                             self.transferPolicy.completeTransfer(token)
                         }
@@ -474,6 +555,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             let task = try networkController.startModelDownload(
                 modelId: modelId,
                 url: item.downloadURL,
+                expectedSizeBytes: item.expectedSizeBytes,
+                partFileURL: streamingPartURL,
                 resumeData: resumeData,
                 callbacks: callbacks
             )
@@ -503,14 +586,19 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
         guard let task = activeTasks.removeValue(forKey: modelId) else { return }
         pausedByUserModelIds.insert(modelId)
-        task.cancel { [weak self] resumeData in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let resumeData {
-                    self.resumeDataByModelId[modelId] = resumeData
+        if let dlTask = task as? URLSessionDownloadTask {
+            dlTask.cancel { [weak self] resumeData in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let resumeData {
+                        self.resumeDataByModelId[modelId] = resumeData
+                    }
+                    self.setState(.downloading(progress: 0.0, resumable: resumeData != nil), forModelId: modelId)
                 }
-                self.setState(.downloading(progress: 0.0, resumable: resumeData != nil), forModelId: modelId)
             }
+        } else {
+            task.cancel()
+            setState(.downloading(progress: 0.0, resumable: false), forModelId: modelId)
         }
     }
 
@@ -863,127 +951,152 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         fsyncModelsDirectory: (URL) throws -> Void
     ) -> ModelInstallState {
         let destURL = modelsDirectory.appendingPathComponent(item.filename)
-        let backupURL = destURL.appendingPathExtension("bak")
-        let partParentURL = tempLocation.deletingLastPathComponent()
-        let stagedURL = destURL
-            .deletingLastPathComponent()
-            .appendingPathComponent(destURL.lastPathComponent)
-            .appendingPathExtension("verified.\(UUID().uuidString)")
+        return ModelWriterLockTable.withExclusivePathLock(for: destURL) {
+            let backupURL = destURL.appendingPathExtension("bak")
+            let partParentURL = tempLocation.deletingLastPathComponent()
+            let stagedURL = destURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(destURL.lastPathComponent)
+                .appendingPathExtension("verified.\(UUID().uuidString)")
 
-        // Refuse symbolic links on modelsDir, partURL (+ parent), stagedURL, backupURL, and destURL BEFORE reading, unlinking, or moving.
-        if Self.isSymbolicLink(at: modelsDirectory)
-            || Self.isSymbolicLink(at: partParentURL)
-            || Self.isSymbolicLink(at: tempLocation)
-            || Self.isSymbolicLink(at: stagedURL)
-            || Self.isSymbolicLink(at: backupURL)
-            || Self.isSymbolicLink(at: destURL)
-        {
-            return .failed(reason: "Refusing symbolic link in model install path for \(item.filename).")
-        }
-
-        var partStat = Darwin.stat()
-        guard Darwin.lstat(tempLocation.path, &partStat) == 0, (partStat.st_mode & S_IFMT) == S_IFREG else {
-            return .failed(reason: "Downloaded part file is missing or not a regular file.")
-        }
-        let verifiedBytes = Int64(partStat.st_size)
-
-        var existingDestStat = Darwin.stat()
-        if Darwin.lstat(destURL.path, &existingDestStat) == 0 && (existingDestStat.st_mode & S_IFMT) != S_IFREG {
-            return .failed(reason: "Destination path for \(item.filename) is not a regular file.")
-        }
-
-        let expected = item.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !expected.isEmpty else {
-            Self.deleteRegularFileNoFollow(at: tempLocation)
-            return .failed(reason: "Missing pinned expected SHA-256.")
-        }
-
-        var hadDurableBackup = false
-        var promotionAttempted = false
-
-        do {
-            try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
-            var dirStat = Darwin.stat()
-            guard !Self.isSymbolicLink(at: modelsDirectory),
-                  Darwin.lstat(modelsDirectory.path, &dirStat) == 0,
-                  (dirStat.st_mode & S_IFMT) == S_IFDIR
-            else {
-                return .failed(reason: "Models directory is not a regular directory.")
+            // Refuse symbolic links on modelsDir, partURL (+ parent), stagedURL, backupURL, and destURL BEFORE reading, unlinking, or moving.
+            if Self.isSymbolicLink(at: modelsDirectory)
+                || Self.isSymbolicLink(at: partParentURL)
+                || Self.isSymbolicLink(at: tempLocation)
+                || Self.isSymbolicLink(at: stagedURL)
+                || Self.isSymbolicLink(at: backupURL)
+                || Self.isSymbolicLink(at: destURL)
+            {
+                return .failed(reason: "Refusing symbolic link in model install path for \(item.filename).")
             }
 
-            guard let digest = Self.computeSha256Hex(forFileAt: tempLocation) else {
-                return .failed(reason: "SHA-256 streaming hash failed.")
+            var partStat = Darwin.stat()
+            guard Darwin.lstat(tempLocation.path, &partStat) == 0, (partStat.st_mode & S_IFMT) == S_IFREG else {
+                return .failed(reason: "Downloaded part file is missing or not a regular file.")
             }
-            if digest.caseInsensitiveCompare(expected) != .orderedSame {
+            let verifiedBytes = Int64(partStat.st_size)
+            if item.expectedSizeBytes > 0 && UInt64(max(0, verifiedBytes)) != item.expectedSizeBytes {
                 Self.deleteRegularFileNoFollow(at: tempLocation)
-                return .failed(reason: "SHA-256 mismatch: file rejected and deleted.")
-            }
-
-            var collisionStat = Darwin.stat()
-            guard !Self.isSymbolicLink(at: stagedURL),
-                  Darwin.lstat(stagedURL.path, &collisionStat) != 0
-            else {
-                return .failed(reason: "Staged model path collision for \(stagedURL.lastPathComponent).")
-            }
-
-            try FileManager.default.moveItem(at: tempLocation, to: stagedURL)
-            try fsyncStagedFile(stagedURL)
-            guard !Self.isSymbolicLink(at: destURL), !Self.isSymbolicLink(at: backupURL) else {
-                throw NSError(
-                    domain: NSCocoaErrorDomain,
-                    code: NSFileWriteInvalidFileNameError,
-                    userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link at destination \(destURL.lastPathComponent)"]
+                return .failed(
+                    reason: "Downloaded size mismatch for \(item.filename): expected \(item.expectedSizeBytes) bytes, observed \(verifiedBytes) bytes."
                 )
             }
-            hadDurableBackup = try Self.stageDurableBackupCopy(
-                of: destURL,
-                to: backupURL,
-                in: modelsDirectory
-            )
-            promotionAttempted = true
-            try promoteStagedItem(stagedURL, destURL)
 
-            var finalStat = Darwin.stat()
-            guard !Self.isSymbolicLink(at: destURL),
-                  Darwin.lstat(destURL.path, &finalStat) == 0,
-                  (finalStat.st_mode & S_IFMT) == S_IFREG,
-                  Int64(finalStat.st_size) == verifiedBytes,
-                  let installedDigest = Self.computeSha256Hex(forFileAt: destURL),
-                  installedDigest.caseInsensitiveCompare(expected) == .orderedSame
-            else {
-                throw NSError(
-                    domain: NSCocoaErrorDomain,
-                    code: NSFileWriteUnknownError,
-                    userInfo: [NSLocalizedDescriptionKey: "Installed model verification failed for \(item.filename)"]
-                )
-            }
-            try Self.fsyncRegularFile(at: destURL)
-            try fsyncModelsDirectory(modelsDirectory)
-            if hadDurableBackup {
-                Self.deleteRegularFileNoFollow(at: backupURL)
-                try? Self.fsyncDirectory(at: modelsDirectory)
-                hadDurableBackup = false
+            var existingDestStat = Darwin.stat()
+            if Darwin.lstat(destURL.path, &existingDestStat) == 0 && (existingDestStat.st_mode & S_IFMT) != S_IFREG {
+                return .failed(reason: "Destination path for \(item.filename) is not a regular file.")
             }
 
-            var excluded = destURL
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? excluded.setResourceValues(values)
-            return .installed(sha256Hex: digest, matchesExpected: true)
-        } catch {
-            Self.deleteRegularFileNoFollow(at: stagedURL)
-            if hadDurableBackup {
-                if promotionAttempted {
-                    _ = Self.restoreDurableBackupCopy(
-                        from: backupURL,
-                        to: destURL,
-                        in: modelsDirectory
-                    )
-                } else {
-                    Self.deleteRegularFileNoFollow(at: backupURL)
+            let expected = item.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !expected.isEmpty else {
+                Self.deleteRegularFileNoFollow(at: tempLocation)
+                return .failed(reason: "Missing pinned expected SHA-256.")
+            }
+
+            var hadDurableBackup = false
+            var promotionAttempted = false
+
+            do {
+                try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+                var dirStat = Darwin.stat()
+                guard !Self.isSymbolicLink(at: modelsDirectory),
+                      Darwin.lstat(modelsDirectory.path, &dirStat) == 0,
+                      (dirStat.st_mode & S_IFMT) == S_IFDIR
+                else {
+                    return .failed(reason: "Models directory is not a regular directory.")
                 }
+
+                guard let digest = Self.computeSha256Hex(forFileAt: tempLocation) else {
+                    return .failed(reason: "SHA-256 streaming hash failed.")
+                }
+                if digest.caseInsensitiveCompare(expected) != .orderedSame {
+                    Self.deleteRegularFileNoFollow(at: tempLocation)
+                    return .failed(reason: "SHA-256 mismatch: file rejected and deleted.")
+                }
+
+                var collisionStat = Darwin.stat()
+                guard !Self.isSymbolicLink(at: stagedURL),
+                      Darwin.lstat(stagedURL.path, &collisionStat) != 0
+                else {
+                    return .failed(reason: "Staged model path collision for \(stagedURL.lastPathComponent).")
+                }
+
+                try FileManager.default.moveItem(at: tempLocation, to: stagedURL)
+                try fsyncStagedFile(stagedURL)
+                guard !Self.isSymbolicLink(at: destURL), !Self.isSymbolicLink(at: backupURL) else {
+                    throw NSError(
+                        domain: NSCocoaErrorDomain,
+                        code: NSFileWriteInvalidFileNameError,
+                        userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link at destination \(destURL.lastPathComponent)"]
+                    )
+                }
+                hadDurableBackup = try Self.stageDurableBackupCopy(
+                    of: destURL,
+                    to: backupURL,
+                    in: modelsDirectory
+                )
+                promotionAttempted = true
+                try promoteStagedItem(stagedURL, destURL)
+
+                // P0 #3: Re-stat exact size AND re-hash SHA-256 on `destURL` AFTER atomic file relocation!
+                var finalStat = Darwin.stat()
+                guard !Self.isSymbolicLink(at: destURL),
+                      Darwin.lstat(destURL.path, &finalStat) == 0,
+                      (finalStat.st_mode & S_IFMT) == S_IFREG,
+                      Int64(finalStat.st_size) == verifiedBytes,
+                      (item.expectedSizeBytes == 0 || UInt64(max(0, finalStat.st_size)) == item.expectedSizeBytes),
+                      let installedDigest = Self.computeSha256Hex(forFileAt: destURL),
+                      installedDigest.caseInsensitiveCompare(expected) == .orderedSame
+                else {
+                    throw NSError(
+                        domain: NSCocoaErrorDomain,
+                        code: NSFileWriteUnknownError,
+                        userInfo: [NSLocalizedDescriptionKey: "Post-relocation SHA-256 or byte-size verification failed for \(item.filename)"]
+                    )
+                }
+                try Self.fsyncRegularFile(at: destURL)
+                try fsyncModelsDirectory(modelsDirectory)
+                if hadDurableBackup {
+                    Self.deleteRegularFileNoFollow(at: backupURL)
+                    try? Self.fsyncDirectory(at: modelsDirectory)
+                    hadDurableBackup = false
+                }
+
+                var excluded = destURL
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try? excluded.setResourceValues(values)
+                return .installed(sha256Hex: installedDigest, matchesExpected: true)
+            } catch {
+                Self.deleteRegularFileNoFollow(at: stagedURL)
+                if hadDurableBackup {
+                    if promotionAttempted {
+                        _ = Self.restoreDurableBackupCopy(
+                            from: backupURL,
+                            to: destURL,
+                            in: modelsDirectory
+                        )
+                    } else {
+                        Self.deleteRegularFileNoFollow(at: backupURL)
+                    }
+                } else if promotionAttempted {
+                    Self.deleteRegularFileNoFollow(at: destURL)
+                }
+                return .failed(reason: "Install error: \(error.localizedDescription)")
             }
-            return .failed(reason: "Install error: \(error.localizedDescription)")
+        }
+    }
+
+    /// Serialized async wrapper around `verifyAndInstallDownloadedFile` gated through `ModelInstallWriteCoordinator`.
+    public func verifyAndInstallDownloadedFileSerialized(
+        for item: MobileModelCatalogItem,
+        tempLocation: URL
+    ) async -> ModelInstallState {
+        let destKey = modelsDirectory.appendingPathComponent(item.filename).standardizedFileURL.path
+        return await ModelInstallWriteCoordinator.shared.runSerialized(key: destKey) { [self] in
+            await MainActor.run {
+                self.verifyAndInstallDownloadedFile(for: item, tempLocation: tempLocation)
+            }
         }
     }
 
@@ -993,68 +1106,73 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         from location: URL,
         to partURL: URL
     ) throws {
-        let fm = FileManager.default
-        let partDir = partURL.deletingLastPathComponent()
-        let backupPartURL = partURL.appendingPathExtension("bak")
-        let incomingURL = partURL.appendingPathExtension("incoming.\(UUID().uuidString)")
-        guard !isSymbolicLink(at: location),
-              !isSymbolicLink(at: partDir),
-              !isSymbolicLink(at: partURL),
-              !isSymbolicLink(at: backupPartURL),
-              !isSymbolicLink(at: incomingURL)
-        else {
-            throw NSError(
-                domain: NSCocoaErrorDomain,
-                code: NSFileWriteInvalidFileNameError,
-                userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link while staging incoming download"]
-            )
-        }
-        var hadBackup = false
-        var renameAttempted = false
-        do {
-            try fm.createDirectory(at: partDir, withIntermediateDirectories: true)
-            guard !isSymbolicLink(at: partDir) else {
+        try ModelWriterLockTable.withExclusivePathLock(for: partURL) {
+            if location.standardizedFileURL == partURL.standardizedFileURL {
+                try fsyncRegularFile(at: partURL)
+                try fsyncDirectory(at: partURL.deletingLastPathComponent())
+                return
+            }
+            let fm = FileManager.default
+            let partDir = partURL.deletingLastPathComponent()
+            let backupPartURL = partURL.appendingPathExtension("bak")
+            let incomingURL = partURL.appendingPathExtension("incoming.\(UUID().uuidString)")
+            guard !isSymbolicLink(at: location),
+                  !isSymbolicLink(at: partDir),
+                  !isSymbolicLink(at: partURL),
+                  !isSymbolicLink(at: backupPartURL),
+                  !isSymbolicLink(at: incomingURL)
+            else {
                 throw NSError(
                     domain: NSCocoaErrorDomain,
                     code: NSFileWriteInvalidFileNameError,
-                    userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link staging directory"]
+                    userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link while staging incoming download"]
                 )
             }
-            try fm.copyItem(at: location, to: incomingURL)
-            try fsyncRegularFile(at: incomingURL)
-            hadBackup = try stageDurableBackupCopy(of: partURL, to: backupPartURL, in: partDir)
-            renameAttempted = true
-            try atomicRenameRegularFile(from: incomingURL, to: partURL)
-            try fsyncRegularFile(at: partURL)
-            try fsyncDirectory(at: partDir)
-            if hadBackup {
-                deleteRegularFileNoFollow(at: backupPartURL)
-                try? fsyncDirectory(at: partDir)
-                hadBackup = false
-            }
-        } catch {
-            deleteRegularFileNoFollow(at: incomingURL)
-            if hadBackup {
-                if renameAttempted {
-                    _ = restoreDurableBackupCopy(from: backupPartURL, to: partURL, in: partDir)
-                } else {
-                    deleteRegularFileNoFollow(at: backupPartURL)
+            var hadBackup = false
+            var renameAttempted = false
+            do {
+                try fm.createDirectory(at: partDir, withIntermediateDirectories: true)
+                guard !isSymbolicLink(at: partDir) else {
+                    throw NSError(
+                        domain: NSCocoaErrorDomain,
+                        code: NSFileWriteInvalidFileNameError,
+                        userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link staging directory"]
+                    )
                 }
+                try fm.copyItem(at: location, to: incomingURL)
+                try fsyncRegularFile(at: incomingURL)
+                hadBackup = try stageDurableBackupCopy(of: partURL, to: backupPartURL, in: partDir)
+                renameAttempted = true
+                try atomicRenameRegularFile(from: incomingURL, to: partURL)
+                try fsyncRegularFile(at: partURL)
+                try fsyncDirectory(at: partDir)
+                if hadBackup {
+                    deleteRegularFileNoFollow(at: backupPartURL)
+                    try? fsyncDirectory(at: partDir)
+                    hadBackup = false
+                }
+            } catch {
+                deleteRegularFileNoFollow(at: incomingURL)
+                if hadBackup {
+                    if renameAttempted {
+                        _ = restoreDurableBackupCopy(from: backupPartURL, to: partURL, in: partDir)
+                    } else {
+                        deleteRegularFileNoFollow(at: backupPartURL)
+                    }
+                }
+                throw error
             }
-            throw error
         }
     }
 
-    private func handleCompletedDownload(modelId: String, tempLocation: URL) {
+    private func handleCompletedDownload(for item: MobileModelCatalogItem, tempLocation: URL) {
+        let modelId = item.id
         if let token = activeTransferTokens.removeValue(forKey: modelId) {
             transferPolicy.completeTransfer(token)
         }
         if networkController.isHardLocked || (enforcesTransferPolicyGate && transferPolicy.airGapHardLocked) {
             Self.deleteRegularFileNoFollow(at: tempLocation)
             setState(.failed(reason: "Cancelled by Air-Gap Hard Lock before commit."), forModelId: modelId)
-            return
-        }
-        guard let item = MobileModelCatalogItem.allCatalogItems.first(where: { $0.id == modelId }) else {
             return
         }
         setState(.verifyingSha256, forModelId: modelId)

@@ -25,6 +25,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -447,19 +448,36 @@ class DeviceConditionBridge private constructor(
                 LocationManager.PASSIVE_PROVIDER
             )
             var best: Location? = null
+            var bestAgeNanos: Long = Long.MAX_VALUE
             var usedProvider = "no_fix"
+            var sawStaleFix = false
+            val nowElapsedNs = AndroidPeripheralBridge.safeElapsedRealtimeNanos()
             for (provider in providers) {
                 if (runCatching { lm.isProviderEnabled(provider) }.getOrDefault(false)) {
                     val loc = runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
                     if (loc != null) {
-                        best = loc
-                        usedProvider = provider
-                        break
+                        val verdict = AndroidPeripheralBridge.validateGnssLocationFreshness(
+                            location = loc,
+                            nowElapsedRealtimeNanos = nowElapsedNs,
+                            maxAgeNanos = AndroidPeripheralBridge.MAX_SENSOR_FRESHNESS_NANOS
+                        )
+                        if (verdict.fresh) {
+                            val age = verdict.ageNanos ?: Long.MAX_VALUE
+                            if (age < bestAgeNanos) {
+                                best = loc
+                                bestAgeNanos = age
+                                usedProvider = provider
+                            }
+                        } else {
+                            sawStaleFix = true
+                        }
                     }
                 }
             }
             if (best != null) {
                 Triple(usedProvider, best.latitude, best.longitude)
+            } else if (sawStaleFix) {
+                Triple("stale_fix_rejected", null, null)
             } else {
                 Triple("no_fix", null, null)
             }

@@ -52,14 +52,17 @@ func optionalRustArchiveForceSymbolFlags(rustLibDir: String) -> [String] {
         return []
     }
     let dynamicExports = [
+        "_sw_mobile_cancel_active",
+        "_sw_mobile_notify_lifecycle_urgent",
         "_sw_mobile_voice_command_v2",
+        "_sw_mobile_voice_command_with_context_v2",
         "_sw_mobile_build_or_edit_micro_app_v2",
         "_sw_mobile_cancel_operation",
         "_sw_mobile_sign_mesh_poll_headers",
         "_sw_mobile_record_network_outcome",
         "_sw_mobile_build_widget_action_json",
     ]
-    var flags: [String] = []
+    var flags: [String] = ["-Xlinker", "-export_dynamic"]
     for sym in dynamicExports {
         if archiveBytes.range(of: Data(sym.utf8)) != nil {
             flags.append(contentsOf: ["-Xlinker", "-u", "-Xlinker", sym])
@@ -93,6 +96,7 @@ let macRustLinkerSettings: [LinkerSetting] = linkedRustLibDir.map { rustLibDir i
         .linkedFramework("Foundation", .when(platforms: [.macOS])),
         .linkedFramework("Security", .when(platforms: [.macOS])),
         .linkedFramework("CryptoKit", .when(platforms: [.macOS])),
+        .linkedFramework("DeviceCheck", .when(platforms: [.macOS])),
         .linkedFramework("LocalAuthentication", .when(platforms: [.macOS])),
         .linkedFramework("Speech", .when(platforms: [.macOS])),
         .linkedFramework("Vision", .when(platforms: [.macOS])),
@@ -127,6 +131,7 @@ var targets: [Target] = [
             .linkedFramework("Security"),
             .linkedFramework("Foundation"),
             .linkedFramework("CryptoKit"),
+            .linkedFramework("DeviceCheck"),
             .linkedFramework("AVFoundation"),
             .linkedFramework("LocalAuthentication"),
             .linkedFramework("CoreBluetooth"),
@@ -151,6 +156,7 @@ var targets: [Target] = [
             .linkedFramework("Vision"),
             .linkedFramework("AVFoundation"),
             .linkedFramework("CryptoKit"),
+            .linkedFramework("DeviceCheck"),
             .linkedFramework("Metal"),
             .linkedFramework("CoreML"),
             .linkedFramework("LocalAuthentication"),

@@ -1528,7 +1528,7 @@ public struct SovereignLanMeshStudioSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                     Text(SelfwareBiDi.isolateTechnicalTokens(
-                        in: "TABLET PEER: \(SovereignLanMeshConstants.tabletPeerLanIp) (13\" Folio · Mutual mTLS)"
+                        in: "TABLET PEER: \(SovereignLanMeshConstants.tabletPeerLanIp) (13\" Folio · RFC-1918 LAN Ed25519 + Hardware-Attested Pairing)"
                     ))
                     .font(.caption2.monospaced().weight(.semibold))
                     .foregroundStyle(tokens.verifiedInkColor)
@@ -1779,7 +1779,7 @@ public struct SovereignLanMeshStudioSheet: View {
                         .foregroundStyle(tokens.accentInkColor)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
-                    Text("mTLS + ML-KEM-768 · 0 B WAN EGRESS")
+                    Text("RFC-1918 LAN Ed25519 + Hardware-Attested Pairing · 0 B WAN EGRESS")
                         .font(.caption2.monospaced().weight(.bold))
                         .foregroundStyle(tokens.verifiedInkColor)
                         .fixedSize(horizontal: false, vertical: true)

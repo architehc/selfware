@@ -1990,42 +1990,295 @@ def _first_non_none(mapping: Dict[str, Any], primary: str, alias: str) -> Any:
     return mapping.get(alias)
 
 
-def build_artifact_bound_browserstack_receipt(
+VALID_SESSION_RECEIPT_STATUSES: Tuple[str, ...] = (
+    "passed",
+    "failed",
+    "unverified",
+    "dry_run",
+    "skipped",
+)
+
+_PLACEHOLDER_SESSION_IDS: Tuple[str, ...] = (
+    "dry_run",
+    "dry-run",
+    "skipped",
+    "unexecuted",
+    "simulated",
+    "unverified",
+    "none",
+    "null",
+    "placeholder",
+    "mock",
+    "todo",
+    "tbd",
+)
+
+_NON_EXECUTED_EXECUTION_MODES: Tuple[str, ...] = (
+    "dry_run",
+    "dry-run",
+    "simulated",
+    "simulation",
+    "mock",
+    "preview",
+    "unexecuted",
+    "not_run",
+    "skipped",
+    "unverified",
+)
+
+
+def _evaluate_assertion_outcomes(assertions: Any) -> Tuple[int, int, List[str]]:
+    """Evaluate structured assertion outcomes (`dict` or `list`) into `(passed_count, failed_count, reasons)`."""
+    passed_count = 0
+    failed_count = 0
+    reasons: List[str] = []
+
+    def _item_ok(raw: Any) -> bool:
+        if isinstance(raw, bool):
+            return raw is True
+        if isinstance(raw, str):
+            return raw.strip().lower() == "passed"
+        return False
+
+    if isinstance(assertions, dict):
+        if not assertions:
+            return 0, 0, ["assertions mapping is empty (0 verified assertions)"]
+        for name, val in assertions.items():
+            raw = val.get("passed", val.get("status", val.get("outcome"))) if isinstance(val, dict) else val
+            if _item_ok(raw):
+                passed_count += 1
+            else:
+                failed_count += 1
+                reasons.append(f"assertion '{name}' failed ({raw!r})")
+        return passed_count, failed_count, reasons
+
+    if isinstance(assertions, (list, tuple)):
+        if not assertions:
+            return 0, 0, ["assertions list is empty (0 verified assertions)"]
+        for idx, item in enumerate(assertions):
+            if isinstance(item, dict):
+                name = str(item.get("name") or item.get("assertion") or f"assertions[{idx}]")
+                raw = item.get("passed", item.get("status", item.get("outcome")))
+            else:
+                name = f"assertions[{idx}]"
+                raw = item
+            if _item_ok(raw):
+                passed_count += 1
+            else:
+                failed_count += 1
+                reasons.append(f"assertion '{name}' failed ({raw!r})")
+        return passed_count, failed_count, reasons
+
+    return 0, 1, [f"invalid assertions container type: {type(assertions).__name__}"]
+
+
+def parse_live_session_execution_log(log_text: str) -> Dict[str, Any]:
+    """Parse real Appium / XCTest / Android Instrumentation / unittest / pytest logs honestly (`AGENTS.md` Rule 3)."""
+    if not isinstance(log_text, str) or not log_text.strip():
+        return {
+            "has_log": False,
+            "summary_parsed": False,
+            "passed_count": 0,
+            "failed_count": 0,
+            "skipped_count": 0,
+            "has_hard_failure": False,
+            "is_dry_run": False,
+            "is_simulated": False,
+            "failure_markers": [],
+        }
+
+    hard_failure_tokens = (
+        "FAILURES!!!",
+        "INSTRUMENTATION_FAILED",
+        "** TEST FAILED **",
+        "AssertionError",
+        "Traceback (most recent call last):",
+        "FATAL EXCEPTION",
+        "UnsatisfiedLinkError",
+        "Process crashed",
+        "[ASSERT FAIL]",
+    )
+    failure_markers = [tok for tok in hard_failure_tokens if tok in log_text]
+    is_dry_run = bool(re.search(r"(?:\[DRY[-_ ]RUN\]|\bDRY_RUN\s*=\s*(?:1|true)\b)", log_text, re.IGNORECASE))
+    is_simulated = bool(re.search(r"(?:\[SIMULATED\]|\bSIMULATED_SESSION\b)", log_text, re.IGNORECASE))
+
+    passed_count = 0
+    failed_count = 0
+    skipped_count = 0
+    summary_parsed = False
+
+    # 1. XCTest / XCUITest: "Executed N tests, with F failures"
+    for m in re.finditer(r"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?", log_text):
+        summary_parsed = True
+        t_cnt, f_cnt = int(m.group(1)), int(m.group(2))
+        passed_count += max(0, t_cnt - f_cnt)
+        failed_count += f_cnt
+
+    # 2. Android `am instrument` / JUnit: "OK (N tests)" or "Tests run: T,  Failures: F[,  Errors: E]"
+    for m in re.finditer(r"Tests run:\s*(\d+),\s*Failures:\s*(\d+)(?:,\s*Errors:\s*(\d+))?", log_text):
+        summary_parsed = True
+        t_cnt = int(m.group(1))
+        f_cnt = int(m.group(2)) + int(m.group(3) or "0")
+        passed_count += max(0, t_cnt - f_cnt)
+        failed_count += f_cnt
+    if not summary_parsed:
+        for m in re.finditer(r"(?m)^\s*OK\s+\((\d+)\s+tests?\)\s*$", log_text):
+            summary_parsed = True
+            passed_count += int(m.group(1))
+
+    # 3. Python unittest: "Ran N tests in ...s" + "OK [(skipped=S)]" or "FAILED (failures=F, errors=E, skipped=S)"
+    m_ran = re.search(r"Ran\s+(\d+)\s+tests?\s+in\s+[0-9.]+s", log_text)
+    if m_ran:
+        summary_parsed = True
+        ran_total = int(m_ran.group(1))
+        f_u = 0
+        sk_u = 0
+        m_fail = re.search(r"(?m)^FAILED\s*\(([^)]*)\)", log_text)
+        m_ok = re.search(r"(?m)^OK(?:\s*\(([^)]*)\))?\s*$", log_text)
+        detail_blob = m_fail.group(1) if m_fail else ((m_ok.group(1) or "") if m_ok else "")
+        if m_fail and not detail_blob:
+            f_u = 1
+        for k_m in re.finditer(r"(failures|errors|skipped)\s*=\s*(\d+)", detail_blob):
+            key_name, k_val = k_m.group(1), int(k_m.group(2))
+            if key_name in ("failures", "errors"):
+                f_u += k_val
+            elif key_name == "skipped":
+                sk_u += k_val
+        if m_fail and f_u == 0:
+            f_u = 1
+        failed_count += f_u
+        skipped_count += sk_u
+        passed_count += max(0, ran_total - f_u - sk_u)
+
+    # 4. pytest summary line (e.g. "=== 5 passed, 1 skipped in 4.12s ===" or "3 failed, 2 passed in 1.0s")
+    if not summary_parsed:
+        for m_py in re.finditer(r"(?m)^=+\s*(.+?)\s+in\s+[0-9.]+s\s*=+\s*$", log_text):
+            blob = m_py.group(1)
+            got_any = False
+            for c_m in re.finditer(r"(\d+)\s+(passed|failed|error|errors|skipped)\b", blob):
+                got_any = True
+                n_val, kind_tok = int(c_m.group(1)), c_m.group(2)
+                if kind_tok == "passed":
+                    passed_count += n_val
+                elif kind_tok in ("failed", "error", "errors"):
+                    failed_count += n_val
+                elif kind_tok == "skipped":
+                    skipped_count += n_val
+            if got_any:
+                summary_parsed = True
+
+    # 5. Structured `[ASSERT PASS]` / `[ASSERT FAIL]` lines
+    assert_passes = len(re.findall(r"\[ASSERT PASS\]", log_text))
+    assert_fails = len(re.findall(r"\[ASSERT FAIL\]", log_text))
+    if assert_passes or assert_fails:
+        if not summary_parsed:
+            passed_count += assert_passes
+        failed_count += assert_fails
+        summary_parsed = True
+
+    if re.search(r"(?m)^\s*SKIPPED\b", log_text) and passed_count == 0 and failed_count == 0 and skipped_count == 0:
+        skipped_count = 1
+        summary_parsed = True
+
+    return {
+        "has_log": True,
+        "summary_parsed": summary_parsed,
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "skipped_count": skipped_count,
+        "has_hard_failure": bool(failure_markers) or failed_count > 0,
+        "is_dry_run": is_dry_run,
+        "is_simulated": is_simulated,
+        "failure_markers": failure_markers,
+    }
+
+
+def _read_session_log_fail_closed(
+    session_log: Optional[str],
+    session_log_path: Optional[Union[str, Path]],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return `(log_text, log_sha256, error_reason)` reading `session_log_path` via `O_NOFOLLOW` when given."""
+    if session_log_path is not None:
+        p = Path(session_log_path)
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return None, None, f"missing session execution log file: {p}"
+        except OSError as exc:
+            return None, None, f"cannot stat session execution log file '{p}': {exc}"
+        if stat.S_ISLNK(st.st_mode):
+            return None, None, f"refusing symlinked session execution log file: {p}"
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, f"session execution log path is not a regular file: {p}"
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(os.fspath(p), open_flags)
+            with os.fdopen(fd, "rb") as fh:
+                raw_bytes = fh.read(_MAX_CLI_JSON_BYTES + 1)
+        except OSError as exc:
+            return None, None, f"unreadable session execution log file '{p}': {exc}"
+        if len(raw_bytes) > _MAX_CLI_JSON_BYTES:
+            return None, None, f"session execution log file '{p}' exceeds 4 MiB cap"
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if not text.strip():
+            return None, None, f"session execution log file is empty: {p}"
+        return text, hashlib.sha256(raw_bytes).hexdigest(), None
+
+    if session_log is not None:
+        if not isinstance(session_log, str) or not session_log.strip():
+            return None, None, "session_log is empty or whitespace-only"
+        raw_bytes = session_log.encode("utf-8")
+        return session_log, hashlib.sha256(raw_bytes).hexdigest(), None
+
+    return None, None, None
+
+
+def derive_live_session_receipt(
     *,
     slug: str,
     session_id: str,
-    exit_code: int,
-    build_status: str,
-    passed_tests: int,
-    failed_tests: int,
-    artifacts: Dict[str, Union[str, Path]],
-    probed_at_ms: int,
+    exit_code: Optional[int],
+    artifacts: Optional[Dict[str, Union[str, Path]]] = None,
+    probed_at_ms: Optional[int] = None,
+    session_log: Optional[str] = None,
+    session_log_path: Optional[Union[str, Path]] = None,
+    require_session_log: bool = True,
+    assertions: Optional[Any] = None,
+    passed_tests: Optional[int] = None,
+    failed_tests: Optional[int] = None,
+    skipped_tests: int = 0,
+    dry_run: bool = False,
+    skipped: bool = False,
+    simulated: bool = False,
+    executed: bool = True,
+    expected_artifact_hashes: Optional[Dict[str, str]] = None,
     kind: str = "app_automate",
     build_id: Optional[str] = None,
     peripheral_inventory: Optional[Dict[str, Any]] = None,
     web_probe: Optional[Dict[str, Any]] = None,
     fleet: Optional[Dict[str, MobileDeviceProfile]] = None,
 ) -> Dict[str, Any]:
-    """Construct an honest BrowserStack / device test receipt bound to actual command/build outcomes and SHA-256 digests.
+    """Derive an Appium / BrowserStack / connected-device receipt strictly from actual execution outcomes (`AGENTS.md` Rule 3).
 
-    Enforces `AGENTS.md` Rule 3: NEVER emits `"status": "passed"` or `"verified": True` unless:
-    1. `exit_code == 0` and `build_status.strip().lower() == "passed"`,
-    2. `passed_tests > 0` and `failed_tests == 0`,
-    3. Target device exists and satisfies `iOS >= 17.0` on iOS, and
-    4. Every required artifact (`.apk` + `android_test_apk` on Android; `ipa` and/or `xcframework` on iOS)
-       exists and measures a valid 64-hex SHA-256 digest.
+    Status is always one of `("passed", "failed", "unverified", "dry_run", "skipped")`:
+    - NEVER emits `"status": "VERIFIED"` or `"passed": True` for dry-run, skipped, simulated,
+      unexecuted, missing-log, unverified-artifact, or partially failing sessions.
     """
     active_fleet = fleet if fleet is not None else default_mobile_fleet()
     cleaned_session = str(session_id).strip()
     if not cleaned_session or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned_session):
         raise ValueError("session_id must be a non-empty token without whitespace or control characters")
-    if isinstance(probed_at_ms, bool) or not isinstance(probed_at_ms, int) or probed_at_ms <= 0:
-        raise ValueError("probed_at_ms must be a positive integer (> 0)")
 
-    failure_reasons: List[str] = []
+    resolved_ts = probed_at_ms if probed_at_ms is not None else 0
+    if probed_at_ms is not None and (isinstance(probed_at_ms, bool) or not isinstance(probed_at_ms, int) or probed_at_ms < 0):
+        raise ValueError("probed_at_ms must be a non-negative integer")
+
+    hard_failures: List[str] = []
+    unverified_reasons: List[str] = []
+
     dev = active_fleet.get(slug)
     if dev is None:
-        failure_reasons.append(f"unknown device slug '{slug}'")
+        hard_failures.append(f"unknown device slug '{slug}'")
         platform = "unknown"
         os_family = None
         os_ver = None
@@ -2034,43 +2287,138 @@ def build_artifact_bound_browserstack_receipt(
         os_family = "iOS" if dev.platform == "ios" else "Android"
         os_ver = dev.browserstack_os_version or dev.os_version
         if not is_supported_ios_deployment_profile(dev):
-            failure_reasons.append(
+            hard_failures.append(
                 f"iOS target '{slug}' ({os_ver}) is below IPHONEOS_DEPLOYMENT_TARGET {MIN_IOS_DEPLOYMENT_MAJOR}.0"
             )
 
-    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code != 0:
-        failure_reasons.append(f"command exit_code={exit_code!r} (require exit_code == 0)")
-    norm_build_status = str(build_status).strip().lower()
-    if norm_build_status != "passed":
-        failure_reasons.append(f"BrowserStack build_status={build_status!r} (require 'passed')")
-    if isinstance(passed_tests, bool) or not isinstance(passed_tests, int) or passed_tests <= 0:
-        failure_reasons.append(f"passed_tests={passed_tests!r} (require > 0)")
-    if isinstance(failed_tests, bool) or not isinstance(failed_tests, int) or failed_tests != 0:
-        failure_reasons.append(f"failed_tests={failed_tests!r} (require == 0)")
+    if cleaned_session.lower() in _PLACEHOLDER_SESSION_IDS:
+        unverified_reasons.append(f"placeholder session_id '{cleaned_session}' cannot be verified")
+
+    log_text, log_sha256, log_err = _read_session_log_fail_closed(session_log, session_log_path)
+    if log_err is not None:
+        unverified_reasons.append(log_err)
+    elif require_session_log and log_text is None:
+        unverified_reasons.append("missing required session execution log")
+
+    parsed_log = parse_live_session_execution_log(log_text or "")
+    if parsed_log["has_hard_failure"]:
+        markers = ", ".join(parsed_log["failure_markers"]) or f"failed_count={parsed_log['failed_count']}"
+        hard_failures.append(f"session log reported test/assertion failures ({markers})")
+
+    assert_passed = 0
+    assert_failed = 0
+    if assertions is not None:
+        assert_passed, assert_failed, assert_reasons = _evaluate_assertion_outcomes(assertions)
+        if assert_failed > 0:
+            hard_failures.extend(assert_reasons)
+        elif assert_passed == 0:
+            unverified_reasons.extend(assert_reasons)
+
+    if exit_code is not None:
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            hard_failures.append(f"invalid exit_code={exit_code!r}")
+        elif exit_code != 0:
+            hard_failures.append(f"command exit_code={exit_code} (require 0)")
+    else:
+        unverified_reasons.append("missing command exit_code (session not executed)")
+
+    eff_failed = 0
+    if failed_tests is not None:
+        if isinstance(failed_tests, bool) or not isinstance(failed_tests, int) or failed_tests < 0:
+            hard_failures.append(f"invalid failed_tests={failed_tests!r}")
+        else:
+            eff_failed = max(eff_failed, failed_tests)
+    eff_failed = max(eff_failed, parsed_log["failed_count"], assert_failed)
+    if eff_failed > 0:
+        hard_failures.append(f"failed_tests={eff_failed} (require 0)")
+
+    if isinstance(skipped_tests, bool) or not isinstance(skipped_tests, int) or skipped_tests < 0:
+        hard_failures.append(f"invalid skipped_tests={skipped_tests!r}")
+        eff_skipped = 0
+    else:
+        eff_skipped = max(skipped_tests, parsed_log["skipped_count"])
+
+    if passed_tests is not None:
+        if isinstance(passed_tests, bool) or not isinstance(passed_tests, int) or passed_tests < 0:
+            hard_failures.append(f"invalid passed_tests={passed_tests!r}")
+            eff_passed = 0
+        else:
+            eff_passed = passed_tests
+    elif assertions is not None and parsed_log["summary_parsed"]:
+        eff_passed = min(assert_passed, parsed_log["passed_count"]) if parsed_log["passed_count"] > 0 else 0
+    elif assertions is not None:
+        eff_passed = assert_passed
+    else:
+        eff_passed = parsed_log["passed_count"]
+
+    if require_session_log and log_text is not None and not parsed_log["summary_parsed"] and assertions is None:
+        unverified_reasons.append("session execution log contains no parseable test/assertion summary")
 
     measured_artifacts: Dict[str, Dict[str, Any]] = {}
     if not isinstance(artifacts, dict) or not artifacts:
-        failure_reasons.append("artifacts mapping is empty; measured SHA-256 digests are required")
+        unverified_reasons.append("artifacts mapping is empty; verified SHA-256 digests are required")
     else:
         for key, raw_path in sorted(artifacts.items()):
             if raw_path is None or str(raw_path).strip() == "":
-                failure_reasons.append(f"artifact '{key}' path is empty")
+                unverified_reasons.append(f"artifact '{key}' path is empty")
                 continue
             try:
                 measured_artifacts[key] = compute_artifact_sha256(raw_path)
             except (OSError, ValueError) as exc:
-                failure_reasons.append(f"artifact '{key}' SHA-256 measurement failed: {exc}")
+                hard_failures.append(f"artifact '{key}' SHA-256 verification failed: {exc}")
+
+    if expected_artifact_hashes:
+        for exp_k, exp_v in sorted(expected_artifact_hashes.items()):
+            norm_exp = _is_valid_sha256_digest(exp_v)
+            if norm_exp is None:
+                hard_failures.append(f"invalid expected SHA-256 for '{exp_k}': {exp_v!r}")
+            elif exp_k not in measured_artifacts:
+                unverified_reasons.append(f"missing expected artifact '{exp_k}' for SHA-256 comparison")
+            elif measured_artifacts[exp_k]["sha256"] != norm_exp:
+                hard_failures.append(
+                    f"artifact '{exp_k}' SHA-256 {measured_artifacts[exp_k]['sha256']} != expected {norm_exp}"
+                )
 
     if kind == "app_automate" and dev is not None:
         if dev.platform == "android":
             for req_key in ("apk", "android_test_apk"):
                 if req_key not in measured_artifacts:
-                    failure_reasons.append(f"Android app_automate receipt missing measured '{req_key}' SHA-256")
+                    unverified_reasons.append(f"Android app_automate receipt missing measured '{req_key}' SHA-256")
         elif dev.platform == "ios":
             if "ipa" not in measured_artifacts and "xcframework" not in measured_artifacts:
-                failure_reasons.append("iOS app_automate receipt requires measured 'ipa' and/or 'xcframework' SHA-256")
+                unverified_reasons.append("iOS app_automate receipt requires measured 'ipa' and/or 'xcframework' SHA-256")
 
-    all_passed = len(failure_reasons) == 0
+    is_dry = bool(dry_run or parsed_log["is_dry_run"])
+    is_sim = bool(simulated or parsed_log["is_simulated"])
+    is_skip = bool(skipped or eff_skipped > 0)
+
+    if eff_passed <= 0:
+        unverified_reasons.append(f"passed_tests={eff_passed} (require > 0 verified assertions/tests)")
+    if resolved_ts <= 0:
+        unverified_reasons.append("probed_at_ms must be > 0 for verified live execution")
+
+    if hard_failures:
+        derived_status = "failed"
+        reasons = hard_failures + unverified_reasons
+    elif is_dry:
+        derived_status = "dry_run"
+        reasons = ["session ran in dry_run mode without live device execution"] + unverified_reasons
+    elif is_skip:
+        derived_status = "skipped"
+        reasons = [f"session or test assertions skipped (skipped_tests={eff_skipped})"] + unverified_reasons
+    elif not executed or is_sim or unverified_reasons:
+        derived_status = "unverified"
+        extra = []
+        if not executed:
+            extra.append("session was not executed")
+        if is_sim:
+            extra.append("simulated session cannot claim live device verification")
+        reasons = extra + unverified_reasons
+    else:
+        derived_status = "passed"
+        reasons = []
+
+    is_verified = derived_status == "passed"
     primary_sha = None
     for candidate_key in ("apk", "ipa", "xcframework", "android_test_apk"):
         if candidate_key in measured_artifacts:
@@ -2088,17 +2436,247 @@ def build_artifact_bound_browserstack_receipt(
         "os": os_family,
         "os_version": os_ver,
         "platform": platform,
-        "status": "passed" if all_passed else "failed",
+        "status": derived_status,
+        "verified": is_verified,
+        "all_assertions_passed": is_verified,
+        "dry_run": is_dry,
+        "simulated": is_sim,
+        "executed": bool(executed and not is_dry and exit_code is not None),
+        "session_log_present": log_text is not None,
+        "session_log_sha256": log_sha256,
+        "exit_code": exit_code,
+        "build_status": derived_status,
+        "passed_tests": eff_passed if is_verified else 0,
+        "observed_passed_tests": eff_passed,
+        "failed_tests": eff_failed,
+        "skipped_tests": eff_skipped,
+        "probed_at_ms": resolved_ts,
+        "artifact_sha256": primary_sha,
+        "artifacts": measured_artifacts,
+        "failure_reasons": reasons,
+    }
+    if peripheral_inventory is not None:
+        receipt["peripheral_inventory"] = peripheral_inventory
+    if web_probe is not None:
+        receipt["web_probe"] = web_probe
+    return receipt
+
+
+def build_artifact_bound_browserstack_receipt(
+    *,
+    slug: str,
+    session_id: str,
+    exit_code: int,
+    build_status: str,
+    passed_tests: int,
+    failed_tests: int,
+    artifacts: Dict[str, Union[str, Path]],
+    probed_at_ms: int,
+    kind: str = "app_automate",
+    build_id: Optional[str] = None,
+    peripheral_inventory: Optional[Dict[str, Any]] = None,
+    web_probe: Optional[Dict[str, Any]] = None,
+    fleet: Optional[Dict[str, MobileDeviceProfile]] = None,
+    skipped_tests: int = 0,
+    dry_run: bool = False,
+    skipped: bool = False,
+    simulated: bool = False,
+    executed: bool = True,
+    assertions: Optional[Any] = None,
+    session_log: Optional[str] = None,
+    session_log_path: Optional[Union[str, Path]] = None,
+    require_session_log: bool = False,
+    expected_artifact_hashes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Construct an honest BrowserStack / device test receipt bound to actual command/build outcomes and SHA-256 digests.
+
+    Enforces `AGENTS.md` Rule 3: NEVER emits `"status": "VERIFIED"`, `"status": "passed"`, or `"verified": True` unless:
+    1. `exit_code == 0`, `build_status.strip().lower() == "passed"`, and session was neither `dry_run`, `skipped`, `simulated`, nor `unexecuted`,
+    2. `passed_tests > 0`, `failed_tests == 0`, `skipped_tests == 0`, and all assertions / required logs passed,
+    3. Target device exists and satisfies `iOS >= 17.0` on iOS, and
+    4. Every required artifact (`.apk` + `android_test_apk` on Android; `ipa` and/or `xcframework` on iOS)
+       exists and measures a valid 64-hex SHA-256 digest matching any `expected_artifact_hashes`.
+    """
+    active_fleet = fleet if fleet is not None else default_mobile_fleet()
+    cleaned_session = str(session_id).strip()
+    if not cleaned_session or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned_session):
+        raise ValueError("session_id must be a non-empty token without whitespace or control characters")
+    if isinstance(probed_at_ms, bool) or not isinstance(probed_at_ms, int) or probed_at_ms <= 0:
+        raise ValueError("probed_at_ms must be a positive integer (> 0)")
+
+    failure_reasons: List[str] = []
+    hard_failed = False
+    dev = active_fleet.get(slug)
+    if dev is None:
+        failure_reasons.append(f"unknown device slug '{slug}'")
+        hard_failed = True
+        platform = "unknown"
+        os_family = None
+        os_ver = None
+    else:
+        platform = dev.platform
+        os_family = "iOS" if dev.platform == "ios" else "Android"
+        os_ver = dev.browserstack_os_version or dev.os_version
+        if not is_supported_ios_deployment_profile(dev):
+            failure_reasons.append(
+                f"iOS target '{slug}' ({os_ver}) is below IPHONEOS_DEPLOYMENT_TARGET {MIN_IOS_DEPLOYMENT_MAJOR}.0"
+            )
+            hard_failed = True
+
+    if cleaned_session.lower() in _PLACEHOLDER_SESSION_IDS:
+        failure_reasons.append(f"placeholder session_id '{cleaned_session}' cannot be marked passed")
+
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code != 0:
+        failure_reasons.append(f"command exit_code={exit_code!r} (require exit_code == 0)")
+        hard_failed = True
+
+    norm_build_status = str(build_status).strip().lower()
+    if norm_build_status == "dry-run":
+        norm_build_status = "dry_run"
+    if norm_build_status != "passed":
+        failure_reasons.append(f"BrowserStack build_status={build_status!r} (require 'passed')")
+        if norm_build_status in ("failed", "error", "timed_out", "timeout", "verified"):
+            hard_failed = True
+
+    if isinstance(passed_tests, bool) or not isinstance(passed_tests, int) or passed_tests <= 0:
+        failure_reasons.append(f"passed_tests={passed_tests!r} (require > 0)")
+        if norm_build_status == "passed":
+            hard_failed = True
+    if isinstance(failed_tests, bool) or not isinstance(failed_tests, int) or failed_tests != 0:
+        failure_reasons.append(f"failed_tests={failed_tests!r} (require == 0)")
+        hard_failed = True
+    if isinstance(skipped_tests, bool) or not isinstance(skipped_tests, int) or skipped_tests < 0:
+        failure_reasons.append(f"skipped_tests={skipped_tests!r} (require == 0)")
+        hard_failed = True
+    elif skipped_tests > 0:
+        failure_reasons.append(f"skipped_tests={skipped_tests} (partial or skipped runs cannot be marked passed)")
+
+    log_text, log_sha256, log_err = _read_session_log_fail_closed(session_log, session_log_path)
+    if log_err is not None:
+        failure_reasons.append(log_err)
+    elif require_session_log and log_text is None:
+        failure_reasons.append("missing required session execution log")
+    parsed_log = parse_live_session_execution_log(log_text or "")
+    if parsed_log["has_hard_failure"]:
+        failure_reasons.append("session execution log reported test/assertion failures")
+        hard_failed = True
+    if require_session_log and log_text is not None and not parsed_log["summary_parsed"] and assertions is None:
+        failure_reasons.append("session execution log contains no parseable test/assertion summary")
+
+    if assertions is not None:
+        a_passed, a_failed, a_reasons = _evaluate_assertion_outcomes(assertions)
+        if a_failed > 0:
+            failure_reasons.extend(a_reasons)
+            hard_failed = True
+        elif a_passed <= 0:
+            failure_reasons.extend(a_reasons)
+
+    if dry_run or parsed_log["is_dry_run"]:
+        failure_reasons.append("dry_run session was not executed against a real target")
+    if skipped or parsed_log["skipped_count"] > 0:
+        failure_reasons.append("session reported skipped tests/execution")
+    if simulated or parsed_log["is_simulated"]:
+        failure_reasons.append("simulated session cannot claim live verification")
+    if not executed:
+        failure_reasons.append("session was not executed")
+
+    measured_artifacts: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(artifacts, dict) or not artifacts:
+        failure_reasons.append("artifacts mapping is empty; measured SHA-256 digests are required")
+        if norm_build_status == "passed":
+            hard_failed = True
+    else:
+        for key, raw_path in sorted(artifacts.items()):
+            if raw_path is None or str(raw_path).strip() == "":
+                failure_reasons.append(f"artifact '{key}' path is empty")
+                hard_failed = True
+                continue
+            try:
+                measured_artifacts[key] = compute_artifact_sha256(raw_path)
+            except (OSError, ValueError) as exc:
+                failure_reasons.append(f"artifact '{key}' SHA-256 measurement failed: {exc}")
+                hard_failed = True
+
+    if expected_artifact_hashes:
+        for exp_k, exp_v in sorted(expected_artifact_hashes.items()):
+            norm_exp = _is_valid_sha256_digest(exp_v)
+            if norm_exp is None:
+                failure_reasons.append(f"invalid expected SHA-256 for '{exp_k}': {exp_v!r}")
+                hard_failed = True
+            elif exp_k not in measured_artifacts:
+                failure_reasons.append(f"missing expected artifact '{exp_k}'")
+                hard_failed = True
+            elif measured_artifacts[exp_k]["sha256"] != norm_exp:
+                failure_reasons.append(
+                    f"artifact '{exp_k}' SHA-256 {measured_artifacts[exp_k]['sha256']} != expected {norm_exp}"
+                )
+                hard_failed = True
+
+    if kind == "app_automate" and dev is not None:
+        if dev.platform == "android":
+            for req_key in ("apk", "android_test_apk"):
+                if req_key not in measured_artifacts:
+                    failure_reasons.append(f"Android app_automate receipt missing measured '{req_key}' SHA-256")
+                    if norm_build_status == "passed":
+                        hard_failed = True
+        elif dev.platform == "ios":
+            if "ipa" not in measured_artifacts and "xcframework" not in measured_artifacts:
+                failure_reasons.append("iOS app_automate receipt requires measured 'ipa' and/or 'xcframework' SHA-256")
+                if norm_build_status == "passed":
+                    hard_failed = True
+
+    all_passed = len(failure_reasons) == 0
+    if all_passed:
+        derived_status = "passed"
+    elif hard_failed:
+        derived_status = "failed"
+    elif dry_run or parsed_log["is_dry_run"] or norm_build_status == "dry_run":
+        derived_status = "dry_run"
+    elif skipped or skipped_tests > 0 or parsed_log["skipped_count"] > 0 or norm_build_status in ("skipped", "skip"):
+        derived_status = "skipped"
+    elif (
+        not executed
+        or simulated
+        or parsed_log["is_simulated"]
+        or log_err is not None
+        or (require_session_log and (log_text is None or not parsed_log["summary_parsed"]))
+        or norm_build_status in ("unverified", "simulated", "unexecuted", "not_run", "pending", "mock", "preview")
+    ):
+        derived_status = "unverified"
+    else:
+        derived_status = "failed"
+
+    primary_sha = None
+    for candidate_key in ("apk", "ipa", "xcframework", "android_test_apk"):
+        if candidate_key in measured_artifacts:
+            primary_sha = measured_artifacts[candidate_key]["sha256"]
+            break
+    if primary_sha is None and measured_artifacts:
+        primary_sha = next(iter(measured_artifacts.values()))["sha256"]
+
+    receipt: Dict[str, Any] = {
+        "slug": slug,
+        "session_id": cleaned_session,
+        "build_id": build_id,
+        "kind": kind,
+        "pillar": "app_automate" if kind == "app_automate" else "web_automate",
+        "os": os_family,
+        "os_version": os_ver,
+        "platform": platform,
+        "status": derived_status,
         "verified": all_passed,
         "exit_code": exit_code,
         "build_status": build_status,
-        "passed": passed_tests,
+        "passed": passed_tests if all_passed else 0,
         "failed": failed_tests,
+        "skipped": skipped_tests,
         "probed_at_ms": probed_at_ms,
         "artifact_sha256": primary_sha,
         "artifacts": measured_artifacts,
         "failure_reasons": failure_reasons,
     }
+    if log_sha256 is not None:
+        receipt["session_log_sha256"] = log_sha256
     if peripheral_inventory is not None:
         receipt["peripheral_inventory"] = peripheral_inventory
     if web_probe is not None:
@@ -2119,12 +2697,44 @@ def _validate_receipt_execution_and_artifacts(
         ec = rec["exit_code"]
         if isinstance(ec, bool) or not isinstance(ec, int) or ec != 0:
             return (f"receipt reports non-zero command exit_code={ec!r} despite status='passed'", {})
+    elif "exit_code" in rec and rec["exit_code"] is None:
+        return ("receipt has null `exit_code` (unexecuted session cannot be marked passed)", {})
     if "build_status" in rec and rec["build_status"] is not None:
         bs_stat = str(rec["build_status"]).strip().lower()
         if bs_stat != "passed":
             return (f"receipt build_status '{rec['build_status']}' is not 'passed'", {})
     if rec.get("verified") is False:
         return ("receipt explicitly marks `verified: false`", {})
+    if rec.get("all_assertions_passed") is False:
+        return ("receipt explicitly marks `all_assertions_passed: false`", {})
+    if rec.get("executed") is False:
+        return ("receipt marks `executed: false` (unexecuted session)", {})
+    if rec.get("session_log_present") is False or rec.get("log_missing") is True:
+        return ("receipt reports missing session execution log", {})
+    for non_live_flag in ("dry_run", "dryRun", "simulated", "unexecuted", "is_local_preview", "isLocalPreview"):
+        if rec.get(non_live_flag) is True:
+            return (f"receipt marks `{non_live_flag}: true` (non-live/unexecuted session cannot be marked passed)", {})
+    for mode_key in ("execution_mode", "mode"):
+        if mode_key in rec and rec[mode_key] is not None:
+            mode_val = str(rec[mode_key]).strip().lower()
+            if mode_val in _NON_EXECUTED_EXECUTION_MODES:
+                return (f"receipt `{mode_key}={rec[mode_key]!r}` cannot claim passed verification", {})
+    if "session_log" in rec and rec["session_log"] is not None:
+        if not isinstance(rec["session_log"], str) or not rec["session_log"].strip():
+            return ("receipt `session_log` is empty or invalid", {})
+        parsed_inline = parse_live_session_execution_log(rec["session_log"])
+        if parsed_inline["has_hard_failure"] or parsed_inline["is_dry_run"] or parsed_inline["is_simulated"]:
+            return ("receipt `session_log` contains failure, dry-run, or simulated markers", {})
+        if parsed_inline["skipped_count"] > 0:
+            return (f"receipt `session_log` reports skipped_count={parsed_inline['skipped_count']}", {})
+    if "session_log_sha256" in rec and rec["session_log_sha256"] is not None:
+        if _is_valid_sha256_digest(rec["session_log_sha256"]) is None:
+            return (f"invalid `session_log_sha256`: {rec['session_log_sha256']!r}", {})
+    for assert_key in ("assertions", "assertion_outcomes"):
+        if assert_key in rec and rec[assert_key] is not None:
+            a_p, a_f, a_reasons = _evaluate_assertion_outcomes(rec[assert_key])
+            if a_f > 0 or a_p <= 0:
+                return (f"receipt `{assert_key}` failed validation: {'; '.join(a_reasons) or '0 passed'}", {})
     if isinstance(rec.get("failure_reasons"), list) and len(rec["failure_reasons"]) > 0:
         return (f"receipt carries non-empty failure_reasons: {rec['failure_reasons'][0]}", {})
 
@@ -2132,16 +2742,20 @@ def _validate_receipt_execution_and_artifacts(
     if isinstance(rec.get("build_summary"), dict):
         summary_sources.append(rec["build_summary"])
     for src in summary_sources:
-        for fail_key in ("failed", "failed_tests", "failures", "errors"):
+        for fail_key in ("failed", "failed_tests", "failures", "errors", "skipped", "skipped_tests"):
             if fail_key in src and src[fail_key] is not None:
                 f_int = _as_nonneg_int(src[fail_key])
                 if f_int is None or f_int > 0:
-                    return (f"receipt reports `{fail_key}={src[fail_key]!r}` (require 0 failures)", {})
+                    return (f"receipt reports `{fail_key}={src[fail_key]!r}` (require 0 failures/skips)", {})
         for pass_key in ("passed", "passed_tests", "executed_tests"):
             if pass_key in src and src[pass_key] is not None:
-                p_int = _as_nonneg_int(src[pass_key])
-                if p_int is None or p_int <= 0:
-                    return (f"receipt reports `{pass_key}={src[pass_key]!r}` (require > 0 executed/passed tests)", {})
+                if isinstance(src[pass_key], bool):
+                    if src[pass_key] is not True:
+                        return (f"receipt reports `{pass_key}={src[pass_key]!r}`", {})
+                else:
+                    p_int = _as_nonneg_int(src[pass_key])
+                    if p_int is None or p_int <= 0:
+                        return (f"receipt reports `{pass_key}={src[pass_key]!r}` (require > 0 executed/passed tests)", {})
 
     normalized_hashes: Dict[str, str] = {}
     if "artifact_sha256" in rec and rec["artifact_sha256"] is not None:
@@ -2231,6 +2845,9 @@ def ingest_browserstack_receipts(
         session_trimmed = session_raw.strip()
         if not session_trimmed or any(ch.isspace() or ord(ch) < 0x20 for ch in session_trimmed):
             reject(rec, "missing or malformed BrowserStack session_id")
+            continue
+        if session_trimmed.lower() in _PLACEHOLDER_SESSION_IDS:
+            reject(rec, f"placeholder/non-executed BrowserStack session_id '{session_trimmed}' refused")
             continue
         status = str(rec.get("status", "")).strip().lower()
         if status != "passed":

@@ -1898,6 +1898,498 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(mismatch_ing["accepted_count"], 0)
             self.assertEqual(mismatch_ing["rejected_count"], 1)
 
+    def test_explicit_apk_rebuild_substitution_refusal_and_sha256_pinning(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        sim_script = repo_root / "scripts" / "mobile_simulator_validation.sh"
+        rel_script = repo_root / "scripts" / "release_device_validation.sh"
+        ci_src = (repo_root / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+
+        # 1. Verify broadened mobile-ci.yml push & pull_request path filters and iOS 146-symbol nm -gU gate.
+        for required_ci_path in (
+            '"Cargo.toml"',
+            '"Cargo.lock"',
+            '"src/engine/**"',
+            '"src/evolve/server/device_mesh.rs"',
+            '"src/cli/mobile_cmd.rs"',
+            '"formal/**"',
+            '"scripts/*mobile*"',
+            '"scripts/release_device_validation.sh"',
+            '".github/workflows/mobile-ci.yml"',
+        ):
+            self.assertGreaterEqual(
+                ci_src.count(required_ci_path),
+                2,
+                f"Expected {required_ci_path} in both on.push.paths and on.pull_request.paths",
+            )
+        self.assertIn("nm -gU", ci_src)
+        self.assertIn("--verify-nm-c99-exports", ci_src)
+
+        with tempfile.TemporaryDirectory(prefix="sw_explicit_apk_guard_") as td:
+            root = Path(td)
+            (root / "scripts").mkdir(parents=True)
+            shutil.copy2(sim_script, root / "scripts" / "mobile_simulator_validation.sh")
+
+            android_proj = root / "mobile/android/SelfwareSubstrate"
+            (android_proj / "app/src/androidTest").mkdir(parents=True)
+            (android_proj / "app/src/androidTest/SampleTest.kt").write_text("class SampleTest\n", encoding="utf-8")
+
+            sdk_dir = root / "sdk"
+            (sdk_dir / "platforms/android-35").mkdir(parents=True)
+            ndk_dir = sdk_dir / "ndk" / "27.0.0"
+            ndk_dir.mkdir(parents=True)
+
+            explicit_apk = root / "pinned-ci.apk"
+            with zipfile.ZipFile(explicit_apk, "w") as zf:
+                zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"ELF_PINNED_CORE_V1")
+                zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"ELF_PINNED_JNI_V1")
+            pinned_sha = mdm.compute_artifact_sha256(explicit_apk)["sha256"]
+
+            explicit_test_apk = root / "pinned-ci-androidTest.apk"
+            with zipfile.ZipFile(explicit_test_apk, "w") as zf:
+                zf.writestr("classes.dex", b"DEX_ANDROID_TEST_V1")
+            pinned_test_sha = mdm.compute_artifact_sha256(explicit_test_apk)["sha256"]
+
+            outside_dir = root / "outside_escape"
+            outside_dir.mkdir()
+            outside_apk = outside_dir / "escaped.apk"
+            shutil.copy2(explicit_apk, outside_apk)
+            symlink_file_apk = root / "symlink.apk"
+            symlink_file_apk.symlink_to(explicit_apk)
+            symlink_parent_dir = root / "workspace_link"
+            symlink_parent_dir.symlink_to(outside_dir)
+            empty_apk = root / "empty.apk"
+            empty_apk.write_bytes(b"")
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for tool in (
+                "bash", "sh", "env", "mktemp", "python3", "uname", "mkdir", "rm", "cp", "mv",
+                "cat", "dirname", "basename", "rmdir", "touch", "chmod", "date", "tr", "sed",
+                "awk", "grep", "find", "sort", "tail", "unzip", "shasum",
+            ):
+                found = shutil.which(tool)
+                if found and not (bin_dir / tool).exists():
+                    (bin_dir / tool).symlink_to(found)
+
+            def write_stub(path: Path, body: str) -> None:
+                path.write_text(body, encoding="utf-8")
+                path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            import struct
+            import zlib
+
+            def minimal_png_1k() -> bytes:
+                sig = b"\x89PNG\r\n\x1a\n"
+                ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+
+                def chunk(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+                raw = b"".join(b"\x00" + (b"\x10\x14\x18" * 16) for _ in range(16))
+                pad = chunk(b"tEXt", b"comment\x00" + (b"P" * 1100))
+                return sig + chunk(b"IHDR", ihdr) + pad + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+            png_file = root / "screen.png"
+            png_file.write_bytes(minimal_png_1k())
+            gradle_invocations = root / "gradle_invocations.log"
+            cargo_invocations = root / "cargo_invocations.log"
+
+            write_stub(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+            write_stub(bin_dir / "git", "#!/usr/bin/env bash\necho cafe1234beef\n")
+            write_stub(
+                bin_dir / "cargo",
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> \"{cargo_invocations}\"\n"
+                "exit 99\n",
+            )
+            write_stub(
+                bin_dir / "cargo-ndk",
+                "#!/usr/bin/env bash\n"
+                f"printf 'cargo-ndk %s\\n' \"$*\" >> \"{gradle_invocations}\"\n"
+                "exit 98\n",
+            )
+            write_stub(
+                bin_dir / "gradle",
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> \"{gradle_invocations}\"\n"
+                "for arg in \"$@\"; do\n"
+                "  if [[ \"$arg\" == *\"assemble\"* ]]; then\n"
+                "    echo 'FORBIDDEN: Gradle assemble* invoked when explicit --apk was passed!' >&2\n"
+                "    exit 97\n"
+                "  fi\n"
+                "  if [[ \"$arg\" == \":app:testDebugUnitTest\" ]]; then\n"
+                "    mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "    printf '<testsuite name=\"Unit\" tests=\"5\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "    if [[ -n \"${TAMPER_APK_DURING_S1:-}\" ]]; then\n"
+                "      printf 'SUBSTITUTED_APK_BYTES' >> \"${TAMPER_APK_DURING_S1}\"\n"
+                "    fi\n"
+                "  fi\n"
+                "done\n"
+                "exit 0\n",
+            )
+            write_stub(
+                bin_dir / "adb",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"version\" ]]; then echo 'Android Debug Bridge version 1.0.41'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"start-server\" ]]; then exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"devices\" ]]; then printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"-s\" ]]; then shift 2; fi\n"
+                "if [[ \"${1:-}\" == \"get-state\" ]]; then echo 'device'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"install\" ]]; then echo 'Success'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"logcat\" ]]; then exit 0; fi\n"
+                f"if [[ \"${{1:-}}\" == \"exec-out\" && \"${{2:-}}\" == \"screencap\" ]]; then cat \"{png_file}\"; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"shell\" ]]; then\n"
+                "  shift\n"
+                "  cmd=\"$*\"\n"
+                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then printf 'OK (4 tests)\\n'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '7777'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"find no_backup/vault -type f\"* ]]; then echo 'no_backup/vault/apps/a/data.enc'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"head -c 4\"* ]]; then printf 'SWMV'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"-name '*.key'\"* ]]; then exit 0; fi\n"
+                "fi\n"
+                "exit 0\n",
+            )
+
+            base_env = {
+                "PATH": str(bin_dir),
+                "HOME": str(root / "home"),
+                "ANDROID_HOME": str(sdk_dir),
+                "ANDROID_SDK_ROOT": str(sdk_dir),
+                "ANDROID_NDK_HOME": str(ndk_dir),
+            }
+            os.makedirs(base_env["HOME"], exist_ok=True)
+
+            # 2. Missing, empty, symlinked file, symlinked parent directory, or '..' traversal fail closed BEFORE any step runs!
+            bad_apk_cases: List[Tuple[str, str]] = [
+                ("missing", str(root / "does_not_exist.apk")),
+                ("empty", str(empty_apk)),
+                ("file_symlink", str(symlink_file_apk)),
+                ("parent_dir_symlink_escape", str(symlink_parent_dir / "escaped.apk")),
+                ("dotdot_traversal", str(root / "scripts" / ".." / "pinned-ci.apk")),
+            ]
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                unreadable_apk = root / "unreadable.apk"
+                shutil.copy2(explicit_apk, unreadable_apk)
+                unreadable_apk.chmod(0)
+                bad_apk_cases.append(("unreadable", str(unreadable_apk)))
+            else:
+                unreadable_apk = None
+
+            try:
+                for label, bad_path in bad_apk_cases:
+                    gradle_invocations.unlink(missing_ok=True)
+                    cargo_invocations.unlink(missing_ok=True)
+                    proc_sim = subprocess.run(
+                        [
+                            "bash",
+                            str(root / "scripts" / "mobile_simulator_validation.sh"),
+                            "--rust",
+                            "--android",
+                            "--apk",
+                            bad_path,
+                            "--artifacts-dir",
+                            str(root / f"art_bad_{label}"),
+                        ],
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc_sim.returncode, 0, f"mobile_simulator_validation.sh must fail closed for {label}")
+                    self.assertFalse(gradle_invocations.exists(), f"Gradle must NEVER run when explicit --apk is invalid ({label})")
+                    self.assertFalse(cargo_invocations.exists(), f"Rust stage must NEVER run before explicit --apk preflight ({label})")
+
+                    fake_selfware_log = root / f"selfware_ran_{label}.log"
+                    fake_selfware = root / f"fake_selfware_{label}"
+                    write_stub(
+                        fake_selfware,
+                        "#!/usr/bin/env bash\n"
+                        f"echo ran > \"{fake_selfware_log}\"\n"
+                        "exit 0\n",
+                    )
+                    proc_rel = subprocess.run(
+                        [
+                            "bash",
+                            str(rel_script),
+                            "--bin",
+                            str(fake_selfware),
+                            "--with-android",
+                            "--apk",
+                            bad_path,
+                        ],
+                        env=os.environ.copy(),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc_rel.returncode, 0, f"release_device_validation.sh must fail closed for {label}")
+                    self.assertFalse(
+                        fake_selfware_log.exists(),
+                        f"release_device_validation.sh must fail closed BEFORE running selfware binary for {label}",
+                    )
+            finally:
+                if unreadable_apk is not None and unreadable_apk.exists():
+                    unreadable_apk.chmod(0o644)
+
+            # 3. Valid explicit --apk + --test-apk runs end-to-end WITHOUT invoking Gradle assemble* or connectedDebugAndroidTest,
+            #    and binds the exact pinned SHA-256 into mobile_validation_report.json.
+            gradle_invocations.unlink(missing_ok=True)
+            art_ok = root / "art_pinned_ok"
+            proc_ok = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts" / "mobile_simulator_validation.sh"),
+                    "--android",
+                    "--apk",
+                    str(explicit_apk),
+                    "--test-apk",
+                    str(explicit_test_apk),
+                    "--artifacts-dir",
+                    str(art_ok),
+                ],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr or proc_ok.stdout)
+            gradle_log_txt = gradle_invocations.read_text(encoding="utf-8") if gradle_invocations.exists() else ""
+            self.assertNotIn("assemble", gradle_log_txt)
+            self.assertNotIn("cargo-ndk", gradle_log_txt)
+            self.assertNotIn("connectedDebugAndroidTest", gradle_log_txt)
+            rep_pinned = json.loads((art_ok / "mobile_validation_report.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep_pinned["verified"])
+            self.assertEqual(rep_pinned["artifacts"]["apk"]["sha256"], pinned_sha)
+            self.assertEqual(rep_pinned["artifacts"]["android_test_apk"]["sha256"], pinned_test_sha)
+
+            # 4. Mid-run substitution / mutation of explicit --apk fails closed before adb install & receipt binding!
+            tampered_apk = root / "tampered-midrun.apk"
+            shutil.copy2(explicit_apk, tampered_apk)
+            tamper_env = dict(base_env, TAMPER_APK_DURING_S1=str(tampered_apk))
+            art_tamper = root / "art_tampered"
+            proc_tamper = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts" / "mobile_simulator_validation.sh"),
+                    "--android",
+                    "--apk",
+                    str(tampered_apk),
+                    "--test-apk",
+                    str(explicit_test_apk),
+                    "--artifacts-dir",
+                    str(art_tamper),
+                ],
+                env=tamper_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_tamper.returncode, 0, "Mid-run APK substitution must fail closed")
+            rep_tamper = json.loads((art_tamper / "mobile_validation_report.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep_tamper["verified"])
+            self.assertEqual(rep_tamper["overall_status"], "FAIL")
+
+    def test_honest_appium_and_live_receipt_derivation_and_nm_symbol_gate(self) -> None:
+        import verify_mobile_artifact_bound_evidence as vma
+
+        repo_root = Path(__file__).resolve().parents[2]
+        header_text = (repo_root / "crates" / "selfware-mobile" / "include" / "selfware_mobile.h").read_text(encoding="utf-8")
+        declared_syms = vma.extract_c99_header_symbols(header_text)
+        self.assertEqual(len(declared_syms), 146)
+
+        # 1. `verify_nm_c99_symbol_exports` verifies all 146 `_sw_mobile_*` Mach-O global text symbols and rejects missing/extra exports.
+        full_nm_out = "\n".join(f"000000010000{idx:04x} T _{sym}" for idx, sym in enumerate(declared_syms)) + "\n"
+        nm_ok = vma.verify_nm_c99_symbol_exports(repo_root, full_nm_out, label="ios_linked_app_binary")
+        self.assertTrue(nm_ok["ok"], nm_ok)
+        self.assertEqual(nm_ok["exported_c99_symbol_count"], 146)
+
+        partial_nm_out = "\n".join(f"000000010000{idx:04x} T _{sym}" for idx, sym in enumerate(declared_syms[:-1])) + "\n"
+        nm_missing = vma.verify_nm_c99_symbol_exports(repo_root, partial_nm_out, label="ios_linked_app_binary")
+        self.assertFalse(nm_missing["ok"])
+        self.assertEqual(nm_missing["missing_symbols"], [declared_syms[-1]])
+
+        # Undefined `U` symbols in nm output must NOT be counted as defined exports.
+        undef_nm_out = partial_nm_out + f"                 U _{declared_syms[-1]}\n"
+        nm_undef = vma.verify_nm_c99_symbol_exports(repo_root, undef_nm_out, label="ios_linked_app_binary")
+        self.assertFalse(nm_undef["ok"])
+
+        # 2. Honest receipt derivation across passed, dry_run, skipped, unverified (missing/empty logs, simulated, unexecuted), and failed assertions.
+        with tempfile.TemporaryDirectory(prefix="sw_honest_receipts_") as td:
+            root = Path(td)
+            apk = root / "selfware-debug.apk"
+            test_apk = root / "selfware-debug-androidTest.apk"
+            apk.write_bytes(b"PK\x03\x04HONEST_APK_BYTES")
+            test_apk.write_bytes(b"PK\x03\x04HONEST_TEST_APK_BYTES")
+            apk_sha = mdm.compute_artifact_sha256(apk)["sha256"]
+            test_apk_sha = mdm.compute_artifact_sha256(test_apk)["sha256"]
+            arts = {"apk": apk, "android_test_apk": test_apk}
+            pass_log = root / "appium_pass.log"
+            pass_log.write_text("Ran 5 tests in 14.20s\n\nOK\n", encoding="utf-8")
+
+            fleet = mdm.default_mobile_fleet()
+            s24u_inv = fleet["samsung_galaxy_s24_ultra"].to_peripheral_inventory_json()
+            s24u_inv["verified_live"] = True
+            s24u_inv["airgap_verified"] = True
+            s24u_inv["probed_at_ms"] = 1765800000100
+
+            # Strictly passing session with real log, exit_code=0, assertions=True, and verified SHA-256 digests.
+            rec_pass = mdm.derive_live_session_receipt(
+                slug="samsung_galaxy_s24_ultra",
+                session_id="bs_real_appium_001",
+                exit_code=0,
+                artifacts=arts,
+                expected_artifact_hashes={"apk": apk_sha, "android_test_apk": test_apk_sha},
+                session_log_path=pass_log,
+                assertions={"widget_27_tree": True, "airgap_zero_tx": True},
+                probed_at_ms=1765800000100,
+                peripheral_inventory=s24u_inv,
+            )
+            self.assertEqual(rec_pass["status"], "passed")
+            self.assertTrue(rec_pass["verified"])
+            self.assertTrue(rec_pass["all_assertions_passed"])
+            self.assertNotEqual(rec_pass["status"], "VERIFIED")
+
+            # Dry-run session -> status == "dry_run", verified == False, passed_tests == 0.
+            rec_dry = mdm.derive_live_session_receipt(
+                slug="samsung_galaxy_s24_ultra",
+                session_id="bs_dry_001",
+                exit_code=0,
+                dry_run=True,
+                artifacts=arts,
+                session_log="[DRY-RUN] Planned 5 Appium checks without cloud execution\nRan 5 tests in 0.01s\nOK\n",
+                probed_at_ms=1765800000100,
+            )
+            self.assertEqual(rec_dry["status"], "dry_run")
+            self.assertFalse(rec_dry["verified"])
+            self.assertFalse(rec_dry["all_assertions_passed"])
+            self.assertEqual(rec_dry["passed_tests"], 0)
+
+            # Full skip & partial skip (`OK (skipped=1)`) -> status == "skipped", verified == False.
+            for sk_kwargs in (
+                {"skipped": True, "session_log": "SKIPPED: BROWSERSTACK_ACCESS_KEY absent\n"},
+                {"session_log": "Ran 5 tests in 8.10s\n\nOK (skipped=1)\n"},
+                {"skipped_tests": 1, "session_log_path": pass_log},
+            ):
+                rec_skip = mdm.derive_live_session_receipt(
+                    slug="samsung_galaxy_s24_ultra",
+                    session_id="bs_skip_001",
+                    exit_code=0,
+                    artifacts=arts,
+                    probed_at_ms=1765800000100,
+                    **sk_kwargs,
+                )
+                self.assertEqual(rec_skip["status"], "skipped", sk_kwargs)
+                self.assertFalse(rec_skip["verified"], sk_kwargs)
+                self.assertNotEqual(rec_skip.get("passed"), True)
+
+            # Missing log file, empty log, unparseable log, simulated session, or unexecuted session -> status == "unverified".
+            empty_log = root / "empty.log"
+            empty_log.write_text("   \n", encoding="utf-8")
+            sym_log = root / "sym.log"
+            sym_log.symlink_to(pass_log)
+            for unv_kwargs in (
+                {"session_log_path": root / "missing.log"},
+                {"session_log_path": empty_log},
+                {"session_log_path": sym_log},
+                {"session_log": None},
+                {"session_log": "Appium session connected; closing driver without running assertions.\n"},
+                {"session_log_path": pass_log, "simulated": True},
+                {"session_log_path": pass_log, "executed": False},
+                {"session_log_path": pass_log, "exit_code": None},
+                {"session_log_path": pass_log, "artifacts": {"apk": apk}},  # missing android_test_apk
+            ):
+                rec_unv = mdm.derive_live_session_receipt(
+                    slug="samsung_galaxy_s24_ultra",
+                    session_id="bs_unv_001",
+                    exit_code=unv_kwargs.get("exit_code", 0) if "exit_code" in unv_kwargs else 0,
+                    artifacts=unv_kwargs.get("artifacts", arts),
+                    probed_at_ms=1765800000100,
+                    **{k: v for k, v in unv_kwargs.items() if k not in ("exit_code", "artifacts")},
+                )
+                self.assertEqual(rec_unv["status"], "unverified", unv_kwargs)
+                self.assertFalse(rec_unv["verified"], unv_kwargs)
+                self.assertFalse(rec_unv["all_assertions_passed"], unv_kwargs)
+
+            # Partial assertion failure, log failure marker, non-zero exit_code, or drifted APK SHA-256 -> status == "failed".
+            for fail_kwargs in (
+                {"assertions": {"widget_27_tree": True, "airgap_zero_tx": False}},
+                {"session_log": "Ran 5 tests in 9.2s\n\nFAILED (failures=1)\n"},
+                {"session_log": "Traceback (most recent call last):\nAssertionError: badge mismatch\n"},
+                {"exit_code": 1},
+                {"expected_artifact_hashes": {"apk": "f" * 64}},
+            ):
+                kw = {
+                    "slug": "samsung_galaxy_s24_ultra",
+                    "session_id": "bs_fail_001",
+                    "exit_code": 0,
+                    "artifacts": arts,
+                    "session_log_path": pass_log,
+                    "probed_at_ms": 1765800000100,
+                }
+                kw.update(fail_kwargs)
+                if "session_log" in fail_kwargs:
+                    kw.pop("session_log_path", None)
+                rec_fail = mdm.derive_live_session_receipt(**kw)
+                self.assertEqual(rec_fail["status"], "failed", fail_kwargs)
+                self.assertFalse(rec_fail["verified"], fail_kwargs)
+                self.assertFalse(rec_fail["all_assertions_passed"], fail_kwargs)
+
+            # 3. Both `ingest_browserstack_receipts` and `verify_receipt_bound_to_artifacts` reject forged optimistic receipts.
+            forged_cases = [
+                dict(rec_pass, session_id="forged_verified_upper", status="VERIFIED"),
+                dict(rec_pass, session_id="forged_dry_run", status="passed", dry_run=True),
+                dict(rec_pass, session_id="forged_simulated", status="passed", simulated=True),
+                dict(rec_pass, session_id="forged_skipped", status="passed", skipped_tests=1),
+                dict(rec_pass, session_id="forged_no_log", status="passed", session_log_present=False),
+                dict(rec_pass, session_id="forged_partial_assert", status="passed", assertions={"a": True, "b": False}),
+                dict(rec_pass, session_id="dry_run", status="passed"),
+            ]
+            ing_forged = mdm.ingest_browserstack_receipts(
+                mdm.default_mobile_fleet(),
+                forged_cases,
+                require_artifact_hashes=True,
+            )
+            self.assertEqual(ing_forged["accepted_count"], 0, ing_forged)
+            self.assertEqual(ing_forged["rejected_count"], len(forged_cases))
+
+            vma_arts = {"apk": apk, "android_test_apk": test_apk}
+            vma_digests = {k: vma.compute_artifact_sha256(p) for k, p in vma_arts.items()}
+            for bad_vma_rec in (
+                {"artifacts": vma_digests, "status": "VERIFIED"},
+                {"artifacts": vma_digests, "status": "passed", "dry_run": True},
+                {"artifacts": vma_digests, "status": "passed", "simulated": True},
+                {"artifacts": vma_digests, "status": "passed", "skipped_tests": 1},
+                {"artifacts": vma_digests, "status": "passed", "log_missing": True},
+                {"artifacts": vma_digests, "status": "passed", "assertions": {"ok_check": True, "bad_check": False}},
+                {
+                    "artifacts": vma_digests,
+                    "sessions": [{"session_id": "s1", "status": "passed", "dry_run": True}],
+                },
+            ):
+                res_vma = vma.verify_receipt_bound_to_artifacts(
+                    bad_vma_rec,
+                    vma_arts,
+                    required_artifacts=("apk", "android_test_apk"),
+                )
+                self.assertFalse(res_vma["ok"], f"Expected fail-closed for {bad_vma_rec}: {res_vma}")
+                self.assertEqual(res_vma["decision"], vma.DECISION_BLOCKED_FAILED_SUITE)
+
+            # `vma.derive_session_receipt_status` also classifies all 5 canonical statuses without optimistic 'VERIFIED'.
+            self.assertEqual(vma.derive_session_receipt_status(exit_code=0, passed_tests=4)["status"], "passed")
+            self.assertEqual(vma.derive_session_receipt_status(exit_code=0, passed_tests=4, dry_run=True)["status"], "dry_run")
+            self.assertEqual(vma.derive_session_receipt_status(exit_code=0, passed_tests=4, skipped_tests=1)["status"], "skipped")
+            self.assertEqual(vma.derive_session_receipt_status(exit_code=0, passed_tests=4, log_present=False)["status"], "unverified")
+            self.assertEqual(
+                vma.derive_session_receipt_status(
+                    exit_code=0,
+                    passed_tests=4,
+                    assertions={"a": True, "b": False},
+                )["status"],
+                "failed",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

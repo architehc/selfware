@@ -1728,16 +1728,17 @@ fn enrich_windows_amd_hip_gpus(gpus: &mut Vec<GpuDevice>) {
             for dev in devices {
                 let total_mb = dev.total_mem_bytes / (1024 * 1024);
                 let free_mb = dev.free_mem_bytes / (1024 * 1024);
-                let target = gpus
-                    .iter_mut()
-                    .find(|g| {
+                let target_idx = gpus
+                    .iter()
+                    .position(|g| {
                         g.vendor == GpuVendor::Amd && g.name.eq_ignore_ascii_case(dev.name.trim())
                     })
                     .or_else(|| {
-                        gpus.iter_mut()
-                            .find(|g| g.vendor == GpuVendor::Amd && g.arch_tag.is_none())
+                        gpus.iter()
+                            .position(|g| g.vendor == GpuVendor::Amd && g.arch_tag.is_none())
                     });
-                if let Some(existing) = target {
+                if let Some(idx) = target_idx {
+                    let existing = &mut gpus[idx];
                     existing.arch_tag = Some(dev.gcn_arch_name);
                     if total_mb > existing.vram_total_mb {
                         existing.vram_total_mb = total_mb;

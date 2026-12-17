@@ -4,9 +4,16 @@ on:
   push:
     branches: [main, "release/**"]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "src/evolve/server/device_mesh.rs"
+      - "src/cli/mobile_cmd.rs"
+      - "formal/**"
+      - "scripts/*mobile*"
+      - "scripts/tests/*mobile*"
       - "scripts/mobile_device_matrix.py"
       - "scripts/tests/test_mobile_device_matrix.py"
       - "scripts/mobile_simulator_validation.sh"
@@ -17,9 +24,16 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "src/evolve/server/device_mesh.rs"
+      - "src/cli/mobile_cmd.rs"
+      - "formal/**"
+      - "scripts/*mobile*"
+      - "scripts/tests/*mobile*"
       - "scripts/mobile_device_matrix.py"
       - "scripts/tests/test_mobile_device_matrix.py"
       - "scripts/mobile_simulator_validation.sh"
@@ -396,14 +410,51 @@ jobs:
       - name: Compile iOS App for iOS Simulator (arm64) via xcodebuild
         run: |
           set -euo pipefail
+          rm -rf build/ios-sim-derived-data
           xcodebuild \
             -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
             -scheme SelfwareSubstrate \
             -configuration Debug \
+            -derivedDataPath build/ios-sim-derived-data \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
+            DEAD_CODE_STRIPPING=NO \
+            ENABLE_DEBUG_DYLIB=NO \
+            'OTHER_LDFLAGS=$(inherited) -Wl,-export_dynamic -Wl,-force_load,$(PROJECT_DIR)/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/libselfware_mobile.a' \
             build
+
+      - name: Verify SelfwareCore.xcframework and linked iOS App binary export all 146 sw_mobile_* C99 symbols
+        run: |
+          set -euo pipefail
+          IOS_DEV_LIB="build/SelfwareCore.xcframework/ios-arm64/libselfware_mobile.a"
+          IOS_SIM_LIB="build/SelfwareCore.xcframework/ios-arm64-simulator/libselfware_mobile.a"
+          IOS_APP_BIN="build/ios-sim-derived-data/Build/Products/Debug-iphonesimulator/SelfwareSubstrate.app/SelfwareSubstrate"
+          test -f "$IOS_DEV_LIB"
+          test -f "$IOS_SIM_LIB"
+          test -f "$IOS_APP_BIN"
+
+          mkdir -p build/nm-checks
+          nm -gU --no-llvm-bc "$IOS_DEV_LIB" > build/nm-checks/ios_device_xcframework.nm
+          nm -gU --no-llvm-bc "$IOS_SIM_LIB" > build/nm-checks/ios_sim_xcframework.nm
+          nm -gU "$IOS_APP_BIN" > build/nm-checks/ios_linked_app_binary.nm
+
+          for nm_file in \
+            build/nm-checks/ios_device_xcframework.nm \
+            build/nm-checks/ios_sim_xcframework.nm \
+            build/nm-checks/ios_linked_app_binary.nm
+          do
+            SYM_COUNT="$(awk '$2 == "T" && $3 ~ /^_sw_mobile_[a-z0-9_]+$/ { if (!($3 in seen)) { seen[$3] = 1; c++ } } END { print c + 0 }' "$nm_file")"
+            if [ "$SYM_COUNT" -ne 146 ]; then
+              echo "Error: expected 146 unique exported _sw_mobile_* C99 symbols in ${nm_file}, got ${SYM_COUNT} (fail-closed)" >&2
+              exit 1
+            fi
+          done
+
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-nm-c99-exports ios_device_xcframework=build/nm-checks/ios_device_xcframework.nm \
+            --verify-nm-c99-exports ios_sim_xcframework=build/nm-checks/ios_sim_xcframework.nm \
+            --verify-nm-c99-exports ios_linked_app_binary=build/nm-checks/ios_linked_app_binary.nm
 
       - name: Build and run iOS Simulator tests (SelfwareSubstrateTests / SelfwareSubstrateUITests) via xcodebuild
         run: |

@@ -655,6 +655,67 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _gemma_e2e_cache_path() -> Path:
+    spec = BOOT_CATALOG_SPECS["boot-assistant"]
+    return _select_tmp_root() / "selfware_e2e_verified_gemma_cache" / str(spec["file_name"])
+
+
+def find_verified_host_gemma() -> Optional[Path]:
+    spec = BOOT_CATALOG_SPECS["boot-assistant"]
+    candidates = [
+        Path(os.path.expanduser("~")) / "Library" / "Application Support" / "selfware" / "boot" / str(spec["file_name"]),
+        Path(os.path.expanduser("~")) / ".local" / "share" / "selfware" / "boot" / str(spec["file_name"]),
+        _gemma_e2e_cache_path(),
+    ]
+    for cand in candidates:
+        try:
+            if (
+                cand.is_file()
+                and not cand.is_symlink()
+                and cand.stat().st_size == int(spec["size_bytes"])
+                and sha256_file(cand) == str(spec["sha256"])
+            ):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def seed_or_allow_verified_gemma_download(dl_dir: Path) -> Dict[str, Optional[str]]:
+    """Copy a verified cached host/session gemma GGUF into `dl_dir` if present;
+    otherwise return `extra_env` unsetting `HF_HUB_OFFLINE`/`TRANSFORMERS_OFFLINE`
+    so `selfware models download gemma` can perform one real SHA-256-verified fetch on cold CI runners."""
+    spec = BOOT_CATALOG_SPECS["boot-assistant"]
+    host_gemma = find_verified_host_gemma()
+    if host_gemma is not None:
+        shutil.copyfile(str(host_gemma), str(dl_dir / str(spec["file_name"])))
+        return {}
+    return {"HF_HUB_OFFLINE": None, "TRANSFORMERS_OFFLINE": None}
+
+
+def cache_verified_gemma_download(dl_dir: Path) -> None:
+    """Atomically populate the session temp cache from a newly downloaded & SHA-256-verified gemma GGUF."""
+    spec = BOOT_CATALOG_SPECS["boot-assistant"]
+    src = dl_dir / str(spec["file_name"])
+    cache_dest = _gemma_e2e_cache_path()
+    try:
+        if cache_dest.is_file() and not cache_dest.is_symlink() and cache_dest.stat().st_size == int(spec["size_bytes"]):
+            return
+        if not src.is_file() or src.is_symlink() or src.stat().st_size != int(spec["size_bytes"]):
+            return
+        if sha256_file(src) != str(spec["sha256"]):
+            return
+        cache_dir = cache_dest.parent
+        if cache_dir.is_symlink():
+            return
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dest = cache_dir / f".{cache_dest.name}.tmp.{os.getpid()}"
+        shutil.copyfile(str(src), str(tmp_dest))
+        os.replace(str(tmp_dest), str(cache_dest))
+    except OSError:
+        pass
+
+
 def assert_no_repo_teamwork_dir() -> None:
     tw = REPO_ROOT / ".agents" / "teamwork"
     if tw.exists() or tw.is_symlink():

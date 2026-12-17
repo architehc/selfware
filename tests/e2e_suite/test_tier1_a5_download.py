@@ -11,24 +11,19 @@ from typing import Optional
 from tests.e2e_suite.harness import (
     BOOT_CATALOG_SPECS,
     IsolatedEnv,
+    cache_verified_gemma_download,
     e2e_meta,
+    find_verified_host_gemma,
     make_minimal_gguf_v3,
     run_cli,
     run_verify_batch,
+    seed_or_allow_verified_gemma_download,
     sha256_file,
 )
 
 
 def _find_verified_host_gemma() -> Optional[Path]:
-    spec = BOOT_CATALOG_SPECS["boot-assistant"]
-    candidates = [
-        Path(os.path.expanduser("~")) / "Library" / "Application Support" / "selfware" / "boot" / spec["file_name"],
-        Path(os.path.expanduser("~")) / ".local" / "share" / "selfware" / "boot" / spec["file_name"],
-    ]
-    for cand in candidates:
-        if cand.is_file() and not cand.is_symlink() and cand.stat().st_size == spec["size_bytes"]:
-            return cand
-    return None
+    return find_verified_host_gemma()
 
 
 class TestTier1A5Download(unittest.TestCase):
@@ -50,15 +45,15 @@ class TestTier1A5Download(unittest.TestCase):
         with IsolatedEnv("t1_a5_02") as env:
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)
-            host_gemma = _find_verified_host_gemma()
-            if host_gemma is not None:
-                shutil.copyfile(str(host_gemma), str(dl_dir / spec["file_name"]))
+            dl_extra_env = seed_or_allow_verified_gemma_download(dl_dir)
 
             res = run_cli(
                 ["models", "download", "gemma", "--yes", "--dir", str(dl_dir), "--json"],
                 env=env,
+                extra_env=dl_extra_env,
                 timeout_s=60.0,
             ).assert_ok()
+            cache_verified_gemma_download(dl_dir)
             data = res.json()
             self.assertTrue(data.get("ok"), data)
             target = dl_dir / spec["file_name"]
@@ -73,15 +68,15 @@ class TestTier1A5Download(unittest.TestCase):
         with IsolatedEnv("t1_a5_03") as env:
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)
-            host_gemma = _find_verified_host_gemma()
-            if host_gemma is not None:
-                shutil.copyfile(str(host_gemma), str(dl_dir / spec["file_name"]))
+            dl_extra_env = seed_or_allow_verified_gemma_download(dl_dir)
 
             data = run_cli(
                 ["models", "download", "gemma", "--yes", "--dir", str(dl_dir), "--json"],
                 env=env,
+                extra_env=dl_extra_env,
                 timeout_s=60.0,
             ).assert_ok().json()
+            cache_verified_gemma_download(dl_dir)
             self.assertTrue(data.get("ok"), data)
             blob = str(data).lower()
             self.assertIn(spec["sha256"], blob)
@@ -104,9 +99,7 @@ class TestTier1A5Download(unittest.TestCase):
         with IsolatedEnv("t1_a5_04") as env:
             dl_dir = env.workdir / "custom_models"
             dl_dir.mkdir(parents=True, exist_ok=True)
-            host_gemma = _find_verified_host_gemma()
-            if host_gemma is not None:
-                shutil.copyfile(str(host_gemma), str(dl_dir / spec["file_name"]))
+            dl_extra_env = seed_or_allow_verified_gemma_download(dl_dir)
 
             data = run_cli(
                 [
@@ -121,8 +114,10 @@ class TestTier1A5Download(unittest.TestCase):
                     "--json",
                 ],
                 env=env,
+                extra_env=dl_extra_env,
                 timeout_s=60.0,
             ).assert_ok().json()
+            cache_verified_gemma_download(dl_dir)
             self.assertTrue(data.get("ok"), data)
             self.assertIs(data.get("disk_measured"), False, data)
             self.assertIs(data.get("disk_simulated"), True, data)

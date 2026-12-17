@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import design.selfware.substrate.R
 import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapQuiescenceReceipt
+import design.selfware.substrate.bridge.AirGapSocketTelemetry
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.DeviceConditionSnapshot
 import design.selfware.substrate.bridge.DevicePromptPreview
@@ -66,6 +67,7 @@ import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.MascotExpressionState
 import design.selfware.substrate.bridge.MascotScreenContext
 import design.selfware.substrate.bridge.MobileThermalLevel
+import design.selfware.substrate.bridge.NetworkSocketOutcome
 import design.selfware.substrate.bridge.PersonaCopyContext
 import design.selfware.substrate.bridge.PersonaCopyOutput
 import design.selfware.substrate.bridge.PersonaId
@@ -91,6 +93,73 @@ internal data class AirGapBadgeState(
 )
 
 internal typealias HonestBadgeSpec = AirGapBadgeState
+
+/**
+ * Single-source LAN byte accounting resolver (`P1 #5`).
+ *
+ * `AirGapNetworkController.emitOutcome` forwards every HTTP socket outcome into the bound
+ * native Rust `PrivacyLedger` (`ledger.lanBytesSent`), so `ledger.lanBytesSent` and
+ * `socketTelemetry.lanTxBytes` reflect the SAME socket events and MUST NEVER be summed together!
+ */
+internal data class AuthoritativeLanByteAccounting(
+    val lanTxBytes: Long,
+    val lanRxBytes: Long,
+    val modelDownloadRxBytes: Long,
+    val measured: Boolean,
+    val failClosedBlocked: Boolean,
+    val txAccountingBasis: String = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+    val accountingSource: String
+)
+
+internal fun resolveAuthoritativeLanByteAccounting(
+    ledger: PrivacyLedger,
+    ledgerMeasured: Boolean,
+    socketTelemetry: AirGapSocketTelemetry,
+    hasCoreBridgeBound: Boolean
+): AuthoritativeLanByteAccounting {
+    if (ledger.isFailClosedBlocked || !ledger.lanBytesMeasured) {
+        return AuthoritativeLanByteAccounting(
+            lanTxBytes = -1L,
+            lanRxBytes = -1L,
+            modelDownloadRxBytes = socketTelemetry.modelDownloadRxBytes.coerceAtLeast(0L),
+            measured = false,
+            failClosedBlocked = true,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            accountingSource = "fail_closed_blocked"
+        )
+    }
+    if (ledgerMeasured && hasCoreBridgeBound) {
+        return AuthoritativeLanByteAccounting(
+            lanTxBytes = ledger.lanBytesSent.coerceAtLeast(0L),
+            lanRxBytes = socketTelemetry.lanRxBytes.coerceAtLeast(0L),
+            modelDownloadRxBytes = socketTelemetry.modelDownloadRxBytes.coerceAtLeast(0L),
+            measured = true,
+            failClosedBlocked = false,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            accountingSource = "rust_ledger_single_source"
+        )
+    }
+    if (ledgerMeasured) {
+        return AuthoritativeLanByteAccounting(
+            lanTxBytes = maxOf(ledger.lanBytesSent.coerceAtLeast(0L), socketTelemetry.lanTxBytes.coerceAtLeast(0L)),
+            lanRxBytes = socketTelemetry.lanRxBytes.coerceAtLeast(0L),
+            modelDownloadRxBytes = socketTelemetry.modelDownloadRxBytes.coerceAtLeast(0L),
+            measured = true,
+            failClosedBlocked = false,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            accountingSource = "single_source_non_additive"
+        )
+    }
+    return AuthoritativeLanByteAccounting(
+        lanTxBytes = socketTelemetry.lanTxBytes.coerceAtLeast(0L),
+        lanRxBytes = socketTelemetry.lanRxBytes.coerceAtLeast(0L),
+        modelDownloadRxBytes = socketTelemetry.modelDownloadRxBytes.coerceAtLeast(0L),
+        measured = false,
+        failClosedBlocked = false,
+        txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+        accountingSource = "unmeasured_core_controller_only"
+    )
+}
 
 /**
  * Pure-Kotlin resolver for the Hero Air-Gap badge on the Voice Morph Canvas (`AGENTS.md` Rule 3).
@@ -821,29 +890,35 @@ fun PrivacyLedgerScreen(
                     else -> HonestStatusLevel.BLOCKED.textColor()
                 }
             )
+            val authoritativeLan = resolveAuthoritativeLanByteAccounting(
+                ledger = effectiveLedger,
+                ledgerMeasured = ledgerMeasured,
+                socketTelemetry = socketTelemetry,
+                hasCoreBridgeBound = networkController.hasCoreBridgeBound
+            )
             MetricLine(
-                label = "Private LAN Bytes Sent",
+                label = "Private LAN Bytes Sent / RX",
                 value = when {
                     isTelemetryInvalidBlocked -> PrivacyDecodeState.UnknownBlocked.BLOCKED_BADGE_LABEL
-                    effectiveLedger.isFailClosedBlocked || !effectiveLedger.lanBytesMeasured -> "UNKNOWN / BLOCKED"
+                    authoritativeLan.failClosedBlocked -> "UNKNOWN / BLOCKED"
                     !ledgerMeasured -> "UNMEASURED"
-                    else -> formatBytes(effectiveLedger.lanBytesSent)
+                    else -> "${formatBytes(authoritativeLan.lanTxBytes)} / ${formatBytes(authoritativeLan.lanRxBytes)}"
                 },
                 valueColor = when {
-                    isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked || !effectiveLedger.lanBytesMeasured ->
+                    isTelemetryInvalidBlocked || authoritativeLan.failClosedBlocked ->
                         HonestStatusLevel.BLOCKED.textColor()
                     !ledgerMeasured -> HonestStatusLevel.PARTIAL.textColor()
                     else -> SelfwareColors.TextPrimary
                 }
             )
             MetricLine(
-                label = "Controller LAN Socket TX / RX",
-                value = "${formatBytes(socketTelemetry.lanTxBytes)} / ${formatBytes(socketTelemetry.lanRxBytes)}",
-                valueColor = SelfwareColors.TextPrimary
+                label = "TX Accounting Basis",
+                value = authoritativeLan.txAccountingBasis,
+                valueColor = SelfwareColors.TextSecondary
             )
             MetricLine(
                 label = "Controller Model Download RX",
-                value = formatBytes(socketTelemetry.modelDownloadRxBytes),
+                value = formatBytes(authoritativeLan.modelDownloadRxBytes),
                 valueColor = SelfwareColors.TextPrimary
             )
             MetricLine(
@@ -922,11 +997,6 @@ fun PrivacyLedgerScreen(
                             }
                             onPrivacyModeChanged(PrivacyMode.SOVEREIGN_DEVICE_ONLY)
                         } else {
-                            networkController.unlockPrivateLanWindow()
-                            transferPolicyController.setAirGapMode(
-                                hardLock = false,
-                                allowDownloadsOrLan = true
-                            )
                             lastQuiescenceReceipt = null
                             onPrivacyModeChanged(
                                 if (sovereignLanPairingEnabled) PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
@@ -957,7 +1027,7 @@ fun PrivacyLedgerScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Sovereign LAN Pairing (Optional)", color = SelfwareColors.TextPrimary, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Local RFC-1918 mTLS sync with your own desktop Selfware workstation. Never touches cloud endpoints.",
+                        "RFC-1918 LAN Ed25519 + Hardware-Attested Pairing sync with your own desktop Selfware workstation. Never touches cloud endpoints.",
                         color = SelfwareColors.TextSecondary,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -968,8 +1038,6 @@ fun PrivacyLedgerScreen(
                     onCheckedChange = { enabled ->
                         SelfwareHaptics.selection(view)
                         if (enabled && !airGapHardLock) {
-                            networkController.unlockPrivateLanWindow()
-                            transferPolicyController.setAirGapMode(hardLock = false, allowDownloadsOrLan = true)
                             onPrivacyModeChanged(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
                         } else {
                             onPrivacyModeChanged(PrivacyMode.SOVEREIGN_DEVICE_ONLY)

@@ -12584,9 +12584,10 @@ mod tests {
         ] {
             for &seq_len in &[1usize, 3, 4, 5, 17, 65] {
                 for &softcap in &[None, Some(50.0)] {
-                    let spec = KvLayerSpec::full(1, 2, head_dim, precision, 128);
-                    let mut cache = KvCache::new(&[spec], 128, 32).unwrap();
-                    let mut scratch = vec![0.0f32; cache.scratch_len()];
+                    let spec = KvLayerSpec::full_attention(0, 2, head_dim);
+                    let mut cache =
+                        KvCache::with_page_tokens(vec![spec], 128, precision, 32).unwrap();
+                    let mut scratch = vec![0.0f32; cache.required_scratch_len()];
                     for pos in 0..seq_len {
                         let k: Vec<f32> = (0..(2 * head_dim))
                             .map(|i| (((pos * 31 + i * 7) as f32) * 0.13).sin() * 1.4)
@@ -12594,7 +12595,7 @@ mod tests {
                         let v: Vec<f32> = (0..(2 * head_dim))
                             .map(|i| (((pos * 19 + i * 11) as f32) * 0.17).cos() * 1.2)
                             .collect();
-                        cache.append_kv(0, pos, &k, &v, &mut scratch).unwrap();
+                        cache.append_kv(0, pos, &k, &v).unwrap();
                     }
                     let q: Vec<f32> = (0..head_dim)
                         .map(|i| ((i as f32) * 0.23).sin() * 1.1)

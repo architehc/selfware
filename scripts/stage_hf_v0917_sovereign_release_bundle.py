@@ -113,6 +113,7 @@ _DUMMY_SECRET_SUBSTRINGS: Tuple[str, ...] = (
     "PLACEHOLDER",
     "REDACTED",
     "AKIA7H3M9Q2V6N8C4R5T",
+    "AKIAHONEYPOT9F3A8C2D",
     "A1b2C3d4E5f6G7h8",
     "secret-canary",
     "never-print",

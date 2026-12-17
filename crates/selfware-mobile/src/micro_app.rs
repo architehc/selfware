@@ -1795,6 +1795,14 @@ fn evaluate_guardrails_inner(
                 }
             }
             GuardrailCheck::NumericRange { field, min, max } => {
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    return Err(MicroAppError::GuardrailRejected {
+                        rule_id: rule.id.clone(),
+                        reason: format!(
+                            "field '{field}' NumericRange has invalid bounds [{min}, {max}]"
+                        ),
+                    });
+                }
                 if let Some(val) = record.get(field) {
                     let Some(num) = val.as_f64() else {
                         return Err(MicroAppError::GuardrailRejected {
@@ -4278,6 +4286,83 @@ pub fn fsrs5_review(
     }
 }
 
+/// Strictly validate canonical FSRS-5 review inputs (`rating` in `1..=4`, finite `elapsed_days >= 0.0`,
+/// and mutually-paired finite `stability > 0.0` + `difficulty` in `1.0..=10.0`) before computing
+/// [`fsrs5_review`].
+pub fn fsrs5_review_checked(
+    rating: u8,
+    elapsed_days: f64,
+    stability: Option<f64>,
+    difficulty: Option<f64>,
+    prev_reps: Option<u32>,
+    prev_lapses: Option<u32>,
+    desired_retention: f64,
+) -> Result<Fsrs5ReviewOutcome, MicroAppError> {
+    let grade = FsrsGrade::try_from(rating)?;
+    if !elapsed_days.is_finite() || elapsed_days < 0.0 {
+        return Err(MicroAppError::InvalidField {
+            field: "elapsed_days".to_string(),
+            reason: format!("FSRS-5 elapsed_days must be finite and >= 0 (got {elapsed_days})"),
+        });
+    }
+    if !desired_retention.is_finite() || !(0.5..=0.99).contains(&desired_retention) {
+        return Err(MicroAppError::InvalidField {
+            field: "desired_retention".to_string(),
+            reason: format!(
+                "FSRS-5 desired_retention must be finite within 0.5..=0.99 (got {desired_retention})"
+            ),
+        });
+    }
+    let prev_state = match (stability, difficulty) {
+        (Some(s), Some(d)) => {
+            if !s.is_finite() || s <= 0.0 {
+                return Err(MicroAppError::InvalidField {
+                    field: "stability".to_string(),
+                    reason: format!("FSRS-5 stability must be finite and > 0 (got {s})"),
+                });
+            }
+            if !d.is_finite() || !(1.0..=10.0).contains(&d) {
+                return Err(MicroAppError::InvalidField {
+                    field: "difficulty".to_string(),
+                    reason: format!("FSRS-5 difficulty must be finite within 1.0..=10.0 (got {d})"),
+                });
+            }
+            let reps = prev_reps.unwrap_or(1);
+            if reps == 0 {
+                return Err(MicroAppError::InvalidField {
+                    field: "prev_reps".to_string(),
+                    reason: "FSRS-5 reviewed card state requires prev_reps >= 1".to_string(),
+                });
+            }
+            Some(Fsrs5CardState {
+                stability_days: s,
+                difficulty: d,
+                reps,
+                lapses: prev_lapses.unwrap_or(0),
+            })
+        }
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(MicroAppError::InvalidField {
+                field: "difficulty".to_string(),
+                reason: "FSRS-5 difficulty is required when stability is provided".to_string(),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(MicroAppError::InvalidField {
+                field: "stability".to_string(),
+                reason: "FSRS-5 stability is required when difficulty is provided".to_string(),
+            });
+        }
+    };
+    Ok(fsrs5_review(
+        prev_state,
+        elapsed_days,
+        grade,
+        desired_retention,
+    ))
+}
+
 // ============================================================================
 // Centralized Cross-Platform Widget Action Payload Builder (`P1 #7`)
 // ============================================================================
@@ -4350,14 +4435,14 @@ pub struct WidgetActionBuildRequest {
     /// Optional boolean checked state (`Checklist` / `Toggle`).
     #[serde(default)]
     pub checked: Option<bool>,
-    /// Optional FSRS-5 recall grade (`1..=4` for `FlashcardDeck`).
-    #[serde(default, alias = "grade")]
+    /// Optional FSRS-5 recall grade/rating (`1..=4` for `FlashcardDeck`).
+    #[serde(default, alias = "grade", alias = "rating")]
     pub fsrs_grade: Option<u8>,
     /// Optional previous FSRS-5 stability in days (`FlashcardDeck`).
-    #[serde(default)]
+    #[serde(default, alias = "stability", alias = "stability_days")]
     pub prev_stability_days: Option<f64>,
     /// Optional previous FSRS-5 difficulty `[1.0, 10.0]` (`FlashcardDeck`).
-    #[serde(default)]
+    #[serde(default, alias = "difficulty")]
     pub prev_difficulty: Option<f64>,
     /// Optional previous FSRS-5 review count (`FlashcardDeck`).
     #[serde(default)]
@@ -4535,7 +4620,21 @@ pub fn build_widget_action_payload(
 
     match normalized_kind.as_deref() {
         Some("kanbanboard" | "kanban_board" | "kanban") => {
-            if let Some(ref target_col) = req.selected {
+            let sf = req
+                .status_field
+                .as_deref()
+                .or(req.field.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("status");
+            check_identifier_field("status_field", sf)?;
+            let chosen_col = req
+                .selected
+                .as_deref()
+                .or_else(|| req.value.as_ref().and_then(serde_json::Value::as_str))
+                .or_else(|| inputs.get(sf).and_then(serde_json::Value::as_str))
+                .map(str::to_string);
+            if let Some(target_col) = chosen_col {
                 let col = target_col.trim();
                 if col.is_empty() {
                     return Err(MicroAppError::InvalidField {
@@ -4553,176 +4652,323 @@ pub fn build_widget_action_payload(
                         });
                     }
                 }
-                let sf = req
-                    .status_field
-                    .as_deref()
-                    .or(req.field.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("status");
-                check_identifier_field("status_field", sf)?;
                 inputs.insert(sf.to_string(), serde_json::Value::String(col.to_string()));
             }
         }
         Some("flashcarddeck" | "flashcard_deck" | "flashcard") => {
-            if let Some(raw_grade) = req.fsrs_grade {
-                let grade = FsrsGrade::try_from(raw_grade)?;
-                let prev_state = match (req.prev_stability_days, req.prev_difficulty) {
-                    (Some(s), Some(d)) => Some(Fsrs5CardState {
-                        stability_days: s,
-                        difficulty: d,
-                        reps: req.prev_reps.unwrap_or(1),
-                        lapses: req.prev_lapses.unwrap_or(0),
-                    }),
-                    _ => None,
+            let stab_key = req
+                .stability_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("stability_days")
+                .to_string();
+            let diff_key = req
+                .difficulty_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("difficulty")
+                .to_string();
+            let due_key = req
+                .due_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("due_day")
+                .to_string();
+            check_identifier_field("stability_field", &stab_key)?;
+            check_identifier_field("difficulty_field", &diff_key)?;
+            check_identifier_field("due_field", &due_key)?;
+
+            let parse_opt_u8 =
+                |field_name: &str, v: &serde_json::Value| -> Result<u8, MicroAppError> {
+                    let Some(u) = v.as_u64() else {
+                        return Err(MicroAppError::InvalidField {
+                            field: field_name.to_string(),
+                            reason: format!("{field_name} must be an integer in 1..=4"),
+                        });
+                    };
+                    u8::try_from(u).map_err(|_| MicroAppError::InvalidField {
+                        field: field_name.to_string(),
+                        reason: format!("{field_name} out of u8 range ({u})"),
+                    })
                 };
-                let outcome = fsrs5_review(prev_state, req.elapsed_days.unwrap_or(0.0), grade, 0.9);
-                let stab_key = req
-                    .stability_field
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("stability_days");
-                let diff_key = req
-                    .difficulty_field
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("difficulty");
-                let due_key = req
-                    .due_field
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("due_day");
-                check_identifier_field("stability_field", stab_key)?;
-                check_identifier_field("difficulty_field", diff_key)?;
-                check_identifier_field("due_field", due_key)?;
-                let due_val = req
-                    .current_day
-                    .unwrap_or(0)
-                    .saturating_add(u64::from(outcome.scheduled_days));
-                inputs.insert("fsrs_grade".to_string(), serde_json::Value::from(raw_grade));
-                inputs.insert(
-                    stab_key.to_string(),
-                    serde_json::Value::from(outcome.next_state.stability_days),
-                );
-                inputs.insert(
-                    diff_key.to_string(),
-                    serde_json::Value::from(outcome.next_state.difficulty),
-                );
-                inputs.insert(due_key.to_string(), serde_json::Value::from(due_val));
-                inputs.insert(
-                    "reps".to_string(),
-                    serde_json::Value::from(outcome.next_state.reps),
-                );
-                inputs.insert(
-                    "lapses".to_string(),
-                    serde_json::Value::from(outcome.next_state.lapses),
-                );
-                inputs.insert(
-                    "scheduled_days".to_string(),
-                    serde_json::Value::from(outcome.scheduled_days),
-                );
-            }
+            let parse_opt_f64 =
+                |field_name: &str, v: &serde_json::Value| -> Result<f64, MicroAppError> {
+                    let Some(num) = v.as_f64() else {
+                        return Err(MicroAppError::InvalidField {
+                            field: field_name.to_string(),
+                            reason: format!("{field_name} must be a finite number"),
+                        });
+                    };
+                    if !num.is_finite() {
+                        return Err(MicroAppError::InvalidField {
+                            field: field_name.to_string(),
+                            reason: format!("{field_name} must be finite"),
+                        });
+                    }
+                    Ok(num)
+                };
+
+            let raw_rating = if let Some(g) = req.fsrs_grade {
+                g
+            } else if let Some(v) = inputs
+                .get("rating")
+                .or_else(|| inputs.get("fsrs_grade"))
+                .or_else(|| inputs.get("grade"))
+            {
+                parse_opt_u8("rating", v)?
+            } else {
+                return Err(MicroAppError::InvalidField {
+                    field: "rating".to_string(),
+                    reason: "FlashcardDeck review requires canonical FSRS-5 rating (1..=4)"
+                        .to_string(),
+                });
+            };
+
+            let elapsed_days = if let Some(el) = req.elapsed_days {
+                el
+            } else if let Some(v) = inputs.get("elapsed_days") {
+                parse_opt_f64("elapsed_days", v)?
+            } else {
+                0.0
+            };
+
+            let stability = if let Some(s) = req.prev_stability_days {
+                Some(s)
+            } else if let Some(v) = inputs
+                .get("stability")
+                .or_else(|| inputs.get("prev_stability_days"))
+                .or_else(|| inputs.get(&stab_key))
+            {
+                Some(parse_opt_f64("stability", v)?)
+            } else {
+                None
+            };
+
+            let difficulty = if let Some(d) = req.prev_difficulty {
+                Some(d)
+            } else if let Some(v) = inputs
+                .get("difficulty")
+                .or_else(|| inputs.get("prev_difficulty"))
+                .or_else(|| inputs.get(&diff_key))
+            {
+                Some(parse_opt_f64("difficulty", v)?)
+            } else {
+                None
+            };
+
+            let outcome = fsrs5_review_checked(
+                raw_rating,
+                elapsed_days,
+                stability,
+                difficulty,
+                req.prev_reps,
+                req.prev_lapses,
+                0.9,
+            )?;
+            let due_val = req
+                .current_day
+                .unwrap_or(0)
+                .saturating_add(u64::from(outcome.scheduled_days));
+            let finite_json =
+                |field_name: &str, f: f64| -> Result<serde_json::Value, MicroAppError> {
+                    serde_json::Number::from_f64(f)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| MicroAppError::InvalidField {
+                            field: field_name.to_string(),
+                            reason: format!("FSRS-5 produced non-finite {field_name}"),
+                        })
+                };
+
+            inputs.insert("rating".to_string(), serde_json::Value::from(raw_rating));
+            inputs.insert(
+                "fsrs_grade".to_string(),
+                serde_json::Value::from(raw_rating),
+            );
+            inputs.insert(
+                "elapsed_days".to_string(),
+                finite_json("elapsed_days", elapsed_days)?,
+            );
+            let next_stab_val = finite_json("stability", outcome.next_state.stability_days)?;
+            let next_diff_val = finite_json("difficulty", outcome.next_state.difficulty)?;
+            inputs.insert("stability".to_string(), next_stab_val.clone());
+            inputs.insert(stab_key, next_stab_val);
+            inputs.insert("difficulty".to_string(), next_diff_val.clone());
+            inputs.insert(diff_key, next_diff_val);
+            inputs.insert(due_key, serde_json::Value::from(due_val));
+            inputs.insert(
+                "retrievability".to_string(),
+                finite_json("retrievability", outcome.retrievability)?,
+            );
+            inputs.insert(
+                "interval_days".to_string(),
+                finite_json("interval_days", outcome.interval_days)?,
+            );
+            inputs.insert(
+                "reps".to_string(),
+                serde_json::Value::from(outcome.next_state.reps),
+            );
+            inputs.insert(
+                "lapses".to_string(),
+                serde_json::Value::from(outcome.next_state.lapses),
+            );
+            inputs.insert(
+                "scheduled_days".to_string(),
+                serde_json::Value::from(outcome.scheduled_days),
+            );
         }
         Some("slider" | "numberinput" | "number_input") => {
-            if let Some(ref field_name) = req.field {
-                let f = field_name.trim();
-                check_identifier_field("field", f)?;
-                let candidate = req.value.clone().or_else(|| inputs.get(f).cloned());
-                let Some(num_val) = candidate.as_ref().and_then(serde_json::Value::as_f64) else {
+            let f = req
+                .field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("value");
+            check_identifier_field("field", f)?;
+            if let Some(min_v) = req.min {
+                if !min_v.is_finite() {
                     return Err(MicroAppError::InvalidField {
-                        field: f.to_string(),
-                        reason: "Slider/NumberInput requires a finite numeric value".to_string(),
-                    });
-                };
-                if !num_val.is_finite() {
-                    return Err(MicroAppError::InvalidField {
-                        field: f.to_string(),
-                        reason: "Slider/NumberInput value must be finite".to_string(),
+                        field: "min".to_string(),
+                        reason: "Slider/NumberInput min must be finite".to_string(),
                     });
                 }
-                if let Some(min_v) = req.min {
-                    if !min_v.is_finite() || num_val < min_v - 1e-9 {
-                        return Err(MicroAppError::InvalidField {
-                            field: f.to_string(),
-                            reason: format!("numeric value {num_val} is below min {min_v}"),
-                        });
-                    }
-                }
-                if let Some(max_v) = req.max {
-                    if !max_v.is_finite() || num_val > max_v + 1e-9 {
-                        return Err(MicroAppError::InvalidField {
-                            field: f.to_string(),
-                            reason: format!("numeric value {num_val} exceeds max {max_v}"),
-                        });
-                    }
-                }
-                if let Some(step_v) = req.step {
-                    if !step_v.is_finite() || step_v <= 0.0 {
-                        return Err(MicroAppError::InvalidField {
-                            field: "step".to_string(),
-                            reason: "step must be finite and > 0".to_string(),
-                        });
-                    }
-                }
-                inputs.insert(f.to_string(), serde_json::Value::from(num_val));
             }
+            if let Some(max_v) = req.max {
+                if !max_v.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: "max".to_string(),
+                        reason: "Slider/NumberInput max must be finite".to_string(),
+                    });
+                }
+            }
+            if let (Some(min_v), Some(max_v)) = (req.min, req.max) {
+                if min_v > max_v {
+                    return Err(MicroAppError::InvalidField {
+                        field: "min".to_string(),
+                        reason: format!(
+                            "Slider/NumberInput requires min <= max (got min={min_v}, max={max_v})"
+                        ),
+                    });
+                }
+            }
+            if let Some(step_v) = req.step {
+                if !step_v.is_finite() || step_v <= 0.0 {
+                    return Err(MicroAppError::InvalidField {
+                        field: "step".to_string(),
+                        reason: "step must be finite and > 0".to_string(),
+                    });
+                }
+            }
+            let candidate = req.value.clone().or_else(|| inputs.get(f).cloned());
+            let Some(num_val) = candidate.as_ref().and_then(serde_json::Value::as_f64) else {
+                return Err(MicroAppError::InvalidField {
+                    field: f.to_string(),
+                    reason: "Slider/NumberInput requires a finite numeric value".to_string(),
+                });
+            };
+            if !num_val.is_finite() {
+                return Err(MicroAppError::InvalidField {
+                    field: f.to_string(),
+                    reason: "Slider/NumberInput value must be finite (NaN/Inf rejected)"
+                        .to_string(),
+                });
+            }
+            if let Some(min_v) = req.min {
+                if num_val < min_v {
+                    return Err(MicroAppError::InvalidField {
+                        field: f.to_string(),
+                        reason: format!("numeric value {num_val} is below min {min_v}"),
+                    });
+                }
+            }
+            if let Some(max_v) = req.max {
+                if num_val > max_v {
+                    return Err(MicroAppError::InvalidField {
+                        field: f.to_string(),
+                        reason: format!("numeric value {num_val} exceeds max {max_v}"),
+                    });
+                }
+            }
+            let json_num = serde_json::Number::from_f64(num_val).ok_or_else(|| {
+                MicroAppError::InvalidField {
+                    field: f.to_string(),
+                    reason: "Slider/NumberInput value cannot be represented as finite JSON number"
+                        .to_string(),
+                }
+            })?;
+            inputs.insert(f.to_string(), serde_json::Value::Number(json_num));
         }
         Some("segmentedcontrol" | "segmented_control") => {
-            if let Some(ref field_name) = req.field {
-                let f = field_name.trim();
-                check_identifier_field("field", f)?;
-                let chosen = req
-                    .selected
-                    .clone()
-                    .or_else(|| {
-                        req.value
-                            .as_ref()
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .or_else(|| {
-                        inputs
-                            .get(f)
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    });
-                let Some(sel) = chosen else {
+            let f = req
+                .field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("selected");
+            check_identifier_field("field", f)?;
+            let chosen = req
+                .selected
+                .clone()
+                .or_else(|| {
+                    req.value
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    inputs
+                        .get(f)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                });
+            let Some(sel) = chosen else {
+                return Err(MicroAppError::InvalidField {
+                    field: f.to_string(),
+                    reason: "SegmentedControl requires a selected option string".to_string(),
+                });
+            };
+            if sel.trim().is_empty() {
+                return Err(MicroAppError::InvalidField {
+                    field: f.to_string(),
+                    reason: "SegmentedControl selection cannot be empty".to_string(),
+                });
+            }
+            if let Some(ref opts) = req.options {
+                if opts.is_empty() || !opts.iter().any(|o| o == &sel) {
                     return Err(MicroAppError::InvalidField {
                         field: f.to_string(),
-                        reason: "SegmentedControl requires a selected option string".to_string(),
+                        reason: format!(
+                            "SegmentedControl selection '{sel}' is not in declared options"
+                        ),
                     });
-                };
-                if let Some(ref opts) = req.options {
-                    if opts.is_empty() || !opts.iter().any(|o| o == &sel) {
-                        return Err(MicroAppError::InvalidField {
-                            field: f.to_string(),
-                            reason: format!(
-                                "SegmentedControl selection '{sel}' is not in declared options"
-                            ),
-                        });
-                    }
                 }
-                inputs.insert(f.to_string(), serde_json::Value::String(sel));
             }
+            inputs.insert(f.to_string(), serde_json::Value::String(sel));
         }
         Some("toggle" | "checklist") => {
-            if let (Some(ref field_name), Some(flag)) = (&req.field, req.checked) {
-                let f = field_name.trim();
-                check_identifier_field("field", f)?;
+            let f = req
+                .field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("checked");
+            check_identifier_field("field", f)?;
+            if let Some(flag) = req.checked {
                 inputs.insert(f.to_string(), serde_json::Value::Bool(flag));
-            } else if let (Some(ref field_name), Some(serde_json::Value::Bool(flag))) =
-                (&req.field, &req.value)
-            {
-                let f = field_name.trim();
-                check_identifier_field("field", f)?;
-                inputs.insert(f.to_string(), serde_json::Value::Bool(*flag));
+            } else if let Some(ref raw_val) = req.value {
+                let Some(flag) = raw_val.as_bool() else {
+                    return Err(MicroAppError::InvalidField {
+                        field: f.to_string(),
+                        reason: "Toggle/Checklist value must be a boolean".to_string(),
+                    });
+                };
+                inputs.insert(f.to_string(), serde_json::Value::Bool(flag));
             }
         }
         Some(
-            "form"
+            kind_str @ ("form"
             | "textinput"
             | "text_input"
             | "datepicker"
@@ -4736,12 +4982,27 @@ pub fn build_widget_action_payload(
             | "searchbar"
             | "search_bar"
             | "tabgroup"
-            | "tab_group",
+            | "tab_group"),
         ) => {
-            if let (Some(ref field_name), Some(ref val)) = (&req.field, &req.value) {
-                let f = field_name.trim();
+            if let Some(ref val) = req.value {
+                let default_field = match kind_str {
+                    "textinput" | "text_input" => "text",
+                    "datepicker" | "date_picker" => "date",
+                    "suggestionchips" | "suggestion_chips" => "chip",
+                    "searchbar" | "search_bar" => "query",
+                    "tabgroup" | "tab_group" => "active_tab",
+                    _ => "value",
+                };
+                let f = req
+                    .field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_field);
                 check_identifier_field("field", f)?;
                 inputs.insert(f.to_string(), val.clone());
+            } else if let Some(ref field_name) = req.field {
+                check_identifier_field("field", field_name.trim())?;
             }
         }
         Some(other) => {
@@ -4751,10 +5012,66 @@ pub fn build_widget_action_payload(
             });
         }
         None => {
-            if let (Some(ref field_name), Some(ref val)) = (&req.field, &req.value) {
-                let f = field_name.trim();
+            if let Some(min_v) = req.min {
+                if !min_v.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: "min".to_string(),
+                        reason: "min must be finite".to_string(),
+                    });
+                }
+            }
+            if let Some(max_v) = req.max {
+                if !max_v.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: "max".to_string(),
+                        reason: "max must be finite".to_string(),
+                    });
+                }
+            }
+            if let (Some(min_v), Some(max_v)) = (req.min, req.max) {
+                if min_v > max_v {
+                    return Err(MicroAppError::InvalidField {
+                        field: "min".to_string(),
+                        reason: format!("min ({min_v}) must be <= max ({max_v})"),
+                    });
+                }
+            }
+            if let Some(ref val) = req.value {
+                let f = req
+                    .field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("value");
                 check_identifier_field("field", f)?;
+                if req.min.is_some() || req.max.is_some() {
+                    let Some(num_val) = val.as_f64().filter(|n| n.is_finite()) else {
+                        return Err(MicroAppError::InvalidField {
+                            field: f.to_string(),
+                            reason: "bounded numeric widget action requires a finite numeric value"
+                                .to_string(),
+                        });
+                    };
+                    if let Some(min_v) = req.min {
+                        if num_val < min_v {
+                            return Err(MicroAppError::InvalidField {
+                                field: f.to_string(),
+                                reason: format!("numeric value {num_val} is below min {min_v}"),
+                            });
+                        }
+                    }
+                    if let Some(max_v) = req.max {
+                        if num_val > max_v {
+                            return Err(MicroAppError::InvalidField {
+                                field: f.to_string(),
+                                reason: format!("numeric value {num_val} exceeds max {max_v}"),
+                            });
+                        }
+                    }
+                }
                 inputs.insert(f.to_string(), val.clone());
+            } else if let Some(ref field_name) = req.field {
+                check_identifier_field("field", field_name.trim())?;
             }
         }
     }
@@ -5128,5 +5445,145 @@ mod wip_widget_tests {
             serde_json::Value::String("fetch 169.254.169.254/latest/meta-data".to_string()),
         );
         assert!(build_widget_action_payload(&ssrf_req).is_err());
+    }
+
+    #[test]
+    fn p1_8_fsrs5_canonical_validation_and_widget_default_field_numeric_bounds() {
+        // 1. Canonical FSRS-5 checked grading rejects out-of-range rating, negative/non-finite
+        //    elapsed_days, partial or out-of-range stability/difficulty, and non-finite retention.
+        assert!(fsrs5_review_checked(0, 1.0, None, None, None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(5, 1.0, None, None, None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, -0.5, None, None, None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, f64::NAN, None, None, None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, f64::INFINITY, None, None, None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, Some(4.0), None, None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, None, Some(5.0), None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, Some(0.0), Some(5.0), None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, Some(-1.0), Some(5.0), None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, Some(4.0), Some(0.5), None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, Some(4.0), Some(10.5), None, None, 0.9).is_err());
+        assert!(fsrs5_review_checked(3, 2.0, Some(4.0), Some(f64::NAN), None, None, 0.9).is_err());
+
+        // 2. Canonical JSON alias deserialization (`rating`, `elapsed_days`, `stability`, `difficulty`)
+        //    propagates exact FSRS-5 fields into the built widget action payload.
+        let canonical_flash_req: WidgetActionBuildRequest =
+            serde_json::from_value(serde_json::json!({
+                "app_id": "kanji_deck",
+                "action_id": "review_card",
+                "widget_kind": "FlashcardDeck",
+                "record_id": "card_108",
+                "rating": 3,
+                "elapsed_days": 4.0,
+                "stability": 5.0,
+                "difficulty": 4.5,
+                "prev_reps": 2,
+                "prev_lapses": 0,
+                "current_day": 200
+            }))
+            .expect("deserialize canonical FSRS-5 WidgetActionBuildRequest");
+        let flash_built =
+            build_widget_action_payload(&canonical_flash_req).expect("valid canonical FSRS-5");
+        assert_eq!(
+            flash_built.inputs.get("rating"),
+            Some(&serde_json::json!(3))
+        );
+        assert_eq!(
+            flash_built.inputs.get("fsrs_grade"),
+            Some(&serde_json::json!(3))
+        );
+        assert_eq!(
+            flash_built
+                .inputs
+                .get("elapsed_days")
+                .and_then(serde_json::Value::as_f64),
+            Some(4.0)
+        );
+        assert!(
+            flash_built
+                .inputs
+                .get("stability")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0)
+                > 5.0
+        );
+        let next_diff = flash_built
+            .inputs
+            .get("difficulty")
+            .and_then(serde_json::Value::as_f64)
+            .expect("finite difficulty");
+        assert!((1.0..=10.0).contains(&next_diff));
+        assert!(flash_built
+            .inputs
+            .get("retrievability")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(f64::is_finite));
+        assert_eq!(flash_built.inputs.get("reps"), Some(&serde_json::json!(3)));
+
+        // 3. Slider and NumberInput populate default `"value"` field when `field == None` and
+        //    enforce finite `min <= value <= max` and positive `step` bounds fail-closed.
+        let num_req: WidgetActionBuildRequest = serde_json::from_value(serde_json::json!({
+            "app_id": "hydration_app",
+            "action_id": "set_glasses",
+            "widget_kind": "NumberInput",
+            "value": 6.0,
+            "min": 0.0,
+            "max": 12.0,
+            "step": 1.0
+        }))
+        .expect("deserialize NumberInput request");
+        assert!(num_req.field.is_none());
+        let ok_num =
+            build_widget_action_payload(&num_req).expect("valid default-field NumberInput");
+        assert_eq!(
+            ok_num
+                .inputs
+                .get("value")
+                .and_then(serde_json::Value::as_f64),
+            Some(6.0)
+        );
+
+        // Below min fails closed.
+        let mut below_min = num_req.clone();
+        below_min.value = Some(serde_json::json!(-1.0));
+        assert!(build_widget_action_payload(&below_min).is_err());
+
+        // Inverted min > max fails closed.
+        let mut inverted_bounds = num_req.clone();
+        inverted_bounds.min = Some(15.0);
+        inverted_bounds.max = Some(10.0);
+        assert!(build_widget_action_payload(&inverted_bounds).is_err());
+
+        // Non-finite min/max/step and non-positive step fail closed.
+        let mut nan_min = num_req.clone();
+        nan_min.min = Some(f64::NAN);
+        assert!(build_widget_action_payload(&nan_min).is_err());
+
+        let mut inf_max = num_req.clone();
+        inf_max.max = Some(f64::INFINITY);
+        assert!(build_widget_action_payload(&inf_max).is_err());
+
+        let mut zero_step = num_req;
+        zero_step.widget_kind = Some("Slider".to_string());
+        zero_step.step = Some(0.0);
+        assert!(build_widget_action_payload(&zero_step).is_err());
+
+        // 4. GuardrailCheck::NumericRange rejects inverted min > max and non-finite bounds fail-closed.
+        let mut guard_record = serde_json::Map::new();
+        guard_record.insert("dose_mg".to_string(), serde_json::json!(7.5));
+        let inverted_wf = SwlMobileWorkflow {
+            name: "dose_guard_test".to_string(),
+            triggers: Vec::new(),
+            actions: Vec::new(),
+            guardrails: vec![GuardrailRule {
+                id: "valid_dose".to_string(),
+                description: "dose bounds".to_string(),
+                check: GuardrailCheck::NumericRange {
+                    field: "dose_mg".to_string(),
+                    min: 10.0,
+                    max: 5.0,
+                },
+            }],
+        };
+        assert!(evaluate_guardrails(&inverted_wf, "doses", &guard_record, 0).is_err());
     }
 }

@@ -512,11 +512,10 @@ fn parse_abs_path(raw: &str, reject_dotdot: bool) -> Option<NormalizedAbsPath> {
         )
     } else if let Some(stripped) = raw.strip_prefix("\\\\") {
         (PathRootKind::WindowsUnc, stripped)
-    } else if let Some(stripped) = raw.strip_prefix('/') {
-        (PathRootKind::Unix, stripped)
     } else {
-        // Relative path (including `./...`, `../...`, `target/...`, `C:rel`, or single `\rel`).
-        return None;
+        // Relative path (including `./...`, `../...`, `target/...`, `C:rel`, or single `\rel`) returns None.
+        let stripped = raw.strip_prefix('/')?;
+        (PathRootKind::Unix, stripped)
     };
 
     let mut segments = Vec::new();
@@ -546,10 +545,7 @@ fn is_path_inside_or_equal(candidate: &NormalizedAbsPath, worktree: &NormalizedA
     let case_insensitive = match (&candidate.root, &worktree.root) {
         (PathRootKind::Unix, PathRootKind::Unix) => false,
         (PathRootKind::WindowsDrive(c_drive), PathRootKind::WindowsDrive(w_drive)) => {
-            if c_drive != w_drive {
-                return false;
-            }
-            true
+            c_drive == w_drive
         }
         (PathRootKind::WindowsUnc, PathRootKind::WindowsUnc)
         | (PathRootKind::Unix, PathRootKind::WindowsUnc) => true,

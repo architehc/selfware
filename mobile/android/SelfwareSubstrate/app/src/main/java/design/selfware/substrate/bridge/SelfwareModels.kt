@@ -71,7 +71,7 @@ enum class InferenceMode(val wireValue: String, val displayLabel: String) {
 /** Matches `SelfwareMobileConfig.privacy_mode` in `selfware_mobile.h`. */
 enum class PrivacyMode(val wireValue: Byte, val label: String) {
     SOVEREIGN_DEVICE_ONLY(0, "Sovereign Device Only (Air-Gap)"),
-    ALLOW_PRIVATE_LAN_PAIRING(1, "Private LAN Pairing (Local mTLS)");
+    ALLOW_PRIVATE_LAN_PAIRING(1, "Private LAN Pairing (RFC-1918 LAN Ed25519 + Hardware-Attested Pairing)");
 
     companion object {
         fun fromWire(value: Int): PrivacyMode =
@@ -1120,6 +1120,29 @@ object MeshWireValidator {
         return "selfware-mesh-biometric-assertion:v1:$dev:$appr:$nonce:$sha:$dec:$timestampMs:$mod"
     }
 
+    const val ANDROID_KEY_ATTESTATION_FORMAT_V1: String =
+        StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1
+
+    fun buildHardwareBiometricAttestationTranscript(
+        deviceId: String,
+        platform: String = "android",
+        challengeNonceHex: String
+    ): String = StrongBoxKeystoreManager.buildCanonicalHardwareAttestationTranscript(
+        deviceId = deviceId,
+        platform = platform,
+        challengeNonceHex = challengeNonceHex
+    )
+
+    fun computeHardwareBiometricAttestationChallengeSha256(
+        deviceId: String,
+        platform: String = "android",
+        challengeNonceHex: String
+    ): ByteArray = StrongBoxKeystoreManager.computeHardwareAttestationChallengeSha256(
+        deviceId = deviceId,
+        platform = platform,
+        challengeNonceHex = challengeNonceHex
+    )
+
     /**
      * Verifies a 64-byte RFC 8032 Ed25519 signature over `messageUtf8` using JCA `Ed25519` (JDK 15+ / Android API 33+).
      * Returns `null` only if the host JCA runtime lacks an `Ed25519` provider (in which case JNI Rust verification must confirm).
@@ -1180,6 +1203,48 @@ data class MeshSignedPollHeaders(
     }
 }
 
+/** Verified Android Key Attestation X.509 DER chain + leaf hardware enrollment signature (`P0 #1`). */
+data class AndroidKeyAttestationEnvelope(
+    val attestationFormat: String = MeshWireValidator.ANDROID_KEY_ATTESTATION_FORMAT_V1,
+    val deviceId: String,
+    val challengeNonceHex: String,
+    val attestationChallengeSha256Hex: String,
+    val x509ChainDerHex: List<String>,
+    val biometricEnrollmentSignatureHex: String,
+    val biometricPublicKeyUncompressedHex: String,
+    val attestationSecurityLevel: Int,
+    val keyProvenance: String
+) {
+    fun validateLocally(
+        validationTime: java.util.Date = java.util.Date()
+    ): StrongBoxKeystoreManager.VerifiedAndroidKeyAttestation {
+        require(attestationFormat == MeshWireValidator.ANDROID_KEY_ATTESTATION_FORMAT_V1) {
+            "Unsupported attestation_format '$attestationFormat'"
+        }
+        return StrongBoxKeystoreManager.validateHexDerCertificateChain(
+            x509ChainDerHex = x509ChainDerHex,
+            expectedEnrolledP256UncompressedHex = biometricPublicKeyUncompressedHex,
+            deviceId = deviceId,
+            challengeNonceHex = challengeNonceHex,
+            biometricEnrollmentSignatureHex = biometricEnrollmentSignatureHex,
+            requireEnrollmentSignature = true,
+            validationTime = validationTime
+        )
+    }
+
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("attestation_format", attestationFormat)
+        put("device_id", deviceId)
+        put("challenge_nonce_hex", challengeNonceHex)
+        put("attestation_challenge_sha256_hex", attestationChallengeSha256Hex)
+        put("x509_chain_der_hex", JSONArray(x509ChainDerHex))
+        put("biometric_enrollment_signature_hex", biometricEnrollmentSignatureHex)
+        put("biometric_public_key_uncompressed_hex", biometricPublicKeyUncompressedHex)
+        put("attestation_security_level", attestationSecurityLevel)
+        put("key_provenance", keyProvenance)
+    }
+}
+
 /** Remote pending approval card returned in `GET /api/mesh/approvals` matching `PendingApprovalCard` in `device_mesh.rs`. */
 data class MeshRemoteApprovalCard(
     val approvalId: String,
@@ -1192,6 +1257,12 @@ data class MeshRemoteApprovalCard(
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long = 0L
 ) {
+    val expiresAtUnixMs: Long
+        get() = expiresAtMs
+
+    fun isExpired(nowUnixMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtUnixMs <= nowUnixMs
+
     val hasValidWireFields: Boolean
         get() = MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
             toolName.isNotBlank() &&
@@ -1221,8 +1292,14 @@ data class MeshPairServerAck(
     val biometricHardwareAttested: Boolean = false
 )
 
-/** Verified desktop response from `POST /api/mesh/approvals/{id}/decide`. */
-data class MeshDecisionServerAck(
+/**
+ * Verified desktop response envelope from `POST /api/mesh/approvals/{id}/decide` (`P0 #2`).
+ *
+ * Refuses to commit/remove any pending approval card unless `toctouVerified == true`,
+ * time windows (`approvalExpiresAtUnixMs`, `expiresAtUnixMs`, `decidedAtUnixMs` skew) are valid,
+ * and hardware attestation flags hold on `"once"`.
+ */
+data class MeshDecideAckEnvelope(
     val status: String,
     val approvalId: String,
     val decision: String,
@@ -1232,8 +1309,96 @@ data class MeshDecisionServerAck(
     val biometricKeySignatureValid: Boolean,
     val hardwareAttestationVerified: Boolean,
     val biometricVerified: Boolean,
-    val cloudBytesSent: Long
-)
+    val cloudBytesSent: Long,
+    val decidedAtUnixMs: Long? = null,
+    val expiresAtUnixMs: Long? = null,
+    val receipt: String? = null
+) {
+    fun verifyForCommit(
+        expectedApprovalId: String,
+        expectedPayloadSha256: String,
+        requestedDecision: String,
+        approvalExpiresAtUnixMs: Long? = null,
+        approvalCreatedAtUnixMs: Long? = null,
+        nowUnixMs: Long = System.currentTimeMillis(),
+        maxDecidedAtSkewMs: Long = DEFAULT_MAX_DECIDED_AT_SKEW_MS
+    ): MeshDecideAckEnvelope {
+        val canonicalRequested = when (requestedDecision.trim().lowercase(Locale.US)) {
+            "once", "approve_once" -> "once"
+            "deny", "reject" -> "deny"
+            else -> throw IllegalArgumentException("Unsupported remote approval decision '$requestedDecision'")
+        }
+        if (approvalExpiresAtUnixMs != null && approvalExpiresAtUnixMs <= nowUnixMs) {
+            throw IllegalStateException(
+                "Approval card '$expectedApprovalId' expired ($approvalExpiresAtUnixMs <= $nowUnixMs); keeping approval pending"
+            )
+        }
+        if (status != "decided") {
+            throw IllegalStateException("Desktop decision not committed: expected 'decided', got '$status'")
+        }
+        if (approvalId != expectedApprovalId) {
+            throw IllegalStateException("Desktop decision ack approval_id '$approvalId' != '$expectedApprovalId'")
+        }
+        val cleanDecision = decision.trim().lowercase(Locale.US)
+        val cleanPermissionAnswer = permissionAnswer.trim().lowercase(Locale.US)
+        if (cleanDecision != canonicalRequested || cleanPermissionAnswer != canonicalRequested) {
+            throw IllegalStateException(
+                "Desktop decision ack '$cleanDecision/$cleanPermissionAnswer' != requested '$canonicalRequested'"
+            )
+        }
+        if (!MeshWireValidator.isValidHex(payloadSha256, 32) ||
+            !payloadSha256.equals(expectedPayloadSha256, ignoreCase = true)
+        ) {
+            throw IllegalStateException("Desktop decision ack payload_sha256 diverged from staged approval digest")
+        }
+        if (cloudBytesSent != 0L) {
+            throw IllegalStateException("Desktop decision ack reported non-zero cloud_bytes_sent ($cloudBytesSent)")
+        }
+        if (!toctouVerified) {
+            throw IllegalStateException(
+                "Desktop hub reported toctou_verified == false; keeping approval pending"
+            )
+        }
+        if (expiresAtUnixMs != null && expiresAtUnixMs <= nowUnixMs) {
+            throw IllegalStateException(
+                "Desktop decide ack expired ($expiresAtUnixMs <= $nowUnixMs); keeping approval pending"
+            )
+        }
+        if (decidedAtUnixMs != null) {
+            if (decidedAtUnixMs <= 0L) {
+                throw IllegalStateException("Desktop decide ack contained invalid decided_at_unix_ms ($decidedAtUnixMs)")
+            }
+            val skew = kotlin.math.abs(decidedAtUnixMs - nowUnixMs)
+            if (skew > maxDecidedAtSkewMs) {
+                throw IllegalStateException(
+                    "Desktop decide ack decided_at_unix_ms ($decidedAtUnixMs) exceeded max clock skew ($skew ms > $maxDecidedAtSkewMs ms)"
+                )
+            }
+            if (approvalCreatedAtUnixMs != null &&
+                approvalCreatedAtUnixMs > 0L &&
+                decidedAtUnixMs < approvalCreatedAtUnixMs - maxDecidedAtSkewMs
+            ) {
+                throw IllegalStateException(
+                    "Desktop decide ack decided_at_unix_ms ($decidedAtUnixMs) predates approval creation ($approvalCreatedAtUnixMs)"
+                )
+            }
+        }
+        if (canonicalRequested == "once") {
+            if (!biometricKeySignatureValid || !hardwareAttestationVerified || !biometricVerified) {
+                throw IllegalStateException(
+                    "Desktop hub did not confirm hardware_attestation_verified == true for 'once' decision; keeping approval pending"
+                )
+            }
+        }
+        return this
+    }
+
+    companion object {
+        const val DEFAULT_MAX_DECIDED_AT_SKEW_MS: Long = 300_000L
+    }
+}
+
+typealias MeshDecisionServerAck = MeshDecideAckEnvelope
 
 /** Measured socket outcome recorded via `sw_mobile_record_network_outcome`. */
 data class NetworkSocketOutcome(
@@ -1252,7 +1417,10 @@ data class NetworkSocketOutcome(
     val timestampMs: Long? = null,
     val desktopPublicKeyHex: String? = null,
     val desktopFingerprintHex: String? = null,
-    val desktopSignatureHex: String? = null
+    val desktopSignatureHex: String? = null,
+    val estimatedHeaderTxBytes: Long = 0L,
+    val measuredBodyTxBytes: Long = (txBytes - estimatedHeaderTxBytes).coerceAtLeast(0L),
+    val txAccountingBasis: String = TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("purpose", purpose)
@@ -1263,6 +1431,9 @@ data class NetworkSocketOutcome(
         put("rx_bytes", rxBytes.coerceAtLeast(0L))
         put("lan_bytes_sent", txBytes.coerceAtLeast(0L))
         put("lan_bytes_received", rxBytes.coerceAtLeast(0L))
+        put("estimated_header_tx_bytes", estimatedHeaderTxBytes.coerceAtLeast(0L))
+        put("measured_body_tx_bytes", measuredBodyTxBytes.coerceAtLeast(0L))
+        put("tx_accounting_basis", txAccountingBasis)
         put("blocked", blocked)
         put("egress_blocked", blocked)
         put("hard_locked", hardLocked)
@@ -1276,6 +1447,13 @@ data class NetworkSocketOutcome(
         if (!desktopFingerprintHex.isNullOrBlank()) put("desktop_fingerprint_hex", desktopFingerprintHex)
         if (!desktopSignatureHex.isNullOrBlank()) put("desktop_signature_hex", desktopSignatureHex)
     }.toString()
+
+    companion object {
+        const val TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY: String =
+            "estimated_headers_measured_body"
+        const val TX_ACCOUNTING_BASIS_ZERO_BLOCKED: String =
+            "zero_egress_blocked"
+    }
 }
 
 internal fun formatScalarValue(raw: Any?): String = when (raw) {
@@ -3549,15 +3727,38 @@ object SelfwareJsonParser {
         )
     }
 
+    fun parseAndVerifyMeshDecideAckEnvelope(
+        json: String,
+        expectedApprovalId: String,
+        expectedPayloadSha256: String,
+        requestedDecision: String,
+        approvalExpiresAtUnixMs: Long? = null,
+        approvalCreatedAtUnixMs: Long? = null,
+        nowUnixMs: Long = System.currentTimeMillis(),
+        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
+    ): MeshDecideAckEnvelope = parseAndVerifyMeshDecisionServerAck(
+        json = json,
+        expectedApprovalId = expectedApprovalId,
+        expectedPayloadSha256 = expectedPayloadSha256,
+        requestedDecision = requestedDecision,
+        approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
+        approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
+        nowUnixMs = nowUnixMs,
+        maxDecidedAtSkewMs = maxDecidedAtSkewMs
+    )
+
     fun parseAndVerifyMeshDecisionServerAck(
         json: String,
         expectedApprovalId: String,
         expectedPayloadSha256: String,
-        requestedDecision: String
+        requestedDecision: String,
+        approvalExpiresAtUnixMs: Long? = null,
+        approvalCreatedAtUnixMs: Long? = null,
+        nowUnixMs: Long = System.currentTimeMillis(),
+        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
     ): MeshDecisionServerAck {
-        val canonicalRequested = when (requestedDecision.trim().lowercase(Locale.US)) {
-            "once", "approve_once" -> "once"
-            "deny", "reject" -> "deny"
+        when (requestedDecision.trim().lowercase(Locale.US)) {
+            "once", "approve_once", "deny", "reject" -> Unit
             else -> throw IllegalArgumentException("Unsupported remote approval decision '$requestedDecision'")
         }
         val root = JSONObject(json)
@@ -3569,47 +3770,28 @@ object SelfwareJsonParser {
         }
         val approvalId = root.firstNonBlankString("approval_id", "approvalId")
             ?: throw IllegalStateException("Desktop decision ack missing approval_id")
-        if (approvalId != expectedApprovalId) {
-            throw IllegalStateException("Desktop decision ack approval_id '$approvalId' != '$expectedApprovalId'")
-        }
         val decision = root.firstNonBlankString("decision")?.lowercase(Locale.US)
             ?: throw IllegalStateException("Desktop decision ack missing decision")
         val permissionAnswer = root.firstNonBlankString("permission_answer", "permissionAnswer")
             ?.lowercase(Locale.US)
             ?: decision
-        if (decision != canonicalRequested || permissionAnswer != canonicalRequested) {
-            throw IllegalStateException(
-                "Desktop decision ack '$decision/$permissionAnswer' != requested '$canonicalRequested'"
-            )
-        }
         val payloadSha = root.firstNonBlankString("payload_sha256", "payloadSha256")?.lowercase(Locale.US)
             ?: throw IllegalStateException("Desktop decision ack missing payload_sha256")
-        if (!payloadSha.equals(expectedPayloadSha256, ignoreCase = true)) {
-            throw IllegalStateException("Desktop decision ack payload_sha256 diverged from staged approval digest")
-        }
         val cloudBytes = if (root.has("cloud_bytes_sent") && !root.isNull("cloud_bytes_sent")) {
             root.firstNullableLong("cloud_bytes_sent")
                 ?: throw IllegalStateException("Malformed cloud_bytes_sent in desktop decision ack")
         } else {
             0L
         }
-        if (cloudBytes != 0L) {
-            throw IllegalStateException("Desktop decision ack reported non-zero cloud_bytes_sent ($cloudBytes)")
-        }
         val bioSigValid = root.firstNullableBool("biometric_key_signature_valid", "biometricKeySignatureValid") ?: false
         val hwAttested = root.firstNullableBool("hardware_attestation_verified", "hardwareAttestationVerified") ?: false
         val bioVerified = root.firstNullableBool("biometric_verified", "biometricVerified") ?: hwAttested
         val toctouVerified = root.firstNullableBool("toctou_verified", "toctouVerified") ?: false
+        val decidedAtUnixMs = root.firstNullableLong("decided_at_unix_ms", "decided_at_ms", "decidedAtUnixMs", "decidedAtMs")
+        val expiresAtUnixMs = root.firstNullableLong("expires_at_unix_ms", "expires_at_ms", "expiresAtUnixMs", "expiresAtMs")
+        val receipt = root.firstNonBlankString("receipt")
 
-        if (canonicalRequested == "once") {
-            if (!bioSigValid || !hwAttested || !bioVerified) {
-                throw IllegalStateException(
-                    "Desktop hub did not confirm hardware_attestation_verified == true for 'once' decision; keeping approval pending"
-                )
-            }
-        }
-
-        return MeshDecisionServerAck(
+        val envelope = MeshDecideAckEnvelope(
             status = status,
             approvalId = approvalId,
             decision = decision,
@@ -3619,7 +3801,19 @@ object SelfwareJsonParser {
             biometricKeySignatureValid = bioSigValid,
             hardwareAttestationVerified = hwAttested,
             biometricVerified = bioVerified,
-            cloudBytesSent = cloudBytes
+            cloudBytesSent = cloudBytes,
+            decidedAtUnixMs = decidedAtUnixMs,
+            expiresAtUnixMs = expiresAtUnixMs,
+            receipt = receipt
+        )
+        return envelope.verifyForCommit(
+            expectedApprovalId = expectedApprovalId,
+            expectedPayloadSha256 = expectedPayloadSha256,
+            requestedDecision = requestedDecision,
+            approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
+            approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
+            nowUnixMs = nowUnixMs,
+            maxDecidedAtSkewMs = maxDecidedAtSkewMs
         )
     }
 

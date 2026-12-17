@@ -2070,6 +2070,83 @@ pub(crate) enum MobileCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage trusted platform hardware attestation roots (Apple App Attest / Google Hardware Attestation / MDM) & revoked serials
+    #[command(visible_alias = "trusted-roots")]
+    Roots {
+        #[command(subcommand)]
+        command: MobileRootsCommands,
+    },
+}
+
+/// Subcommands of `selfware mobile roots` (`<project_root>/.selfware/mesh_trusted_roots.json`).
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum MobileRootsCommands {
+    /// List enrolled trusted hardware attestation roots and revoked X.509 certificate serials
+    List {
+        /// Explicit workspace root containing `.selfware/mesh_trusted_roots.json` (defaults to current dir)
+        #[arg(long)]
+        project_root: Option<std::path::PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enroll trusted platform hardware attestation root(s) from PEM/JSON, SPKI SHA-256, or NIST P-256 public key
+    Enroll {
+        /// Root label slug (`[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}`; optional when enrolling from PEM/JSON manifest)
+        #[arg(long)]
+        label: Option<String>,
+        /// Path to X.509 `CERTIFICATE` / `PUBLIC KEY` PEM bundle or JSON manifest (`-` for stdin)
+        #[arg(long)]
+        pem_or_json: Option<String>,
+        /// Explicit 64-char hex `SHA-256(SubjectPublicKeyInfo DER)` pin (supports P-256, P-384, RSA 2048..8192)
+        #[arg(long)]
+        spki_sha256: Option<String>,
+        /// Explicit NIST P-256 uncompressed/compressed/SPKI public key hex
+        #[arg(long)]
+        p256_pubkey_hex: Option<String>,
+        /// Optional expected Apple App ID (`<TeamID>.<BundleID>`) enforced against `DCAppAttestService` `rpIdHash`
+        #[arg(long)]
+        apple_app_id: Option<String>,
+        /// Explicit workspace root containing `.selfware/mesh_trusted_roots.json` (defaults to current dir)
+        #[arg(long)]
+        project_root: Option<std::path::PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an enrolled trusted hardware attestation root by label
+    RemoveRoot {
+        /// Root label slug to remove
+        label: String,
+        /// Explicit workspace root containing `.selfware/mesh_trusted_roots.json` (defaults to current dir)
+        #[arg(long)]
+        project_root: Option<std::path::PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an X.509 certificate serial number (hex) to the persisted attestation revocation blocklist
+    RevokeSerial {
+        /// Certificate serial number in hex
+        serial_hex: String,
+        /// Explicit workspace root containing `.selfware/mesh_trusted_roots.json` (defaults to current dir)
+        #[arg(long)]
+        project_root: Option<std::path::PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an X.509 certificate serial number (hex) from the persisted attestation revocation blocklist
+    UnrevokeSerial {
+        /// Certificate serial number in hex
+        serial_hex: String,
+        /// Explicit workspace root containing `.selfware/mesh_trusted_roots.json` (defaults to current dir)
+        #[arg(long)]
+        project_root: Option<std::path::PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Target platform for `selfware tools --verify-batch --platform`.

@@ -828,7 +828,7 @@ fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
     None
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
     extern "C" {
         static mach_task_self_: libc::mach_port_t;
@@ -859,7 +859,12 @@ fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
             .saturating_add(u64::from(stats.purgeable_count));
         let avail_mb = reclaimable_pages.saturating_mul(page_bytes) / (1024 * 1024);
         if avail_mb > 0 {
-            Some((avail_mb, "macos_mach_vm_statistics64"))
+            let src = if cfg!(target_os = "ios") {
+                "ios_mach_vm_statistics64"
+            } else {
+                "macos_mach_vm_statistics64"
+            };
+            Some((avail_mb, src))
         } else {
             None
         }
@@ -875,6 +880,7 @@ fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows"
 )))]
 fn detect_available_ram_mb() -> Option<(u64, &'static str)> {

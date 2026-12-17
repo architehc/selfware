@@ -28,6 +28,8 @@ from tests.e2e_suite.harness import (
     run_python_script,
     run_shell_script,
     run_verify_batch,
+    seed_or_allow_verified_gemma_download,
+    cache_verified_gemma_download,
     strip_wrapper_prefix,
 )
 
@@ -219,14 +221,14 @@ class TestTier4Workflows(unittest.TestCase):
                     f"Expected diagnostic field on low-disk refusal: {low_data}",
                 )
 
-            host_gemma = _find_verified_host_gemma()
-            if host_gemma is not None:
-                shutil.copyfile(str(host_gemma), str(dl_dir / BOOT_CATALOG_SPECS["boot-assistant"]["file_name"]))
+            dl_extra_env = seed_or_allow_verified_gemma_download(dl_dir)
             dl_ok = run_cli(
                 ["models", "download", "gemma", "--yes", "--dir", str(dl_dir), "--json"],
                 env=env,
+                extra_env=dl_extra_env,
                 timeout_s=60.0,
             ).assert_ok().json()
+            cache_verified_gemma_download(dl_dir)
             self.assertTrue(dl_ok.get("ok"), dl_ok)
 
             inspect_gguf = dl_dir / BOOT_CATALOG_SPECS["boot-assistant"]["file_name"]

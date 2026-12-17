@@ -777,7 +777,7 @@ object NextBestUnlockRecommender {
             quests += NextBestUnlockQuest(
                 kind = UnlockQuestKind.LINK_HARDWARE_PERIPHERAL,
                 title = "Link a Local Sensor or LAN Peer",
-                rawGuidanceText = "Connect an offline sensor, Bluetooth tool, or paired mTLS desktop node whenever useful.",
+                rawGuidanceText = "Connect an offline sensor, Bluetooth tool, or paired RFC-1918 LAN Ed25519 + Hardware-Attested Pairing desktop node whenever useful.",
                 axisBadge = "BUILDER AGENCY",
                 pointsGainLabel = "+8 Agency",
                 ctaTitle = "Link Hardware"

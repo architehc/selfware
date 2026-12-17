@@ -231,6 +231,8 @@ pub struct SeekerTxPreflightReport {
 struct DecodedInstruction {
     program_id: Option<String>,
     unresolved_program_index: Option<u8>,
+    unresolved_account_indices: Vec<u8>,
+    has_v0_lookup_table_entries: bool,
     instruction_kind: Option<String>,
     accounts: Vec<String>,
     raw_data: Vec<u8>,
@@ -301,6 +303,8 @@ pub fn seeker_tx_preflight(req: &SeekerTxPreflightRequest) -> SeekerTxPreflightR
         decoded.push(DecodedInstruction {
             program_id: Some(ix.program_id.trim().to_string()),
             unresolved_program_index: None,
+            unresolved_account_indices: Vec::new(),
+            has_v0_lookup_table_entries: false,
             instruction_kind: ix.instruction_kind.clone(),
             accounts: ix.accounts.clone(),
             raw_data,
@@ -368,17 +372,49 @@ pub fn seeker_tx_preflight(req: &SeekerTxPreflightRequest) -> SeekerTxPreflightR
         });
     }
 
-    // Build trusted address set for lookalike address-poisoning checks.
+    // Build trusted address set for lookalike address-poisoning checks (fail-closed on malformed pubkeys).
     let mut trusted: Vec<String> = Vec::new();
-    if let Some(exp) = req.expected_recipient.as_deref().map(str::trim) {
+    if let Some(exp) = req
+        .expected_recipient
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if is_valid_base58_pubkey(exp) {
             trusted.push(exp.to_string());
+        } else {
+            findings.push(PreflightFinding {
+                code: PreflightFindingCode::MalformedTransaction,
+                severity: PreflightRiskLevel::Block,
+                instruction_index: None,
+                program_id: None,
+                summary:
+                    "expected_recipient is not a valid 32-byte Base58 Solana public key (fail-closed)"
+                        .to_string(),
+                detail: Some(exp.to_string()),
+            });
         }
     }
     for addr in &req.trusted_addresses {
         let t = addr.trim();
-        if is_valid_base58_pubkey(t) && !trusted.iter().any(|existing| existing == t) {
-            trusted.push(t.to_string());
+        if t.is_empty() {
+            continue;
+        }
+        if is_valid_base58_pubkey(t) {
+            if !trusted.iter().any(|existing| existing == t) {
+                trusted.push(t.to_string());
+            }
+        } else {
+            findings.push(PreflightFinding {
+                code: PreflightFindingCode::MalformedTransaction,
+                severity: PreflightRiskLevel::Block,
+                instruction_index: None,
+                program_id: None,
+                summary:
+                    "trusted_addresses entry is not a valid 32-byte Base58 Solana public key (fail-closed)"
+                        .to_string(),
+                detail: Some(t.to_string()),
+            });
         }
     }
 
@@ -440,11 +476,50 @@ pub fn seeker_tx_preflight(req: &SeekerTxPreflightRequest) -> SeekerTxPreflightR
             program_id == SPL_TOKEN_PROGRAM_ID || program_id == SPL_TOKEN_2022_PROGRAM_ID;
         let is_system_prog = program_id == SYSTEM_PROGRAM_ID;
 
+        if !ix.unresolved_account_indices.is_empty() || ix.has_v0_lookup_table_entries {
+            findings.push(PreflightFinding {
+                code: PreflightFindingCode::UnresolvedLookupTable,
+                severity: PreflightRiskLevel::Block,
+                instruction_index: Some(idx),
+                program_id: Some(program_id.to_string()),
+                summary:
+                    "v0 Address Lookup Table account indices cannot be verified offline (fail-closed)"
+                        .to_string(),
+                detail: Some(format!(
+                    "unresolved_account_indices={:?}",
+                    ix.unresolved_account_indices
+                )),
+            });
+        }
+
+        for cand_acct in ix
+            .accounts
+            .iter()
+            .chain(ix.extra_addresses.iter())
+            .map(|s| s.trim())
+        {
+            if cand_acct.is_empty() || !is_valid_base58_pubkey(cand_acct) {
+                findings.push(PreflightFinding {
+                    code: PreflightFindingCode::MalformedTransaction,
+                    severity: PreflightRiskLevel::Block,
+                    instruction_index: Some(idx),
+                    program_id: Some(program_id.to_string()),
+                    summary:
+                        "Instruction account or destination address is not a valid 32-byte Base58 Solana public key"
+                            .to_string(),
+                    detail: Some(cand_acct.to_string()),
+                });
+            }
+        }
+
         // Validate opcode / instruction_kind recognition for every allowlisted program so
         // opaque or unrecognized opcodes fail closed as `Block` (never `Safe`).
-        if let Some(unrec_detail) =
-            check_known_program_instruction_recognized(program_id, &norm_kind, &ix.raw_data)
-        {
+        if let Some(unrec_detail) = check_known_program_instruction_recognized(
+            program_id,
+            &norm_kind,
+            &ix.raw_data,
+            ix.accounts.len(),
+        ) {
             findings.push(PreflightFinding {
                 code: PreflightFindingCode::UnrecognizedInstructionData,
                 severity: PreflightRiskLevel::Block,
@@ -798,6 +873,7 @@ fn check_known_program_instruction_recognized(
     program_id: &str,
     norm_kind: &str,
     raw_data: &[u8],
+    account_count: usize,
 ) -> Option<String> {
     if program_id == SYSTEM_PROGRAM_ID {
         let kind_ok = matches!(
@@ -923,6 +999,12 @@ fn check_known_program_instruction_recognized(
                 "unrecognized ATA opcode bytes (len={})",
                 raw_data.len()
             ));
+        }
+        if norm_kind.is_empty() && raw_data.is_empty() && account_count < 6 {
+            return Some(
+                "Associated Token instruction missing instruction_kind, raw data, and required 6+ ATA accounts"
+                    .to_string(),
+            );
         }
         return None;
     }
@@ -1183,10 +1265,13 @@ fn parse_solana_message(
         };
 
         let mut accounts = Vec::with_capacity(acct_idxs.len());
+        let mut unresolved_account_indices = Vec::new();
         for &a_idx in acct_idxs {
             if let Some(key) = account_keys.get(a_idx as usize) {
                 accounts.push(key.clone());
-            } else if !is_v0 {
+            } else if is_v0 {
+                unresolved_account_indices.push(a_idx);
+            } else {
                 return Err(format!(
                     "legacy instruction account index {a_idx} out of bounds ({num_keys} keys)"
                 ));
@@ -1196,6 +1281,8 @@ fn parse_solana_message(
         out.push(DecodedInstruction {
             program_id,
             unresolved_program_index,
+            unresolved_account_indices,
+            has_v0_lookup_table_entries: false,
             instruction_kind: None,
             accounts,
             raw_data,
@@ -1206,6 +1293,7 @@ fn parse_solana_message(
 
     if is_v0 {
         let num_lookups = read_compact_u16(msg, &mut pos)? as usize;
+        let mut total_lookup_slots = 0usize;
         for _ in 0..num_lookups {
             if pos + 32 > msg.len() {
                 return Err("truncated v0 address table lookup key".to_string());
@@ -1221,6 +1309,14 @@ fn parse_solana_message(
                 return Err("truncated v0 readonly lookup indices".to_string());
             }
             pos += r_len;
+            total_lookup_slots = total_lookup_slots
+                .saturating_add(w_len)
+                .saturating_add(r_len);
+        }
+        if num_lookups > 0 || total_lookup_slots > 0 {
+            if let Some(first_ix) = out.first_mut() {
+                first_ix.has_v0_lookup_table_entries = true;
+            }
         }
     }
 
@@ -1313,5 +1409,100 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == PreflightFindingCode::UnrecognizedInstructionData));
+    }
+
+    #[test]
+    fn p1_8_v0_unresolved_lookup_table_empty_ata_and_invalid_base58_fail_closed() {
+        let payer_bytes = [0x21u8; 32];
+        let payer_b58 = encode_base58(&payer_bytes);
+
+        // 1. Version 0 (`0x80`) wire transaction referencing an unresolved Address Lookup Table
+        //    account index (`2`, outside the 2 static keys) MUST fail closed (`Block`), never `Safe` or `Warn`.
+        let mut raw_v0_tx = Vec::new();
+        raw_v0_tx.push(1u8); // compact-u16: 1 signature
+        raw_v0_tx.extend_from_slice(&[0u8; 64]); // 64-byte placeholder signature
+        raw_v0_tx.push(0x80u8); // v0 message prefix
+        raw_v0_tx.extend_from_slice(&[1u8, 0u8, 1u8]); // 1 req sig, 0 ro signed, 1 ro unsigned
+        raw_v0_tx.push(2u8); // 2 static account keys: [payer, SystemProgram]
+        raw_v0_tx.extend_from_slice(&payer_bytes);
+        raw_v0_tx.extend_from_slice(&[0u8; 32]); // System Program = 32 zero bytes (`1111...1111`)
+        raw_v0_tx.extend_from_slice(&[0x55u8; 32]); // recent blockhash
+        raw_v0_tx.push(1u8); // 1 compiled instruction
+        raw_v0_tx.push(1u8); // program_id_index = 1 (System Program)
+        raw_v0_tx.push(2u8); // 2 accounts: [0 (payer), 2 (unresolved ALT writable index!)]
+        raw_v0_tx.extend_from_slice(&[0u8, 2u8]);
+        let mut sys_transfer_data = Vec::with_capacity(12);
+        sys_transfer_data.extend_from_slice(&2u32.to_le_bytes());
+        sys_transfer_data.extend_from_slice(&1_000u64.to_le_bytes());
+        raw_v0_tx.push(sys_transfer_data.len() as u8);
+        raw_v0_tx.extend_from_slice(&sys_transfer_data);
+        raw_v0_tx.push(1u8); // 1 address table lookup entry
+        raw_v0_tx.extend_from_slice(&[0x33u8; 32]); // lookup table pubkey
+        raw_v0_tx.push(1u8); // 1 writable index
+        raw_v0_tx.push(0u8);
+        raw_v0_tx.push(0u8); // 0 readonly indices
+
+        let v0_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            raw_tx_hex: Some(hex::encode(&raw_v0_tx)),
+            ..Default::default()
+        });
+        assert_eq!(v0_rep.risk_level, PreflightRiskLevel::Block);
+        assert_eq!(v0_rep.verdict, "block");
+        assert!(v0_rep.requires_explicit_block);
+        assert!(v0_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::UnresolvedLookupTable));
+
+        // 2. Empty-data Associated Token Account instruction with fewer than 6 accounts MUST fail closed.
+        let short_ata_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: ASSOCIATED_TOKEN_PROGRAM_ID.to_string(),
+                accounts: vec![payer_b58.clone(), payer_b58.clone()],
+                data_hex: Some(String::new()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(short_ata_rep.risk_level, PreflightRiskLevel::Block);
+        assert!(short_ata_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::UnrecognizedInstructionData));
+
+        // 3. Invalid Base58 characters (`0`, `O`, `I`, `l`, `_`) in `expected_recipient` or
+        //    instruction `accounts` MUST fail closed with `MalformedTransaction`.
+        let bad_recip_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            expected_recipient: Some("0OIl_invalid_base58_recipient".to_string()),
+            instructions: vec![SolanaInstructionInput {
+                program_id: SYSTEM_PROGRAM_ID.to_string(),
+                instruction_kind: Some("Transfer".to_string()),
+                accounts: vec![payer_b58.clone(), payer_b58],
+                amount: Some(500),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(bad_recip_rep.risk_level, PreflightRiskLevel::Block);
+        assert!(bad_recip_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::MalformedTransaction));
+
+        let bad_acct_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SYSTEM_PROGRAM_ID.to_string(),
+                instruction_kind: Some("Transfer".to_string()),
+                accounts: vec!["0OIl_bad_account_key".to_string()],
+                amount: Some(500),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(bad_acct_rep.risk_level, PreflightRiskLevel::Block);
+        assert!(bad_acct_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::MalformedTransaction));
     }
 }

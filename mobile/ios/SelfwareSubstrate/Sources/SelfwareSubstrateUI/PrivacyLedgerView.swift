@@ -32,6 +32,7 @@ public struct PrivacyLedgerView: View {
     public let socketTelemetry: SocketTelemetrySnapshot?
     public let onRefresh: () -> Void
     public let onPrivacyModeChanged: (PrivacyMode) -> Void
+    public let onPrivacyModeTransition: ((PrivacyMode) -> Bool)?
     public let onSelectScopeApp: ((String) -> Void)?
     public let onToggleInterface: ((_ appId: String, _ interfaceId: String, _ enabled: Bool) -> Void)?
     public let onGrantInterface: ((_ appId: String, _ interfaceId: String) -> Void)?
@@ -42,6 +43,7 @@ public struct PrivacyLedgerView: View {
 
     @State private var isPromptPreviewExpanded: Bool = true
     @State private var lastQuiescenceReceipt: String? = nil
+    @State private var lastTransitionError: String? = nil
 
     public init(
         ledger: PrivacyLedger,
@@ -70,6 +72,7 @@ public struct PrivacyLedgerView: View {
         socketTelemetry: SocketTelemetrySnapshot? = nil,
         onRefresh: @escaping () -> Void,
         onPrivacyModeChanged: @escaping (PrivacyMode) -> Void,
+        onPrivacyModeTransition: ((PrivacyMode) -> Bool)? = nil,
         onSelectScopeApp: ((String) -> Void)? = nil,
         onToggleInterface: ((_ appId: String, _ interfaceId: String, _ enabled: Bool) -> Void)? = nil,
         onGrantInterface: ((_ appId: String, _ interfaceId: String) -> Void)? = nil,
@@ -104,6 +107,7 @@ public struct PrivacyLedgerView: View {
         self.socketTelemetry = socketTelemetry
         self.onRefresh = onRefresh
         self.onPrivacyModeChanged = onPrivacyModeChanged
+        self.onPrivacyModeTransition = onPrivacyModeTransition
         self.onSelectScopeApp = onSelectScopeApp
         self.onToggleInterface = onToggleInterface
         self.onGrantInterface = onGrantInterface
@@ -317,6 +321,81 @@ public struct PrivacyLedgerView: View {
         }
     }
 
+    /// Authoritative single-source LAN TX accounting (`P1 #5`):
+    /// When `isNativeLedgerBacked == true`, `AirGapNetworkController.emitOutcome` already records socket TX
+    /// into `ledger.lanBytesSent` via `sw_mobile_record_network_outcome`, so we NEVER double-add `socketTelemetry.lanTxBytes`!
+    public static func singleSourceLanTxBytes(
+        ledger: PrivacyLedger,
+        socketTelemetry: SocketTelemetrySnapshot?,
+        isNativeLedgerBacked: Bool
+    ) -> UInt64 {
+        if isNativeLedgerBacked {
+            return max(ledger.lanBytesSent, socketTelemetry?.lanTxBytes ?? 0)
+        }
+        return socketTelemetry?.lanTxBytes ?? ledger.lanBytesSent
+    }
+
+    /// Authoritative single-source gatekeeper egress-block count (`P1 #5`): never double-adds `ledger.egressBlocks + sock.blockedRequests`.
+    public static func singleSourceEgressBlocks(
+        ledger: PrivacyLedger,
+        socketTelemetry: SocketTelemetrySnapshot?,
+        isNativeLedgerBacked: Bool
+    ) -> UInt64 {
+        if isNativeLedgerBacked {
+            return max(ledger.egressBlocks, socketTelemetry?.blockedRequests ?? 0)
+        }
+        return socketTelemetry?.blockedRequests ?? ledger.egressBlocks
+    }
+
+    /// Executes a transactional privacy/pairing toggle update (`P1 #8`), rolling back UI flags,
+    /// `AirGapNetworkController.isHardLocked`, and `AirGapTransferPolicyController` windows if `commitCoreTransition` returns `false`.
+    @discardableResult
+    public static func applyTransactionalPrivacyToggle(
+        newHardLock: Bool,
+        newLanPairingEnabled: Bool,
+        airGapHardLock: inout Bool,
+        sovereignLanPairingEnabled: inout Bool,
+        transferPolicy: AirGapTransferPolicyController,
+        networkController: AirGapNetworkController?,
+        commitCoreTransition: (PrivacyMode) -> Bool
+    ) -> Bool {
+        let prevHardLock = airGapHardLock
+        let prevLanPairing = sovereignLanPairingEnabled
+        let prevNetLocked = networkController?.isHardLocked
+        let prevPolicySnapshot = transferPolicy.capturePolicyWindowSnapshot()
+
+        let effectiveLanPairing = newHardLock ? false : newLanPairingEnabled
+        let targetMode: PrivacyMode = (!newHardLock && effectiveLanPairing)
+            ? .allowPrivateLanPairing
+            : .sovereignDeviceOnly
+
+        airGapHardLock = newHardLock
+        sovereignLanPairingEnabled = effectiveLanPairing
+
+        if newHardLock {
+            _ = transferPolicy.engageAirGapHardLockImmediate()
+            networkController?.setHardLocked(true)
+        } else {
+            networkController?.setHardLocked(false)
+            if effectiveLanPairing {
+                transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
+            } else {
+                transferPolicy.unlockDownloadWindow()
+            }
+        }
+
+        guard commitCoreTransition(targetMode) else {
+            airGapHardLock = prevHardLock
+            sovereignLanPairingEnabled = prevLanPairing
+            if let prevNetLocked {
+                networkController?.setHardLocked(prevNetLocked)
+            }
+            transferPolicy.restorePolicyWindowSnapshot(prevPolicySnapshot)
+            return false
+        }
+        return true
+    }
+
     private var egressCounterCard: some View {
         let validation = Self.evaluateDisplayLedger(
             ledger: ledger,
@@ -324,6 +403,11 @@ public struct PrivacyLedgerView: View {
         )
         let failClosed = ledger.isFailClosedBlocked || validation.isFailClosedBlocked
         let uidTxBytes = deviceConditions?.snapshot.uidTxBytes
+        let authoritativeLanTx = Self.singleSourceLanTxBytes(
+            ledger: ledger,
+            socketTelemetry: socketTelemetry,
+            isNativeLedgerBacked: isNativeLedgerBacked
+        )
         let airGapStatus: AirGapStatusState = {
             if failClosed {
                 let label = rawLedgerJsonOverride != nil
@@ -340,7 +424,7 @@ public struct PrivacyLedgerView: View {
                 airGapHardLock: airGapHardLock,
                 sovereignLanPairingEnabled: sovereignLanPairingEnabled,
                 cloudBytesSent: ledger.cloudBytesSent,
-                lanBytesSent: ledger.lanBytesSent + (socketTelemetry?.lanTxBytes ?? 0),
+                lanBytesSent: authoritativeLanTx,
                 uidTxBytes: uidTxBytes,
                 hasLiveLedger: isNativeLedgerBacked
             )
@@ -418,11 +502,11 @@ public struct PrivacyLedgerView: View {
                 }
 
                 HStack(alignment: .firstTextBaseline) {
-                    Text("App Model Download RX")
+                    Text("App Model Download TX / RX")
                         .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                     Spacer()
-                    Text(formatBytes(sock.modelDownloadRxBytes))
+                    Text("\(formatBytes(sock.modelDownloadTxBytes)) TX · \(formatBytes(sock.modelDownloadRxBytes)) RX")
                         .font(SelfwareTypography.monoCode.weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(SelfwarePalette.textPrimary)
@@ -430,11 +514,26 @@ public struct PrivacyLedgerView: View {
                 }
 
                 HStack(alignment: .firstTextBaseline) {
+                    Text("TX Accounting Basis")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer()
+                    Text(sock.txAccountingBasis)
+                        .font(SelfwareTypography.monoCode)
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                        .accessibilityIdentifier("sw.privacy.txAccountingBasis")
+                }
+
+                HStack(alignment: .firstTextBaseline) {
                     Text("App Gatekeeper Blocks")
                         .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                     Spacer()
-                    let totalBlocks = ledger.egressBlocks + sock.blockedRequests
+                    let totalBlocks = Self.singleSourceEgressBlocks(
+                        ledger: ledger,
+                        socketTelemetry: sock,
+                        isNativeLedgerBacked: isNativeLedgerBacked
+                    )
                     Text("\(totalBlocks) blocked · \(sock.cancelledTasks) aborted · \(sock.activeTaskCount) active")
                         .font(SelfwareTypography.monoCode)
                         .monospacedDigit()
@@ -485,26 +584,38 @@ public struct PrivacyLedgerView: View {
                 get: { airGapHardLock },
                 set: { newValue in
                     SelfwareHaptics.selection()
-                    airGapHardLock = newValue
-                    if newValue {
-                        sovereignLanPairingEnabled = false
-                        _ = transferPolicy.engageAirGapHardLockImmediate()
-                        let policy = transferPolicy
-                        let netController = networkController
-                        Task { @MainActor in
-                            await netController?.engageHardLock()
-                            let snap = await policy.engageAirGapHardLockAndQuiesce()
-                            lastQuiescenceReceipt = "Air-Gap epoch #\(snap.policyEpoch) quiesced (\(snap.cancelledTasks) cancelled, \(snap.activeRemaining) active)."
+                    var nextHardLock = airGapHardLock
+                    var nextLanPairing = sovereignLanPairingEnabled
+                    let committed = Self.applyTransactionalPrivacyToggle(
+                        newHardLock: newValue,
+                        newLanPairingEnabled: newValue ? false : sovereignLanPairingEnabled,
+                        airGapHardLock: &nextHardLock,
+                        sovereignLanPairingEnabled: &nextLanPairing,
+                        transferPolicy: transferPolicy,
+                        networkController: networkController
+                    ) { targetMode in
+                        if let onPrivacyModeTransition {
+                            return onPrivacyModeTransition(targetMode)
                         }
-                        onPrivacyModeChanged(.sovereignDeviceOnly)
+                        onPrivacyModeChanged(targetMode)
+                        return true
+                    }
+                    airGapHardLock = nextHardLock
+                    sovereignLanPairingEnabled = nextLanPairing
+                    if committed {
+                        lastTransitionError = nil
+                        if newValue {
+                            let policy = transferPolicy
+                            let netController = networkController
+                            Task { @MainActor in
+                                await netController?.engageHardLock()
+                                let snap = await policy.engageAirGapHardLockAndQuiesce()
+                                lastQuiescenceReceipt = "Air-Gap epoch #\(snap.policyEpoch) quiesced (\(snap.cancelledTasks) cancelled, \(snap.activeRemaining) active)."
+                            }
+                        }
                     } else {
-                        networkController?.setHardLocked(false)
-                        if sovereignLanPairingEnabled {
-                            transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
-                        } else {
-                            transferPolicy.unlockDownloadWindow()
-                        }
-                        onPrivacyModeChanged(sovereignLanPairingEnabled ? .allowPrivateLanPairing : .sovereignDeviceOnly)
+                        SelfwareHaptics.milestoneGuardrail()
+                        lastTransitionError = "Privacy mode transition failed — rolled back to previous verified isolation state."
                     }
                 }
             )) {
@@ -526,6 +637,12 @@ public struct PrivacyLedgerView: View {
                     .font(SelfwareTypography.monoCode)
                     .foregroundStyle(SelfwarePalette.statusVerifiedInk)
             }
+            if let transitionErr = lastTransitionError {
+                Text(transitionErr)
+                    .font(SelfwareTypography.monoCode.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                    .accessibilityIdentifier("sw.privacy.transitionError")
+            }
 
             Divider().background(SelfwarePalette.hairline)
 
@@ -533,15 +650,29 @@ public struct PrivacyLedgerView: View {
                 get: { sovereignLanPairingEnabled && !airGapHardLock },
                 set: { newValue in
                     SelfwareHaptics.selection()
-                    if newValue {
-                        airGapHardLock = false
-                        sovereignLanPairingEnabled = true
-                        networkController?.setHardLocked(false)
-                        transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
-                        onPrivacyModeChanged(.allowPrivateLanPairing)
+                    var nextHardLock = airGapHardLock
+                    var nextLanPairing = sovereignLanPairingEnabled
+                    let committed = Self.applyTransactionalPrivacyToggle(
+                        newHardLock: newValue ? false : airGapHardLock,
+                        newLanPairingEnabled: newValue,
+                        airGapHardLock: &nextHardLock,
+                        sovereignLanPairingEnabled: &nextLanPairing,
+                        transferPolicy: transferPolicy,
+                        networkController: networkController
+                    ) { targetMode in
+                        if let onPrivacyModeTransition {
+                            return onPrivacyModeTransition(targetMode)
+                        }
+                        onPrivacyModeChanged(targetMode)
+                        return true
+                    }
+                    airGapHardLock = nextHardLock
+                    sovereignLanPairingEnabled = nextLanPairing
+                    if committed {
+                        lastTransitionError = nil
                     } else {
-                        sovereignLanPairingEnabled = false
-                        onPrivacyModeChanged(.sovereignDeviceOnly)
+                        SelfwareHaptics.milestoneGuardrail()
+                        lastTransitionError = "LAN pairing mode transition failed — rolled back to previous isolation state."
                     }
                 }
             )) {
@@ -549,7 +680,7 @@ public struct PrivacyLedgerView: View {
                     Text("Sovereign LAN Pairing")
                         .font(SelfwareTypography.cardTitle)
                         .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text("Private RFC-1918 mTLS sync with your desktop workstation. Never uses cloud servers.")
+                    Text("RFC-1918 LAN Ed25519 + Hardware-Attested Pairing with your desktop workstation. Never uses cloud servers.")
                         .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }

@@ -347,14 +347,13 @@ private final class LocationDelegateProxy: NSObject, CLLocationManagerDelegate, 
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let latest = locations.last else { return }
-        let lat = latest.coordinate.latitude
-        let lon = latest.coordinate.longitude
-        guard lat.isFinite, lon.isFinite, (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon) else {
+        // P1 #8: Enforce valid coordinates, non-negative horizontalAccuracy, and actual CLLocation.timestamp age (0 <= age <= 30s).
+        guard (try? ApplePeripheralBridge.validateGnssLocationFreshness(latest)) != nil else {
             return
         }
         onLocation?(
-            lat,
-            lon,
+            latest.coordinate.latitude,
+            latest.coordinate.longitude,
             latest.horizontalAccuracy,
             latest.timestamp
         )

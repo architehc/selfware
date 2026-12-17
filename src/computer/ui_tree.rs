@@ -304,7 +304,7 @@ pub(crate) fn parse_xdotool_active_window_id(stdout: &str) -> Option<u64> {
 
 /// Parse `xwininfo -root -tree` output into a bounded [`UiTreeSnapshot`].
 /// When `window_title` is `None`, fails closed because no active window ID is supplied.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_xwininfo_tree(
     stdout: &str,
     window_title: Option<&str>,

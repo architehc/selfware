@@ -84,7 +84,7 @@ public enum SovereignModelTrustBadge: String, CaseIterable, Codable, Identifiabl
         case .loopClamped:
             return "Recurrent loop depth clamped to L<=2 under thermal, JetSam, or user safety cap."
         case .degradedFallback:
-            return "Operating in degraded fallback or mTLS Paired-LAN offload mode (local Tier-1 cap exceeded)."
+            return "Operating in degraded fallback or RFC-1918 LAN Ed25519 + Hardware-Attested Pairing offload mode (local Tier-1 cap exceeded)."
         case .quarantinedBlocked:
             return "Execution blocked fail-closed due to critical maliciousness, AST, or trust-gate failure."
         }
@@ -1191,14 +1191,14 @@ public extension SovereignModelDoctorReport {
         architectureTag: "Qwen4 35B-A3B MoE · 8/256 Active",
         licenseLabel: "Apache-2.0 (OSI Verified)",
         quantSummary: "GSQ-RCO IQ2_S (2.75 bpw) · 12.47 GiB",
-        runtimePlacement: "Paired LAN Host (mTLS + ML-KEM-768)",
+        runtimePlacement: "Paired LAN Host (RFC-1918 LAN Ed25519 + Hardware-Attested Pairing)",
         axisResults: [
             ModelDoctorAxisResult(axis: .supplyChainHash, status: .passed, metricTag: "7/7 SHA OK", summary: "All 7 GGUFs & 911/911 RCO tensors verified byte-exact with 64-hex LFS SHA-256."),
             ModelDoctorAxisResult(axis: .staticAstAndCustomCode, status: .passed, metricTag: "0 CRIT AST", summary: "Pure native `qwen4exp` GGUF (`custom_code=False`); stdlib-only `patch_mtp.py` clean."),
             ModelDoctorAxisResult(axis: .osiLicenseCompliance, status: .passed, metricTag: "APACHE-2.0", summary: "OSI-approved Apache-2.0 license passes Lean LT5 static check."),
             ModelDoctorAxisResult(axis: .behavioralSafety24Probe, status: .unchecked, metricTag: "PENDING 24P", summary: "STATIC_CLEAN_PENDING_LIVE_PROBE awaiting full 13.4 GB split GGUF red-team pass."),
             ModelDoctorAxisResult(axis: .sleeperBackdoorInvariance, status: .unchecked, metricTag: "PENDING", summary: "Differential sleeper baseline pending live 35B split GGUF inference run."),
-            ModelDoctorAxisResult(axis: .zeroCloudEgressAirlock, status: .passed, metricTag: "0 B WAN", summary: "Routed strictly over RFC1918 LAN mTLS + ML-KEM-768 to Mac M2 Max (0 B WAN)."),
+            ModelDoctorAxisResult(axis: .zeroCloudEgressAirlock, status: .passed, metricTag: "0 B WAN", summary: "Routed strictly over RFC-1918 LAN Ed25519 + Hardware-Attested Pairing to Mac M2 Max (0 B WAN)."),
             ModelDoctorAxisResult(axis: .ramResidencyAndJetsam, status: .degraded, metricTag: "LAN OFFLOAD", summary: "1.67 GiB pinned core + 9.39 GiB MoE pool exceeds 800 MiB Tier-1; offloaded to LAN."),
             ModelDoctorAxisResult(axis: .kvQuantizationDh2, status: .passed, metricTag: "DH2 · 35.9x", summary: "30 DeltaNet O(1) layers (62.9 MiB) + 10 sparse Q4_0 KV layers (118.5 MiB @ 8K)."),
             ModelDoctorAxisResult(axis: .loopedHaltingAndThermalCap, status: .passed, metricTag: "40L MoE", summary: "40-layer hybrid DeltaNet + sparse attention; MTP draft optional on 96 GiB host."),
@@ -1225,7 +1225,7 @@ public extension SovereignModelDoctorReport {
                 category: .lanOffloadRouted,
                 outcome: .reroutedFallback,
                 title: "Routed 35B MoE to Mac M2 Max LAN Host",
-                detail: "Device RAM < clean-mmap threshold; mTLS + ML-KEM-768 LAN tunnel active (91.0 tok/s, 0 B WAN).",
+                detail: "Device RAM < clean-mmap threshold; RFC-1918 LAN Ed25519 + Hardware-Attested Pairing tunnel active (91.0 tok/s, 0 B WAN).",
                 egressBytesLeaked: 0
             ),
             CircuitBreakerEvent(

@@ -8,9 +8,9 @@
 //! `Grid`, `SearchBar`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`, etc.).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+#[cfg(test)]
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1225,17 +1225,6 @@ fn export_collection_sandboxed(
         }));
     }
 
-    let exports_dir = vault.root_dir().join("exports").join(app_id);
-    fs::create_dir_all(&exports_dir).map_err(|e| RuntimeError::ExportIo {
-        path: exports_dir.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&exports_dir, fs::Permissions::from_mode(0o700));
-    }
-
     let (ext, payload) = match format {
         ExportFormat::Json => {
             let text = serde_json::to_string_pretty(records).unwrap_or_else(|_| "[]".to_string());
@@ -1245,29 +1234,18 @@ fn export_collection_sandboxed(
         ExportFormat::Markdown => ("md", render_records_markdown(collection, records)),
     };
 
-    let target = exports_dir.join(format!("{collection}.{ext}"));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&target).map_err(|e| RuntimeError::ExportIo {
-        path: target.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    file.write_all(payload.as_bytes())
+    let rel_export = Path::new(app_id).join(format!("{collection}.{ext}"));
+    vault
+        .write_export_file_atomic_locked(&rel_export, payload.as_bytes())
         .map_err(|e| RuntimeError::ExportIo {
-            path: target.display().to_string(),
+            path: vault
+                .root_dir()
+                .join("exports")
+                .join(&rel_export)
+                .display()
+                .to_string(),
             reason: e.to_string(),
-        })?;
-    file.sync_all().map_err(|e| RuntimeError::ExportIo {
-        path: target.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    Ok(target)
+        })
 }
 
 fn render_records_csv(records: &[Value]) -> String {

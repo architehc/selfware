@@ -1544,4 +1544,18 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         let ledger = try client.privacyLedger()
         XCTAssertEqual(ledger.cloudBytesSent, 0)
     }
+
+    func testSimulatorForceLinkedDynamicFfiSymbolsAllResolve() {
+        let retained = SelfwareDynamicFfiSymbols.retainLinkedCAbiSymbols()
+        XCTAssertEqual(retained, 9, "Static symbol retention table must retain all 9 dlsym C99 exports")
+        let probed = SelfwareDynamicFfiSymbols.probedSymbolNames()
+        XCTAssertEqual(probed.count, 9)
+        for (symbolName, isResolved) in probed {
+            XCTAssertTrue(isResolved, "Expected force-linked dlsym C99 symbol '\(symbolName)' to resolve")
+        }
+        XCTAssertTrue(
+            SelfwareDynamicFfiSymbols.verifyAllLinkedSymbolsResolved(),
+            "All dlsym-probed sw_mobile_* symbols must resolve at runtime"
+        )
+    }
 }

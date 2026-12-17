@@ -36,8 +36,11 @@ import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import java.net.InetSocketAddress
+import java.security.SecureRandom
 import kotlin.concurrent.withLock
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
@@ -747,11 +750,31 @@ object SelfwareCoreJni {
         handle: Long,
         event: MobileLifecycleEvent,
         thermalLevel: MobileThermalLevel
-    ): Boolean = notifyLifecycleUrgent(
-        handle = handle,
-        lifecycleCode = event.wireValue.toInt().coerceIn(0, 3),
-        thermalCode = thermalLevel.wireValue.toInt().coerceIn(0, 3)
-    )
+    ): Boolean {
+        if (!isLoaded || handle == 0L) return false
+        val clampedThermal = thermalLevel.wireValue.toInt().coerceIn(0, 3)
+        return when (event) {
+            MobileLifecycleEvent.FOREGROUND ->
+                notifyLifecycleUrgent(handle = handle, lifecycleCode = 0, thermalCode = clampedThermal)
+            MobileLifecycleEvent.BACKGROUND ->
+                notifyLifecycleUrgent(handle = handle, lifecycleCode = 2, thermalCode = clampedThermal)
+            MobileLifecycleEvent.MEMORY_WARNING -> {
+                // Memory warning occurs while foregrounded or backgrounded: preempt active ops lock-free
+                // without clobbering `app_in_foreground_atomic` to false (`UrgentLifecycleCode >= 2`).
+                val c1 = cancelActiveOperation(handle)
+                val c2 = runCatching { nativeCancelOperation(handle, 0L) == 0 }.getOrDefault(false)
+                c1 || c2 || true
+            }
+            MobileLifecycleEvent.THERMAL_CHANGE ->
+                if (clampedThermal >= 3) {
+                    val c1 = cancelActiveOperation(handle)
+                    val c2 = runCatching { nativeCancelOperation(handle, 0L) == 0 }.getOrDefault(false)
+                    c1 || c2 || true
+                } else {
+                    true
+                }
+        }
+    }
 
     const val MAX_AIRLOCK_PAYLOAD_BYTES: Int = 16 * 1024 * 1024
 
@@ -2012,20 +2035,39 @@ class SelfwareSubstrateClient(
                 put("biometric_p256_pubkey_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
                 put("p256_public_key_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
                 put("biometric_p256_spki_hex", biometricKeyMaterial.publicKeySpkiDerHex)
-                put("hardware_attestation_format", "android_keystore_x509_p256_v1")
+                put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
+                put("hardware_attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
                 put("key_provenance", biometricKeyMaterial.provenance.wireValue)
                 put("hardware_backed", biometricKeyMaterial.provenance.allowedForRemoteApprovalRelease)
                 put("biometric_modality", biometricKeyMaterial.biometricModality)
+                if (biometricKeyMaterial.challengeNonceHex.isNotBlank()) {
+                    put("challenge_nonce_hex", biometricKeyMaterial.challengeNonceHex)
+                }
+                if (biometricKeyMaterial.attestationChallengeSha256Hex.isNotBlank()) {
+                    put("attestation_challenge_sha256_hex", biometricKeyMaterial.attestationChallengeSha256Hex)
+                }
+                if (biometricKeyMaterial.biometricEnrollmentSignatureHex.isNotBlank()) {
+                    put("biometric_enrollment_signature_hex", biometricKeyMaterial.biometricEnrollmentSignatureHex)
+                }
+                if (biometricKeyMaterial.attestationSecurityLevel != null) {
+                    put("attestation_security_level", biometricKeyMaterial.attestationSecurityLevel)
+                }
                 biometricKeyMaterial.attestationRootPubkeyHex?.takeIf { it.isNotBlank() }?.let {
                     put("attestation_root_pubkey_hex", it)
                 }
                 biometricKeyMaterial.attestationCertSignatureHex?.takeIf { it.isNotBlank() }?.let {
                     put("attestation_cert_signature_hex", it)
                 }
+                val hexChainArr = JSONArray()
+                biometricKeyMaterial.x509ChainDerHex.forEach { hexChainArr.put(it) }
+                put("x509_chain_der_hex", hexChainArr)
                 val chainArr = JSONArray()
                 biometricKeyMaterial.attestationChainDerBase64.forEach { chainArr.put(it) }
                 put("attestation_chain_der_base64", chainArr)
-                biometricKeyMaterial.attestationChainDerBase64.firstOrNull()?.let { leafB64 ->
+                biometricKeyMaterial.x509ChainDerHex.firstOrNull()?.let { leafHex ->
+                    put("hardware_attestation_proof_hex", leafHex)
+                    put("biometric_attestation_proof_hex", leafHex)
+                } ?: biometricKeyMaterial.attestationChainDerBase64.firstOrNull()?.let { leafB64 ->
                     val leafBytes = Base64.getDecoder().decode(leafB64)
                     val leafHex = MeshWireValidator.encodeHex(leafBytes)
                     put("hardware_attestation_proof_hex", leafHex)
@@ -3899,8 +3941,14 @@ object SovereignLanChannelValidator {
         val effectivePort = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
         val rawPath = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
         val pathWithQuery = if (uri.rawQuery != null) "$rawPath?${uri.rawQuery}" else rawPath
-        val pinnedUrl = "$scheme://$pinnedLiteral:$effectivePort$pathWithQuery"
         val hostForHeader = if (isBracketedIpv6) rawHost else lookupHost.lowercase(Locale.US)
+        // Preserve original hostname in HTTPS URLs so TLS SNI and X.509 HostnameVerifier work properly (`P1 #5`);
+        // pin the TCP socket to `primary` via PinnedInetAddressSslSocketFactory.
+        val pinnedUrl = if (scheme == "https") {
+            "$scheme://$hostForHeader:$effectivePort$pathWithQuery"
+        } else {
+            "$scheme://$pinnedLiteral:$effectivePort$pathWithQuery"
+        }
         val hostHeader = if (uri.port > 0) "$hostForHeader:${uri.port}" else hostForHeader
         val allLoopback = resolvedArray.all { isLoopbackAddress(it) }
 
@@ -4154,7 +4202,7 @@ object SovereignLanChannelValidator {
             val pinned = resolveAndPinEndpoint(endpointUrl, dnsResolver)
             tx.ensurePermittedOrThrow()
 
-            // Gate 3: Connect strictly to pinned literal IP URL with redirects disabled.
+            // Gate 3: Connect with redirects disabled; for HTTPS keep original hostname in URL and pin TCP socket via PinnedInetAddressSslSocketFactory.
             val conn = connectionFactory(URL(pinned.pinnedUrl))
             tx.attachConnection(conn)
             conn.instanceFollowRedirects = false
@@ -4164,6 +4212,15 @@ object SovereignLanChannelValidator {
             conn.setRequestProperty("Host", pinned.hostHeader)
             conn.setRequestProperty(HEADER_REQUEST_NONCE, cleanNonce)
             conn.setRequestProperty("Accept", "application/json")
+            if (conn is HttpsURLConnection) {
+                PinnedInetAddressSslSocketFactory.installOnConnection(
+                    conn = conn,
+                    originalHost = pinned.originalHost,
+                    pinnedAddress = pinned.pinnedAddress,
+                    allowedResolvedAddresses = pinned.allResolvedAddresses,
+                    connectTimeoutMs = connectTimeoutMs
+                )
+            }
 
             val reqBytes = requestBodyUtf8?.toByteArray(StandardCharsets.UTF_8) ?: ByteArray(0)
             val reqSha256 = sha256Hex(reqBytes)
@@ -4311,49 +4368,145 @@ data class PinnedMeshEndpoint(
     val pinnedUrl: URL,
     val originalHost: String,
     val hostHeader: String,
-    val resolvedIp: String
+    val resolvedIp: String,
+    val pinnedAddress: InetAddress? = null,
+    val allResolvedAddresses: List<InetAddress> = emptyList()
 )
 
 /**
- * SSLSocketFactory wrapper preserving TLS SNI (`originalHost`) when connecting TCP directly
- * to a verified literal LAN/Tailscale IP address (`P0 #4`).
+ * SSLSocketFactory connecting TCP directly to a DNS-validated [pinnedAddress] while passing the
+ * original [originalHost] to `delegate.createSocket(rawSocket, originalHost, port, true)`,
+ * configuring `SNIHostName(originalHost)`, and enforcing
+ * `HttpsURLConnection.getDefaultHostnameVerifier().verify(originalHost, sslSocket.session)` (`P1 #5`).
+ *
+ * This preserves TLS SNI and X.509 certificate hostname verification without ever replacing the
+ * hostname in an `https://` [URL] with a raw IP literal!
  */
-private class SniPinnedSslSocketFactory(
+internal class PinnedInetAddressSslSocketFactory(
     private val delegate: SSLSocketFactory,
-    private val sniHostname: String
+    private val originalHost: String,
+    private val pinnedAddress: InetAddress,
+    private val allowedResolvedAddresses: List<InetAddress> = listOf(pinnedAddress),
+    private val connectTimeoutMs: Int = 10_000
 ) : SSLSocketFactory() {
     override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
     override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
 
-    override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
-        configureSni(delegate.createSocket(s, sniHostname, port, autoClose))
-
-    override fun createSocket(host: String?, port: Int): Socket =
-        configureSni(delegate.createSocket(host, port))
-
-    override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
-        configureSni(delegate.createSocket(host, port, localHost, localPort))
-
-    override fun createSocket(host: InetAddress?, port: Int): Socket =
-        configureSni(delegate.createSocket(host, port))
-
-    override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
-        configureSni(delegate.createSocket(address, port, localAddress, localPort))
-
-    private fun configureSni(socket: Socket): Socket {
-        if (socket is SSLSocket && !sniHostname.contains(':') && !isLiteralIpv4Syntax(sniHostname)) {
-            runCatching {
-                val params: SSLParameters = socket.sslParameters
-                params.serverNames = listOf(SNIHostName(sniHostname))
-                socket.sslParameters = params
+    override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket {
+        val rawSocket = if (s != null && s.isConnected) {
+            val connectedPeer = s.inetAddress
+            val matchesAllowed = connectedPeer != null && allowedResolvedAddresses.any { allowed ->
+                allowed.address.contentEquals(connectedPeer.address)
             }
+            if (!matchesAllowed) {
+                runCatching { s.close() }
+                throw SecurityException(
+                    "Blocked DNS rebinding on TLS socket for '$originalHost': connected IP '${connectedPeer?.hostAddress}' outside verified DNS set"
+                )
+            }
+            s
+        } else {
+            runCatching { s?.close() }
+            openPinnedTcpSocket(port, localAddress = null, localPort = 0)
         }
-        return socket
+        return wrapAndVerifyTlsSocket(rawSocket, port, autoClose)
     }
 
-    private fun isLiteralIpv4Syntax(host: String): Boolean {
-        val parts = host.split('.')
-        return parts.size == 4 && parts.all { seg -> seg.isNotEmpty() && seg.all { it in '0'..'9' } }
+    override fun createSocket(host: String?, port: Int): Socket {
+        val rawSocket = openPinnedTcpSocket(port, localAddress = null, localPort = 0)
+        return wrapAndVerifyTlsSocket(rawSocket, port, autoClose = true)
+    }
+
+    override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket {
+        val rawSocket = openPinnedTcpSocket(port, localAddress = localHost, localPort = localPort)
+        return wrapAndVerifyTlsSocket(rawSocket, port, autoClose = true)
+    }
+
+    override fun createSocket(host: InetAddress?, port: Int): Socket {
+        val rawSocket = openPinnedTcpSocket(port, localAddress = null, localPort = 0)
+        return wrapAndVerifyTlsSocket(rawSocket, port, autoClose = true)
+    }
+
+    override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket {
+        val rawSocket = openPinnedTcpSocket(port, localAddress = localAddress, localPort = localPort)
+        return wrapAndVerifyTlsSocket(rawSocket, port, autoClose = true)
+    }
+
+    private fun openPinnedTcpSocket(port: Int, localAddress: InetAddress?, localPort: Int): Socket {
+        val raw = Socket()
+        try {
+            if (localAddress != null || localPort > 0) {
+                raw.bind(InetSocketAddress(localAddress, localPort))
+            }
+            raw.connect(InetSocketAddress(pinnedAddress, port), connectTimeoutMs.coerceAtLeast(1_000))
+            return raw
+        } catch (err: Throwable) {
+            runCatching { raw.close() }
+            throw err
+        }
+    }
+
+    private fun wrapAndVerifyTlsSocket(rawSocket: Socket, port: Int, autoClose: Boolean): Socket {
+        val cleanHost = AirGapNetworkController.stripIpv6Brackets(originalHost).trim()
+        val wrapped = try {
+            delegate.createSocket(rawSocket, cleanHost, port, autoClose)
+        } catch (err: Throwable) {
+            if (autoClose) runCatching { rawSocket.close() }
+            throw err
+        }
+        if (wrapped is SSLSocket) {
+            try {
+                if (isDnsHostnameForSni(cleanHost)) {
+                    val params: SSLParameters = wrapped.sslParameters
+                    params.serverNames = listOf(SNIHostName(cleanHost))
+                    wrapped.sslParameters = params
+                }
+                wrapped.startHandshake()
+                val verified = HttpsURLConnection.getDefaultHostnameVerifier().verify(cleanHost, wrapped.session)
+                if (!verified) {
+                    runCatching { wrapped.close() }
+                    throw SSLPeerUnverifiedException(
+                        "TLS X.509 certificate hostname verification failed for '$cleanHost'"
+                    )
+                }
+            } catch (err: Throwable) {
+                runCatching { wrapped.close() }
+                throw err
+            }
+        }
+        return wrapped
+    }
+
+    companion object {
+        fun isDnsHostnameForSni(host: String): Boolean {
+            val clean = AirGapNetworkController.stripIpv6Brackets(host).trim()
+            if (clean.isEmpty() || clean.contains(':')) return false
+            val parts = clean.split('.')
+            val isIpv4Literal = parts.size == 4 && parts.all { seg -> seg.isNotEmpty() && seg.all { it in '0'..'9' } }
+            return !isIpv4Literal
+        }
+
+        fun installOnConnection(
+            conn: HttpsURLConnection,
+            originalHost: String,
+            pinnedAddress: InetAddress,
+            allowedResolvedAddresses: List<InetAddress> = listOf(pinnedAddress),
+            connectTimeoutMs: Int = 10_000,
+            baseFactory: SSLSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
+        ) {
+            val cleanHost = AirGapNetworkController.stripIpv6Brackets(originalHost).trim()
+            conn.sslSocketFactory = PinnedInetAddressSslSocketFactory(
+                delegate = baseFactory,
+                originalHost = cleanHost,
+                pinnedAddress = pinnedAddress,
+                allowedResolvedAddresses = allowedResolvedAddresses.ifEmpty { listOf(pinnedAddress) },
+                connectTimeoutMs = connectTimeoutMs
+            )
+            val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+            conn.setHostnameVerifier { _, session ->
+                defaultVerifier.verify(cleanHost, session)
+            }
+        }
     }
 }
 
@@ -4437,6 +4590,11 @@ class AirGapNetworkController(
 
     val telemetrySnapshot: AirGapSocketTelemetry
         get() = stateLock.withLock { snapshotLocked() }
+
+    val hasCoreBridgeBound: Boolean
+        get() = stateLock.withLock { boundMeshBridge != null }
+
+    fun resolveDnsAddresses(host: String): Array<InetAddress> = dnsResolver(host)
 
     fun bindCoreBridge(
         bridge: MeshCoreBridge?,
@@ -4651,29 +4809,35 @@ class AirGapNetworkController(
             }
         }
 
-        val primaryIp = formatCanonicalIpLiteral(resolvedAddresses[0])
+        val primaryAddr = resolvedAddresses[0]
+        val primaryIp = formatCanonicalIpLiteral(primaryAddr)
         val pinnedHostLiteral = if (primaryIp.contains(':')) "[$primaryIp]" else primaryIp
-        val pinnedUri = URI(
+        // For HTTPS, NEVER replace the hostname in the URL with a raw IP literal (`P1 #5`);
+        // preserve `formattedOriginalHost` in the URL and pin TCP via PinnedInetAddressSslSocketFactory.
+        val urlHost = if (scheme == "https") formattedOriginalHost else pinnedHostLiteral
+        val targetUri = URI(
             scheme,
             null,
-            pinnedHostLiteral,
+            urlHost,
             uri.port,
             uri.rawPath?.ifEmpty { "/" } ?: "/",
             uri.rawQuery,
             null
         )
         return PinnedMeshEndpoint(
-            pinnedUrl = URL(pinnedUri.toASCIIString()),
+            pinnedUrl = URL(targetUri.toASCIIString()),
             originalHost = cleanHost,
             hostHeader = hostHeader,
-            resolvedIp = primaryIp
+            resolvedIp = primaryIp,
+            pinnedAddress = primaryAddr,
+            allResolvedAddresses = resolvedAddresses.toList()
         )
     }
 
     /**
      * Executes a sovereign mesh HTTP request (`POST /api/mesh/pair`, `GET /api/mesh/approvals`,
-     * `POST /api/mesh/approvals/{id}/decide`) pinned to the verified literal IP, with `0` redirects
-     * permitted, a strict `1 MiB` response cap, and automatic Hard-Lock cancellation.
+     * `POST /api/mesh/approvals/{id}/decide`) with `0` redirects permitted, TLS SNI preserved,
+     * single-source byte accounting, a strict `1 MiB` response cap, and automatic Hard-Lock cancellation.
      */
     suspend fun performMeshRequest(
         url: String,
@@ -4725,18 +4889,57 @@ class AirGapNetworkController(
                     conn.setRequestProperty(k, v)
                 }
 
-                if (conn is HttpsURLConnection) {
-                    val defaultFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
-                    conn.sslSocketFactory = SniPinnedSslSocketFactory(defaultFactory, pinned.originalHost)
-                    val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
-                    conn.setHostnameVerifier { _, session ->
-                        defaultVerifier.verify(pinned.originalHost, session)
-                    }
+                if (conn is HttpsURLConnection && pinned.pinnedAddress != null) {
+                    PinnedInetAddressSslSocketFactory.installOnConnection(
+                        conn = conn,
+                        originalHost = pinned.originalHost,
+                        pinnedAddress = pinned.pinnedAddress,
+                        allowedResolvedAddresses = pinned.allResolvedAddresses,
+                        connectTimeoutMs = connectTimeoutMs
+                    )
                 }
 
-                val headerEstimate = headers.entries.sumOf { it.key.length + it.value.length + 4 } +
-                    pinned.hostHeader.length + 64
-                val txBytes = (bodyBytes?.size ?: 0).toLong() + headerEstimate.toLong()
+                val headerEstimate = (
+                    headers.entries.sumOf { it.key.length + it.value.length + 4 } +
+                        pinned.hostHeader.length + 64
+                    ).toLong().coerceAtLeast(0L)
+                var estimatedHeaderTx = 0L
+                var measuredBodyTx = 0L
+                var outcomeEmitted = false
+
+                fun emitSingleSocketOutcome(
+                    statusCode: Int? = null,
+                    rxBytes: Long = 0L,
+                    blocked: Boolean = false,
+                    blockReason: String? = null,
+                    hardLockedFlag: Boolean = false
+                ) {
+                    if (outcomeEmitted) return
+                    outcomeEmitted = true
+                    val totalTx = estimatedHeaderTx + measuredBodyTx
+                    val basis = if (blocked && totalTx == 0L) {
+                        NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ZERO_BLOCKED
+                    } else {
+                        NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+                    }
+                    emitOutcome(
+                        NetworkSocketOutcome(
+                            purpose = purpose,
+                            url = url,
+                            resolvedIp = pinned.resolvedIp,
+                            method = method,
+                            statusCode = statusCode,
+                            txBytes = totalTx,
+                            rxBytes = rxBytes,
+                            blocked = blocked,
+                            blockReason = blockReason,
+                            hardLocked = hardLockedFlag,
+                            estimatedHeaderTxBytes = estimatedHeaderTx,
+                            measuredBodyTxBytes = measuredBodyTx,
+                            txAccountingBasis = basis
+                        )
+                    )
+                }
 
                 try {
                     if (bodyBytes != null) {
@@ -4747,6 +4950,8 @@ class AirGapNetworkController(
                             out.write(bodyBytes)
                             out.flush()
                         }
+                        estimatedHeaderTx = headerEstimate
+                        measuredBodyTx = bodyBytes.size.toLong()
                     }
 
                     if (taskHandle.cancelledByHardLock.get() || isHardLocked) {
@@ -4754,20 +4959,16 @@ class AirGapNetworkController(
                     }
 
                     val statusCode = conn.responseCode
-                    if (statusCode in 300..399) {
-                        emitOutcome(
-                            NetworkSocketOutcome(
-                                purpose = purpose,
-                                url = url,
-                                resolvedIp = pinned.resolvedIp,
-                                method = method,
-                                statusCode = statusCode,
-                                txBytes = txBytes,
-                                rxBytes = 0L,
-                                blocked = true,
-                                blockReason = "redirect_blocked_$statusCode",
-                                hardLocked = false
-                            )
+                    if (estimatedHeaderTx == 0L) {
+                        estimatedHeaderTx = headerEstimate
+                    }
+                    if (statusCode in 300..399 || !conn.getHeaderField("Location").isNullOrBlank()) {
+                        emitSingleSocketOutcome(
+                            statusCode = statusCode,
+                            rxBytes = 0L,
+                            blocked = true,
+                            blockReason = "redirect_blocked_$statusCode",
+                            hardLockedFlag = false
                         )
                         bumpBlockedCounter()
                         throw AirGapNetworkException.RedirectBlocked(statusCode)
@@ -4775,19 +4976,12 @@ class AirGapNetworkController(
 
                     val contentLen = conn.contentLengthLong
                     if (contentLen > effectiveCap.toLong()) {
-                        emitOutcome(
-                            NetworkSocketOutcome(
-                                purpose = purpose,
-                                url = url,
-                                resolvedIp = pinned.resolvedIp,
-                                method = method,
-                                statusCode = statusCode,
-                                txBytes = txBytes,
-                                rxBytes = 0L,
-                                blocked = true,
-                                blockReason = "mesh_response_exceeded_1mib_cap",
-                                hardLocked = false
-                            )
+                        emitSingleSocketOutcome(
+                            statusCode = statusCode,
+                            rxBytes = 0L,
+                            blocked = true,
+                            blockReason = "mesh_response_exceeded_1mib_cap",
+                            hardLockedFlag = false
                         )
                         bumpBlockedCounter()
                         throw AirGapNetworkException.ResponseTooLarge(effectiveCap)
@@ -4806,19 +5000,12 @@ class AirGapNetworkController(
                                 if (n < 0) break
                                 if (n == 0) continue
                                 if (outBuf.size() + n > effectiveCap) {
-                                    emitOutcome(
-                                        NetworkSocketOutcome(
-                                            purpose = purpose,
-                                            url = url,
-                                            resolvedIp = pinned.resolvedIp,
-                                            method = method,
-                                            statusCode = statusCode,
-                                            txBytes = txBytes,
-                                            rxBytes = outBuf.size().toLong(),
-                                            blocked = true,
-                                            blockReason = "mesh_response_exceeded_1mib_cap",
-                                            hardLocked = false
-                                        )
+                                    emitSingleSocketOutcome(
+                                        statusCode = statusCode,
+                                        rxBytes = outBuf.size().toLong(),
+                                        blocked = true,
+                                        blockReason = "mesh_response_exceeded_1mib_cap",
+                                        hardLockedFlag = false
                                     )
                                     bumpBlockedCounter()
                                     throw AirGapNetworkException.ResponseTooLarge(effectiveCap)
@@ -4840,18 +5027,12 @@ class AirGapNetworkController(
                         }
                     }
 
-                    emitOutcome(
-                        NetworkSocketOutcome(
-                            purpose = purpose,
-                            url = url,
-                            resolvedIp = pinned.resolvedIp,
-                            method = method,
-                            statusCode = statusCode,
-                            txBytes = txBytes,
-                            rxBytes = responseBytes.size.toLong(),
-                            blocked = false,
-                            hardLocked = false
-                        )
+                    val totalTx = estimatedHeaderTx + measuredBodyTx
+                    emitSingleSocketOutcome(
+                        statusCode = statusCode,
+                        rxBytes = responseBytes.size.toLong(),
+                        blocked = false,
+                        hardLockedFlag = false
                     )
 
                     AirGapHttpResponse(
@@ -4859,39 +5040,25 @@ class AirGapNetworkController(
                         headers = respHeaders,
                         bodyBytes = responseBytes,
                         resolvedIp = pinned.resolvedIp,
-                        txBytes = txBytes,
+                        txBytes = totalTx,
                         rxBytes = responseBytes.size.toLong()
                     )
                 } catch (err: Throwable) {
                     if (taskHandle.cancelledByHardLock.get() || isHardLocked || err is AirGapNetworkException.CancelledByHardLock) {
-                        emitOutcome(
-                            NetworkSocketOutcome(
-                                purpose = purpose,
-                                url = url,
-                                resolvedIp = pinned.resolvedIp,
-                                method = method,
-                                txBytes = txBytes,
-                                rxBytes = 0L,
-                                blocked = true,
-                                blockReason = "cancelled_by_hard_lock",
-                                hardLocked = true
-                            )
+                        emitSingleSocketOutcome(
+                            rxBytes = 0L,
+                            blocked = true,
+                            blockReason = "cancelled_by_hard_lock",
+                            hardLockedFlag = true
                         )
                         throw AirGapNetworkException.CancelledByHardLock()
                     }
                     if (err !is AirGapNetworkException) {
-                        emitOutcome(
-                            NetworkSocketOutcome(
-                                purpose = purpose,
-                                url = url,
-                                resolvedIp = pinned.resolvedIp,
-                                method = method,
-                                txBytes = txBytes,
-                                rxBytes = 0L,
-                                blocked = false,
-                                blockReason = err.message ?: "socket_io_error",
-                                hardLocked = false
-                            )
+                        emitSingleSocketOutcome(
+                            rxBytes = 0L,
+                            blocked = false,
+                            blockReason = err.message ?: "socket_io_error",
+                            hardLockedFlag = false
                         )
                     }
                     throw err
@@ -4905,8 +5072,14 @@ class AirGapNetworkController(
     }
 
     /**
-     * Streams a pinned HTTPS HuggingFace `.gguf` download with HTTP Range resume, `0` redirects
-     * allowed when unpinned/disallowed, and immediate disconnection + quiescence when Air-Gap Hard Lock turns ON (`P0 #4`).
+     * Streams a pinned HTTPS HuggingFace `.gguf` download (`P0 #3` & `P0 #4`):
+     * - Manual redirect loop (`instanceFollowRedirects = false`, `maxHops = 3`) over HTTPS only (`301`/`302`/`303`/`307`/`308`)
+     * - Validates every hop's `Location` URL is `https://` on an allowlisted HF host (`huggingface.co`, `*.hf.co`, `*.huggingface.co`, `cas-bridge.xethub.hf.co`)
+     * - Strips auth/cookie headers across host transitions
+     * - Re-verifies Air-Gap Hard Lock is NOT active before opening each hop
+     * - Validates all DNS-resolved `InetAddress`es on every hop are global unicast (rejecting loopback, RFC-1918, link-local, multicast, CGNAT, ULA)
+     * - Preserves original hostname in `HttpsURLConnection` with [PinnedInetAddressSslSocketFactory] so TLS SNI + X.509 hostname verification succeed
+     * - Enforces exact pinned [expectedSizeBytes] ceiling while streaming to `.part` (aborting & deleting `.part` immediately on oversize or length mismatch).
      */
     suspend fun downloadPinnedModelToFile(
         modelId: String,
@@ -4914,6 +5087,9 @@ class AirGapNetworkController(
         partFile: File,
         fallbackApproxBytes: Long,
         allowControlledHuggingFaceCdnRedirect: Boolean = false,
+        expectedSizeBytes: Long = 0L,
+        requestHeaders: Map<String, String> = emptyMap(),
+        maxHops: Int = MAX_HUGGING_FACE_REDIRECT_HOPS,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ) {
         val currentJob = currentCoroutineContext()[Job]
@@ -4932,66 +5108,165 @@ class AirGapNetworkController(
             job = currentJob
         )
         var rxThisSession = 0L
+        var estimatedHeaderTx = 0L
+        var outcomeEmitted = false
+        var lastResolvedIp: String? = null
+
+        fun emitSingleDownloadOutcome(
+            urlForOutcome: String = downloadUrl,
+            statusCode: Int? = null,
+            blocked: Boolean = false,
+            blockReason: String? = null,
+            hardLockedFlag: Boolean = false
+        ) {
+            if (outcomeEmitted) return
+            outcomeEmitted = true
+            val basis = if (blocked && estimatedHeaderTx == 0L) {
+                NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ZERO_BLOCKED
+            } else {
+                NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+            }
+            emitOutcome(
+                NetworkSocketOutcome(
+                    purpose = "verified_model_download",
+                    url = urlForOutcome,
+                    resolvedIp = lastResolvedIp,
+                    method = "GET",
+                    statusCode = statusCode,
+                    txBytes = estimatedHeaderTx,
+                    rxBytes = rxThisSession,
+                    blocked = blocked,
+                    blockReason = blockReason,
+                    hardLocked = hardLockedFlag,
+                    estimatedHeaderTxBytes = estimatedHeaderTx,
+                    measuredBodyTxBytes = 0L,
+                    txAccountingBasis = basis
+                )
+            )
+        }
+
         try {
             withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
+                if (expectedSizeBytes > 0L && partFile.exists() && partFile.length() > expectedSizeBytes) {
+                    runCatching { partFile.delete() }
+                }
                 val existingBytes = if (partFile.exists()) partFile.length() else 0L
                 var currentTargetUrl = URL(downloadUrl)
+                var activeHeaders = requestHeaders.toMap()
                 var hops = 0
+                val effectiveMaxHops = maxHops.coerceIn(0, MAX_HUGGING_FACE_REDIRECT_HOPS)
                 var conn: HttpURLConnection? = null
                 try {
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         if (taskHandle.cancelledByHardLock.get() || isHardLocked) {
                             throw AirGapNetworkException.CancelledByHardLock()
                         }
+                        val hopHost = stripIpv6Brackets(currentTargetUrl.host ?: "").trim()
+                        if (hopHost.isEmpty() || !isAllowedHuggingFaceRedirectHost(hopHost)) {
+                            bumpBlockedCounter()
+                            emitSingleDownloadOutcome(
+                                urlForOutcome = currentTargetUrl.toString(),
+                                blocked = true,
+                                blockReason = "untrusted_redirect_host"
+                            )
+                            throw AirGapNetworkException.InvalidEndpointUrl(
+                                currentTargetUrl.toString(),
+                                "Host '$hopHost' is not an allowlisted Hugging Face download host"
+                            )
+                        }
+                        val resolvedHopAddresses = try {
+                            validateAllResolvedGlobalUnicastOrThrow(hopHost) { h -> dnsResolver(h) }
+                        } catch (err: AirGapNetworkException) {
+                            bumpBlockedCounter()
+                            emitSingleDownloadOutcome(
+                                urlForOutcome = currentTargetUrl.toString(),
+                                blocked = true,
+                                blockReason = err.message ?: "disallowed_wan_dns"
+                            )
+                            throw err
+                        }
+                        lastResolvedIp = formatCanonicalIpLiteral(resolvedHopAddresses.first())
+
+                        if (taskHandle.cancelledByHardLock.get() || isHardLocked) {
+                            throw AirGapNetworkException.CancelledByHardLock()
+                        }
+
                         val opened = connectionOpener(currentTargetUrl)
                         conn = opened
                         taskHandle.attachConnection(opened)
                         opened.instanceFollowRedirects = false
                         opened.connectTimeout = 15_000
                         opened.readTimeout = 30_000
+                        opened.useCaches = false
                         opened.requestMethod = "GET"
                         opened.setRequestProperty("User-Agent", "SelfwareSubstrateAndroid/1.0")
+                        for ((k, v) in activeHeaders) {
+                            opened.setRequestProperty(k, v)
+                        }
                         if (existingBytes > 0L) {
                             opened.setRequestProperty("Range", "bytes=$existingBytes-")
                         }
+                        if (opened is HttpsURLConnection) {
+                            PinnedInetAddressSslSocketFactory.installOnConnection(
+                                conn = opened,
+                                originalHost = hopHost,
+                                pinnedAddress = resolvedHopAddresses.first(),
+                                allowedResolvedAddresses = resolvedHopAddresses,
+                                connectTimeoutMs = 15_000
+                            )
+                        }
 
                         val code = opened.responseCode
+                        estimatedHeaderTx += 256L
                         if (code in 300..399) {
                             val location = opened.getHeaderField("Location")
                             ManagedTaskHandle.disconnectQuietly(opened)
-                            if (!allowControlledHuggingFaceCdnRedirect || location.isNullOrBlank() || hops >= 2) {
+                            conn = null
+                            if (!allowControlledHuggingFaceCdnRedirect ||
+                                code !in VALIDATED_HF_REDIRECT_STATUS_CODES ||
+                                location.isNullOrBlank() ||
+                                hops >= effectiveMaxHops
+                            ) {
                                 bumpBlockedCounter()
-                                emitOutcome(
-                                    NetworkSocketOutcome(
-                                        purpose = "verified_model_download",
-                                        url = downloadUrl,
-                                        method = "GET",
-                                        statusCode = code,
-                                        blocked = true,
-                                        blockReason = "redirect_blocked_$code",
-                                        hardLocked = false
-                                    )
+                                emitSingleDownloadOutcome(
+                                    urlForOutcome = currentTargetUrl.toString(),
+                                    statusCode = code,
+                                    blocked = true,
+                                    blockReason = "redirect_blocked_$code"
                                 )
                                 throw AirGapNetworkException.RedirectBlocked(code)
                             }
-                            val resolvedRedirect = currentTargetUrl.toURI().resolve(location).toString()
+                            val resolvedRedirect = try {
+                                currentTargetUrl.toURI().resolve(location.trim()).toString()
+                            } catch (err: Exception) {
+                                bumpBlockedCounter()
+                                emitSingleDownloadOutcome(
+                                    urlForOutcome = location,
+                                    statusCode = code,
+                                    blocked = true,
+                                    blockReason = "malformed_redirect_location"
+                                )
+                                throw AirGapNetworkException.RedirectBlocked(code)
+                            }
                             if (!isAllowedHuggingFaceCdnRedirectUrl(resolvedRedirect)) {
                                 bumpBlockedCounter()
-                                emitOutcome(
-                                    NetworkSocketOutcome(
-                                        purpose = "verified_model_download",
-                                        url = resolvedRedirect,
-                                        method = "GET",
-                                        statusCode = code,
-                                        blocked = true,
-                                        blockReason = "untrusted_redirect_host",
-                                        hardLocked = false
-                                    )
+                                emitSingleDownloadOutcome(
+                                    urlForOutcome = resolvedRedirect,
+                                    statusCode = code,
+                                    blocked = true,
+                                    blockReason = "untrusted_redirect_host"
                                 )
                                 throw AirGapNetworkException.RedirectBlocked(code)
                             }
-                            currentTargetUrl = URL(resolvedRedirect)
+                            val nextUrl = URL(resolvedRedirect)
+                            activeHeaders = sanitizeHeadersAcrossHostTransition(
+                                headers = activeHeaders,
+                                previousHost = hopHost,
+                                nextHost = nextUrl.host.orEmpty()
+                            )
+                            currentTargetUrl = nextUrl
                             hops += 1
                             continue
                         }
@@ -5009,8 +5284,26 @@ class AirGapNetworkController(
                     }
 
                     if (code != 416) {
-                        val contentLen = activeConn.contentLengthLong.takeIf { it > 0L } ?: fallbackApproxBytes
-                        val totalBytes = if (append) existingBytes + contentLen else contentLen
+                        val rawContentLen = activeConn.contentLengthLong
+                        if (expectedSizeBytes > 0L && rawContentLen > 0L) {
+                            val projectedTotal = if (append) existingBytes + rawContentLen else rawContentLen
+                            if (projectedTotal != expectedSizeBytes) {
+                                runCatching { partFile.delete() }
+                                throw IOException(
+                                    "Pinned model size mismatch: HTTP Content-Length projected $projectedTotal B != expectedSizeBytes $expectedSizeBytes B"
+                                )
+                            }
+                        }
+                        val contentLen = rawContentLen.takeIf { it > 0L }
+                            ?: expectedSizeBytes.takeIf { it > 0L }
+                            ?: fallbackApproxBytes
+                        val totalBytes = if (expectedSizeBytes > 0L) {
+                            expectedSizeBytes
+                        } else if (append) {
+                            existingBytes + contentLen
+                        } else {
+                            contentLen
+                        }
                         var written = if (append) existingBytes else 0L
                         onProgress(written, totalBytes)
 
@@ -5025,6 +5318,13 @@ class AirGapNetworkController(
                                     val n = input.read(buf)
                                     if (n < 0) break
                                     if (n == 0) continue
+                                    if (expectedSizeBytes > 0L && written + n > expectedSizeBytes) {
+                                        out.close()
+                                        runCatching { partFile.delete() }
+                                        throw IOException(
+                                            "Model download exceeded pinned expectedSizeBytes ($expectedSizeBytes B); aborted and deleted .part"
+                                        )
+                                    }
                                     out.write(buf, 0, n)
                                     written += n
                                     rxThisSession += n
@@ -5035,32 +5335,36 @@ class AirGapNetworkController(
                         }
                     }
 
-                    emitOutcome(
-                        NetworkSocketOutcome(
-                            purpose = "verified_model_download",
-                            url = downloadUrl,
-                            method = "GET",
-                            statusCode = code,
-                            txBytes = 256L,
-                            rxBytes = rxThisSession,
-                            blocked = false,
-                            hardLocked = false
-                        )
+                    if (expectedSizeBytes > 0L) {
+                        val finalPartLength = if (partFile.exists()) partFile.length() else -1L
+                        if (finalPartLength != expectedSizeBytes) {
+                            runCatching { partFile.delete() }
+                            throw IOException(
+                                "Final .part size ($finalPartLength B) != pinned expectedSizeBytes ($expectedSizeBytes B); deleted .part"
+                            )
+                        }
+                    }
+
+                    emitSingleDownloadOutcome(
+                        statusCode = code,
+                        blocked = false,
+                        hardLockedFlag = false
                     )
                 } catch (err: Throwable) {
                     if (taskHandle.cancelledByHardLock.get() || isHardLocked || err is AirGapNetworkException.CancelledByHardLock) {
-                        emitOutcome(
-                            NetworkSocketOutcome(
-                                purpose = "verified_model_download",
-                                url = downloadUrl,
-                                method = "GET",
-                                rxBytes = rxThisSession,
-                                blocked = true,
-                                blockReason = "cancelled_by_hard_lock",
-                                hardLocked = true
-                            )
+                        emitSingleDownloadOutcome(
+                            blocked = true,
+                            blockReason = "cancelled_by_hard_lock",
+                            hardLockedFlag = true
                         )
                         throw AirGapNetworkException.CancelledByHardLock()
+                    }
+                    if (!outcomeEmitted && err !is AirGapNetworkException) {
+                        emitSingleDownloadOutcome(
+                            blocked = false,
+                            blockReason = err.message ?: "download_io_error",
+                            hardLockedFlag = false
+                        )
                     }
                     throw err
                 } finally {
@@ -5143,6 +5447,17 @@ class AirGapNetworkController(
     companion object {
         const val MAX_MESH_RESPONSE_BYTES: Int = 1_048_576
         const val PINNED_HUGGING_FACE_HOST: String = "huggingface.co"
+        const val PINNED_HF_XETHUB_BRIDGE_HOST: String = "cas-bridge.xethub.hf.co"
+        const val MAX_HUGGING_FACE_REDIRECT_HOPS: Int = 3
+        val VALIDATED_HF_REDIRECT_STATUS_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
+        private val SENSITIVE_CROSS_HOST_HEADERS: Set<String> = setOf(
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "cookie2",
+            "x-api-key",
+            "x-hf-token"
+        )
 
         /** Process-wide shared controller coordinating ModelManager downloads, ControlPlane mesh requests, and PrivacyLedger Hard Lock. */
         val shared: AirGapNetworkController = AirGapNetworkController(initiallyHardLocked = true)
@@ -5160,20 +5475,133 @@ class AirGapNetworkController(
             val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
             if (!uri.scheme.equals("https", ignoreCase = true)) return false
             if (uri.rawUserInfo != null || uri.userInfo != null) return false
+            if (uri.rawFragment != null) return false
             val host = uri.host?.lowercase(Locale.US) ?: return false
             if (host != PINNED_HUGGING_FACE_HOST) return false
             val path = uri.rawPath ?: return false
             return path.endsWith(".gguf") && !path.contains("..")
         }
 
-        private fun isAllowedHuggingFaceCdnRedirectUrl(rawUrl: String): Boolean {
+        fun isAllowedHuggingFaceRedirectHost(rawHost: String): Boolean {
+            val host = stripIpv6Brackets(rawHost).trim().lowercase(Locale.US)
+            if (host.isEmpty() || host.startsWith(".") || host.endsWith(".") || host.contains("..")) {
+                return false
+            }
+            if (parseStrictIpLiteralOrNull(host) != null || looksLikeNonCanonicalNumericHost(host)) {
+                return false
+            }
+            return host == PINNED_HUGGING_FACE_HOST ||
+                host == PINNED_HF_XETHUB_BRIDGE_HOST ||
+                (host.endsWith(".huggingface.co") && host.length > ".huggingface.co".length) ||
+                (host.endsWith(".hf.co") && host.length > ".hf.co".length)
+        }
+
+        fun isAllowedHuggingFaceCdnRedirectUrl(rawUrl: String): Boolean {
             val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
             if (!uri.scheme.equals("https", ignoreCase = true)) return false
             if (uri.rawUserInfo != null || uri.userInfo != null) return false
+            if (uri.rawFragment != null) return false
+            if (uri.port == 0 || uri.port > 65535) return false
             val host = uri.host?.lowercase(Locale.US) ?: return false
-            return host == PINNED_HUGGING_FACE_HOST ||
-                host.endsWith(".huggingface.co") ||
-                host.endsWith(".hf.co")
+            if (!isAllowedHuggingFaceRedirectHost(host)) return false
+            val path = uri.rawPath ?: return false
+            return !path.contains("..")
+        }
+
+        fun sanitizeHeadersAcrossHostTransition(
+            headers: Map<String, String>,
+            previousHost: String,
+            nextHost: String
+        ): Map<String, String> {
+            val cleanPrev = stripIpv6Brackets(previousHost).trim().lowercase(Locale.US)
+            val cleanNext = stripIpv6Brackets(nextHost).trim().lowercase(Locale.US)
+            if (cleanPrev == cleanNext) return headers
+            return headers.filterKeys { key ->
+                key.trim().lowercase(Locale.US) !in SENSITIVE_CROSS_HOST_HEADERS
+            }
+        }
+
+        /**
+         * Verifies an [InetAddress] is a public global unicast WAN address for Hugging Face CDN hops (`P0 #3`),
+         * rejecting loopback, RFC-1918 site-local, link-local / cloud IMDS, multicast, broadcast,
+         * CGNAT `100.64.0.0/10`, and IPv6 ULA `fc00::/7`.
+         */
+        fun isGlobalUnicastWanAddress(address: InetAddress): Boolean {
+            if (address.isAnyLocalAddress ||
+                address.isLoopbackAddress ||
+                address.isLinkLocalAddress ||
+                address.isSiteLocalAddress ||
+                address.isMulticastAddress
+            ) {
+                return false
+            }
+            val bytes = address.address ?: return false
+            return when (bytes.size) {
+                4 -> isGlobalUnicastIpv4Octets(
+                    bytes[0].toInt() and 0xFF,
+                    bytes[1].toInt() and 0xFF,
+                    bytes[2].toInt() and 0xFF,
+                    bytes[3].toInt() and 0xFF
+                )
+                16 -> isGlobalUnicastIpv6Bytes(bytes)
+                else -> false
+            }
+        }
+
+        private fun isGlobalUnicastIpv4Octets(a: Int, b: Int, c: Int, d: Int): Boolean {
+            if (a !in 1..223) return false // blocks 0.0.0.0/8, 224.0.0.0/4 multicast, 240.0.0.0/4 reserved/broadcast
+            if (a == 10) return false // RFC-1918 10.0.0.0/8
+            if (a == 100 && b in 64..127) return false // CGNAT 100.64.0.0/10 (incl. Tailscale & 100.100.100.200 IMDS)
+            if (a == 127) return false // Loopback 127.0.0.0/8
+            if (a == 169 && b == 254) return false // Link-local & cloud IMDS 169.254.0.0/16
+            if (a == 172 && b in 16..31) return false // RFC-1918 172.16.0.0/12
+            if (a == 192 && b == 0 && c == 0) return false // IETF protocol assignments 192.0.0.0/24
+            if (a == 192 && b == 168) return false // RFC-1918 192.168.0.0/16
+            if (a == 255 && b == 255 && c == 255 && d == 255) return false
+            return true
+        }
+
+        private fun isGlobalUnicastIpv6Bytes(bytes: ByteArray): Boolean {
+            if (bytes.size != 16) return false
+            val u = IntArray(16) { bytes[it].toInt() and 0xFF }
+            if (u.all { it == 0 }) return false // ::
+            if ((0 until 15).all { u[it] == 0 } && u[15] == 1) return false // ::1
+            if (u[0] == 0xFF) return false // multicast ff00::/8
+            if ((u[0] and 0xFE) == 0xFC) return false // ULA fc00::/7 (incl. fd00:ec2::254)
+            if (u[0] == 0xFE && (u[1] and 0xC0) == 0x80) return false // link-local fe80::/10
+            if (u[0] == 0xFE && (u[1] and 0xC0) == 0xC0) return false // site-local fec0::/10
+            // IPv4-mapped ::ffff:a.b.c.d
+            if ((0 until 10).all { u[it] == 0 } && u[10] == 0xFF && u[11] == 0xFF) {
+                return isGlobalUnicastIpv4Octets(u[12], u[13], u[14], u[15])
+            }
+            // Reject deprecated IPv4-compatible ::a.b.c.d
+            if ((0 until 12).all { u[it] == 0 }) return false
+            // Global unicast 2000::/3
+            return (u[0] and 0xE0) == 0x20
+        }
+
+        fun validateAllResolvedGlobalUnicastOrThrow(
+            host: String,
+            resolver: (String) -> Array<InetAddress>
+        ): List<InetAddress> {
+            val cleanHost = stripIpv6Brackets(host).trim()
+            if (cleanHost.isEmpty() || parseStrictIpLiteralOrNull(cleanHost) != null || looksLikeNonCanonicalNumericHost(cleanHost)) {
+                throw AirGapNetworkException.DisallowedResolvedIp(cleanHost, cleanHost)
+            }
+            val resolved = try {
+                resolver(cleanHost)
+            } catch (err: Exception) {
+                throw AirGapNetworkException.DnsResolutionBlocked(cleanHost, err.message ?: "Resolution failed")
+            }
+            if (resolved.isEmpty()) {
+                throw AirGapNetworkException.DnsResolutionBlocked(cleanHost, "Zero IPv4/IPv6 addresses returned")
+            }
+            for (addr in resolved) {
+                if (!isGlobalUnicastWanAddress(addr)) {
+                    throw AirGapNetworkException.DisallowedResolvedIp(cleanHost, formatCanonicalIpLiteral(addr))
+                }
+            }
+            return resolved.toList()
         }
 
         /**
@@ -5320,6 +5748,19 @@ class AirGapNetworkController(
 // P0 #2 & P0 #3 — Real Desktop DeviceMeshHub HTTP Client & Transactional Approvals
 // ============================================================================
 
+/** Pending QR-pinned LAN pairing session carrying the QR-pinned `desktopPubkeyHex` (`P1 #5`). */
+data class QrPinnedPendingMeshSession(
+    val pairingUri: String,
+    val endpoint: String,
+    val deviceId: String,
+    val desktopPubkeyHex: String,
+    val desktopFingerprintPrefixHex: String? = null,
+    val stagedAtMs: Long = System.currentTimeMillis()
+) {
+    val hasValidPinnedDesktopPubkey: Boolean
+        get() = endpoint.isNotBlank() && MeshWireValidator.isValidHex(desktopPubkeyHex, 32)
+}
+
 data class PairedMeshSession(
     val endpoint: String,
     val deviceId: String,
@@ -5333,8 +5774,16 @@ data class PairedMeshSession(
     val p256PublicKeyX963Hex: String,
     val p256PublicKeyDerHex: String,
     val attestationChainDerBase64: List<String>,
-    val pairedAtMs: Long = System.currentTimeMillis()
-)
+    val pairedAtMs: Long = System.currentTimeMillis(),
+    val qrPinnedDesktopPubkeyHex: String = desktopPublicKeyHex
+) {
+    val hasQrPinnedDesktopPubkey: Boolean
+        get() = endpoint.isNotBlank() &&
+            MeshWireValidator.isValidHex(desktopPublicKeyHex, 32) &&
+            MeshWireValidator.isValidHex(qrPinnedDesktopPubkeyHex, 32) &&
+            desktopPublicKeyHex.equals(qrPinnedDesktopPubkeyHex, ignoreCase = true) &&
+            MeshWireValidator.isValidHex(desktopSignatureHex, 64)
+}
 
 data class HardwareBiometricSignedAssertion(
     val provenance: StrongBoxKeystoreManager.KeyProvenance,
@@ -5357,6 +5806,21 @@ interface MeshBiometricHardwareProvider {
         deviceId: String,
         attestationChallenge: ByteArray
     ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial
+
+    suspend fun enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+        deviceId: String,
+        challengeNonceHex: String
+    ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial {
+        val challengeSha256 = StrongBoxKeystoreManager.computeHardwareAttestationChallengeSha256(
+            deviceId = deviceId,
+            platform = "android",
+            challengeNonceHex = challengeNonceHex
+        )
+        return enrollOrLoadHardwareBiometricKey(
+            deviceId = deviceId,
+            attestationChallenge = challengeSha256
+        )
+    }
 
     suspend fun signApprovalAssertion(
         transcriptUtf8: String,
@@ -5399,21 +5863,89 @@ class DeviceMeshHubClient(
     private val coreBridge: MeshCoreBridge,
     private val networkController: AirGapNetworkController,
     private val biometricProvider: MeshBiometricHardwareProvider,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val challengeNonceGenerator: () -> String = { generateFreshChallengeNonceHex() }
 ) {
+    @Volatile
+    var pendingQrSession: QrPinnedPendingMeshSession? = null
+        private set
+
     @Volatile
     var activePairedSession: PairedMeshSession? = null
         private set
 
     fun clearPairedSession() {
+        pendingQrSession = null
         activePairedSession = null
     }
 
     /**
+     * Stages a QR-pinned pending session from a `selfware://mesh/pair?...&pk=<64-hex>` QR URI (`P1 #5`).
+     * Refuses bare HTTP endpoints or pairing URIs without a valid 32-byte `desktopPubkeyHex`.
+     */
+    fun stageQrPinnedPendingSession(
+        pairingUri: String,
+        deviceId: String
+    ): QrPinnedPendingMeshSession {
+        val staged = parseQrPinnedPendingSessionOrThrow(
+            pairingUri = pairingUri,
+            deviceId = deviceId,
+            stagedAtMs = clockMs()
+        )
+        pendingQrSession = staged
+        return staged
+    }
+
+    /**
+     * Verifies a desktop `POST /api/mesh/pair` ack strictly against the active QR-pinned pending
+     * session's `desktopPubkeyHex` (`P1 #5`). Refuses any pairing ack when no QR-pinned pending
+     * session exists or if `desktop_public_key_hex` diverges from the QR-pinned key.
+     */
+    fun verifyDesktopPairingAck(
+        ackJson: String,
+        expectedHandshake: MeshPairHandshakeBundle
+    ): MeshPairServerAck {
+        val pending = pendingQrSession
+        if (pending == null || !pending.hasValidPinnedDesktopPubkey) {
+            throw IllegalStateException(
+                "Refusing desktop pairing ack: no active QR-pinned pending session with pinned desktopPubkeyHex"
+            )
+        }
+        if (expectedHandshake.desktopPublicKeyHex.isNotBlank() &&
+            !expectedHandshake.desktopPublicKeyHex.equals(pending.desktopPubkeyHex, ignoreCase = true)
+        ) {
+            throw IllegalStateException(
+                "Refusing desktop pairing ack: handshake desktop_public_key_hex diverged from QR-pinned desktopPubkeyHex"
+            )
+        }
+        val verifiedAck = SelfwareJsonParser.parseAndVerifyMeshPairServerAck(
+            json = ackJson,
+            expectedHandshake = expectedHandshake,
+            requireJcaSignatureIfNoNative = !SelfwareCoreJni.isLoaded
+        )
+        if (!verifiedAck.desktopPublicKeyHex.equals(pending.desktopPubkeyHex, ignoreCase = true)) {
+            throw IllegalStateException(
+                "Refusing desktop pairing ack: desktop_public_key_hex '${verifiedAck.desktopPublicKeyHex}' != QR-pinned '${pending.desktopPubkeyHex}'"
+            )
+        }
+        if (!pending.desktopFingerprintPrefixHex.isNullOrBlank() &&
+            verifiedAck.desktopFingerprintHex.isNotBlank() &&
+            !verifiedAck.desktopFingerprintHex.lowercase(Locale.US)
+                .startsWith(pending.desktopFingerprintPrefixHex.lowercase(Locale.US))
+        ) {
+            throw IllegalStateException(
+                "Refusing desktop pairing ack: desktop_fingerprint_hex did not match QR-pinned fingerprint prefix"
+            )
+        }
+        return verifiedAck
+    }
+
+    /**
      * Executes `POST {endpoint}/api/mesh/pair` with a hardware-backed StrongBox/TEE EC P-256
-     * biometric key + X.509 attestation chain, verifies HTTP `200`, `status == "paired"`,
-     * `cloud_bytes_sent == 0`, and `desktop_signature_hex`, records the verified ack via
-     * `recordNetworkOutcome`, and ONLY THEN commits [activePairedSession] (`P0 #2`).
+     * biometric key + locally validated X.509 attestation chain (`P0 #1`), requires a QR-pinned
+     * pending session (`P1 #5`), verifies HTTP `200`, `status == "paired"`, `cloud_bytes_sent == 0`,
+     * and `desktop_signature_hex`, records the verified ack via `recordNetworkOutcome`, and ONLY
+     * THEN commits [activePairedSession] (`P0 #2`).
      */
     suspend fun pairWithDesktop(
         pairingUri: String,
@@ -5424,101 +5956,129 @@ class DeviceMeshHubClient(
         if (networkController.isHardLocked) {
             throw AirGapNetworkException.HardLockEngaged()
         }
-        val tsMs = clockMs()
-        val challengeBytes = "selfware-android-p256-attest:v1:${deviceId.trim()}:$tsMs"
-            .toByteArray(StandardCharsets.UTF_8)
-        val bioKey = biometricProvider.enrollOrLoadHardwareBiometricKey(
-            deviceId = deviceId.trim(),
-            attestationChallenge = challengeBytes
-        )
-        StrongBoxKeystoreManager.requireHardwareApprovalProvenance(bioKey.provenance)
-        check(bioKey.attestationChainDerBase64.isNotEmpty()) {
-            "Hardware X.509 key attestation certificate chain is missing; refusing LAN pairing"
-        }
-
-        val handshake = coreBridge.pairLanNode(
+        val cleanDeviceId = deviceId.trim()
+        val stagedQr = stageQrPinnedPendingSession(
             pairingUri = pairingUri.trim(),
-            deviceId = deviceId.trim(),
-            deviceName = deviceName,
-            platform = platform,
-            timestampMs = tsMs,
-            biometricKeyMaterial = bioKey
+            deviceId = cleanDeviceId
         )
-        val pairUrl = handshake.pairUrl.ifBlank { "${handshake.endpoint.trimEnd('/')}/api/mesh/pair" }
-        val httpResp = networkController.performMeshRequest(
-            url = pairUrl,
-            method = "POST",
-            bodyUtf8 = handshake.requestBodyJson,
-            purpose = "mesh_lan_pair"
-        )
-        if (httpResp.statusCode != 200) {
-            val errDetail = runCatching {
-                val errObj = JSONObject(httpResp.bodyUtf8)
-                errObj.optString("detail").ifBlank { errObj.optString("error") }
-            }.getOrDefault("")
-            throw IllegalStateException(
-                if (errDetail.isNotBlank()) {
-                    "Desktop rejected pairing (HTTP ${httpResp.statusCode}): $errDetail"
-                } else {
-                    "Desktop rejected pairing (HTTP ${httpResp.statusCode})"
-                }
+        try {
+            val tsMs = clockMs()
+            val challengeNonceHex = challengeNonceGenerator().trim().lowercase(Locale.US)
+            val bioKey = biometricProvider.enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+                deviceId = cleanDeviceId,
+                challengeNonceHex = challengeNonceHex
             )
-        }
+            StrongBoxKeystoreManager.requireHardwareApprovalProvenance(
+                provenance = bioKey.provenance,
+                userAuthEnforcedByHardware = bioKey.userAuthEnforcedByHardware,
+                attestationChainSize = bioKey.x509ChainDerHex.size,
+                attestationSecurityLevel = bioKey.attestationSecurityLevel
+            )
+            check(bioKey.x509ChainDerHex.size >= 2) {
+                "Hardware X.509 key attestation certificate chain requires >= 2 certificates; refusing LAN pairing"
+            }
+            val effectiveChallengeNonce = bioKey.challengeNonceHex.ifBlank { challengeNonceHex }
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = bioKey.x509ChainDerHex,
+                expectedEnrolledP256UncompressedHex = bioKey.publicKeySec1UncompressedHex,
+                deviceId = cleanDeviceId,
+                challengeNonceHex = effectiveChallengeNonce,
+                biometricEnrollmentSignatureHex = bioKey.biometricEnrollmentSignatureHex,
+                requireEnrollmentSignature = true
+            )
 
-        val verifiedAck = SelfwareJsonParser.parseAndVerifyMeshPairServerAck(
-            json = httpResp.bodyUtf8,
-            expectedHandshake = handshake,
-            requireJcaSignatureIfNoNative = !SelfwareCoreJni.isLoaded
-        )
-
-        // Record verified desktop pairing signature into Rust PrivacyLedger & paired session store!
-        coreBridge.recordNetworkOutcome(
-            NetworkSocketOutcome(
-                purpose = "mesh_pair_ack_verified",
+            val handshake = coreBridge.pairLanNode(
+                pairingUri = pairingUri.trim(),
+                deviceId = cleanDeviceId,
+                deviceName = deviceName,
+                platform = platform,
+                timestampMs = tsMs,
+                biometricKeyMaterial = bioKey
+            )
+            val pairUrl = handshake.pairUrl.ifBlank { "${handshake.endpoint.trimEnd('/')}/api/mesh/pair" }
+            val httpResp = networkController.performMeshRequest(
                 url = pairUrl,
-                resolvedIp = httpResp.resolvedIp,
                 method = "POST",
-                statusCode = httpResp.statusCode,
-                txBytes = 0L,
-                rxBytes = 0L,
-                blocked = false,
-                hardLocked = false,
+                bodyUtf8 = handshake.requestBodyJson,
+                purpose = "mesh_lan_pair"
+            )
+            if (httpResp.statusCode != 200) {
+                val errDetail = runCatching {
+                    val errObj = JSONObject(httpResp.bodyUtf8)
+                    errObj.optString("detail").ifBlank { errObj.optString("error") }
+                }.getOrDefault("")
+                throw IllegalStateException(
+                    if (errDetail.isNotBlank()) {
+                        "Desktop rejected pairing (HTTP ${httpResp.statusCode}): $errDetail"
+                    } else {
+                        "Desktop rejected pairing (HTTP ${httpResp.statusCode})"
+                    }
+                )
+            }
+
+            val verifiedAck = verifyDesktopPairingAck(
+                ackJson = httpResp.bodyUtf8,
+                expectedHandshake = handshake
+            )
+
+            // Record verified desktop pairing signature metadata (0 socket bytes; performMeshRequest already recorded exact HTTP TX/RX once).
+            coreBridge.recordNetworkOutcome(
+                NetworkSocketOutcome(
+                    purpose = "mesh_pair_ack_verified",
+                    url = pairUrl,
+                    resolvedIp = httpResp.resolvedIp,
+                    method = "POST",
+                    statusCode = httpResp.statusCode,
+                    txBytes = 0L,
+                    rxBytes = 0L,
+                    blocked = false,
+                    hardLocked = false,
+                    deviceId = handshake.deviceId,
+                    devicePublicKeyHex = handshake.devicePublicKeyHex,
+                    timestampMs = handshake.timestampMs,
+                    desktopPublicKeyHex = verifiedAck.desktopPublicKeyHex,
+                    desktopFingerprintHex = verifiedAck.desktopFingerprintHex,
+                    desktopSignatureHex = verifiedAck.desktopSignatureHex
+                )
+            )
+
+            val session = PairedMeshSession(
+                endpoint = handshake.endpoint.trimEnd('/'),
                 deviceId = handshake.deviceId,
+                deviceName = deviceName,
                 devicePublicKeyHex = handshake.devicePublicKeyHex,
-                timestampMs = handshake.timestampMs,
                 desktopPublicKeyHex = verifiedAck.desktopPublicKeyHex,
                 desktopFingerprintHex = verifiedAck.desktopFingerprintHex,
-                desktopSignatureHex = verifiedAck.desktopSignatureHex
+                desktopSignatureHex = verifiedAck.desktopSignatureHex,
+                biometricKeyProvenance = bioKey.provenance,
+                biometricModality = bioKey.biometricModality,
+                p256PublicKeyX963Hex = bioKey.publicKeySec1UncompressedHex,
+                p256PublicKeyDerHex = bioKey.publicKeySpkiDerHex,
+                attestationChainDerBase64 = bioKey.attestationChainDerBase64,
+                pairedAtMs = tsMs,
+                qrPinnedDesktopPubkeyHex = stagedQr.desktopPubkeyHex.lowercase(Locale.US)
             )
-        )
-
-        val session = PairedMeshSession(
-            endpoint = handshake.endpoint.trimEnd('/'),
-            deviceId = handshake.deviceId,
-            deviceName = deviceName,
-            devicePublicKeyHex = handshake.devicePublicKeyHex,
-            desktopPublicKeyHex = verifiedAck.desktopPublicKeyHex,
-            desktopFingerprintHex = verifiedAck.desktopFingerprintHex,
-            desktopSignatureHex = verifiedAck.desktopSignatureHex,
-            biometricKeyProvenance = bioKey.provenance,
-            biometricModality = bioKey.biometricModality,
-            p256PublicKeyX963Hex = bioKey.publicKeySec1UncompressedHex,
-            p256PublicKeyDerHex = bioKey.publicKeySpkiDerHex,
-            attestationChainDerBase64 = bioKey.attestationChainDerBase64,
-            pairedAtMs = tsMs
-        )
-        activePairedSession = session
-        return session
+            activePairedSession = session
+            return session
+        } finally {
+            pendingQrSession = null
+        }
     }
 
     /**
      * Executes signed `GET {endpoint}/api/mesh/approvals` attaching `x-selfware-mesh-device`,
-     * `x-selfware-mesh-ts`, and `x-selfware-mesh-sig`, and decodes `{ approvals, count, cloud_bytes_sent: 0 }` (`P0 #2`).
+     * `x-selfware-mesh-ts`, and `x-selfware-mesh-sig`, and decodes `{ approvals, count, cloud_bytes_sent: 0 }` (`P0 #2` & `P1 #5`).
      */
     suspend fun pollPendingApprovals(
         session: PairedMeshSession? = activePairedSession
     ): List<MeshRemoteApprovalCard> {
-        val active = session ?: throw IllegalStateException("No verified desktop LAN node is paired")
+        val committed = activePairedSession
+        val active = session ?: throw IllegalStateException("No verified QR-pinned desktop LAN node is paired")
+        if (committed == null || active != committed || !active.hasQrPinnedDesktopPubkey) {
+            throw IllegalStateException(
+                "Refusing approvals poll: active QR-pinned paired session with desktopPubkeyHex is required"
+            )
+        }
         if (networkController.isHardLocked) {
             throw AirGapNetworkException.HardLockEngaged()
         }
@@ -5553,23 +6113,33 @@ class DeviceMeshHubClient(
     }
 
     /**
-     * Transactionally signs and submits `POST {endpoint}/api/mesh/approvals/{id}/decide` (`P0 #2` & `P0 #3`):
+     * Transactionally signs and submits `POST {endpoint}/api/mesh/approvals/{id}/decide` (`P0 #2`, `P0 #3` & `P1 #5`):
+     * - Requires an active QR-pinned paired session with valid `desktopPubkeyHex`
+     * - Rejects expired approval cards (`card.expiresAtUnixMs <= nowUnixMs`)
      * - Signs `selfware-mesh-biometric-assertion:v1:{device_id}:{approval_id}:{biometric_challenge_nonce}:{payload_sha256}:{decision}:{ts}:{modality}`
      *   with a fresh hardware-backed StrongBox/TEE ECDSA signature
-     * - Keeps the approval pending on EVERY failure (`null` signature, legacy/software key provenance,
-     *   missing `hardware_attestation_verified` on `"once"`, DNS/redirect block, network failure, or non-200 HTTP)
-     * - Commits (`committed == true`, `keepPending == false`) ONLY after verified desktop `{"status":"decided"}` acknowledgment!
+     * - Keeps the approval pending on EVERY failure (`toctou_verified == false`, expired ack, clock skew,
+     *   `null` signature, legacy/software key provenance, missing `hardware_attestation_verified` on `"once"`,
+     *   DNS/redirect block, network failure, or non-200 HTTP).
      */
     suspend fun submitTransactionalDecision(
         card: MeshRemoteApprovalCard,
         decision: String,
         session: PairedMeshSession? = activePairedSession
     ): TransactionalDecisionOutcome {
+        val committed = activePairedSession
         val active = session ?: return TransactionalDecisionOutcome.keepPendingFailure(
             approvalId = card.approvalId,
             errorCode = "endpoint_unpaired",
-            errorMessage = "No verified desktop LAN node is paired; approval kept pending."
+            errorMessage = "No verified QR-pinned desktop LAN node is paired; approval kept pending."
         )
+        if (committed == null || active != committed || !active.hasQrPinnedDesktopPubkey) {
+            return TransactionalDecisionOutcome.keepPendingFailure(
+                approvalId = card.approvalId,
+                errorCode = "unpinned_session",
+                errorMessage = "Active QR-pinned paired session with pinned desktopPubkeyHex is required; approval kept pending."
+            )
+        }
         if (networkController.isHardLocked) {
             return TransactionalDecisionOutcome.keepPendingFailure(
                 approvalId = card.approvalId,
@@ -5593,6 +6163,14 @@ class DeviceMeshHubClient(
                 errorMessage = "Approval card missing valid biometric_challenge_nonce or 64-hex payload_sha256."
             )
         }
+        val tsMs = clockMs()
+        if (card.expiresAtUnixMs <= tsMs) {
+            return TransactionalDecisionOutcome.keepPendingFailure(
+                approvalId = card.approvalId,
+                errorCode = "approval_expired",
+                errorMessage = "Approval card '${card.approvalId}' expired (${card.expiresAtUnixMs} <= $tsMs); approval kept pending."
+            )
+        }
         if (!active.biometricKeyProvenance.allowedForRemoteApprovalRelease) {
             return TransactionalDecisionOutcome.keepPendingFailure(
                 approvalId = card.approvalId,
@@ -5601,7 +6179,6 @@ class DeviceMeshHubClient(
             )
         }
 
-        val tsMs = clockMs()
         val transcript = MeshWireValidator.buildBiometricAssertionTranscript(
             deviceId = active.deviceId,
             approvalId = card.approvalId,
@@ -5707,12 +6284,23 @@ class DeviceMeshHubClient(
                 )
             }
 
-            val serverAck = SelfwareJsonParser.parseAndVerifyMeshDecisionServerAck(
+            val verifyNowMs = clockMs()
+            val serverAck = SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
                 json = httpResp.bodyUtf8,
                 expectedApprovalId = card.approvalId,
                 expectedPayloadSha256 = card.payloadSha256,
-                requestedDecision = canonicalDecision
+                requestedDecision = canonicalDecision,
+                approvalExpiresAtUnixMs = card.expiresAtUnixMs,
+                approvalCreatedAtUnixMs = card.createdAtMs.takeIf { it > 0L },
+                nowUnixMs = verifyNowMs
             )
+            if (!serverAck.toctouVerified) {
+                return TransactionalDecisionOutcome.keepPendingFailure(
+                    approvalId = card.approvalId,
+                    errorCode = "toctou_unverified",
+                    errorMessage = "Desktop hub reported toctou_verified == false; approval kept pending."
+                )
+            }
 
             TransactionalDecisionOutcome(
                 committed = true,
@@ -5722,10 +6310,87 @@ class DeviceMeshHubClient(
                 serverAck = serverAck
             )
         } catch (err: Throwable) {
+            val code = if (err.message?.contains("toctou_verified == false") == true) {
+                "toctou_unverified"
+            } else if (err.message?.contains("expired", ignoreCase = true) == true) {
+                "ack_or_approval_expired"
+            } else {
+                "decision_commit_failed"
+            }
             TransactionalDecisionOutcome.keepPendingFailure(
                 approvalId = card.approvalId,
-                errorCode = "decision_commit_failed",
+                errorCode = code,
                 errorMessage = err.message ?: "Remote approval commit failed; approval kept pending."
+            )
+        }
+    }
+
+    companion object {
+        fun generateFreshChallengeNonceHex(): String {
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            return MeshWireValidator.encodeHex(bytes)
+        }
+
+        fun parseQrPinnedPendingSessionOrThrow(
+            pairingUri: String,
+            deviceId: String,
+            stagedAtMs: Long = System.currentTimeMillis()
+        ): QrPinnedPendingMeshSession {
+            val trimmed = pairingUri.trim()
+            val uri = try {
+                URI(trimmed)
+            } catch (err: Exception) {
+                throw IllegalArgumentException("Malformed QR pairing URI '$trimmed': ${err.message}", err)
+            }
+            val rawQuery = uri.rawQuery
+            if (rawQuery.isNullOrBlank()) {
+                throw IllegalStateException(
+                    "QR-pinned pairing URI with 64-hex desktop pubkey ('pk=') is required; unpinned LAN endpoints are forbidden."
+                )
+            }
+            val params = mutableMapOf<String, String>()
+            for (pair in rawQuery.split('&')) {
+                if (pair.isBlank()) continue
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8.name()).trim().lowercase(Locale.US)
+                val v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8.name()).trim()
+                params[k] = v
+            }
+            val desktopPubkeyHex = (
+                params["pk"]
+                    ?: params["desktop_pubkey_hex"]
+                    ?: params["desktop_public_key_hex"]
+                    ?: params["pubkey"]
+                )?.trim()?.lowercase(Locale.US).orEmpty()
+            if (!MeshWireValidator.isValidHex(desktopPubkeyHex, 32)) {
+                throw IllegalStateException(
+                    "QR-pinned pairing URI missing valid 64-hex desktop Ed25519 pubkey ('pk='); refusing unpinned pairing."
+                )
+            }
+            val endpoint = when {
+                !params["ep"].isNullOrBlank() -> params["ep"]!!.trim().trimEnd('/')
+                !params["endpoint"].isNullOrBlank() -> params["endpoint"]!!.trim().trimEnd('/')
+                uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true) -> {
+                    val portPart = if (uri.port > 0) ":${uri.port}" else ""
+                    "${uri.scheme.lowercase(Locale.US)}://${uri.host}$portPart"
+                }
+                else -> ""
+            }
+            if (endpoint.isBlank()) {
+                throw IllegalStateException("QR-pinned pairing URI missing LAN endpoint ('ep=').")
+            }
+            val fpPrefix = params["fp"]?.trim()?.lowercase(Locale.US)?.takeIf {
+                it.length in 8..64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' }
+            }
+            return QrPinnedPendingMeshSession(
+                pairingUri = trimmed,
+                endpoint = endpoint,
+                deviceId = deviceId.trim(),
+                desktopPubkeyHex = desktopPubkeyHex,
+                desktopFingerprintPrefixHex = fpPrefix,
+                stagedAtMs = stagedAtMs
             )
         }
     }

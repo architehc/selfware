@@ -36,7 +36,7 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled.</string>
+	<string>Selfware Substrate optionally discovers and pairs with your own local Selfware desktop node over RFC-1918 LAN Ed25519 + Hardware-Attested Pairing when Private LAN Pairing is explicitly enabled (0 B cloud egress).</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Selfware Substrate acquires local offline GNSS coordinates strictly on-device when foreground location is explicitly granted, with 0 B cloud egress.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -45,12 +45,6 @@
 	<string>Selfware Substrate reads CoreMotion accelerometer, gyroscope, and barometer telemetry strictly on-device for local micro-apps with 0 B cloud egress.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers.</string>
-	<key>NSFaceIDUsageDescription</key>
-	<string>Selfware Substrate uses Face ID strictly on-device to guard private encrypted micro-app vaults.</string>
-	<key>NSCameraUsageDescription</key>
-	<string>Selfware Substrate accesses the camera strictly on-device for local visual capture with zero cloud upload.</string>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Selfware Substrate reads location strictly on-device for local micro-app context with zero cloud egress.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

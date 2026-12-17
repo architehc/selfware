@@ -154,16 +154,35 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
         }
         let pubHex = MeshHexCodec.encodeHex(p256Key.publicKey.x963Representation)
         let derHex = MeshHexCodec.encodeHex(p256Key.publicKey.derRepresentation)
-        let challenge = "selfware-mesh-se-p256-enroll:v1:\(deviceId):\(pubHex):\(timestampMs)"
+        let nonceHex = "0102030405060708090a0b0c0d0e0f10"
+        let challenge = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+            deviceId: deviceId,
+            platform: "ios",
+            biometricPubkeyHex: pubHex,
+            challengeNonceHex: nonceHex,
+            timestampMs: timestampMs
+        )
         let sig = try p256Key.signature(for: Data(challenge.utf8))
+        let clientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+            deviceId: deviceId,
+            platform: "ios",
+            biometricPubkeyHex: pubHex,
+            challengeNonceHex: nonceHex
+        )
+        let mockCborAttest = Data("apple-app-attest-cbor-mock-\(deviceId)".utf8).base64EncodedString()
         return BiometricHardwareEnrollment(
             keyTag: "test.se.p256",
             provenance: prov,
             p256PublicKeyX963Hex: pubHex,
             p256PublicKeyDerHex: derHex,
-            attestationProofDerHex: MeshHexCodec.encodeHex(sig.derRepresentation),
+            attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+            biometricEnrollmentSignatureHex: MeshHexCodec.encodeHex(sig.derRepresentation),
             attestationChallengeTranscript: challenge,
-            biometricModality: "face_id"
+            biometricModality: "face_id",
+            appAttestObjectB64: mockCborAttest,
+            appAttestKeyId: "mock-app-attest-key-id-01",
+            appAttestClientDataJson: clientDataJson,
+            challengeNonceHex: nonceHex
         )
     }
 
@@ -695,9 +714,19 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             biometricSigner: signer
         )
 
+        let qrPinnedUri =
+            "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk=\(spy.desktopPubHex)&sec=\(String(repeating: "a5", count: 32))&fp=\(spy.desktopFingerprintHex)"
+
+        // 0. Unpinned QR URI (missing `ep` / `pk`) MUST fail closed before enrollment/network!
+        let unpinnedPair = await store.pairDesktopNode(pairingUri: "selfware://mesh/pair?v=1")
+        XCTAssertNil(store.pairedEndpoint)
+        if case .success = unpinnedPair {
+            XCTFail("Expected unpinned QR URI missing pk/ep to fail closed")
+        }
+
         // 1. Legacy/software key provenance refused during pairing
         signer.enrollmentProvenance = .legacyMigrated
-        let legacyPair = await store.pairDesktopNode(pairingUri: "selfware://mesh/pair?v=1")
+        let legacyPair = await store.pairDesktopNode(pairingUri: qrPinnedUri)
         XCTAssertNil(store.pairedEndpoint, "Legacy key provenance must never mark pairedEndpoint")
         if case .success = legacyPair {
             XCTFail("Expected legacy migrated biometric key to be refused")
@@ -709,9 +738,10 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, Data(#"{"error":"mesh_persistence_failed","detail":"disk full"}"#.utf8), false)
         }
-        let http500Pair = await store.pairDesktopNode(pairingUri: "selfware://mesh/pair?v=1")
+        let http500Pair = await store.pairDesktopNode(pairingUri: qrPinnedUri)
         XCTAssertEqual(spy.pairCallCount, 1)
         XCTAssertNil(store.pairedEndpoint, "Local pairLanNode construction must NOT mark node paired on HTTP 500")
+        XCTAssertNil(store.qrPinnedMeshSession, "Pending QR-pinned session must roll back on HTTP 500")
         if case .success = http500Pair {
             XCTFail("Expected HTTP 500 pairing to fail")
         }
@@ -733,15 +763,21 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, data, false)
         }
-        let forgedPair = await store.pairDesktopNode(pairingUri: "selfware://mesh/pair?v=1")
+        let forgedPair = await store.pairDesktopNode(pairingUri: qrPinnedUri)
         XCTAssertNil(store.pairedEndpoint, "Forged desktop_signature_hex must NOT mark node paired")
+        XCTAssertNil(store.qrPinnedMeshSession, "Forged ack must roll back pending QR-pinned session")
         if case .success = forgedPair {
             XCTFail("Expected forged desktop Ed25519 signature to fail")
         }
 
-        // 3. Valid HTTP 200 + valid desktop Ed25519 signature marks pairedEndpoint
+        // 3. Valid HTTP 200 + valid desktop Ed25519 signature marks pairedEndpoint & attaches apple_app_attest_cbor_v1
         MockAirGapURLProtocol.install { req in
             let bodyObj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            XCTAssertEqual(bodyObj["attestation_format"] as? String, MeshProtocolSchemas.appleAppAttestFormat)
+            XCTAssertNotNil(bodyObj["app_attest_object_b64"] as? String)
+            XCTAssertNotNil(bodyObj["app_attest_key_id"] as? String)
+            XCTAssertNotNil(bodyObj["app_attest_client_data_json"] as? String)
+            XCTAssertNotNil(bodyObj["biometric_enrollment_signature_hex"] as? String)
             let ts = (bodyObj["timestamp_ms"] as? UInt64)
                 ?? UInt64((bodyObj["timestamp_ms"] as? Int) ?? 0)
             let devId = (bodyObj["device_id"] as? String) ?? "ios-selfware-mobile"
@@ -749,17 +785,19 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, ackData, false)
         }
-        let validPair = await store.pairDesktopNode(pairingUri: "selfware://mesh/pair?v=1")
+        let validPair = await store.pairDesktopNode(pairingUri: qrPinnedUri)
         guard case .success = validPair else {
             XCTFail("Expected valid HTTP 200 + Ed25519 ack to pair cleanly: \(validPair)")
             return
         }
         XCTAssertEqual(store.pairedEndpoint, "http://192.168.1.42:7777")
         XCTAssertTrue(store.isPairedOverLan)
+        XCTAssertTrue(store.hasVerifiedQrPinnedSession)
 
         // 4. Signed GET /api/mesh/approvals attaches x-selfware-mesh-{device,ts,sig} and decodes { approvals, count }
         let shaHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         let challengeNonce = "nonce_server_challenge_9876543210"
+        let pollNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         MockAirGapURLProtocol.install { req in
             XCTAssertNotNil(req.value(forHTTPHeaderField: "x-selfware-mesh-device"))
             XCTAssertNotNil(req.value(forHTTPHeaderField: "x-selfware-mesh-ts"))
@@ -775,8 +813,8 @@ final class DesignSystemAccessibilityTests: XCTestCase {
                         "diff_or_preview": "cargo test --lib",
                         "payload_sha256": shaHex,
                         "biometric_challenge_nonce": challengeNonce,
-                        "created_at_ms": 1_760_000_000_000 as UInt64,
-                        "expires_at_ms": 1_760_000_300_000 as UInt64,
+                        "created_at_ms": pollNowMs - 1_000,
+                        "expires_at_ms": pollNowMs + 300_000,
                     ],
                 ],
                 "count": 1,
@@ -846,6 +884,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
                 "biometric_key_signature_valid": true,
                 "hardware_attestation_verified": false,
                 "biometric_verified": false,
+                "decided_at_ms": UInt64(Date().timeIntervalSince1970 * 1000),
                 "cloud_bytes_sent": 0,
             ]
             let data = try JSONSerialization.data(withJSONObject: unattestedAck)
@@ -859,7 +898,33 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         XCTAssertEqual(store.pendingApprovals.count, 1, "Approval must remain pending when hardware attestation is unverified")
         XCTAssertNil(store.lastDecisionReceipt)
 
-        // 5f. Verified HTTP 200 + hardware_attestation_verified == true commits and removes approval
+        // 5e-2. HTTP 200 with toctou_verified == false MUST also fail closed & keep approval pending!
+        MockAirGapURLProtocol.install { req in
+            let unverifiedToctouAck: [String: Any] = [
+                "status": "decided",
+                "approval_id": liveApproval.approvalId,
+                "decision": "once",
+                "permission_answer": "once",
+                "payload_sha256": shaHex,
+                "toctou_verified": false,
+                "biometric_key_signature_valid": true,
+                "hardware_attestation_verified": true,
+                "biometric_verified": true,
+                "decided_at_ms": UInt64(Date().timeIntervalSince1970 * 1000),
+                "cloud_bytes_sent": 0,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: unverifiedToctouAck)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, data, false)
+        }
+        let toctouBlocked = await store.submitApprovalDecision(for: liveApproval, decision: "once")
+        if case .success = toctouBlocked {
+            XCTFail("Expected toctou_verified == false to fail closed before commit")
+        }
+        XCTAssertEqual(store.pendingApprovals.count, 1)
+        XCTAssertNil(store.lastDecisionReceipt)
+
+        // 5f. Verified HTTP 200 + toctou_verified == true + hardware_attestation_verified == true commits and removes approval
         MockAirGapURLProtocol.install { req in
             let bodyObj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]) ?? [:]
             XCTAssertEqual(bodyObj["biometric_challenge_nonce"] as? String, challengeNonce)
@@ -874,6 +939,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
                 "biometric_key_signature_valid": true,
                 "hardware_attestation_verified": true,
                 "biometric_verified": true,
+                "decided_at_ms": UInt64(Date().timeIntervalSince1970 * 1000),
                 "cloud_bytes_sent": 0,
             ]
             let data = try JSONSerialization.data(withJSONObject: verifiedAck)
@@ -978,6 +1044,8 @@ final class DesignSystemAccessibilityTests: XCTestCase {
                     return ["fd00:ec2::254"]
                 case "studio.local":
                     return ["192.168.1.88"]
+                case "huggingface.co":
+                    return ["18.160.200.50"]
                 default:
                     return ["127.0.0.1"]
                 }

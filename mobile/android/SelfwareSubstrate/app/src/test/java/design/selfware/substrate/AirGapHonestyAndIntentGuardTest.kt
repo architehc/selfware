@@ -5,36 +5,93 @@ import android.content.pm.ApplicationInfo
 import android.net.TrafficStats
 import android.os.Build
 import android.security.keystore.KeyProperties
+import design.selfware.substrate.bridge.ActionDispatchResult
+import design.selfware.substrate.bridge.AirGapNetworkController
+import design.selfware.substrate.bridge.AirGapSocketTelemetry
+import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.AndroidKeyAttestationEnvelope
 import design.selfware.substrate.bridge.DeviceConditionBridge
 import design.selfware.substrate.bridge.DeviceConditionSnapshot
+import design.selfware.substrate.bridge.DeviceMeshHubClient
+import design.selfware.substrate.bridge.HardwareBiometricSignedAssertion
+import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.MapIntentExtrasReader
+import design.selfware.substrate.bridge.MeshApprovalDecisionBundle
+import design.selfware.substrate.bridge.MeshBiometricHardwareProvider
+import design.selfware.substrate.bridge.MeshCoreBridge
+import design.selfware.substrate.bridge.MeshDecideAckEnvelope
+import design.selfware.substrate.bridge.MeshPairHandshakeBundle
+import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.MeshSignedPollHeaders
+import design.selfware.substrate.bridge.MeshWireValidator
 import design.selfware.substrate.bridge.MobileThermalLevel
+import design.selfware.substrate.bridge.NetworkSocketOutcome
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.PrivacyMode
+import design.selfware.substrate.bridge.RenderedAppState
 import design.selfware.substrate.bridge.SelfwareCoreJni
+import design.selfware.substrate.bridge.SelfwareJsonParser
+import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager.KeystoreSecurityLevel
+import design.selfware.substrate.bridge.TransactionalDecisionOutcome
+import design.selfware.substrate.bridge.VerifiedLanHttpResponse
+import design.selfware.substrate.bridge.VoiceCommandResult
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.AndroidModelCatalogEntry
+import design.selfware.substrate.ui.ApprovalTransactionOutcome
+import design.selfware.substrate.ui.ControlPlaneCoordinator
 import design.selfware.substrate.ui.HonestStatusLevel
+import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelDownloadState
+import design.selfware.substrate.ui.RemoteApprovalTransactionCoordinator
 import design.selfware.substrate.ui.SelfwareColors
+import design.selfware.substrate.ui.downloadResumableSha256
 import design.selfware.substrate.ui.formatBytes
 import design.selfware.substrate.ui.formatJepaLatencyBadgeLabel
 import design.selfware.substrate.ui.isExpectedSha256Matched
 import design.selfware.substrate.ui.isInstalledModelVerified
+import design.selfware.substrate.ui.resolveAuthoritativeLanByteAccounting
 import design.selfware.substrate.ui.resolveDeviceConditionsAirGapBadge
 import design.selfware.substrate.ui.resolveHeroAirGapBadge
 import design.selfware.substrate.ui.resolveKeystoreSecurityBadge
 import design.selfware.substrate.ui.resolvePrivacyLedgerBadge
 import design.selfware.substrate.ui.resolveThermalValueColor
 import design.selfware.substrate.ui.verifyAndInstallDownloadedPartFile
+import design.selfware.substrate.voice.VoiceGuideManager
+import design.selfware.substrate.voice.VoiceGuideState
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.math.BigInteger
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URL
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -644,5 +701,1267 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals("http://192.168.1.42:7777", parsed.endpoint)
         assertEquals("819424", parsed.totpCode)
         assertEquals("private_lan_compute", parsed.privacyTier)
+    }
+
+    // =========================================================================
+    // P0 #1: Real X.509 Certificate Chain + OID 1.3.6.1.4.1.11129.2.1.17 + Security Level
+    // =========================================================================
+
+    @Test
+    fun p0_1_x509KeyAttestationChainValidatesStrongBoxAndTeeAndRejectsSoftwareChallengeMismatchExpiredAndBrokenChain() {
+        val deviceId = "android-selfware-pixel9pro"
+        val challengeNonceHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val now = Date(1_730_000_000_000L)
+        val notBefore = Date(now.time - 3_600_000L)
+        val notAfter = Date(now.time + 86_400_000L)
+
+        val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val intermediateKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val leafPub = leafKp.public as ECPublicKey
+        val leafUncompressedHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(leafPub)
+
+        val transcript = StrongBoxKeystoreManager.buildCanonicalHardwareAttestationTranscript(
+            deviceId = deviceId,
+            platform = "android",
+            challengeNonceHex = challengeNonceHex
+        )
+        val expectedChallengeSha = StrongBoxKeystoreManager.computeHardwareAttestationChallengeSha256(
+            deviceId = deviceId,
+            platform = "android",
+            challengeNonceHex = challengeNonceHex
+        )
+        val enrollmentSigHex = TestAndroidKeyAttestationChainBuilder.signTranscriptHex(leafKp.private, transcript)
+
+        // 1. Valid 3-cert StrongBox (securityLevel = 2) chain + enrollment signature succeeds!
+        val strongBoxChainHex = TestAndroidKeyAttestationChainBuilder.buildThreeCertChainDerHex(
+            leafKp = leafKp,
+            intermediateKp = intermediateKp,
+            rootKp = rootKp,
+            attestationChallenge = expectedChallengeSha,
+            attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+            keyMintSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+            notBefore = notBefore,
+            notAfter = notAfter
+        )
+        val verifiedSb = StrongBoxKeystoreManager.validateHexDerCertificateChain(
+            x509ChainDerHex = strongBoxChainHex,
+            expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+            deviceId = deviceId,
+            challengeNonceHex = challengeNonceHex,
+            biometricEnrollmentSignatureHex = enrollmentSigHex,
+            requireEnrollmentSignature = true,
+            validationTime = now
+        )
+        assertEquals(StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1, verifiedSb.attestationFormat)
+        assertEquals(StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX, verifiedSb.attestationSecurityLevel)
+        assertEquals(StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX, verifiedSb.provenance)
+        assertEquals(3, verifiedSb.x509ChainDerHex.size)
+
+        val envelope = AndroidKeyAttestationEnvelope(
+            deviceId = deviceId,
+            challengeNonceHex = challengeNonceHex,
+            attestationChallengeSha256Hex = verifiedSb.attestationChallengeSha256Hex,
+            x509ChainDerHex = strongBoxChainHex,
+            biometricEnrollmentSignatureHex = enrollmentSigHex,
+            biometricPublicKeyUncompressedHex = leafUncompressedHex,
+            attestationSecurityLevel = verifiedSb.attestationSecurityLevel,
+            keyProvenance = verifiedSb.provenance.wireValue
+        )
+        assertEquals(
+            StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
+            envelope.validateLocally(now).provenance
+        )
+
+        // 2. Valid 2-cert TrustedEnvironment (securityLevel = 1) chain succeeds!
+        val teeChainHex = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
+            leafKp = leafKp,
+            rootKp = rootKp,
+            attestationChallenge = expectedChallengeSha,
+            attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+            keyMintSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+            notBefore = notBefore,
+            notAfter = notAfter
+        )
+        val verifiedTee = StrongBoxKeystoreManager.validateHexDerCertificateChain(
+            x509ChainDerHex = teeChainHex,
+            expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+            deviceId = deviceId,
+            challengeNonceHex = challengeNonceHex,
+            biometricEnrollmentSignatureHex = enrollmentSigHex,
+            requireEnrollmentSignature = true,
+            validationTime = now
+        )
+        assertEquals(StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE, verifiedTee.provenance)
+
+        // 3. Software (securityLevel = 0) MUST fail closed!
+        val softwareChainHex = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
+            leafKp = leafKp,
+            rootKp = rootKp,
+            attestationChallenge = expectedChallengeSha,
+            attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_SOFTWARE,
+            keyMintSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_SOFTWARE,
+            notBefore = notBefore,
+            notAfter = notAfter
+        )
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = softwareChainHex,
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                validationTime = now
+            )
+        }
+
+        // 4. Mismatched attestationChallenge MUST fail closed!
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = strongBoxChainHex,
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = "f".repeat(64),
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                validationTime = now
+            )
+        }
+
+        // 5. Expired X.509 certificate MUST fail closed!
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = strongBoxChainHex,
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                validationTime = Date(notAfter.time + 10_000L)
+            )
+        }
+
+        // 6. Broken signature chain (cert[0] not signed by cert[1]) & chain.size < 2 MUST fail closed!
+        val rogueRootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val brokenChainHex = listOf(
+            strongBoxChainHex[0],
+            TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
+                leafKp = leafKp,
+                rootKp = rogueRootKp,
+                attestationChallenge = expectedChallengeSha,
+                attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+                keyMintSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+                notBefore = notBefore,
+                notAfter = notAfter
+            )[1]
+        )
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = brokenChainHex,
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                validationTime = now
+            )
+        }
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = listOf(strongBoxChainHex.first()),
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                validationTime = now
+            )
+        }
+
+        // 7. Leaf public key mismatch against enrolled P-256 key MUST fail closed!
+        val otherPub = rogueRootKp.public as ECPublicKey
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = strongBoxChainHex,
+                expectedEnrolledP256UncompressedHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(otherPub),
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                validationTime = now
+            )
+        }
+    }
+
+    // =========================================================================
+    // P0 #2: Complete MeshDecideAckEnvelope.verifyForCommit (toctouVerified + Expiry)
+    // =========================================================================
+
+    @Test
+    fun p0_2_meshDecideAckEnvelopeRejectsToctouFalseExpiredCardExpiredAckClockSkewAndBareReceiptString() = runBlocking {
+        val nowMs = 1_730_000_100_000L
+        val toolName = "file_edit"
+        val diff = "@@ -1 +1 @@\n-old\n+new"
+        val payloadSha = SovereignLanChannelValidator.computeApprovalPayloadSha256(toolName, diff)
+        val liveCard = MobilePendingApproval(
+            approvalId = "appr_toctou_gate_01",
+            toolName = toolName,
+            riskLabel = "[filesystem]",
+            summary = "Verify TOCTOU gate",
+            diffOrPreview = diff,
+            payloadSha256 = payloadSha,
+            serverNonce = "nonce_1234567890abcdef",
+            biometricChallengeNonce = "nonce_1234567890abcdef",
+            createdAtMs = nowMs - 10_000L,
+            expiresAtMs = nowMs + 120_000L,
+            isLocalPreview = false
+        )
+
+        // 1. toctouVerified == false MUST be rejected keeping approval pending with explicit BLOCKED error banner!
+        val unverifiedAck = MeshDecideAckEnvelope(
+            status = "decided",
+            approvalId = liveCard.approvalId,
+            decision = "once",
+            permissionAnswer = "once",
+            payloadSha256 = payloadSha,
+            toctouVerified = false,
+            biometricKeySignatureValid = true,
+            hardwareAttestationVerified = true,
+            biometricVerified = true,
+            cloudBytesSent = 0L,
+            decidedAtUnixMs = nowMs,
+            expiresAtUnixMs = nowMs + 60_000L
+        )
+        assertThrows(IllegalStateException::class.java) {
+            unverifiedAck.verifyForCommit(
+                expectedApprovalId = liveCard.approvalId,
+                expectedPayloadSha256 = payloadSha,
+                requestedDecision = "once",
+                approvalExpiresAtUnixMs = liveCard.expiresAtUnixMs,
+                nowUnixMs = nowMs
+            )
+        }
+
+        val coordinator = ControlPlaneCoordinator(
+            initialPreviewSandboxMode = false,
+            initialLiveApprovals = listOf(liveCard)
+        )
+        val committedFalseToctou = coordinator.decideApproval(
+            approval = liveCard,
+            decision = "once",
+            nowUnixMs = nowMs,
+            onDecideLiveApproval = { _, _ ->
+                TransactionalDecisionOutcome(
+                    committed = true,
+                    keepPending = false,
+                    approvalId = liveCard.approvalId,
+                    decision = "once",
+                    serverAck = unverifiedAck
+                )
+            }
+        )
+        assertFalse("toctouVerified == false must fail closed", committedFalseToctou)
+        assertEquals("Approval card must stay pending", 1, coordinator.displayedApprovals.size)
+        assertTrue(
+            "Explicit BLOCKED error banner required",
+            coordinator.displayedErrorNote.orEmpty().contains("BLOCKED:") &&
+                coordinator.displayedErrorNote.orEmpty().contains("toctou_verified == false")
+        )
+
+        // 2. Expired approval card (expiresAtUnixMs <= nowUnixMs) MUST fail closed!
+        val expiredCard = liveCard.copy(approvalId = "appr_expired_01", expiresAtMs = nowMs)
+        val expiredCoordinator = ControlPlaneCoordinator(
+            initialPreviewSandboxMode = false,
+            initialLiveApprovals = listOf(expiredCard)
+        )
+        var networkCalledForExpired = false
+        val expiredCommitted = expiredCoordinator.decideApproval(
+            approval = expiredCard,
+            decision = "once",
+            nowUnixMs = nowMs,
+            onDecideLiveApproval = { _, _ ->
+                networkCalledForExpired = true
+                error("Expired card must be rejected before remote submission")
+            }
+        )
+        assertFalse(expiredCommitted)
+        assertFalse(networkCalledForExpired)
+        assertEquals(1, expiredCoordinator.displayedApprovals.size)
+        assertTrue(expiredCoordinator.displayedErrorNote.orEmpty().contains("expired"))
+
+        // 3. Expired desktop ack & out-of-window decidedAtUnixMs skew MUST fail closed!
+        val validBaseAck = unverifiedAck.copy(toctouVerified = true)
+        assertThrows(IllegalStateException::class.java) {
+            validBaseAck.copy(expiresAtUnixMs = nowMs).verifyForCommit(
+                expectedApprovalId = liveCard.approvalId,
+                expectedPayloadSha256 = payloadSha,
+                requestedDecision = "once",
+                approvalExpiresAtUnixMs = liveCard.expiresAtUnixMs,
+                nowUnixMs = nowMs
+            )
+        }
+        assertThrows(IllegalStateException::class.java) {
+            validBaseAck.copy(decidedAtUnixMs = nowMs - 600_000L).verifyForCommit(
+                expectedApprovalId = liveCard.approvalId,
+                expectedPayloadSha256 = payloadSha,
+                requestedDecision = "once",
+                approvalExpiresAtUnixMs = liveCard.expiresAtUnixMs,
+                nowUnixMs = nowMs
+            )
+        }
+
+        // 4. Bare legacy receipt JSON without verified MeshDecideAckEnvelope MUST fail closed in RemoteApprovalTransactionCoordinator!
+        val signerKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val txPolicy = AirGapTransferPolicyController(initialHardLocked = false, initialDownloadWindowUnlocked = true)
+        val txCoord = RemoteApprovalTransactionCoordinator(
+            initialPreviewApprovals = emptyList(),
+            initialLiveApprovals = listOf(liveCard),
+            policyController = txPolicy
+        )
+        val ecdsa = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(signerKp.private)
+            val msg = "selfware-approval-v1\n${liveCard.approvalId}\nonce\n${liveCard.effectiveNonce}\n${liveCard.payloadSha256.lowercase(Locale.US)}"
+            update(msg.toByteArray(StandardCharsets.UTF_8))
+        }
+        val assertion = design.selfware.substrate.bridge.HardwareApprovalAssertion(
+            signatureBase64 = Base64.getEncoder().encodeToString(ecdsa.sign()),
+            publicKeyBase64 = Base64.getEncoder().encodeToString(signerKp.public.encoded),
+            nonce = liveCard.effectiveNonce,
+            payloadSha256 = liveCard.payloadSha256,
+            provenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
+            approvalId = liveCard.approvalId,
+            decision = "once",
+            timestampMs = nowMs
+        )
+        val bareReceiptOutcome = txCoord.executeDecision(
+            approval = liveCard,
+            decision = "once",
+            airGapHardLock = false,
+            nowUnixMs = nowMs,
+            onSignHardwareApproval = { _, _ -> assertion },
+            onSubmitRemoteDecision = { _, _, _, _ ->
+                VerifiedLanHttpResponse(
+                    statusCode = 200,
+                    bodyUtf8 = """{"ok":true,"receipt":"legacy-unverified-string"}""",
+                    bodySha256 = "a".repeat(64),
+                    transcriptMacHex = "b".repeat(64),
+                    pinnedIpLiteral = "192.168.1.10"
+                )
+            }
+        )
+        assertTrue("Bare receipt string must fail closed", bareReceiptOutcome is ApprovalTransactionOutcome.BlockedFailClosed)
+        assertEquals(1, txCoord.livePendingApprovals.size)
+
+        // 5. Verified MeshDecideAckEnvelope with toctouVerified == true commits cleanly!
+        val committedOk = coordinator.decideApproval(
+            approval = liveCard,
+            decision = "once",
+            nowUnixMs = nowMs,
+            onDecideLiveApproval = { _, _ ->
+                TransactionalDecisionOutcome(
+                    committed = true,
+                    keepPending = false,
+                    approvalId = liveCard.approvalId,
+                    decision = "once",
+                    serverAck = validBaseAck
+                )
+            }
+        )
+        assertTrue(committedOk)
+        assertTrue(coordinator.displayedApprovals.isEmpty())
+    }
+
+    // =========================================================================
+    // P0 #3 & P1 #5: Validated Per-Hop Hugging Face Redirects, Global Unicast DNS, Size Ceiling & TLS SNI
+    // =========================================================================
+
+    @Test
+    fun p0_3_validatedHuggingFaceRedirectLoopAllows3HttpsHopsStripsAuthEnforcesGlobalUnicastAndExpectedSizeAndBlocksSsrf() = runBlocking {
+        val modelBytes = "GGUF-v3-verified-sovereign-model-payload-bytes-0123456789".toByteArray(StandardCharsets.UTF_8)
+        val modelSha = MeshWireValidator.sha256Hex(modelBytes)
+        val baseEntry = AndroidModelCatalogEntry(
+            id = "hf-redirect-test",
+            displayName = "HF Redirect Test",
+            filename = "hf-redirect-test.gguf",
+            role = "Router",
+            quantization = "Q4_K_M",
+            approxSizeBytes = modelBytes.size.toLong(),
+            minRamGiB = 4,
+            expectedSha256 = modelSha,
+            downloadUrl = "https://huggingface.co/selfware/test/resolve/main/hf-redirect-test.gguf",
+            expectedSizeBytes = modelBytes.size.toLong()
+        )
+        val globalUnicastResolver: (String) -> Array<InetAddress> = { host ->
+            when (host.lowercase(Locale.US)) {
+                "huggingface.co" -> arrayOf(InetAddress.getByAddress(byteArrayOf(18, 67, 10, 25)))
+                "cdn-lfs.hf.co" -> arrayOf(InetAddress.getByAddress(byteArrayOf(18, 67, 10, 26)))
+                "cas-bridge.xethub.hf.co" -> arrayOf(InetAddress.getByAddress(byteArrayOf(18, 67, 10, 27)))
+                "xethub.huggingface.co" -> arrayOf(
+                    InetAddress.getByAddress(
+                        byteArrayOf(0x26, 0x00, 0x90.toByte(), 0x00, 0x24, 0xeb.toByte(), 0xdc.toByte(), 0x00, 0, 0, 0, 0, 0, 0, 0, 1)
+                    )
+                )
+                else -> error("Unexpected DNS lookup for $host")
+            }
+        }
+
+        // 1. Valid 3-hop HTTPS redirect chain strips Authorization/Cookie across host transitions & verifies relocated SHA-256!
+        val dir1 = Files.createTempDirectory("sw_hf_3hop_ok").toFile()
+        try {
+            val policy = AirGapTransferPolicyController(initialHardLocked = false, initialDownloadWindowUnlocked = true)
+            val observedHeadersByHost = LinkedHashMap<String, Map<String, String>>()
+            val observedFollowRedirects = mutableListOf<Boolean>()
+
+            val hopFactory: (URL) -> HttpURLConnection = { url ->
+                when (url.host) {
+                    "huggingface.co" -> TestRedirectHttpConnection(
+                        url = url,
+                        code = 302,
+                        location = "https://cdn-lfs.hf.co/repos/12/34/blob",
+                        onInspect = { follow, hdrs ->
+                            observedFollowRedirects += follow
+                            observedHeadersByHost[url.host] = hdrs
+                        }
+                    )
+                    "cdn-lfs.hf.co" -> TestRedirectHttpConnection(
+                        url = url,
+                        code = 307,
+                        location = "https://cas-bridge.xethub.hf.co/xet/cas/5678",
+                        onInspect = { follow, hdrs ->
+                            observedFollowRedirects += follow
+                            observedHeadersByHost[url.host] = hdrs
+                        }
+                    )
+                    "cas-bridge.xethub.hf.co" -> TestRedirectHttpConnection(
+                        url = url,
+                        code = 308,
+                        location = "https://xethub.huggingface.co/final/hf-redirect-test.gguf",
+                        onInspect = { follow, hdrs ->
+                            observedFollowRedirects += follow
+                            observedHeadersByHost[url.host] = hdrs
+                        }
+                    )
+                    "xethub.huggingface.co" -> TestRedirectHttpConnection(
+                        url = url,
+                        code = 200,
+                        body = modelBytes,
+                        contentLength = modelBytes.size.toLong(),
+                        onInspect = { follow, hdrs ->
+                            observedFollowRedirects += follow
+                            observedHeadersByHost[url.host] = hdrs
+                        }
+                    )
+                    else -> error("Unexpected host ${url.host}")
+                }
+            }
+
+            val states = Collections.synchronizedList(mutableListOf<ModelDownloadState>())
+            downloadResumableSha256(
+                entry = baseEntry,
+                modelsDir = dir1,
+                policyController = policy,
+                connectionFactory = hopFactory,
+                dnsResolver = globalUnicastResolver,
+                requestHeaders = mapOf(
+                    "Authorization" to "Bearer hf_secret_token",
+                    "Cookie" to "hf_session=secret",
+                    "X-Custom-Trace" to "keep-me"
+                ),
+                onState = { states.add(it) }
+            )
+            assertEquals(ModelDownloadState.Installed(modelSha, true), states.last())
+            assertTrue("instanceFollowRedirects must be false on every hop", observedFollowRedirects.all { !it })
+            assertEquals("Bearer hf_secret_token", observedHeadersByHost["huggingface.co"]?.get("Authorization"))
+            assertNull("Authorization must be stripped on cross-host redirect", observedHeadersByHost["cdn-lfs.hf.co"]?.get("Authorization"))
+            assertNull("Cookie must be stripped on cross-host redirect", observedHeadersByHost["cas-bridge.xethub.hf.co"]?.get("Cookie"))
+            assertEquals("keep-me", observedHeadersByHost["xethub.huggingface.co"]?.get("X-Custom-Trace"))
+            assertEquals(modelBytes.size.toLong(), File(dir1, baseEntry.filename).length())
+        } finally {
+            dir1.deleteRecursively()
+        }
+
+        // 2. Exceeding maxHops = 3 (4th redirect), HTTP downgrade, and non-HF SSRF host MUST all fail closed!
+        val dir2 = Files.createTempDirectory("sw_hf_ssrf_block").toFile()
+        try {
+            val policy = AirGapTransferPolicyController(initialHardLocked = false, initialDownloadWindowUnlocked = true)
+
+            // 4th redirect hop blocked
+            val states4Hops = mutableListOf<ModelDownloadState>()
+            downloadResumableSha256(
+                entry = baseEntry,
+                modelsDir = dir2,
+                policyController = policy,
+                dnsResolver = globalUnicastResolver,
+                connectionFactory = { url ->
+                    TestRedirectHttpConnection(url = url, code = 302, location = "https://cas-bridge.xethub.hf.co/loop")
+                },
+                onState = { states4Hops.add(it) }
+            )
+            assertTrue(states4Hops.last() is ModelDownloadState.Failed)
+
+            // HTTP downgrade blocked
+            val statesHttpDowngrade = mutableListOf<ModelDownloadState>()
+            downloadResumableSha256(
+                entry = baseEntry,
+                modelsDir = dir2,
+                policyController = policy,
+                dnsResolver = globalUnicastResolver,
+                connectionFactory = { url ->
+                    TestRedirectHttpConnection(url = url, code = 302, location = "http://cas-bridge.xethub.hf.co/model.gguf")
+                },
+                onState = { statesHttpDowngrade.add(it) }
+            )
+            assertTrue(statesHttpDowngrade.last() is ModelDownloadState.Failed)
+
+            // Non-HF SSRF host blocked
+            val statesEvilHost = mutableListOf<ModelDownloadState>()
+            downloadResumableSha256(
+                entry = baseEntry,
+                modelsDir = dir2,
+                policyController = policy,
+                dnsResolver = globalUnicastResolver,
+                connectionFactory = { url ->
+                    TestRedirectHttpConnection(url = url, code = 302, location = "https://evil.attacker.invalid/model.gguf")
+                },
+                onState = { statesEvilHost.add(it) }
+            )
+            assertTrue(statesEvilHost.last() is ModelDownloadState.Failed)
+
+            // DNS rebind to non-global-unicast IPs (loopback, RFC-1918, IMDS 169.254.169.254, CGNAT 100.64.0.1, ULA fd00:ec2::254) blocked!
+            val forbiddenIps = listOf(
+                InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)),
+                InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 10)),
+                InetAddress.getByAddress(byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())),
+                InetAddress.getByAddress(byteArrayOf(100, 64, 0, 1)),
+                InetAddress.getByName("[fd00:ec2::254]")
+            )
+            for (badAddr in forbiddenIps) {
+                assertFalse("Address $badAddr must NOT be classified global unicast", AirGapNetworkController.isGlobalUnicastWanAddress(badAddr))
+                val statesRebind = mutableListOf<ModelDownloadState>()
+                downloadResumableSha256(
+                    entry = baseEntry,
+                    modelsDir = dir2,
+                    policyController = policy,
+                    dnsResolver = { _ -> arrayOf(badAddr) },
+                    connectionFactory = { url ->
+                        TestRedirectHttpConnection(url = url, code = 200, body = modelBytes)
+                    },
+                    onState = { statesRebind.add(it) }
+                )
+                assertTrue("DNS rebind to $badAddr must fail closed", statesRebind.last() is ModelDownloadState.Failed)
+            }
+
+            // Oversized stream (> expectedSizeBytes) aborts immediately and deletes .part!
+            val oversizedBytes = modelBytes + ByteArray(32) { 0x7F }
+            val statesOversize = mutableListOf<ModelDownloadState>()
+            downloadResumableSha256(
+                entry = baseEntry,
+                modelsDir = dir2,
+                policyController = policy,
+                dnsResolver = globalUnicastResolver,
+                connectionFactory = { url ->
+                    TestRedirectHttpConnection(url = url, code = 200, body = oversizedBytes, contentLength = -1L)
+                },
+                onState = { statesOversize.add(it) }
+            )
+            assertTrue("Oversized stream must fail closed", statesOversize.last() is ModelDownloadState.Failed)
+            assertFalse(".part file must be deleted on expectedSizeBytes overflow", File(dir2, "${baseEntry.filename}.part").exists())
+            assertFalse("Destination file must never exist on overflow", File(dir2, baseEntry.filename).exists())
+        } finally {
+            dir2.deleteRecursively()
+        }
+
+        // 3. HTTPS mesh URL pinning NEVER replaces hostname in URL with a raw IP literal (preserving TLS SNI & HostnameVerifier)!
+        val httpsNet = AirGapNetworkController(
+            initiallyHardLocked = false,
+            dnsResolver = { host ->
+                assertEquals("mac-studio.local", host)
+                arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 50, 12)))
+            }
+        )
+        val pinnedHttps = httpsNet.resolveAndPinMeshUrl("https://mac-studio.local:8443/api/mesh/pair")
+        assertEquals("mac-studio.local", pinnedHttps.pinnedUrl.host)
+        assertEquals("192.168.50.12", pinnedHttps.resolvedIp)
+        val pinnedLanHttps = SovereignLanChannelValidator.resolveAndPinEndpoint(
+            "https://mac-studio.local:8443/api/mesh/approvals",
+            dnsResolver = { arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 50, 12))) }
+        )
+        assertEquals("https://mac-studio.local:8443/api/mesh/approvals", pinnedLanHttps.pinnedUrl)
+    }
+
+    // =========================================================================
+    // P1 #5: QR-Pinned Session Requirement & Single-Source Byte Accounting
+    // =========================================================================
+
+    @Test
+    fun p1_5_qrPinnedSessionRequiredAndSingleSourceByteAccountingNeverDoubleCounts() = runBlocking {
+        val outcomes = Collections.synchronizedList(mutableListOf<NetworkSocketOutcome>())
+        val fakeBridge = object : MeshCoreBridge {
+            override fun pairLanNode(
+                pairingUri: String,
+                deviceId: String,
+                deviceName: String,
+                platform: String,
+                timestampMs: Long,
+                biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial?
+            ): MeshPairHandshakeBundle = error("Must not be called for unpinned URI")
+
+            override fun signMeshPollHeaders(endpoint: String, deviceId: String, timestampMs: Long): MeshSignedPollHeaders =
+                MeshSignedPollHeaders(deviceId, timestampMs, "a".repeat(128))
+
+            override fun decideRemoteApproval(
+                approvalId: String,
+                payloadSha256: String,
+                decision: String,
+                biometricModality: String,
+                deviceId: String,
+                endpoint: String?,
+                timestampMs: Long,
+                biometricChallengeNonce: String?,
+                keyProvenance: StrongBoxKeystoreManager.KeyProvenance?,
+                p256PublicKeyX963Hex: String?,
+                p256PublicKeyDerHex: String?,
+                p256SignatureDerHex: String?,
+                attestationChainDerBase64: List<String>,
+                ed25519BiometricPubkeyHex: String?,
+                ed25519AssertionSigHex: String?
+            ): MeshApprovalDecisionBundle = error("Must not be called without QR-pinned session")
+
+            override fun recordNetworkOutcome(outcome: NetworkSocketOutcome): PrivacyLedger? {
+                outcomes += outcome
+                return null
+            }
+
+            override fun cancelOperation(operationId: Long): Int = 0
+        }
+
+        // Zero construction-time LAN byte increments!
+        val net = AirGapNetworkController(
+            initiallyHardLocked = false,
+            dnsResolver = { arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 55))) },
+            connectionOpener = { url ->
+                TestRedirectHttpConnection(
+                    url = url,
+                    code = 200,
+                    body = """{"approvals":[],"count":0,"cloud_bytes_sent":0}""".toByteArray(StandardCharsets.UTF_8)
+                )
+            }
+        ).also { it.bindCoreBridge(fakeBridge) }
+        assertEquals(0L, net.telemetrySnapshot.lanTxBytes)
+        assertEquals(0L, net.telemetrySnapshot.lanRxBytes)
+        assertTrue(outcomes.isEmpty())
+
+        val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val bioProvider = object : MeshBiometricHardwareProvider {
+            override suspend fun enrollOrLoadHardwareBiometricKey(deviceId: String, attestationChallenge: ByteArray) =
+                TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(leafKp, deviceId, "1".repeat(64))
+
+            override suspend fun signApprovalAssertion(
+                transcriptUtf8: String,
+                approvalId: String,
+                toolName: String,
+                decision: String
+            ): HardwareBiometricSignedAssertion? = null
+        }
+        val meshClient = DeviceMeshHubClient(fakeBridge, net, bioProvider)
+
+        // 1. Bare unpinned HTTP endpoint without QR-pinned pk=<64-hex> MUST be refused!
+        assertTrue(
+            runCatching {
+                meshClient.pairWithDesktop("http://192.168.1.55:8844", "android-selfware-dev")
+            }.isFailure
+        )
+        // 2. Desktop pairing ack without staged QR-pinned pending session MUST be refused!
+        val dummyHandshake = MeshPairHandshakeBundle(
+            endpoint = "http://192.168.1.55:8844",
+            pairUrl = "http://192.168.1.55:8844/api/mesh/pair",
+            desktopPublicKeyHex = "c".repeat(64),
+            desktopFingerprintHex = "d".repeat(64),
+            deviceId = "android-selfware-dev",
+            devicePublicKeyHex = "a".repeat(64),
+            deviceFingerprintHex = "b".repeat(64),
+            totpCode = "123456",
+            timestampMs = 1_730_000_000_000L,
+            requestBodyJson = "{}"
+        )
+        assertThrows(IllegalStateException::class.java) {
+            meshClient.verifyDesktopPairingAck("""{"status":"paired"}""", dummyHandshake)
+        }
+        // 3. Polling and approval decisions without active QR-pinned paired session MUST be refused!
+        assertTrue(runCatching { meshClient.pollPendingApprovals() }.isFailure)
+        val unpinnedDecision = meshClient.submitTransactionalDecision(
+            card = MeshRemoteApprovalCard(
+                approvalId = "appr_qr_01",
+                toolName = "shell_exec",
+                riskLabel = "[exec]",
+                summary = "Run cargo test",
+                diffOrPreview = "cargo test --lib",
+                payloadSha256 = "f".repeat(64),
+                biometricChallengeNonce = "nonce_1234567890abcdef",
+                createdAtMs = 1_730_000_000_000L,
+                expiresAtMs = 1_730_000_300_000L
+            ),
+            decision = "once"
+        )
+        assertFalse(unpinnedDecision.committed)
+        assertTrue(unpinnedDecision.keepPending)
+
+        // 4. Single HTTP socket request emits outcome strictly ONCE with tx_accounting_basis = "estimated_headers_measured_body"
+        val resp = net.performMeshRequest(
+            url = "http://192.168.1.55:8844/api/mesh/approvals",
+            method = "GET",
+            headers = mapOf("X-Test" to "1"),
+            purpose = "mesh_poll_approvals"
+        )
+        assertEquals(200, resp.statusCode)
+        assertEquals(1, outcomes.size)
+        val recorded = outcomes.single()
+        assertEquals(
+            NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            recorded.txAccountingBasis
+        )
+        assertTrue(JSONObject(recorded.toJsonString()).getString("tx_accounting_basis") == "estimated_headers_measured_body")
+        assertEquals(recorded.txBytes, net.telemetrySnapshot.lanTxBytes)
+
+        // 5. PrivacyLedgerScreen authoritative LAN byte accounting NEVER double-sums native + controller totals!
+        val rustLedgerAfterForwarding = sampleLedger(
+            cloudBytesSent = 0L,
+            lanBytesSent = recorded.txBytes,
+            airGapLocked = false
+        )
+        val resolvedAccounting = resolveAuthoritativeLanByteAccounting(
+            ledger = rustLedgerAfterForwarding,
+            ledgerMeasured = true,
+            socketTelemetry = AirGapSocketTelemetry(
+                lanTxBytes = recorded.txBytes,
+                lanRxBytes = recorded.rxBytes,
+                hardLocked = false
+            ),
+            hasCoreBridgeBound = true
+        )
+        assertEquals(
+            "Must NOT add native ledger.lanBytesSent and controller socketTelemetry.lanTxBytes a second time!",
+            recorded.txBytes,
+            resolvedAccounting.lanTxBytes
+        )
+        assertEquals(
+            NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            resolvedAccounting.txAccountingBasis
+        )
+    }
+
+    // =========================================================================
+    // P1/P2 #8: Transactional Rollback, appId Guard, TTS Generation Fencing & 30s Sensor Freshness
+    // =========================================================================
+
+    @Test
+    fun p1_8_transactionalRollbackAppIdValidationTtsUtteranceGenerationFencingAnd30sCameraGnssFreshness() = runBlocking {
+        // 1. Transactional privacy/pairing rollback restores prior committed runtime + UI state on failure!
+        val initialSnapshot = MainActivity.Companion.PrivacyPairingCommittedState(
+            privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            airGapHardLock = true,
+            sovereignLanPairingEnabled = false,
+            pairedLanEndpoint = null
+        )
+        var committedUi = initialSnapshot
+        var runtimeRolledBackTo: MainActivity.Companion.PrivacyPairingCommittedState? = null
+
+        val failedTx = MainActivity.executeTransactionalPrivacyOrPairingTransition<Unit>(
+            snapshot = initialSnapshot,
+            applyAttempt = {
+                committedUi = initialSnapshot.copy(
+                    privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING,
+                    airGapHardLock = false,
+                    sovereignLanPairingEnabled = true
+                )
+                throw IllegalStateException("Desktop pairing handshake failed")
+            },
+            rollbackToSnapshot = { prior -> runtimeRolledBackTo = prior },
+            commitUiState = { state -> committedUi = state }
+        )
+        assertTrue(failedTx.isFailure)
+        assertEquals(initialSnapshot, runtimeRolledBackTo)
+        assertEquals("UI state must roll back cleanly to air-gapped snapshot", initialSnapshot, committedUi)
+
+        // 2. MainActivity result.ok & appId regex/match guard rejects false ok, traversal, and mismatched appId!
+        assertTrue(MainActivity.isValidMicroAppId("habit_tracker_v2"))
+        assertFalse(MainActivity.isValidMicroAppId(""))
+        assertFalse(MainActivity.isValidMicroAppId("../escape"))
+        assertFalse(MainActivity.isValidMicroAppId("bad id with spaces"))
+
+        val validRendered = RenderedAppState(appId = "focus_app", version = 1, accentHex = "#00FFAA")
+        assertFalse(
+            MainActivity.canCommitActionDispatchMutation(
+                requestedAppId = "focus_app",
+                activeAppId = "focus_app",
+                result = ActionDispatchResult(ok = false, appId = "focus_app", actionId = "tap", renderedState = validRendered)
+            )
+        )
+        assertFalse(
+            MainActivity.canCommitActionDispatchMutation(
+                requestedAppId = "focus_app",
+                activeAppId = "focus_app",
+                result = ActionDispatchResult(ok = true, appId = "other_app", actionId = "tap", renderedState = validRendered)
+            )
+        )
+        assertTrue(
+            MainActivity.canCommitActionDispatchMutation(
+                requestedAppId = "focus_app",
+                activeAppId = "focus_app",
+                result = ActionDispatchResult(ok = true, appId = "focus_app", actionId = "tap", renderedState = validRendered)
+            )
+        )
+        assertFalse(
+            MainActivity.canCommitVoiceCommandStateMutation(
+                VoiceCommandResult(
+                    ok = false,
+                    inferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
+                    toolName = "build_app",
+                    spokenReply = "Failed",
+                    activeAppId = "focus_app"
+                )
+            )
+        )
+        assertFalse(
+            MainActivity.canCommitVoiceCommandStateMutation(
+                VoiceCommandResult(
+                    ok = true,
+                    inferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
+                    toolName = "build_app",
+                    spokenReply = "Done",
+                    activeAppId = "../traversal"
+                )
+            )
+        )
+
+        // 3. Monotonic AtomicLong TTS utterance generation fencing ignores stale onDone/onError/onStop callbacks!
+        val voiceGuide = VoiceGuideManager.createForTesting { }
+        try {
+            val (gen1, gen1Ids) = voiceGuide.stageGeneratedUtteranceForTesting("First older reply")
+            val (gen2, gen2Ids) = voiceGuide.stageGeneratedUtteranceForTesting("Second newer reply")
+            assertTrue(gen2 > gen1)
+            assertEquals(VoiceGuideState.Speaking("Second newer reply"), voiceGuide.state.value)
+
+            // Stale callbacks from gen1 (and null utteranceId) MUST NOT clobber gen2 Speaking state!
+            voiceGuide.handleUtteranceDone(gen1Ids.last())
+            assertEquals(VoiceGuideState.Speaking("Second newer reply"), voiceGuide.state.value)
+            voiceGuide.handleUtteranceError(gen1Ids.first(), errorCode = -1)
+            assertEquals(VoiceGuideState.Speaking("Second newer reply"), voiceGuide.state.value)
+            voiceGuide.handleUtteranceStop(gen1Ids.last(), interrupted = true)
+            assertEquals(VoiceGuideState.Speaking("Second newer reply"), voiceGuide.state.value)
+            voiceGuide.handleUtteranceDone(null)
+            assertEquals(VoiceGuideState.Speaking("Second newer reply"), voiceGuide.state.value)
+
+            // Current generation's intermediate clause keeps Speaking active; final clause transitions to Idle!
+            voiceGuide.handleUtteranceDone(gen2Ids.first())
+            assertEquals(VoiceGuideState.Speaking("Second newer reply"), voiceGuide.state.value)
+            voiceGuide.handleUtteranceDone(gen2Ids.last())
+            assertEquals(VoiceGuideState.Idle, voiceGuide.state.value)
+        } finally {
+            voiceGuide.shutdown()
+        }
+
+        // 4. Camera ImageProxy.imageInfo.timestamp & GNSS Location.elapsedRealtimeNanos 30s freshness!
+        val nowElapsedNs = 100_000_000_000L // 100s since boot
+        val freshFrameProxy = object : AndroidPeripheralBridge.CameraImageProxyTimestampView {
+            override val imageInfo = object : AndroidPeripheralBridge.CameraImageInfoTimestampView {
+                override val timestamp: Long = nowElapsedNs - 12_000_000_000L // 12s old <= 30s
+            }
+        }
+        val staleFrameProxy = object {
+            // Reflective ImageProxy duck-typed shape: getImageInfo().getTimestamp()
+            @Suppress("unused")
+            fun getImageInfo(): Any = object {
+                @Suppress("unused")
+                fun getTimestamp(): Long = nowElapsedNs - 30_000_000_001L // 30s + 1ns -> STALE!
+            }
+        }
+        assertTrue(AndroidPeripheralBridge.validateCameraFrameFreshness(freshFrameProxy, nowElapsedNs).fresh)
+        val staleCamVerdict = AndroidPeripheralBridge.validateCameraFrameFreshness(staleFrameProxy, nowElapsedNs)
+        assertFalse("Camera frame > 30s old must be rejected", staleCamVerdict.fresh)
+
+        assertTrue(
+            AndroidPeripheralBridge.validateGnssElapsedRealtimeFreshness(
+                locationElapsedRealtimeNanos = nowElapsedNs - AndroidPeripheralBridge.MAX_SENSOR_FRESHNESS_NANOS,
+                nowElapsedRealtimeNanos = nowElapsedNs
+            ).fresh
+        )
+        val staleGnssVerdict = AndroidPeripheralBridge.validateGnssElapsedRealtimeFreshness(
+            locationElapsedRealtimeNanos = nowElapsedNs - AndroidPeripheralBridge.MAX_SENSOR_FRESHNESS_NANOS - 1L,
+            nowElapsedRealtimeNanos = nowElapsedNs
+        )
+        assertFalse("Cached getLastKnownLocation fix > 30s old must be rejected", staleGnssVerdict.fresh)
+        assertFalse(
+            "Zero/uninitialized elapsedRealtimeNanos must be rejected",
+            AndroidPeripheralBridge.validateGnssElapsedRealtimeFreshness(0L, nowElapsedNs).fresh
+        )
+    }
+}
+
+private class TestRedirectHttpConnection(
+    url: URL,
+    private val code: Int,
+    private val location: String? = null,
+    private val body: ByteArray = ByteArray(0),
+    private val contentLength: Long = body.size.toLong(),
+    private val onInspect: ((Boolean, Map<String, String>) -> Unit)? = null
+) : HttpURLConnection(url) {
+    private val reqHeaders = LinkedHashMap<String, String>()
+
+    override fun setRequestProperty(key: String?, value: String?) {
+        if (key != null && value != null) {
+            reqHeaders[key] = value
+        }
+    }
+
+    override fun getRequestProperty(key: String?): String? = key?.let { reqHeaders[it] }
+
+    override fun connect() {
+        connected = true
+    }
+
+    override fun disconnect() {
+        connected = false
+    }
+
+    override fun usingProxy(): Boolean = false
+
+    override fun getResponseCode(): Int {
+        onInspect?.invoke(instanceFollowRedirects, reqHeaders.toMap())
+        return code
+    }
+
+    override fun getHeaderField(name: String?): String? {
+        if (name.equals("Location", ignoreCase = true)) return location
+        if (name.equals("Content-Length", ignoreCase = true) && contentLength >= 0L) return contentLength.toString()
+        return null
+    }
+
+    override fun getContentLengthLong(): Long = contentLength
+
+    override fun getInputStream(): InputStream = ByteArrayInputStream(body)
+
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(body)
+}
+
+/**
+ * Pure-Kotlin + JCA X.509 v3 DER certificate chain synthesizer producing real `SHA256withECDSA`-signed
+ * Android Key Attestation chains (`OID 1.3.6.1.4.1.11129.2.1.17`) parseable by `CertificateFactory.getInstance("X.509")`.
+ */
+internal object TestAndroidKeyAttestationChainBuilder {
+    // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
+    private val OID_ECDSA_WITH_SHA256 = byteArrayOf(
+        0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02
+    )
+
+    // OID 2.5.4.3 (commonName)
+    private val OID_COMMON_NAME = byteArrayOf(0x55, 0x04, 0x03)
+
+    // OID 2.5.29.19 (basicConstraints)
+    private val OID_BASIC_CONSTRAINTS = byteArrayOf(0x55, 0x1D, 0x13)
+
+    // OID 1.3.6.1.4.1.11129.2.1.17 (Android Key Attestation KeyDescription)
+    private val OID_ANDROID_KEY_ATTESTATION = byteArrayOf(
+        0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6.toByte(), 0x79, 0x02, 0x01, 0x11
+    )
+
+    fun newP256KeyPair(): KeyPair =
+        KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+
+    fun signTranscriptHex(privateKey: PrivateKey, transcript: String): String {
+        val sig = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(privateKey)
+        }
+        return StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sig, transcript)
+    }
+
+    fun buildEnrolledKeyMaterial(
+        leafKeyPair: KeyPair,
+        deviceId: String,
+        challengeNonceHex: String,
+        attestationSecurityLevel: Int = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX
+    ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial {
+        val rootKp = newP256KeyPair()
+        val now = Date()
+        val notBefore = Date(now.time - 3_600_000L)
+        val notAfter = Date(now.time + 86_400_000L)
+        val transcript = StrongBoxKeystoreManager.buildCanonicalHardwareAttestationTranscript(
+            deviceId = deviceId,
+            platform = "android",
+            challengeNonceHex = challengeNonceHex
+        )
+        val challengeSha = StrongBoxKeystoreManager.computeHardwareAttestationChallengeSha256(
+            deviceId = deviceId,
+            platform = "android",
+            challengeNonceHex = challengeNonceHex
+        )
+        val chainHex = buildTwoCertChainDerHex(
+            leafKp = leafKeyPair,
+            rootKp = rootKp,
+            attestationChallenge = challengeSha,
+            attestationSecurityLevel = attestationSecurityLevel,
+            keyMintSecurityLevel = attestationSecurityLevel,
+            notBefore = notBefore,
+            notAfter = notAfter
+        )
+        val enrollmentSigHex = signTranscriptHex(leafKeyPair.private, transcript)
+        val leafEc = leafKeyPair.public as ECPublicKey
+        val rootEc = rootKp.public as ECPublicKey
+        val chainB64 = chainHex.map { hex ->
+            Base64.getEncoder().encodeToString(SovereignLanChannelValidator.decodeHex(hex))
+        }
+        val provenance = if (attestationSecurityLevel == StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX) {
+            StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX
+        } else {
+            StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE
+        }
+        val secLevel = if (attestationSecurityLevel == StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX) {
+            KeystoreSecurityLevel.STRONGBOX
+        } else {
+            KeystoreSecurityLevel.TRUSTED_ENVIRONMENT
+        }
+        return StrongBoxKeystoreManager.MeshBiometricKeyMaterial(
+            alias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+            publicKeyUncompressedHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(leafEc),
+            publicKeySpkiDerBase64 = Base64.getEncoder().encodeToString(leafEc.encoded),
+            attestationChallengeSha256Hex = MeshWireValidator.encodeHex(challengeSha),
+            attestationChainDerBase64 = chainB64,
+            attestationRootPubkeyHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(rootEc),
+            securityLevel = secLevel,
+            provenance = provenance,
+            userAuthEnforcedByHardware = true,
+            publicKeySpkiDerHex = MeshWireValidator.encodeHex(leafEc.encoded),
+            x509ChainDerHex = chainHex,
+            attestationFormat = StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1,
+            biometricEnrollmentSignatureHex = enrollmentSigHex,
+            challengeNonceHex = challengeNonceHex,
+            deviceId = deviceId,
+            attestationSecurityLevel = attestationSecurityLevel
+        )
+    }
+
+    fun buildTwoCertChainDerHex(
+        leafKp: KeyPair,
+        rootKp: KeyPair,
+        attestationChallenge: ByteArray,
+        attestationSecurityLevel: Int,
+        keyMintSecurityLevel: Int,
+        notBefore: Date,
+        notAfter: Date
+    ): List<String> {
+        val rootDer = buildX509V3CertificateDer(
+            serial = 1L,
+            issuerCn = "Google Hardware Attestation Root Test",
+            subjectCn = "Google Hardware Attestation Root Test",
+            subjectPublicKey = rootKp.public,
+            issuerPrivateKey = rootKp.private,
+            notBefore = notBefore,
+            notAfter = notAfter,
+            isCa = true,
+            keyDescriptionDer = null
+        )
+        val keyDesc = buildKeyDescriptionDer(
+            attestationSecurityLevel = attestationSecurityLevel,
+            keyMintSecurityLevel = keyMintSecurityLevel,
+            attestationChallenge = attestationChallenge
+        )
+        val leafDer = buildX509V3CertificateDer(
+            serial = 2L,
+            issuerCn = "Google Hardware Attestation Root Test",
+            subjectCn = "Android Keystore Leaf Key",
+            subjectPublicKey = leafKp.public,
+            issuerPrivateKey = rootKp.private,
+            notBefore = notBefore,
+            notAfter = notAfter,
+            isCa = false,
+            keyDescriptionDer = keyDesc
+        )
+        return listOf(MeshWireValidator.encodeHex(leafDer), MeshWireValidator.encodeHex(rootDer))
+    }
+
+    fun buildThreeCertChainDerHex(
+        leafKp: KeyPair,
+        intermediateKp: KeyPair,
+        rootKp: KeyPair,
+        attestationChallenge: ByteArray,
+        attestationSecurityLevel: Int,
+        keyMintSecurityLevel: Int,
+        notBefore: Date,
+        notAfter: Date
+    ): List<String> {
+        val rootCn = "Google Hardware Attestation Root Test"
+        val interCn = "Android StrongBox Attestation Intermediate CA"
+        val rootDer = buildX509V3CertificateDer(
+            serial = 1L,
+            issuerCn = rootCn,
+            subjectCn = rootCn,
+            subjectPublicKey = rootKp.public,
+            issuerPrivateKey = rootKp.private,
+            notBefore = notBefore,
+            notAfter = notAfter,
+            isCa = true,
+            keyDescriptionDer = null
+        )
+        val interDer = buildX509V3CertificateDer(
+            serial = 2L,
+            issuerCn = rootCn,
+            subjectCn = interCn,
+            subjectPublicKey = intermediateKp.public,
+            issuerPrivateKey = rootKp.private,
+            notBefore = notBefore,
+            notAfter = notAfter,
+            isCa = true,
+            keyDescriptionDer = null
+        )
+        val keyDesc = buildKeyDescriptionDer(
+            attestationSecurityLevel = attestationSecurityLevel,
+            keyMintSecurityLevel = keyMintSecurityLevel,
+            attestationChallenge = attestationChallenge
+        )
+        val leafDer = buildX509V3CertificateDer(
+            serial = 3L,
+            issuerCn = interCn,
+            subjectCn = "Android Keystore Leaf Key",
+            subjectPublicKey = leafKp.public,
+            issuerPrivateKey = intermediateKp.private,
+            notBefore = notBefore,
+            notAfter = notAfter,
+            isCa = false,
+            keyDescriptionDer = keyDesc
+        )
+        return listOf(
+            MeshWireValidator.encodeHex(leafDer),
+            MeshWireValidator.encodeHex(interDer),
+            MeshWireValidator.encodeHex(rootDer)
+        )
+    }
+
+    private fun buildKeyDescriptionDer(
+        attestationSecurityLevel: Int,
+        keyMintSecurityLevel: Int,
+        attestationChallenge: ByteArray
+    ): ByteArray = derSequence(
+        derInteger(200L), // attestationVersion
+        derEnumerated(attestationSecurityLevel), // attestationSecurityLevel
+        derInteger(200L), // keyMintVersion
+        derEnumerated(keyMintSecurityLevel), // keyMintSecurityLevel
+        derOctetString(attestationChallenge), // attestationChallenge
+        derOctetString(ByteArray(0)), // uniqueId
+        derSequence(), // softwareEnforced
+        derSequence() // hardwareEnforced
+    )
+
+    private fun buildX509V3CertificateDer(
+        serial: Long,
+        issuerCn: String,
+        subjectCn: String,
+        subjectPublicKey: PublicKey,
+        issuerPrivateKey: PrivateKey,
+        notBefore: Date,
+        notAfter: Date,
+        isCa: Boolean,
+        keyDescriptionDer: ByteArray?
+    ): ByteArray {
+        val sigAlgId = derSequence(derTlv(0x06, OID_ECDSA_WITH_SHA256))
+        val extensionsList = mutableListOf<ByteArray>()
+        val basicConstraintsVal = if (isCa) {
+            derSequence(derTlv(0x01, byteArrayOf(0xFF.toByte())))
+        } else {
+            derSequence()
+        }
+        extensionsList += derSequence(
+            derTlv(0x06, OID_BASIC_CONSTRAINTS),
+            derTlv(0x01, byteArrayOf(0xFF.toByte())),
+            derOctetString(basicConstraintsVal)
+        )
+        if (keyDescriptionDer != null) {
+            extensionsList += derSequence(
+                derTlv(0x06, OID_ANDROID_KEY_ATTESTATION),
+                derOctetString(keyDescriptionDer)
+            )
+        }
+        val extensionsExplicit = derTlv(0xA3, derSequence(*extensionsList.toTypedArray()))
+
+        val tbs = derSequence(
+            derTlv(0xA0, derInteger(2L)), // v3
+            derInteger(serial),
+            sigAlgId,
+            derDistinguishedName(issuerCn),
+            derSequence(derGeneralizedTime(notBefore), derGeneralizedTime(notAfter)),
+            derDistinguishedName(subjectCn),
+            subjectPublicKey.encoded,
+            extensionsExplicit
+        )
+
+        val sigBytes = Signature.getInstance("SHA256withECDSA").run {
+            initSign(issuerPrivateKey)
+            update(tbs)
+            sign()
+        }
+        val bitStringBody = ByteArray(1 + sigBytes.size)
+        bitStringBody[0] = 0x00
+        System.arraycopy(sigBytes, 0, bitStringBody, 1, sigBytes.size)
+
+        return derSequence(
+            tbs,
+            sigAlgId,
+            derTlv(0x03, bitStringBody)
+        )
+    }
+
+    private fun derDistinguishedName(cn: String): ByteArray =
+        derSequence(
+            derTlv(
+                0x31, // SET
+                derSequence(
+                    derTlv(0x06, OID_COMMON_NAME),
+                    derTlv(0x0C, cn.toByteArray(StandardCharsets.UTF_8)) // UTF8String
+                )
+            )
+        )
+
+    private fun derGeneralizedTime(date: Date): ByteArray {
+        val fmt = SimpleDateFormat("yyyyMMddHHmmss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return derTlv(0x18, fmt.format(date).toByteArray(StandardCharsets.US_ASCII))
+    }
+
+    private fun derInteger(v: Long): ByteArray =
+        derTlv(0x02, BigInteger.valueOf(v).toByteArray())
+
+    private fun derEnumerated(v: Int): ByteArray =
+        derTlv(0x0A, BigInteger.valueOf(v.toLong()).toByteArray())
+
+    private fun derOctetString(bytes: ByteArray): ByteArray =
+        derTlv(0x04, bytes)
+
+    private fun derSequence(vararg elements: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (el in elements) out.write(el)
+        return derTlv(0x30, out.toByteArray())
+    }
+
+    private fun derTlv(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            len <= 0xFFFF -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+            else -> {
+                out.write(0x83)
+                out.write((len shr 16) and 0xFF)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
     }
 }

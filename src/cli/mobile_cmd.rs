@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cli::args::MobileCommands;
+use crate::cli::args::{MobileCommands, MobileRootsCommands};
 
 /// Maximum captured stdout/stderr per `adb` invocation (2 MiB).
 const MAX_ADB_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -2630,7 +2630,20 @@ pub async fn mobile_slash_text(arg: &str) -> String {
                 Err(e) => format!("/mobile pair error: {e}"),
             }
         }
-        _ => "Usage: `/mobile [probe [serial] | fleet | prompt [slug...] | align | pair [endpoint]]`".to_string(),
+        "roots" | "trusted-roots" => match resolve_mesh_project_root(None)
+            .and_then(|root| list_mesh_trusted_roots_for_project(&root))
+        {
+            Ok(info) => format!(
+                "/mobile roots ({}):\n  Enrolled SPKI-SHA256 roots: {}\n  Enrolled P-256 roots      : {}\n  Revoked X.509 serials     : {}\n  Expected Apple App ID     : {}",
+                info["store_path"].as_str().unwrap_or(".selfware/mesh_trusted_roots.json"),
+                info["trusted_root_count"].as_u64().unwrap_or(0),
+                info["trusted_p256_root_count"].as_u64().unwrap_or(0),
+                info["revoked_serial_count"].as_u64().unwrap_or(0),
+                info["expected_apple_app_id"].as_str().unwrap_or("<unconfigured>"),
+            ),
+            Err(e) => format!("/mobile roots error: {e}"),
+        },
+        _ => "Usage: `/mobile [probe [serial] | fleet | prompt [slug...] | align | pair [endpoint] | roots]`".to_string(),
     }
 }
 
@@ -3040,6 +3053,327 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                 if let Some(ascii_qr) = bundle["ascii_qr"].as_str() {
                     println!("\n{ascii_qr}");
                 }
+            }
+            Ok(())
+        }
+        MobileCommands::Roots { command } => run_mobile_roots_command(command),
+    }
+}
+
+fn resolve_mesh_project_root(explicit: Option<&std::path::Path>) -> Result<PathBuf> {
+    match explicit {
+        Some(p) => Ok(p.to_path_buf()),
+        None => std::env::current_dir().map_err(|e| {
+            anyhow::anyhow!("failed to resolve current workspace directory for mobile roots: {e}")
+        }),
+    }
+}
+
+fn open_hub_for_trusted_roots(
+    project_root: &std::path::Path,
+) -> Result<crate::evolve::server::device_mesh::DeviceMeshHub> {
+    // Validate on-disk `.selfware/mesh_trusted_roots.json` (0600, O_NOFOLLOW, nlink == 1, valid schema) first.
+    let _ =
+        crate::evolve::server::device_mesh::read_persisted_trusted_roots_if_present(project_root)
+            .map_err(|e| anyhow::anyhow!("trusted roots store validation failed: {e}"))?;
+    let (upstream_ep, model_name) = resolve_best_effort_local_mesh_upstream();
+    let hub = crate::evolve::server::device_mesh::DeviceMeshHub::new(
+        project_root,
+        upstream_ep,
+        model_name,
+    );
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(|e| anyhow::anyhow!("failed loading trusted roots store: {e}"))?;
+    Ok(hub)
+}
+
+fn format_trusted_roots_summary(
+    project_root: &std::path::Path,
+    store: &crate::evolve::server::device_mesh::PersistedMeshTrustedRoots,
+    persisted: bool,
+) -> Value {
+    let store_path = project_root
+        .join(".selfware")
+        .join(crate::evolve::server::device_mesh::MESH_TRUSTED_ROOTS_FILENAME);
+    json!({
+        "ok": true,
+        "persisted": persisted,
+        "store_path": store_path.to_string_lossy(),
+        "schema_version": store.schema_version,
+        "trusted_root_count": store.trusted_roots_spki_sha256.len(),
+        "trusted_p256_root_count": store.trusted_roots_p256_hex.len(),
+        "trusted_cert_count": store.trusted_root_certs_der_hex.len(),
+        "revoked_serial_count": store.revoked_attestation_serials.len(),
+        "expected_apple_app_id": store.expected_apple_app_id,
+        "trusted_roots_spki_sha256": store.trusted_roots_spki_sha256,
+        "trusted_roots_p256_hex": store.trusted_roots_p256_hex,
+        "revoked_attestation_serials": store.revoked_attestation_serials,
+    })
+}
+
+/// List enrolled platform hardware attestation roots and revoked X.509 serials for `project_root`.
+pub(crate) fn list_mesh_trusted_roots_for_project(project_root: &std::path::Path) -> Result<Value> {
+    let existing =
+        crate::evolve::server::device_mesh::read_persisted_trusted_roots_if_present(project_root)
+            .map_err(|e| anyhow::anyhow!("trusted roots store validation failed: {e}"))?;
+    let persisted = existing.is_some();
+    let hub = open_hub_for_trusted_roots(project_root)?;
+    let store = hub
+        .export_trusted_roots_store()
+        .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
+    Ok(format_trusted_roots_summary(
+        project_root,
+        &store,
+        persisted,
+    ))
+}
+
+/// Enroll trusted platform hardware attestation root(s) and/or expected Apple App ID into
+/// `<project_root>/.selfware/mesh_trusted_roots.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`).
+pub(crate) fn enroll_mesh_trusted_roots_for_project(
+    project_root: &std::path::Path,
+    label: Option<&str>,
+    pem_or_json_payload: Option<&str>,
+    spki_sha256: Option<&str>,
+    p256_pubkey_hex: Option<&str>,
+    apple_app_id: Option<&str>,
+) -> Result<Value> {
+    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+    let has_pem_or_json = pem_or_json_payload
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let clean_spki = spki_sha256.map(str::trim).filter(|s| !s.is_empty());
+    let clean_p256 = p256_pubkey_hex.map(str::trim).filter(|s| !s.is_empty());
+    let clean_app_id = apple_app_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if !has_pem_or_json && clean_spki.is_none() && clean_p256.is_none() && clean_app_id.is_none() {
+        bail!(
+            "enroll requires at least one of --pem-or-json, --spki-sha256, --p256-pubkey-hex, or --apple-app-id"
+        );
+    }
+    if (clean_spki.is_some() || clean_p256.is_some()) && clean_label.is_none() {
+        bail!("--label is required when enrolling via --spki-sha256 or --p256-pubkey-hex");
+    }
+
+    let hub = open_hub_for_trusted_roots(project_root)?;
+    let mut enrolled_items = 0usize;
+
+    if let Some(payload) = pem_or_json_payload.filter(|s| !s.trim().is_empty()) {
+        let n = hub
+            .load_trusted_roots_from_pem_or_json_with_label(payload, clean_label)
+            .map_err(|e| anyhow::anyhow!("failed onboarding PEM/JSON trusted roots: {e}"))?;
+        enrolled_items += n;
+    }
+    if let Some(p256_hex) = clean_p256 {
+        let lbl = clean_label.expect("checked label present");
+        let raw =
+            hex::decode(p256_hex).map_err(|e| anyhow::anyhow!("invalid --p256-pubkey-hex: {e}"))?;
+        hub.register_trusted_attestation_root_p256(lbl, &raw)
+            .map_err(|e| anyhow::anyhow!("failed enrolling P-256 attestation root '{lbl}': {e}"))?;
+        enrolled_items += 1;
+    }
+    if let Some(spki_hex) = clean_spki {
+        let lbl = clean_label.expect("checked label present");
+        hub.register_trusted_attestation_root_spki_sha256(lbl, spki_hex)
+            .map_err(|e| {
+                anyhow::anyhow!("failed enrolling SPKI SHA-256 attestation root '{lbl}': {e}")
+            })?;
+        enrolled_items += 1;
+    }
+    if let Some(app_id) = clean_app_id {
+        hub.set_expected_apple_app_id(Some(app_id.to_string()))
+            .map_err(|e| anyhow::anyhow!("failed setting expected Apple App ID: {e}"))?;
+        enrolled_items += 1;
+    }
+
+    let _saved_path = hub
+        .save_trusted_roots_to_disk()
+        .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    let store = hub
+        .export_trusted_roots_store()
+        .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
+    let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    summary["enrolled_items"] = json!(enrolled_items);
+    Ok(summary)
+}
+
+/// Remove an enrolled trusted attestation root by `label` and persist `mesh_trusted_roots.json`.
+pub(crate) fn remove_mesh_trusted_root_for_project(
+    project_root: &std::path::Path,
+    label: &str,
+) -> Result<Value> {
+    let hub = open_hub_for_trusted_roots(project_root)?;
+    let removed = hub
+        .remove_trusted_attestation_root(label)
+        .map_err(|e| anyhow::anyhow!("failed removing trusted attestation root '{label}': {e}"))?;
+    let _ = hub
+        .save_trusted_roots_to_disk()
+        .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    let store = hub
+        .export_trusted_roots_store()
+        .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
+    let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    summary["removed"] = json!(removed);
+    summary["label"] = json!(label.trim());
+    Ok(summary)
+}
+
+/// Add an X.509 certificate serial number (hex) to the persisted revocation blocklist in `mesh_trusted_roots.json`.
+pub(crate) fn revoke_mesh_attestation_serial_for_project(
+    project_root: &std::path::Path,
+    serial_hex: &str,
+) -> Result<Value> {
+    let hub = open_hub_for_trusted_roots(project_root)?;
+    let normalized = hub
+        .revoke_attestation_serial(serial_hex)
+        .map_err(|e| anyhow::anyhow!("failed revoking certificate serial '{serial_hex}': {e}"))?;
+    let _ = hub
+        .save_trusted_roots_to_disk()
+        .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    let store = hub
+        .export_trusted_roots_store()
+        .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
+    let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    summary["revoked_serial"] = json!(normalized);
+    Ok(summary)
+}
+
+/// Remove an X.509 certificate serial number (hex) from the persisted revocation blocklist in `mesh_trusted_roots.json`.
+pub(crate) fn unrevoke_mesh_attestation_serial_for_project(
+    project_root: &std::path::Path,
+    serial_hex: &str,
+) -> Result<Value> {
+    let hub = open_hub_for_trusted_roots(project_root)?;
+    let removed = hub
+        .unrevoke_attestation_serial(serial_hex)
+        .map_err(|e| anyhow::anyhow!("failed unrevoking certificate serial '{serial_hex}': {e}"))?;
+    let _ = hub
+        .save_trusted_roots_to_disk()
+        .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    let store = hub
+        .export_trusted_roots_store()
+        .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
+    let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    summary["unrevoked"] = json!(removed);
+    Ok(summary)
+}
+
+fn print_trusted_roots_human(summary: &Value) {
+    println!(
+        "# Sovereign Mesh Platform Attestation Trusted Roots ({})",
+        summary["store_path"].as_str().unwrap_or("")
+    );
+    println!(
+        "  Enrolled SPKI-SHA256 roots: {}",
+        summary["trusted_root_count"].as_u64().unwrap_or(0)
+    );
+    if let Some(obj) = summary["trusted_roots_spki_sha256"].as_object() {
+        for (lbl, pin) in obj {
+            println!("    - {:<28} {}", lbl, pin.as_str().unwrap_or(""));
+        }
+    }
+    println!(
+        "  Revoked X.509 serials     : {}",
+        summary["revoked_serial_count"].as_u64().unwrap_or(0)
+    );
+    if let Some(arr) = summary["revoked_attestation_serials"].as_array() {
+        for s in arr {
+            if let Some(ser) = s.as_str() {
+                println!("    - {ser}");
+            }
+        }
+    }
+    if let Some(app_id) = summary["expected_apple_app_id"].as_str() {
+        println!("  Expected Apple App ID     : {app_id}");
+    }
+}
+
+fn run_mobile_roots_command(command: &MobileRootsCommands) -> Result<()> {
+    match command {
+        MobileRootsCommands::List { project_root, json } => {
+            let root = resolve_mesh_project_root(project_root.as_deref())?;
+            let summary = list_mesh_trusted_roots_for_project(&root)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_trusted_roots_human(&summary);
+            }
+            Ok(())
+        }
+        MobileRootsCommands::Enroll {
+            label,
+            pem_or_json,
+            spki_sha256,
+            p256_pubkey_hex,
+            apple_app_id,
+            project_root,
+            json,
+        } => {
+            let root = resolve_mesh_project_root(project_root.as_deref())?;
+            let payload_opt = match pem_or_json.as_deref() {
+                Some(path_or_stdin) => Some(read_cli_json_input(path_or_stdin)?),
+                None => None,
+            };
+            let summary = enroll_mesh_trusted_roots_for_project(
+                &root,
+                label.as_deref(),
+                payload_opt.as_deref(),
+                spki_sha256.as_deref(),
+                p256_pubkey_hex.as_deref(),
+                apple_app_id.as_deref(),
+            )?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_trusted_roots_human(&summary);
+            }
+            Ok(())
+        }
+        MobileRootsCommands::RemoveRoot {
+            label,
+            project_root,
+            json,
+        } => {
+            let root = resolve_mesh_project_root(project_root.as_deref())?;
+            let summary = remove_mesh_trusted_root_for_project(&root, label)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_trusted_roots_human(&summary);
+            }
+            if summary["removed"] != serde_json::json!(true) {
+                bail!("trusted attestation root '{label}' was not enrolled");
+            }
+            Ok(())
+        }
+        MobileRootsCommands::RevokeSerial {
+            serial_hex,
+            project_root,
+            json,
+        } => {
+            let root = resolve_mesh_project_root(project_root.as_deref())?;
+            let summary = revoke_mesh_attestation_serial_for_project(&root, serial_hex)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_trusted_roots_human(&summary);
+            }
+            Ok(())
+        }
+        MobileRootsCommands::UnrevokeSerial {
+            serial_hex,
+            project_root,
+            json,
+        } => {
+            let root = resolve_mesh_project_root(project_root.as_deref())?;
+            let summary = unrevoke_mesh_attestation_serial_for_project(&root, serial_hex)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_trusted_roots_human(&summary);
+            }
+            if summary["unrevoked"] != serde_json::json!(true) {
+                bail!("X.509 serial '{serial_hex}' was not present in revoked_attestation_serials");
             }
             Ok(())
         }
@@ -4301,5 +4635,113 @@ mod tests {
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn mobile_roots_cli_helpers_enroll_list_remove_and_persist_serial_revocations_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_sk = [0x61u8; 32];
+        let root_pk =
+            crate::evolve::server::device_mesh::p256_public_key_uncompressed(&root_sk).unwrap();
+        let root_pk_hex = hex::encode(root_pk);
+        let root_spki =
+            crate::evolve::server::device_mesh::p256_spki_der_from_uncompressed(&root_pk);
+        let expected_spki_sha = crate::evolve::server::device_mesh::sha256_hex(&root_spki);
+
+        // 1. Initial list on clean project_root reports 0 roots and persisted=false without creating files.
+        let initial = list_mesh_trusted_roots_for_project(tmp.path()).unwrap();
+        assert_eq!(initial["ok"], json!(true));
+        assert_eq!(initial["persisted"], json!(false));
+        assert_eq!(initial["trusted_root_count"], json!(0));
+        assert_eq!(initial["revoked_serial_count"], json!(0));
+        assert!(!tmp.path().join(".selfware").exists());
+
+        // 2. Enroll P-256 root + SPKI-SHA256 enterprise MDM pin + expected Apple App ID.
+        let mdm_pin = "1111111111111111111111111111111111111111111111111111111111111111";
+        let enrolled = enroll_mesh_trusted_roots_for_project(
+            tmp.path(),
+            Some("apple_se_root_v1"),
+            None,
+            None,
+            Some(&root_pk_hex),
+            Some("TEAM123456.design.selfware.substrate"),
+        )
+        .unwrap();
+        assert_eq!(enrolled["persisted"], json!(true));
+        assert_eq!(enrolled["trusted_root_count"], json!(1));
+        assert_eq!(
+            enrolled["trusted_roots_spki_sha256"]["apple_se_root_v1"],
+            json!(expected_spki_sha)
+        );
+        assert_eq!(
+            enrolled["expected_apple_app_id"],
+            json!("TEAM123456.design.selfware.substrate")
+        );
+
+        // Also enroll via JSON manifest payload.
+        let json_manifest = format!(
+            "{{\"roots\":[{{\"label\":\"enterprise_mdm_rsa\",\"spki_sha256\":\"{mdm_pin}\"}}],\"revoked_attestation_serials\":[\"00deadbeef\"]}}"
+        );
+        let enrolled2 = enroll_mesh_trusted_roots_for_project(
+            tmp.path(),
+            None,
+            Some(&json_manifest),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(enrolled2["trusted_root_count"], json!(2));
+        assert_eq!(enrolled2["revoked_serial_count"], json!(1));
+
+        // 3. Revoke an additional serial and verify normalization + owner-only 0600 permissions on disk.
+        let rev = revoke_mesh_attestation_serial_for_project(tmp.path(), "0x00CAFE01").unwrap();
+        assert_eq!(rev["revoked_serial"], json!("cafe01"));
+        assert_eq!(rev["revoked_serial_count"], json!(2));
+
+        let store_file = tmp
+            .path()
+            .join(".selfware")
+            .join(crate::evolve::server::device_mesh::MESH_TRUSTED_ROOTS_FILENAME);
+        assert!(store_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::symlink_metadata(&store_file).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600, "mesh_trusted_roots.json must be 0600");
+        }
+
+        // 4. Verify a fresh `DeviceMeshHub::new(tmp.path(), ...)` automatically loads both roots & both revoked serials!
+        let hub = crate::evolve::server::device_mesh::DeviceMeshHub::new(
+            tmp.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        );
+        let hub_roots = hub.list_trusted_attestation_roots_spki_sha256();
+        assert_eq!(hub_roots.len(), 2);
+        assert_eq!(
+            hub_roots.get("apple_se_root_v1").map(String::as_str),
+            Some(expected_spki_sha.as_str())
+        );
+        assert_eq!(
+            hub_roots.get("enterprise_mdm_rsa").map(String::as_str),
+            Some(mdm_pin)
+        );
+        let hub_serials = hub.list_revoked_attestation_serials();
+        assert!(hub_serials.contains("deadbeef"));
+        assert!(hub_serials.contains("cafe01"));
+        assert_eq!(
+            hub.expected_apple_app_id().as_deref(),
+            Some("TEAM123456.design.selfware.substrate")
+        );
+
+        // 5. Remove root & unrevoke serial persist cleanly.
+        let rem = remove_mesh_trusted_root_for_project(tmp.path(), "enterprise_mdm_rsa").unwrap();
+        assert_eq!(rem["removed"], json!(true));
+        assert_eq!(rem["trusted_root_count"], json!(1));
+
+        let unrev = unrevoke_mesh_attestation_serial_for_project(tmp.path(), "deadbeef").unwrap();
+        assert_eq!(unrev["unrevoked"], json!(true));
+        assert_eq!(unrev["revoked_serial_count"], json!(1));
     }
 }

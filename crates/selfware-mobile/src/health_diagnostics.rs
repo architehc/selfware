@@ -48,7 +48,10 @@ use crate::micro_app::{
 };
 use crate::neural::{InferenceMode, MobileNeuralRuntime};
 use crate::privacy::{PrivacyMode, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER};
-use crate::vault::{EncryptedVault, MicroAppDataStore, VaultError};
+use crate::vault::{
+    hkdf_expand_sha256, is_forbidden_weak_or_example_key, pbkdf2_hmac_sha256, EncryptedVault,
+    MicroAppDataStore, VaultError, RECOVERY_KDF_V2_ID, RECOVERY_PBKDF2_ITERATIONS,
+};
 use crate::voice_router::{MobileDeviceProfile, ThermalState, TIER2_BUILDER_MODEL_ID};
 
 /// Encrypted Micro-App ID storing the user's opt-in local health timeline.
@@ -130,11 +133,21 @@ const MAX_COMPACT_SUMMARY_CHARS: usize = 384;
 /// Maximum prompt characters accepted before deterministic truncation for safety.
 const MAX_PROMPT_INPUT_CHARS: usize = 131_072;
 
-/// AAD domain binding for the PQ recovery snapshot envelope.
-const PQ_SNAPSHOT_AAD: &[u8] = b"selfware-mobile:pq-recovery-trait-v1";
+/// AAD domain binding for the PQ recovery snapshot envelope (`pbkdf2-hmac-sha256-v2`, `210_000` rounds).
+const PQ_SNAPSHOT_AAD: &[u8] = b"selfware-mobile:pq-recovery-trait-v2|pbkdf2-hmac-sha256-v2|210000";
 
 /// Envelope version tag for PQ-sealed timeline snapshots.
 const PQ_SNAPSHOT_PREFIX: &str = "SWPQ1";
+
+/// Structured JSON body carried inside `"SWPQ1:<json>"` envelopes (`pbkdf2-hmac-sha256-v2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Swpq1EnvelopeV2 {
+    kdf: String,
+    iterations: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
 
 /// Typed errors returned by the MedGemma health diagnostics substrate.
 #[derive(Debug, Error)]
@@ -2867,8 +2880,9 @@ pub trait PostQuantumRecoveryProvider {
     ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError>;
 }
 
-/// Default pure-Rust [`PostQuantumRecoveryProvider`] using domain-separated HKDF/SHA-256
-/// key derivation + AES-256-GCM authenticated encryption (zero cloud escrow).
+/// Default pure-Rust [`PostQuantumRecoveryProvider`] using domain-separated
+/// `PBKDF2-HMAC-SHA256` (`210_000` rounds) + `HKDF-SHA256` subkey expansion + `AES-256-GCM`
+/// authenticated encryption (zero cloud escrow).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HkdfSha256AesGcmPqAdapter;
 
@@ -2882,18 +2896,26 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
         recovery_key: &[u8],
         salt: &[u8; 16],
     ) -> Result<Zeroizing<[u8; 32]>, HealthDiagnosticsError> {
-        if recovery_key.len() < 32 || recovery_key.iter().all(|&b| b == 0) {
+        if is_forbidden_weak_or_example_key(recovery_key) {
             return Err(HealthDiagnosticsError::Recovery(
-                "recovery key must be >= 32 non-zero bytes".to_string(),
+                "recovery key must be >= 32 non-zero non-example bytes".to_string(),
             ));
         }
-        // RFC 5869 HKDF-Extract + HKDF-Expand using SHA-256 (two-step domain-separated HMAC-style PRF).
-        let prk = hmac_sha256(salt, recovery_key);
-        let mut info = Vec::with_capacity(PQ_SNAPSHOT_AAD.len() + 1);
-        info.extend_from_slice(PQ_SNAPSHOT_AAD);
-        info.push(0x01);
-        let okm = hmac_sha256(&*prk, &info);
-        Ok(okm)
+        let mut domain_salt = Vec::with_capacity(PQ_SNAPSHOT_AAD.len() + 1 + salt.len());
+        domain_salt.extend_from_slice(PQ_SNAPSHOT_AAD);
+        domain_salt.push(b':');
+        domain_salt.extend_from_slice(salt);
+        let mut prk = Zeroizing::new([0u8; 32]);
+        pbkdf2_hmac_sha256(
+            recovery_key,
+            &domain_salt,
+            RECOVERY_PBKDF2_ITERATIONS,
+            &mut *prk,
+        );
+        Ok(hkdf_expand_sha256(
+            &prk,
+            b"selfware-mobile:pq-snapshot-aead-subkey-v2",
+        ))
     }
 
     fn seal_snapshot(
@@ -2922,12 +2944,17 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
                 HealthDiagnosticsError::Recovery("AEAD snapshot sealing failed".to_string())
             })?;
 
-        Ok(format!(
-            "{PQ_SNAPSHOT_PREFIX}:{}:{}:{}",
-            hex::encode(salt),
-            hex::encode(nonce_bytes),
-            hex::encode(ciphertext)
-        ))
+        let env = Swpq1EnvelopeV2 {
+            kdf: RECOVERY_KDF_V2_ID.to_string(),
+            iterations: RECOVERY_PBKDF2_ITERATIONS,
+            salt: hex::encode(salt),
+            nonce: hex::encode(nonce_bytes),
+            ciphertext: hex::encode(ciphertext),
+        };
+        let env_json = serde_json::to_string(&env).map_err(|e| {
+            HealthDiagnosticsError::Recovery(format!("failed to serialize SWPQ1 envelope: {e}"))
+        })?;
+        Ok(format!("{PQ_SNAPSHOT_PREFIX}:{env_json}"))
     }
 
     fn open_snapshot(
@@ -2937,24 +2964,32 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
     ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
         let key_bytes = parse_and_validate_recovery_key_hex(recovery_key_hex)?;
         let trimmed = sealed.trim();
-        let mut parts = trimmed.split(':');
-        let prefix = parts.next().unwrap_or("");
-        let salt_hex = parts.next().unwrap_or("");
-        let nonce_hex = parts.next().unwrap_or("");
-        let cipher_hex = parts.next().unwrap_or("");
-        if prefix != PQ_SNAPSHOT_PREFIX || parts.next().is_some() {
+        let prefix_tag = format!("{PQ_SNAPSHOT_PREFIX}:");
+        let Some(body) = trimmed.strip_prefix(&prefix_tag) else {
             return Err(HealthDiagnosticsError::Recovery(
                 "invalid PQ snapshot envelope framing".to_string(),
             ));
+        };
+        let env: Swpq1EnvelopeV2 = serde_json::from_str(body).map_err(|_| {
+            HealthDiagnosticsError::Recovery(
+                "invalid or legacy unauthenticated PQ snapshot envelope framing (expected pbkdf2-hmac-sha256-v2)"
+                    .to_string(),
+            )
+        })?;
+        if env.kdf != RECOVERY_KDF_V2_ID || env.iterations != RECOVERY_PBKDF2_ITERATIONS {
+            return Err(HealthDiagnosticsError::Recovery(format!(
+                "unsupported PQ snapshot KDF '{}' (iterations={}); expected '{}' ({})",
+                env.kdf, env.iterations, RECOVERY_KDF_V2_ID, RECOVERY_PBKDF2_ITERATIONS
+            )));
         }
 
-        let salt_vec = hex::decode(salt_hex).map_err(|_| {
+        let salt_vec = hex::decode(&env.salt).map_err(|_| {
             HealthDiagnosticsError::Recovery("invalid snapshot salt encoding".to_string())
         })?;
-        let nonce_vec = hex::decode(nonce_hex).map_err(|_| {
+        let nonce_vec = hex::decode(&env.nonce).map_err(|_| {
             HealthDiagnosticsError::Recovery("invalid snapshot nonce encoding".to_string())
         })?;
-        let ciphertext = hex::decode(cipher_hex).map_err(|_| {
+        let ciphertext = hex::decode(&env.ciphertext).map_err(|_| {
             HealthDiagnosticsError::Recovery("invalid snapshot ciphertext encoding".to_string())
         })?;
         if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
@@ -4432,43 +4467,12 @@ fn parse_and_validate_recovery_key_hex(
     let decoded = hex::decode(cleaned).map_err(|_| {
         HealthDiagnosticsError::Recovery("failed to decode recovery_key_hex".to_string())
     })?;
-    if decoded.iter().all(|&b| b == 0) {
+    if is_forbidden_weak_or_example_key(&decoded) {
         return Err(HealthDiagnosticsError::Recovery(
-            "all-zero recovery_key_hex is rejected".to_string(),
+            "weak, all-zero, or public example recovery_key_hex is rejected".to_string(),
         ));
     }
     Ok(Zeroizing::new(decoded))
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
-    const BLOCK_SIZE: usize = 64;
-    let mut padded_key = Zeroizing::new([0u8; BLOCK_SIZE]);
-    if key.len() > BLOCK_SIZE {
-        let digest = Sha256::digest(key);
-        padded_key[..32].copy_from_slice(&digest);
-    } else {
-        padded_key[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
-    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= padded_key[i];
-        opad[i] ^= padded_key[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(*ipad);
-    inner.update(data);
-    let mut inner_hash = Zeroizing::new([0u8; 32]);
-    inner_hash.copy_from_slice(&inner.finalize());
-
-    let mut outer = Sha256::new();
-    outer.update(*opad);
-    outer.update(*inner_hash);
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&outer.finalize());
-    out
 }
 
 fn contains_placeholder_marker(text: &str) -> bool {
@@ -8080,5 +8084,45 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_6_swpq1_pbkdf2_210k_envelope_and_example_key_rejection() {
+        let adapter = HkdfSha256AesGcmPqAdapter;
+
+        // Public example keys and all-zero keys must be rejected fail-closed.
+        let seq_zero: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let seq_one: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        let deadbeef: [u8; 32] = [
+            0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
+            0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
+            0xde, 0xad, 0xbe, 0xef,
+        ];
+        for bad_key in [seq_zero, seq_one, deadbeef, [0u8; 32]] {
+            let bad_hex = hex::encode(bad_key);
+            assert!(adapter.seal_snapshot(&bad_hex, b"payload").is_err());
+        }
+
+        let recovery_key_hex = hex::encode([0xa7u8; 32]);
+        let sealed = adapter
+            .seal_snapshot(&recovery_key_hex, b"private-health-snapshot-v2")
+            .expect("seal SWPQ1 v2 snapshot");
+        assert!(sealed.starts_with("SWPQ1:"));
+        let env_json: serde_json::Value =
+            serde_json::from_str(sealed.strip_prefix("SWPQ1:").unwrap())
+                .expect("parse SWPQ1 JSON envelope");
+        assert_eq!(env_json["kdf"], "pbkdf2-hmac-sha256-v2");
+        assert_eq!(env_json["iterations"], 210_000);
+
+        let opened = adapter
+            .open_snapshot(&recovery_key_hex, &sealed)
+            .expect("open SWPQ1 v2 snapshot");
+        assert_eq!(&*opened, b"private-health-snapshot-v2");
+
+        // Downgraded KDF label or tampered iteration count must be rejected fail-closed.
+        let mut downgraded = env_json.clone();
+        downgraded["kdf"] = serde_json::json!("sha256-v1");
+        let bad_wire = format!("SWPQ1:{}", serde_json::to_string(&downgraded).unwrap());
+        assert!(adapter.open_snapshot(&recovery_key_hex, &bad_wire).is_err());
     }
 }

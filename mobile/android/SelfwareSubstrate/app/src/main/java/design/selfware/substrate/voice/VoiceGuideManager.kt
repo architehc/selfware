@@ -35,6 +35,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -363,6 +364,7 @@ class VoiceGuideManager private constructor(
     private var pcmCaptureJob: Job? = null
     @Volatile
     private var audioRecord: AudioRecord? = null
+    private val ttsUtteranceGeneration = AtomicLong(0L)
     @Volatile
     private var activeUtteranceId: String? = null
     @Volatile
@@ -376,6 +378,12 @@ class VoiceGuideManager private constructor(
     @Volatile
     private var verifyLatch: CountDownLatch? = null
     private val verifySucceeded = AtomicBoolean(false)
+
+    val currentTtsUtteranceGeneration: Long
+        get() = ttsUtteranceGeneration.get()
+
+    private fun advanceTtsUtteranceGeneration(): Long =
+        ttsUtteranceGeneration.incrementAndGet()
 
     private val pcmLock = Any()
     private val capturedPcmChunks = ArrayDeque<Short>()
@@ -430,6 +438,8 @@ class VoiceGuideManager private constructor(
      * NEVER calls cloud `SpeechRecognizer.createSpeechRecognizer(context)`.
      */
     fun startListening(mode: VoiceCaptureMode = _captureMode.value, seedPrompt: String? = null) {
+        advanceTtsUtteranceGeneration()
+        stopVisemeClock()
         _captureMode.value = mode
         _shouldFocusComposer.value = false
         clearCapturedPcmBuffer()
@@ -582,6 +592,8 @@ class VoiceGuideManager private constructor(
         mode: VoiceCaptureMode = _captureMode.value,
         hint: String = NO_MIC_FALLBACK_HINT
     ) {
+        advanceTtsUtteranceGeneration()
+        stopVisemeClock()
         stopCaptureInternal()
         _isLocalPcmOnly.value = true
         _localPcmStatusHint.value = hint
@@ -599,6 +611,8 @@ class VoiceGuideManager private constructor(
 
     /** Selects a 1-tap quick voice-morph chip, closes listening cleanly, and routes locally. */
     fun selectQuickVoiceChip(chip: QuickVoiceMorphChip) {
+        advanceTtsUtteranceGeneration()
+        stopVisemeClock()
         stopCaptureInternal()
         clearCapturedPcmBuffer()
         latestPartial = chip.instruction
@@ -618,6 +632,7 @@ class VoiceGuideManager private constructor(
     }
 
     fun cancel() {
+        advanceTtsUtteranceGeneration()
         stopCaptureInternal()
         clearCapturedPcmBuffer()
         stopVisemeClock()
@@ -683,6 +698,7 @@ class VoiceGuideManager private constructor(
         val text = shapeReplyForMode(reply, mode)
         stopVisemeClock()
         if (text.isEmpty()) {
+            advanceTtsUtteranceGeneration()
             _state.value = VoiceGuideState.Idle
             return
         }
@@ -736,20 +752,32 @@ class VoiceGuideManager private constructor(
     private fun speakClausesOffline(text: String, updateStateToSpeaking: Boolean) {
         val engine = tts
         if (engine == null || !ttsReady) {
-            if (updateStateToSpeaking) _state.value = VoiceGuideState.Idle
+            if (updateStateToSpeaking) {
+                advanceTtsUtteranceGeneration()
+                _state.value = VoiceGuideState.Idle
+            }
             return
         }
         val clauses = planNaturalSpeechClauses(text)
         if (clauses.isEmpty()) {
-            if (updateStateToSpeaking) _state.value = VoiceGuideState.Idle
+            if (updateStateToSpeaking) {
+                advanceTtsUtteranceGeneration()
+                _state.value = VoiceGuideState.Idle
+            }
             return
         }
 
+        val gen = advanceTtsUtteranceGeneration()
         val batchId = UUID.randomUUID().toString()
-        val firstId = if (clauses.size == 1) batchId else "clause_0_$batchId"
-        activeUtteranceId = batchId
+        val finalId = formatGeneratedUtteranceId(gen, "final", batchId)
+        val firstId = if (clauses.size == 1) {
+            finalId
+        } else {
+            formatGeneratedUtteranceId(gen, "clause_0", batchId)
+        }
+        activeUtteranceId = finalId
         activeFirstUtteranceId = firstId
-        activeFinalUtteranceId = batchId
+        activeFinalUtteranceId = finalId
         activeUtteranceText = text
         if (updateStateToSpeaking) {
             _state.value = VoiceGuideState.Speaking(text)
@@ -762,23 +790,132 @@ class VoiceGuideManager private constructor(
         clauses.forEachIndexed { idx, clause ->
             val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             if (idx > 0 && clause.pauseBeforeMs > 0L) {
-                engine.playSilentUtterance(clause.pauseBeforeMs, TextToSpeech.QUEUE_ADD, "pause_${idx}_$batchId")
+                engine.playSilentUtterance(
+                    clause.pauseBeforeMs,
+                    TextToSpeech.QUEUE_ADD,
+                    formatGeneratedUtteranceId(gen, "pause_$idx", batchId)
+                )
             }
             engine.setPitch(clause.pitch)
             engine.setSpeechRate(clause.speechRate)
-            val id = if (idx == clauses.lastIndex) batchId else "clause_${idx}_$batchId"
+            val id = if (idx == clauses.lastIndex) {
+                finalId
+            } else {
+                formatGeneratedUtteranceId(gen, "clause_$idx", batchId)
+            }
             val queued = engine.speak(clause.text, queueMode, params, id)
             if (idx == 0 && queued != TextToSpeech.ERROR) {
-                startVisemeClock(batchId, text)
+                startVisemeClock(finalId, text)
             } else if (queued == TextToSpeech.ERROR) {
-                stopVisemeClock()
-                if (updateStateToSpeaking) _state.value = VoiceGuideState.Idle
+                if (ttsUtteranceGeneration.get() == gen) {
+                    stopVisemeClock()
+                    if (updateStateToSpeaking) _state.value = VoiceGuideState.Idle
+                }
                 return
             }
         }
     }
 
+    /**
+     * Headless JVM test helper staging a live monotonic TTS utterance generation in [Speaking]
+     * state so [handleUtteranceStart], [handleUtteranceDone], [handleUtteranceError], and
+     * [handleUtteranceStop] can be verified deterministically without Android Binder IPC.
+     */
+    internal fun stageGeneratedUtteranceForTesting(
+        replyText: String,
+        clauseCount: Int = 2
+    ): Pair<Long, List<String>> {
+        val gen = advanceTtsUtteranceGeneration()
+        val batchId = UUID.randomUUID().toString()
+        val safeClauses = clauseCount.coerceAtLeast(1)
+        val ids = (0 until safeClauses).map { idx ->
+            if (idx == safeClauses - 1) {
+                formatGeneratedUtteranceId(gen, "final", batchId)
+            } else {
+                formatGeneratedUtteranceId(gen, "clause_$idx", batchId)
+            }
+        }
+        val finalId = ids.last()
+        activeUtteranceId = finalId
+        activeFirstUtteranceId = ids.first()
+        activeFinalUtteranceId = finalId
+        activeUtteranceText = replyText
+        _state.value = VoiceGuideState.Speaking(replyText)
+        return gen to ids
+    }
+
+    internal fun handleUtteranceStart(utteranceId: String?) {
+        if (utteranceId != null && utteranceId == verifyUtteranceId) {
+            return
+        }
+        if (isMatchingUtteranceGeneration(utteranceId, ttsUtteranceGeneration.get())) {
+            updateDiagnostics { it.copy(ttsStartedCount = it.ttsStartedCount + 1) }
+        }
+    }
+
+    internal fun handleUtteranceDone(utteranceId: String?) {
+        if (utteranceId != null && utteranceId == verifyUtteranceId) {
+            verifySucceeded.set(true)
+            verifyLatch?.countDown()
+            return
+        }
+        val activeGen = ttsUtteranceGeneration.get()
+        if (!isMatchingUtteranceGeneration(utteranceId, activeGen)) {
+            // Stale or null callback from a superseded generation -> ignore completely!
+            return
+        }
+        updateDiagnostics { it.copy(ttsCompletedCount = it.ttsCompletedCount + 1) }
+        if (utteranceId == activeFinalUtteranceId) {
+            stopVisemeClock()
+            if (_state.value is VoiceGuideState.Speaking) {
+                _state.value = VoiceGuideState.Idle
+            }
+        }
+    }
+
+    internal fun handleUtteranceError(utteranceId: String?, errorCode: Int? = null) {
+        if (utteranceId != null && utteranceId == verifyUtteranceId) {
+            verifySucceeded.set(false)
+            verifyLatch?.countDown()
+            return
+        }
+        val activeGen = ttsUtteranceGeneration.get()
+        if (!isMatchingUtteranceGeneration(utteranceId, activeGen)) {
+            // Stale or null callback from a superseded generation -> never clobber newer speech state!
+            return
+        }
+        updateDiagnostics {
+            it.copy(
+                ttsErrorCount = it.ttsErrorCount + 1,
+                lastTtsErrorCode = errorCode ?: it.lastTtsErrorCode
+            )
+        }
+        stopVisemeClock()
+        if (_state.value is VoiceGuideState.Speaking) {
+            _state.value = VoiceGuideState.Idle
+        }
+    }
+
+    internal fun handleUtteranceStop(utteranceId: String?, @Suppress("UNUSED_PARAMETER") interrupted: Boolean) {
+        if (utteranceId != null && utteranceId == verifyUtteranceId) {
+            verifySucceeded.set(false)
+            verifyLatch?.countDown()
+            return
+        }
+        val activeGen = ttsUtteranceGeneration.get()
+        if (!isMatchingUtteranceGeneration(utteranceId, activeGen)) {
+            return
+        }
+        if (utteranceId == activeFinalUtteranceId) {
+            stopVisemeClock()
+            if (_state.value is VoiceGuideState.Speaking) {
+                _state.value = VoiceGuideState.Idle
+            }
+        }
+    }
+
     fun shutdown() {
+        advanceTtsUtteranceGeneration()
         stopCaptureInternal()
         clearCapturedPcmBuffer()
         stopVisemeClock()
@@ -1010,79 +1147,24 @@ class VoiceGuideManager private constructor(
 
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
-                    if (utteranceId != null && utteranceId == verifyUtteranceId) {
-                        return
-                    }
-                    if (utteranceId != null &&
-                        (utteranceId == activeFirstUtteranceId || utteranceId == activeFinalUtteranceId || utteranceId.startsWith("clause_"))
-                    ) {
-                        updateDiagnostics { it.copy(ttsStartedCount = it.ttsStartedCount + 1) }
-                    }
+                    handleUtteranceStart(utteranceId)
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    if (utteranceId != null && utteranceId == verifyUtteranceId) {
-                        verifySucceeded.set(true)
-                        verifyLatch?.countDown()
-                        return
-                    }
-                    updateDiagnostics { it.copy(ttsCompletedCount = it.ttsCompletedCount + 1) }
-                    if (utteranceId == null || utteranceId == activeFinalUtteranceId) {
-                        stopVisemeClock()
-                        if (_state.value is VoiceGuideState.Speaking) {
-                            _state.value = VoiceGuideState.Idle
-                        }
-                    }
+                    handleUtteranceDone(utteranceId)
                 }
 
                 @Deprecated("Deprecated in Android API")
                 override fun onError(utteranceId: String?) {
-                    if (utteranceId != null && utteranceId == verifyUtteranceId) {
-                        verifySucceeded.set(false)
-                        verifyLatch?.countDown()
-                        return
-                    }
-                    updateDiagnostics { it.copy(ttsErrorCount = it.ttsErrorCount + 1) }
-                    if (utteranceId == null || utteranceId == activeFinalUtteranceId) {
-                        stopVisemeClock()
-                        if (_state.value is VoiceGuideState.Speaking) {
-                            _state.value = VoiceGuideState.Idle
-                        }
-                    }
+                    handleUtteranceError(utteranceId, errorCode = null)
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
-                    if (utteranceId != null && utteranceId == verifyUtteranceId) {
-                        verifySucceeded.set(false)
-                        verifyLatch?.countDown()
-                        return
-                    }
-                    updateDiagnostics {
-                        it.copy(
-                            ttsErrorCount = it.ttsErrorCount + 1,
-                            lastTtsErrorCode = errorCode
-                        )
-                    }
-                    if (utteranceId == null || utteranceId == activeFinalUtteranceId) {
-                        stopVisemeClock()
-                        if (_state.value is VoiceGuideState.Speaking) {
-                            _state.value = VoiceGuideState.Idle
-                        }
-                    }
+                    handleUtteranceError(utteranceId, errorCode = errorCode)
                 }
 
                 override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                    if (utteranceId != null && utteranceId == verifyUtteranceId) {
-                        verifySucceeded.set(false)
-                        verifyLatch?.countDown()
-                        return
-                    }
-                    if (utteranceId == null || utteranceId == activeFinalUtteranceId) {
-                        stopVisemeClock()
-                        if (_state.value is VoiceGuideState.Speaking) {
-                            _state.value = VoiceGuideState.Idle
-                        }
-                    }
+                    handleUtteranceStop(utteranceId, interrupted = interrupted)
                 }
             })
         }
@@ -1178,6 +1260,26 @@ class VoiceGuideManager private constructor(
         const val MAX_CAPTURED_PCM_SAMPLES: Int = PcmSpectrumAnalyzer.TARGET_SAMPLE_RATE * 30
 
         const val DEFAULT_BACKGROUND_VOICE_MAX_WORDS: Int = 12
+        const val UTTERANCE_GENERATION_PREFIX: String = "gen_"
+
+        fun formatGeneratedUtteranceId(generation: Long, role: String, batchId: String): String =
+            "${UTTERANCE_GENERATION_PREFIX}${generation}_${role}_$batchId"
+
+        fun parseUtteranceGeneration(utteranceId: String?): Long? {
+            if (utteranceId.isNullOrBlank() || !utteranceId.startsWith(UTTERANCE_GENERATION_PREFIX)) {
+                return null
+            }
+            val rest = utteranceId.removePrefix(UTTERANCE_GENERATION_PREFIX)
+            val sep = rest.indexOf('_')
+            if (sep <= 0) return null
+            return rest.substring(0, sep).toLongOrNull()?.takeIf { it > 0L }
+        }
+
+        fun isMatchingUtteranceGeneration(utteranceId: String?, activeGeneration: Long): Boolean {
+            if (activeGeneration <= 0L) return false
+            val parsed = parseUtteranceGeneration(utteranceId) ?: return false
+            return parsed == activeGeneration
+        }
 
         const val DEFAULT_LOCAL_PCM_HINT: String =
             "Mic live (16 kHz PCM) · Offline OS speech pack not installed — tap a quick morph or type"

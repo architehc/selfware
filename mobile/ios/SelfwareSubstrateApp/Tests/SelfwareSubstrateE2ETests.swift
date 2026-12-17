@@ -1527,8 +1527,8 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     UiNode(id: "w_vp", kind: .voicePromptButton, title: "Voice", prompt: "Edit"),
                     UiNode(id: "w_sb", kind: .searchBar, placeholder: "Search...", collection: "items"),
                     UiNode(id: "w_chips", kind: .suggestionChips, title: "Chips", action: "save", options: ["Next"]),
-                    UiNode(id: "w_kb", kind: .kanbanBoard, title: "Kanban", columns: ["To Do", "Done"], collection: "items"),
-                    UiNode(id: "w_fc", kind: .flashcardDeck, title: "Deck", action: "save", collection: "cards"),
+                    UiNode(id: "w_kb", kind: .kanbanBoard, title: "Kanban", collection: "items", columns: ["To Do", "Done"]),
+                    UiNode(id: "w_fc", kind: .flashcardDeck, title: "Deck", collection: "cards", action: "save"),
                 ],
                 gridColumns: ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4),
                 spans: [

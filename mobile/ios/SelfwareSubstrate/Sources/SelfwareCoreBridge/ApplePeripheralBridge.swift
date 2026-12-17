@@ -5,6 +5,10 @@ import Foundation
 import AVFoundation
 #endif
 
+#if canImport(CoreMedia)
+import CoreMedia
+#endif
+
 #if canImport(Speech)
 import Speech
 #endif
@@ -56,6 +60,237 @@ import AppKit
 public enum ApplePeripheralBridge {
     /// Standard Bluetooth SIG 128-bit Base UUID suffix matching Rust & Android bridges.
     public static let bluetoothBaseUuidSuffix = "-0000-1000-8000-00805F9B34FB"
+
+    /// Maximum allowed age (`0 <= age <= 30s`) for live camera capture samples and GNSS `CLLocation.timestamp` fixes (`P1 #8`).
+    public static let maxSensorSampleAgeSeconds: TimeInterval = 30.0
+
+    public enum PeripheralSampleFreshnessError: Error, LocalizedError, Equatable, Sendable {
+        case missingTimestamp(interface: String)
+        case futureSampleTimestamp(interface: String, ageSeconds: Double)
+        case staleSampleTimestamp(interface: String, ageSeconds: Double, maxAgeSeconds: Double)
+        case invalidGnssFix(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .missingTimestamp(let iface):
+                return "missing_sample_timestamp (\(iface))"
+            case .futureSampleTimestamp(let iface, let age):
+                return String(format: "future_sample_timestamp_rejected (%@, age=%.3fs < 0s)", iface, age)
+            case .staleSampleTimestamp(let iface, let age, let maxAge):
+                return String(format: "stale_sample_timestamp_rejected (%@, age=%.3fs > %.1fs)", iface, age, maxAge)
+            case .invalidGnssFix(let reason):
+                return "invalid_gnss_fix: \(reason)"
+            }
+        }
+    }
+
+    /// Validates an actual camera sample/capture timestamp against `[0s, maxAgeSeconds]` (`P1 #8`).
+    public static func validateCameraCaptureTimestamp(
+        captureTimestamp: Date,
+        now: Date = Date(),
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds
+    ) throws -> Double {
+        let age = now.timeIntervalSince(captureTimestamp)
+        guard age.isFinite else {
+            throw PeripheralSampleFreshnessError.missingTimestamp(interface: "camera_optical")
+        }
+        guard age >= 0.0 else {
+            throw PeripheralSampleFreshnessError.futureSampleTimestamp(interface: "camera_optical", ageSeconds: age)
+        }
+        guard age <= maxAgeSeconds else {
+            throw PeripheralSampleFreshnessError.staleSampleTimestamp(
+                interface: "camera_optical",
+                ageSeconds: age,
+                maxAgeSeconds: maxAgeSeconds
+            )
+        }
+        return age
+    }
+
+    /// Validates a host-clock camera sample timestamp (e.g. `CMSampleBuffer` / `AVCapturePhoto.timestamp` seconds) against `[0s, maxAgeSeconds]`.
+    public static func validateCameraSampleHostClockAge(
+        sampleHostTimeSeconds: Double,
+        nowHostTimeSeconds: Double,
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds
+    ) throws -> Double {
+        guard sampleHostTimeSeconds.isFinite, nowHostTimeSeconds.isFinite, sampleHostTimeSeconds > 0 else {
+            throw PeripheralSampleFreshnessError.missingTimestamp(interface: "camera_optical")
+        }
+        let age = nowHostTimeSeconds - sampleHostTimeSeconds
+        guard age >= 0.0 else {
+            throw PeripheralSampleFreshnessError.futureSampleTimestamp(interface: "camera_optical", ageSeconds: age)
+        }
+        guard age <= maxAgeSeconds else {
+            throw PeripheralSampleFreshnessError.staleSampleTimestamp(
+                interface: "camera_optical",
+                ageSeconds: age,
+                maxAgeSeconds: maxAgeSeconds
+            )
+        }
+        return age
+    }
+
+    #if canImport(CoreMedia)
+    /// Validates `CMSampleBufferGetPresentationTimeStamp` against `CMClockGetHostTimeClock()` (`0 <= age <= 30s`).
+    public static func validateCameraSampleBufferFreshness(
+        _ sampleBuffer: CMSampleBuffer,
+        nowHostTimeSeconds: Double? = nil,
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds
+    ) throws -> Double {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid, pts.isNumeric, !pts.isIndefinite else {
+            throw PeripheralSampleFreshnessError.missingTimestamp(interface: "camera_optical")
+        }
+        let sampleSeconds = CMTimeGetSeconds(pts)
+        let hostNow = nowHostTimeSeconds ?? CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+        return try validateCameraSampleHostClockAge(
+            sampleHostTimeSeconds: sampleSeconds,
+            nowHostTimeSeconds: hostNow,
+            maxAgeSeconds: maxAgeSeconds
+        )
+    }
+    #endif
+
+    #if canImport(AVFoundation) && canImport(CoreMedia)
+    /// Validates `AVCapturePhoto.timestamp` against `CMClockGetHostTimeClock()` (`0 <= age <= 30s`).
+    @available(iOS 11.0, macOS 10.15, *)
+    public static func validateCapturedPhotoFreshness(
+        _ photo: AVCapturePhoto,
+        nowHostTimeSeconds: Double? = nil,
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds
+    ) throws -> Double {
+        let ts = photo.timestamp
+        guard ts.isValid, ts.isNumeric, !ts.isIndefinite else {
+            throw PeripheralSampleFreshnessError.missingTimestamp(interface: "camera_optical")
+        }
+        let sampleSeconds = CMTimeGetSeconds(ts)
+        let hostNow = nowHostTimeSeconds ?? CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+        return try validateCameraSampleHostClockAge(
+            sampleHostTimeSeconds: sampleSeconds,
+            nowHostTimeSeconds: hostNow,
+            maxAgeSeconds: maxAgeSeconds
+        )
+    }
+    #endif
+
+    /// Builds a verified `camera_optical` capture JSON envelope after enforcing `0 <= age <= 30s` on the actual capture timestamp.
+    public static func buildVerifiedCameraCaptureResultJson(
+        captureTimestamp: Date?,
+        width: Int = 0,
+        height: Int = 0,
+        now: Date = Date(),
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds,
+        latencyUs: UInt64 = 0
+    ) -> String {
+        guard let captureTimestamp else {
+            return buildPeripheralResultJson(
+                ok: false,
+                interface: "camera_optical",
+                latencyUs: latencyUs,
+                error: PeripheralSampleFreshnessError.missingTimestamp(interface: "camera_optical").localizedDescription
+            )
+        }
+        do {
+            let age = try validateCameraCaptureTimestamp(
+                captureTimestamp: captureTimestamp,
+                now: now,
+                maxAgeSeconds: maxAgeSeconds
+            )
+            return buildPeripheralResultJson(
+                ok: true,
+                interface: "camera_optical",
+                payload: [
+                    "capture_timestamp_unix_ms": UInt64(max(0.0, captureTimestamp.timeIntervalSince1970 * 1000.0)),
+                    "sample_age_seconds": sanitizeDouble(age),
+                    "width": max(0, width),
+                    "height": max(0, height),
+                    "freshness_verified": true,
+                ],
+                latencyUs: latencyUs
+            )
+        } catch {
+            return buildPeripheralResultJson(
+                ok: false,
+                interface: "camera_optical",
+                latencyUs: latencyUs,
+                error: error.localizedDescription
+            )
+        }
+    }
+
+    #if canImport(CoreLocation)
+    /// Validates `CLLocation` coordinate bounds, non-negative `horizontalAccuracy`, and actual `location.timestamp` age (`0 <= age <= 30s`, rejecting stale cached GNSS fixes).
+    public static func validateGnssLocationFreshness(
+        _ location: CLLocation,
+        now: Date = Date(),
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds
+    ) throws -> Double {
+        let lat = location.coordinate.latitude
+        let lon = location.coordinate.longitude
+        guard lat.isFinite, lon.isFinite, (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon) else {
+            throw PeripheralSampleFreshnessError.invalidGnssFix("coordinates out of [-90..90, -180..180] bounds")
+        }
+        guard location.horizontalAccuracy.isFinite, location.horizontalAccuracy >= 0.0 else {
+            throw PeripheralSampleFreshnessError.invalidGnssFix("negative horizontalAccuracy indicates invalid fix")
+        }
+        let age = now.timeIntervalSince(location.timestamp)
+        guard age.isFinite else {
+            throw PeripheralSampleFreshnessError.missingTimestamp(interface: "local_gnss")
+        }
+        guard age >= 0.0 else {
+            throw PeripheralSampleFreshnessError.futureSampleTimestamp(interface: "local_gnss", ageSeconds: age)
+        }
+        guard age <= maxAgeSeconds else {
+            throw PeripheralSampleFreshnessError.staleSampleTimestamp(
+                interface: "local_gnss",
+                ageSeconds: age,
+                maxAgeSeconds: maxAgeSeconds
+            )
+        }
+        return age
+    }
+
+    /// Builds a `local_gnss` result envelope using actual `location.timestamp` and rejecting stale cached fixes (`age > 30s`) or future timestamps (`age < 0s`).
+    public static func buildVerifiedGnssFixResultJson(
+        from location: CLLocation?,
+        now: Date = Date(),
+        maxAgeSeconds: TimeInterval = maxSensorSampleAgeSeconds,
+        latencyUs: UInt64 = 0
+    ) -> String {
+        guard let location else {
+            return buildPeripheralResultJson(
+                ok: false,
+                interface: "local_gnss",
+                latencyUs: latencyUs,
+                error: "missing_gnss_fix"
+            )
+        }
+        do {
+            let age = try validateGnssLocationFreshness(location, now: now, maxAgeSeconds: maxAgeSeconds)
+            return buildPeripheralResultJson(
+                ok: true,
+                interface: "local_gnss",
+                payload: [
+                    "latitude": sanitizeDouble(location.coordinate.latitude),
+                    "longitude": sanitizeDouble(location.coordinate.longitude),
+                    "horizontal_accuracy_m": sanitizeDouble(location.horizontalAccuracy),
+                    "altitude_m": sanitizeDouble(location.altitude),
+                    "fix_timestamp_unix_ms": UInt64(max(0.0, location.timestamp.timeIntervalSince1970 * 1000.0)),
+                    "fix_age_seconds": sanitizeDouble(age),
+                    "freshness_verified": true,
+                ],
+                latencyUs: latencyUs
+            )
+        } catch {
+            return buildPeripheralResultJson(
+                ok: false,
+                interface: "local_gnss",
+                latencyUs: latencyUs,
+                error: error.localizedDescription
+            )
+        }
+    }
+    #endif
 
     /// Minimum bounded haptic duration hint in milliseconds.
     public static let minHapticDurationMs: UInt32 = 10
@@ -1189,6 +1424,20 @@ public enum ApplePeripheralBridge {
             )
 
         case "camera_local_capture":
+            let evalNow = (parsed["now_ms"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000.0) } ?? Date()
+            if let sampleMs = (parsed["sample_timestamp_ms"] as? NSNumber) ?? (parsed["capture_timestamp_ms"] as? NSNumber) {
+                let sampleDate = Date(timeIntervalSince1970: sampleMs.doubleValue / 1000.0)
+                do {
+                    _ = try validateCameraCaptureTimestamp(captureTimestamp: sampleDate, now: evalNow)
+                } catch {
+                    return buildPeripheralResultJson(
+                        ok: false,
+                        interface: "camera_optical",
+                        latencyUs: elapsedUs(since: startNs),
+                        error: error.localizedDescription
+                    )
+                }
+            }
             return buildPeripheralResultJson(
                 ok: false,
                 interface: "camera_optical",
@@ -1205,6 +1454,44 @@ public enum ApplePeripheralBridge {
             )
 
         case "read_local_gnss":
+            #if canImport(CoreLocation)
+            let evalNow = (parsed["now_ms"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000.0) } ?? Date()
+            if let fixMs = (parsed["fix_timestamp_ms"] as? NSNumber) ?? (parsed["location_timestamp_ms"] as? NSNumber) {
+                let lat = (parsed["latitude"] as? NSNumber)?.doubleValue ?? 0.0
+                let lon = (parsed["longitude"] as? NSNumber)?.doubleValue ?? 0.0
+                let acc = (parsed["horizontal_accuracy_m"] as? NSNumber)?.doubleValue ?? 5.0
+                let candidateFix = CLLocation(
+                    coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                    altitude: 0.0,
+                    horizontalAccuracy: acc,
+                    verticalAccuracy: 5.0,
+                    timestamp: Date(timeIntervalSince1970: fixMs.doubleValue / 1000.0)
+                )
+                do {
+                    _ = try validateGnssLocationFreshness(candidateFix, now: evalNow)
+                } catch {
+                    return buildPeripheralResultJson(
+                        ok: false,
+                        interface: "local_gnss",
+                        latencyUs: elapsedUs(since: startNs),
+                        error: error.localizedDescription
+                    )
+                }
+            }
+            #if os(iOS) && !targetEnvironment(simulator)
+            let (authStatus, liveFix): (CLAuthorizationStatus, CLLocation?) = onMainSync {
+                let mgr = CLLocationManager()
+                return (mgr.authorizationStatus, mgr.location)
+            }
+            if authStatus == .authorizedWhenInUse || authStatus == .authorizedAlways {
+                return buildVerifiedGnssFixResultJson(
+                    from: liveFix,
+                    now: evalNow,
+                    latencyUs: elapsedUs(since: startNs)
+                )
+            }
+            #endif
+            #endif
             return buildPeripheralResultJson(
                 ok: false,
                 interface: "local_gnss",

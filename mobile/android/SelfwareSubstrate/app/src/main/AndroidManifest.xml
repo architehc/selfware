@@ -35,7 +35,7 @@
     <!--
         INTERNET permission is strictly gated in code behind explicit user opt-in for:
           1. Resumable SHA-256 verified GGUF model download in ModelManagerScreen, OR
-          2. Optional Sovereign LAN Pairing (local RFC-1918 mTLS workstation sync).
+          2. Optional Sovereign LAN Pairing (RFC-1918 LAN Ed25519 + Hardware-Attested Pairing workstation sync).
         When Air-Gap Hard Lock (PrivacyMode.SOVEREIGN_DEVICE_ONLY) is enabled, zero sockets are opened
         and TrafficStats.getUidTxBytes(Process.myUid()) stays strictly at 0 B.
     -->

@@ -22,6 +22,9 @@ import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.location.Location
+import android.location.LocationManager
+import android.media.Image
 import android.net.Uri
 import android.nfc.NfcAdapter
 import android.os.BatteryManager
@@ -32,6 +35,7 @@ import android.os.HandlerThread
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.os.StatFs
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -73,6 +77,27 @@ object AndroidPeripheralBridge {
     const val MAX_BLE_SCAN_TIMEOUT_MS: Long = 15_000L
     const val MIN_IMU_TIMEOUT_MS: Long = 50L
     const val MAX_IMU_TIMEOUT_MS: Long = 5_000L
+    const val MAX_SENSOR_FRESHNESS_NANOS: Long = 30_000_000_000L
+    const val MAX_FUTURE_CLOCK_SKEW_NANOS: Long = 2_000_000_000L
+
+    /** Structural view matching CameraX `ImageInfo.getTimestamp()` without forcing a CameraX compile dependency. */
+    interface CameraImageInfoTimestampView {
+        val timestamp: Long
+    }
+
+    /** Structural view matching CameraX `ImageProxy.getImageInfo().getTimestamp()`. */
+    interface CameraImageProxyTimestampView {
+        val imageInfo: CameraImageInfoTimestampView
+    }
+
+    data class SensorFreshnessVerdict(
+        val fresh: Boolean,
+        val sampleTimestampNanos: Long?,
+        val referenceNowNanos: Long,
+        val ageNanos: Long?,
+        val maxFreshnessNanos: Long = MAX_SENSOR_FRESHNESS_NANOS,
+        val rejectionReason: String? = null
+    )
 
     /** All 12 canonical `PeripheralInterface` snake_case identifiers matching Rust. */
     val ALL_INTERFACES: List<String> = listOf(
@@ -1611,6 +1636,42 @@ object AndroidPeripheralBridge {
                 )
             }
             "read_system_telemetry" -> readSystemTelemetry(context)
+            "read_gnss", "gnss_local_fix" -> readLocalGnssFix(
+                context = context,
+                maxAgeNanos = parsed.optLong("max_age_nanos", MAX_SENSOR_FRESHNESS_NANOS)
+                    .coerceIn(1_000_000L, MAX_SENSOR_FRESHNESS_NANOS)
+            )
+            "verify_camera_frame" -> {
+                val tsNanos = if (parsed.has("timestamp_nanos")) parsed.optLong("timestamp_nanos", -1L) else -1L
+                val nowNs = if (parsed.has("now_elapsed_realtime_nanos")) {
+                    parsed.optLong("now_elapsed_realtime_nanos", safeElapsedRealtimeNanos())
+                } else {
+                    safeElapsedRealtimeNanos()
+                }
+                val verdict = validateCameraFrameFreshness(
+                    imageProxyOrImage = tsNanos,
+                    nowElapsedRealtimeNanos = nowNs,
+                    maxAgeNanos = MAX_SENSOR_FRESHNESS_NANOS
+                )
+                if (verdict.fresh) {
+                    buildPeripheralResultJson(
+                        ok = true,
+                        iface = "camera_optical",
+                        payload = JSONObject()
+                            .put("timestamp_nanos", verdict.sampleTimestampNanos)
+                            .put("age_nanos", verdict.ageNanos)
+                            .put("max_freshness_nanos", verdict.maxFreshnessNanos),
+                        latencyUs = elapsedUs(startNs)
+                    )
+                } else {
+                    buildPeripheralResultJson(
+                        ok = false,
+                        iface = "camera_optical",
+                        latencyUs = elapsedUs(startNs),
+                        error = "Stale or invalid camera frame rejected: ${verdict.rejectionReason}"
+                    )
+                }
+            }
             else -> buildPeripheralResultJson(
                 ok = false,
                 iface = "system_telemetry",
@@ -1623,6 +1684,266 @@ object AndroidPeripheralBridge {
     // -----------------------------------------------------------------------
     // 2. Pure-Kotlin Helpers & Wire-Contract Builders (JVM Unit-Testable)
     // -----------------------------------------------------------------------
+
+    fun safeElapsedRealtimeNanos(): Long =
+        safeCall { SystemClock.elapsedRealtimeNanos() }?.takeIf { it > 0L } ?: System.nanoTime()
+
+    /**
+     * Enforces monotonic `elapsedRealtimeNanos` freshness (`<= 30_000_000_000L` ns = 30s)
+     * for camera frames (`ImageProxy.imageInfo.timestamp` / `Image.timestamp`) and GNSS
+     * `Location.elapsedRealtimeNanos` (`P1 #8`).
+     */
+    fun verifyMonotonicTimestampFreshness(
+        sampleTimestampNanos: Long?,
+        nowElapsedRealtimeNanos: Long,
+        maxAgeNanos: Long = MAX_SENSOR_FRESHNESS_NANOS,
+        sourceLabel: String = "sensor"
+    ): SensorFreshnessVerdict {
+        val effectiveMaxAge = maxAgeNanos.coerceIn(1L, MAX_SENSOR_FRESHNESS_NANOS)
+        if (nowElapsedRealtimeNanos <= 0L) {
+            return SensorFreshnessVerdict(
+                fresh = false,
+                sampleTimestampNanos = sampleTimestampNanos,
+                referenceNowNanos = nowElapsedRealtimeNanos,
+                ageNanos = null,
+                maxFreshnessNanos = effectiveMaxAge,
+                rejectionReason = "${sourceLabel}_reference_clock_invalid"
+            )
+        }
+        if (sampleTimestampNanos == null || sampleTimestampNanos <= 0L) {
+            return SensorFreshnessVerdict(
+                fresh = false,
+                sampleTimestampNanos = sampleTimestampNanos,
+                referenceNowNanos = nowElapsedRealtimeNanos,
+                ageNanos = null,
+                maxFreshnessNanos = effectiveMaxAge,
+                rejectionReason = "${sourceLabel}_timestamp_missing_or_nonpositive"
+            )
+        }
+        val deltaNanos = nowElapsedRealtimeNanos - sampleTimestampNanos
+        if (deltaNanos < -MAX_FUTURE_CLOCK_SKEW_NANOS) {
+            return SensorFreshnessVerdict(
+                fresh = false,
+                sampleTimestampNanos = sampleTimestampNanos,
+                referenceNowNanos = nowElapsedRealtimeNanos,
+                ageNanos = deltaNanos,
+                maxFreshnessNanos = effectiveMaxAge,
+                rejectionReason = "${sourceLabel}_timestamp_in_future_${-deltaNanos}ns"
+            )
+        }
+        val clampedAgeNanos = deltaNanos.coerceAtLeast(0L)
+        if (clampedAgeNanos > effectiveMaxAge) {
+            return SensorFreshnessVerdict(
+                fresh = false,
+                sampleTimestampNanos = sampleTimestampNanos,
+                referenceNowNanos = nowElapsedRealtimeNanos,
+                ageNanos = clampedAgeNanos,
+                maxFreshnessNanos = effectiveMaxAge,
+                rejectionReason = "${sourceLabel}_stale_age_${clampedAgeNanos}ns_exceeds_${effectiveMaxAge}ns"
+            )
+        }
+        return SensorFreshnessVerdict(
+            fresh = true,
+            sampleTimestampNanos = sampleTimestampNanos,
+            referenceNowNanos = nowElapsedRealtimeNanos,
+            ageNanos = clampedAgeNanos,
+            maxFreshnessNanos = effectiveMaxAge,
+            rejectionReason = null
+        )
+    }
+
+    /**
+     * Extracts a camera frame timestamp in nanoseconds from:
+     * - [CameraImageProxyTimestampView] (`imageProxy.imageInfo.timestamp`)
+     * - Any CameraX `androidx.camera.core.ImageProxy` via `getImageInfo().getTimestamp()`
+     * - `android.media.Image` (`image.timestamp`)
+     * - Direct `Long` nanosecond timestamp.
+     */
+    fun extractCameraFrameTimestampNanos(imageProxyOrImage: Any?): Long? {
+        if (imageProxyOrImage == null) return null
+        when (imageProxyOrImage) {
+            is Long -> return imageProxyOrImage
+            is CameraImageProxyTimestampView -> return imageProxyOrImage.imageInfo.timestamp
+            is CameraImageInfoTimestampView -> return imageProxyOrImage.timestamp
+            is Image -> return safeCall { imageProxyOrImage.timestamp }
+        }
+        val viaImageInfo = safeCall {
+            val getImageInfo = imageProxyOrImage.javaClass.methods.firstOrNull {
+                it.name == "getImageInfo" && it.parameterCount == 0
+            }
+            val infoObj = getImageInfo?.invoke(imageProxyOrImage)
+            if (infoObj != null) {
+                val getTs = infoObj.javaClass.methods.firstOrNull {
+                    it.name == "getTimestamp" && it.parameterCount == 0
+                }
+                (getTs?.invoke(infoObj) as? Number)?.toLong()
+            } else {
+                null
+            }
+        }
+        if (viaImageInfo != null) return viaImageInfo
+        return safeCall {
+            val directGetTs = imageProxyOrImage.javaClass.methods.firstOrNull {
+                it.name == "getTimestamp" && it.parameterCount == 0
+            }
+            (directGetTs?.invoke(imageProxyOrImage) as? Number)?.toLong()
+        }
+    }
+
+    fun validateCameraFrameFreshness(
+        imageProxyOrImage: Any?,
+        nowElapsedRealtimeNanos: Long = safeElapsedRealtimeNanos(),
+        maxAgeNanos: Long = MAX_SENSOR_FRESHNESS_NANOS
+    ): SensorFreshnessVerdict {
+        val frameTs = extractCameraFrameTimestampNanos(imageProxyOrImage)
+        return verifyMonotonicTimestampFreshness(
+            sampleTimestampNanos = frameTs,
+            nowElapsedRealtimeNanos = nowElapsedRealtimeNanos,
+            maxAgeNanos = maxAgeNanos,
+            sourceLabel = "camera_frame"
+        )
+    }
+
+    fun validateGnssElapsedRealtimeFreshness(
+        locationElapsedRealtimeNanos: Long?,
+        nowElapsedRealtimeNanos: Long = safeElapsedRealtimeNanos(),
+        maxAgeNanos: Long = MAX_SENSOR_FRESHNESS_NANOS
+    ): SensorFreshnessVerdict = verifyMonotonicTimestampFreshness(
+        sampleTimestampNanos = locationElapsedRealtimeNanos,
+        nowElapsedRealtimeNanos = nowElapsedRealtimeNanos,
+        maxAgeNanos = maxAgeNanos,
+        sourceLabel = "gnss_location"
+    )
+
+    fun validateGnssLocationFreshness(
+        location: Location?,
+        nowElapsedRealtimeNanos: Long = safeElapsedRealtimeNanos(),
+        maxAgeNanos: Long = MAX_SENSOR_FRESHNESS_NANOS,
+        elapsedRealtimeExtractor: (Location) -> Long? = { loc -> safeCall { loc.elapsedRealtimeNanos } }
+    ): SensorFreshnessVerdict {
+        if (location == null) {
+            return SensorFreshnessVerdict(
+                fresh = false,
+                sampleTimestampNanos = null,
+                referenceNowNanos = nowElapsedRealtimeNanos,
+                ageNanos = null,
+                maxFreshnessNanos = maxAgeNanos.coerceIn(1L, MAX_SENSOR_FRESHNESS_NANOS),
+                rejectionReason = "gnss_location_null"
+            )
+        }
+        val locElapsedNs = safeCall { elapsedRealtimeExtractor(location) }
+        return validateGnssElapsedRealtimeFreshness(
+            locationElapsedRealtimeNanos = locElapsedNs,
+            nowElapsedRealtimeNanos = nowElapsedRealtimeNanos,
+            maxAgeNanos = maxAgeNanos
+        )
+    }
+
+    /**
+     * Reads a local offline satellite GNSS fix while enforcing `Location.elapsedRealtimeNanos`
+     * freshness (`<= 30_000_000_000L` ns = 30s), rejecting stale cached `getLastKnownLocation` fixes (`P1 #8`).
+     */
+    @SuppressLint("MissingPermission")
+    fun readLocalGnssFix(
+        context: Context,
+        maxAgeNanos: Long = MAX_SENSOR_FRESHNESS_NANOS,
+        nowElapsedRealtimeNanos: Long = safeElapsedRealtimeNanos()
+    ): JSONObject {
+        val startNs = System.nanoTime()
+        val appContext = context.applicationContext ?: context
+        val fineGranted = safeCall {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        } == true
+        val coarseGranted = safeCall {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        } == true
+        if (!fineGranted && !coarseGranted) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "local_gnss",
+                latencyUs = elapsedUs(startNs),
+                error = "Location permission (ACCESS_FINE_LOCATION / ACCESS_COARSE_LOCATION) required for local GNSS"
+            )
+        }
+        val lm = safeCall {
+            appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        } ?: return buildPeripheralResultJson(
+            ok = false,
+            iface = "local_gnss",
+            latencyUs = elapsedUs(startNs),
+            error = "LocationManager unavailable on this host"
+        )
+
+        val effectiveMaxAge = maxAgeNanos.coerceIn(1_000_000L, MAX_SENSOR_FRESHNESS_NANOS)
+        val offlineProviders = listOf(LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+        var freshestFix: Location? = null
+        var freshestVerdict: SensorFreshnessVerdict? = null
+        var staleRejectionDetail: String? = null
+
+        for (provider in offlineProviders) {
+            val enabled = safeCall { lm.isProviderEnabled(provider) } == true
+            if (!enabled) continue
+            val candidate = safeCall { lm.getLastKnownLocation(provider) } ?: continue
+            val verdict = validateGnssLocationFreshness(
+                location = candidate,
+                nowElapsedRealtimeNanos = nowElapsedRealtimeNanos,
+                maxAgeNanos = effectiveMaxAge
+            )
+            if (verdict.fresh) {
+                val bestAge = freshestVerdict?.ageNanos ?: Long.MAX_VALUE
+                if ((verdict.ageNanos ?: Long.MAX_VALUE) < bestAge) {
+                    freshestFix = candidate
+                    freshestVerdict = verdict
+                }
+            } else {
+                staleRejectionDetail = verdict.rejectionReason
+            }
+        }
+
+        val acceptedFix = freshestFix
+        val acceptedVerdict = freshestVerdict
+        if (acceptedFix == null || acceptedVerdict == null) {
+            val reason = staleRejectionDetail
+                ?: "No fresh satellite GNSS fix within ${effectiveMaxAge / 1_000_000_000L}s window"
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "local_gnss",
+                latencyUs = elapsedUs(startNs),
+                error = "Rejected stale or missing GNSS fix: $reason"
+            )
+        }
+
+        val lat = safeCall { acceptedFix.latitude } ?: Double.NaN
+        val lon = safeCall { acceptedFix.longitude } ?: Double.NaN
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "local_gnss",
+                latencyUs = elapsedUs(startNs),
+                error = "GNSS fix contained non-finite or out-of-range coordinates"
+            )
+        }
+
+        val payload = JSONObject()
+            .put("provider", safeCall { acceptedFix.provider } ?: LocationManager.GPS_PROVIDER)
+            .put("latitude", lat)
+            .put("longitude", lon)
+            .put("elapsed_realtime_nanos", acceptedVerdict.sampleTimestampNanos)
+            .put("age_nanos", acceptedVerdict.ageNanos)
+            .put("max_freshness_nanos", acceptedVerdict.maxFreshnessNanos)
+            .put("cloud_egress_bytes", 0L)
+        safeCall { acceptedFix.accuracy }?.takeIf { it.isFinite() && it >= 0f }?.let {
+            payload.put("accuracy_m", it.toDouble())
+        }
+        return buildPeripheralResultJson(
+            ok = true,
+            iface = "local_gnss",
+            payload = payload,
+            latencyUs = elapsedUs(startNs)
+        )
+    }
 
     /**
      * Generates a validated Android `VibrationEffect` waveform specification for all 7

@@ -5,9 +5,9 @@
 //! HuggingFace model weights, and mirrors Selfware's SSRF / host-spoofing hardening
 //! when optional private LAN pairing is explicitly enabled.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
@@ -703,6 +703,27 @@ pub enum OsSocketMeasurementState {
     MeasuredCloudNonZero,
 }
 
+/// Explicit accounting basis for outbound TX/RX byte counters (`AGENTS.md` Rules 3 & 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxAccountingBasis {
+    /// Bytes were observed directly from an OS socket transport reporter (`URLSession` / `OkHttp`).
+    #[default]
+    Measured,
+    /// Bytes were projected via non-socket estimation fallback rather than direct OS socket telemetry.
+    Estimated,
+}
+
+impl TxAccountingBasis {
+    /// Canonical snake_case wire label (`"measured"` or `"estimated"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
 /// Real network socket telemetry outcome reported by iOS (`URLSession`) or Android (`OkHttp`)
 /// into [`PrivacyLedger::record_socket_outcome`] via `sw_mobile_record_network_outcome`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +766,9 @@ pub struct NetworkSocketOutcome {
     /// when `Some(false)`, closes it immediately.
     #[serde(default)]
     pub unlock_verified_download_window: Option<bool>,
+    /// Explicit TX accounting basis (`Some(Measured)` by default for authoritative socket outcomes).
+    #[serde(default)]
+    pub tx_accounting_basis: Option<TxAccountingBasis>,
 }
 
 const fn default_quiescent_true() -> bool {
@@ -1294,6 +1318,9 @@ pub struct StrictPrivacySnapshot {
     /// Honest whole-app zero-egress verification badge (`true` **iff**
     /// `privacy_mode == SovereignDeviceOnly && cloud_bytes_sent == 0 && os_socket_measurement_state.is_verified_zero()`).
     pub whole_app_zero_egress_verified: bool,
+    /// Explicit accounting basis of reported TX counters (`"measured"` vs `"estimated"`).
+    #[serde(default)]
+    pub tx_accounting_basis: TxAccountingBasis,
 }
 
 impl StrictPrivacySnapshot {
@@ -1314,6 +1341,7 @@ impl StrictPrivacySnapshot {
             os_socket_measurement_state: os_state,
             core_only_cloud_bytes_sent: ledger.core_only_cloud_bytes_sent,
             whole_app_zero_egress_verified: whole_app_verified,
+            tx_accounting_basis: ledger.tx_accounting_basis,
         }
     }
 
@@ -1425,6 +1453,16 @@ impl StrictPrivacySnapshot {
             }
         }
 
+        let tx_accounting_basis = if let Some(basis_val) = obj.get("tx_accounting_basis") {
+            serde_json::from_value(basis_val.clone()).map_err(|e| {
+                PrivacyError::InvalidPrivacySnapshot {
+                    reason: format!("invalid 'tx_accounting_basis': {e}"),
+                }
+            })?
+        } else {
+            TxAccountingBasis::Measured
+        };
+
         Ok(Self {
             privacy_mode,
             cloud_bytes_sent,
@@ -1432,6 +1470,7 @@ impl StrictPrivacySnapshot {
             os_socket_measurement_state,
             core_only_cloud_bytes_sent: cloud_bytes_sent,
             whole_app_zero_egress_verified: computed_whole_app_verified,
+            tx_accounting_basis,
         })
     }
 
@@ -1526,6 +1565,12 @@ pub struct PrivacyLedger {
     /// Cumulative count of peripheral consent requests blocked by foreground/sensitive gates.
     #[serde(default)]
     pub consent_blocks: u64,
+    /// Explicit accounting basis of outbound TX counters (`"measured"` vs `"estimated"`).
+    #[serde(default)]
+    pub tx_accounting_basis: TxAccountingBasis,
+    /// Per-pinned-model cumulative download bytes enforcing exact `expected_size_bytes` ceilings.
+    #[serde(default)]
+    pub pinned_download_bytes_by_model: BTreeMap<String, u64>,
     #[serde(skip)]
     attached_controller: Option<AttachedControllerLink>,
 }
@@ -1565,6 +1610,8 @@ impl PrivacyLedger {
             whole_app_zero_egress_verified: false,
             granted_interfaces: Vec::new(),
             consent_blocks: 0,
+            tx_accounting_basis: TxAccountingBasis::Measured,
+            pinned_download_bytes_by_model: BTreeMap::new(),
             attached_controller: None,
         };
         ledger.sync_telemetry_invariants();
@@ -1761,6 +1808,7 @@ impl PrivacyLedger {
             return Err(PrivacyError::LanEgressDisabled);
         }
         self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(bytes);
+        self.tx_accounting_basis = TxAccountingBasis::Estimated;
         self.recompute_zero_egress_posture();
         Ok(())
     }
@@ -1841,15 +1889,71 @@ impl PrivacyLedger {
             .filter(|s| !s.is_empty())
             .map(classify_endpoint_privacy_tier);
 
+        if let Some(basis) = outcome.tx_accounting_basis {
+            self.tx_accounting_basis = basis;
+        }
+
         if outcome.tx_bytes > 0 || outcome.rx_bytes > 0 {
+            let effective_basis = outcome
+                .tx_accounting_basis
+                .unwrap_or(TxAccountingBasis::Measured);
             match (outcome.purpose, classified_tier) {
                 (
                     Some(EgressPurpose::VerifiedModelDownload),
                     Some(EndpointPrivacyTier::HuggingFaceHub),
                 ) => {
+                    if (self.privacy_mode == PrivacyMode::SovereignDeviceOnly
+                        && !self.verified_download_window_unlocked)
+                        || self.is_policy_controller_hard_locked()
+                    {
+                        self.cloud_bytes_sent =
+                            self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.cloud_bytes_received =
+                            self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
+                        self.egress_blocks = self.egress_blocks.saturating_add(1);
+                        self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+                        self.tx_accounting_basis = effective_basis;
+                        self.recompute_zero_egress_posture();
+                        return Err(PrivacyError::AirGapBlocked {
+                            purpose: EgressPurpose::VerifiedModelDownload,
+                        });
+                    }
+                    let trimmed_url = outcome.endpoint_url.as_deref().map(str::trim).unwrap_or("");
+                    let Some(spec) = find_pinned_model_by_url(trimmed_url) else {
+                        self.cloud_bytes_sent =
+                            self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.cloud_bytes_received =
+                            self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
+                        self.egress_blocks = self.egress_blocks.saturating_add(1);
+                        self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+                        self.tx_accounting_basis = effective_basis;
+                        self.recompute_zero_egress_posture();
+                        return Err(PrivacyError::UnpinnedModelDownload);
+                    };
+                    let prev_model_rx = self
+                        .pinned_download_bytes_by_model
+                        .get(spec.model_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let next_model_rx = prev_model_rx.saturating_add(outcome.rx_bytes);
+                    if outcome.rx_bytes > spec.size_bytes || next_model_rx > spec.size_bytes {
+                        self.egress_blocks = self.egress_blocks.saturating_add(1);
+                        self.tx_accounting_basis = effective_basis;
+                        self.recompute_zero_egress_posture();
+                        return Err(PrivacyError::SocketPolicyViolation {
+                            kind: "model_size_ceiling_exceeded",
+                            detail: format!(
+                                "VerifiedModelDownload rx_bytes ({next_model_rx}) exceeds pinned expected_size_bytes ({}) for '{}'",
+                                spec.size_bytes, spec.model_id
+                            ),
+                        });
+                    }
+                    self.pinned_download_bytes_by_model
+                        .insert(spec.model_id.to_string(), next_model_rx);
                     self.pinned_download_bytes_received = self
                         .pinned_download_bytes_received
                         .saturating_add(outcome.rx_bytes);
+                    self.tx_accounting_basis = effective_basis;
                     if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                     }
@@ -1862,7 +1966,9 @@ impl PrivacyLedger {
                     ),
                 )
                 | (Some(EgressPurpose::LanPairing), None) => {
-                    if self.privacy_mode != PrivacyMode::AllowPrivateLanPairing {
+                    if self.privacy_mode != PrivacyMode::AllowPrivateLanPairing
+                        || self.is_policy_controller_hard_locked()
+                    {
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::LanEgressDisabled);
@@ -1870,6 +1976,7 @@ impl PrivacyLedger {
                     self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(outcome.tx_bytes);
                     self.lan_bytes_received =
                         self.lan_bytes_received.saturating_add(outcome.rx_bytes);
+                    self.tx_accounting_basis = effective_basis;
                     if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                     }
@@ -1882,6 +1989,7 @@ impl PrivacyLedger {
                         self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                     self.egress_blocks = self.egress_blocks.saturating_add(1);
                     self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+                    self.tx_accounting_basis = effective_basis;
                     self.recompute_zero_egress_posture();
                     return Err(PrivacyError::SocketPolicyViolation {
                         kind: "unexpected_cloud_egress",
@@ -1894,6 +2002,9 @@ impl PrivacyLedger {
             && self.cloud_bytes_sent == 0
             && self.cloud_bytes_received == 0
         {
+            self.tx_accounting_basis = outcome
+                .tx_accounting_basis
+                .unwrap_or(TxAccountingBasis::Measured);
             if self.lan_bytes_sent == 0
                 && self.lan_bytes_received == 0
                 && self.pinned_download_bytes_received == 0
@@ -2231,7 +2342,7 @@ pub fn open_and_verify_bundled_functiongemma_fd(
     }
 
     let (actual, total_bytes) =
-        stream_sha256_and_rewind(FUNCTIONGEMMA_BUNDLED_MODEL_ID, &mut file)?;
+        stream_sha256_and_rewind(FUNCTIONGEMMA_BUNDLED_MODEL_ID, &mut file, size)?;
     let meta_after = file
         .metadata()
         .map_err(|e| PrivacyError::ArtifactReadError {
@@ -2337,6 +2448,7 @@ fn open_regular_model_file_nofollow(model_id: &str, path: &Path) -> Result<File,
 fn stream_sha256_and_rewind(
     model_id: &str,
     file: &mut File,
+    max_expected_bytes: u64,
 ) -> Result<(String, u64), PrivacyError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| PrivacyError::ArtifactReadError {
@@ -2357,6 +2469,13 @@ fn stream_sha256_and_rewind(
             break;
         }
         total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_expected_bytes {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: format!("{max_expected_bytes} bytes"),
+                actual: format!("exceeded expected_size_bytes ceiling ({total_bytes} bytes read)"),
+            });
+        }
         hasher.update(&buf[..n]);
     }
     file.seek(SeekFrom::Start(0))
@@ -2365,6 +2484,272 @@ fn stream_sha256_and_rewind(
             reason: format!("failed to rewind verified model fd: {e}"),
         })?;
     Ok((hex::encode(hasher.finalize()), total_bytes))
+}
+
+/// Read an already-open regular model [`File`] descriptor into an immutable `Arc<[u8]>` buffer,
+/// enforcing the exact `expected_size_bytes` ceiling (`take(expected_size_bytes + 1)`) and
+/// verifying `SHA-256` directly over the immutable in-memory buffer itself so post-hash
+/// same-inode disk mutations can never corrupt loaded weights.
+pub fn read_and_verify_model_fd_immutable(
+    model_id: &str,
+    quant_format: &str,
+    kv_precision: &str,
+    file: &mut File,
+    expected_sha256: &str,
+    expected_size_bytes: u64,
+) -> Result<(Arc<[u8]>, VerifiedModelBadge), PrivacyError> {
+    let meta = file
+        .metadata()
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+    if !meta.file_type().is_file() {
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: "refusing to read non-regular model descriptor".to_string(),
+        });
+    }
+    if meta.len() != expected_size_bytes {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: model_id.to_string(),
+            expected: format!("{expected_sha256} ({expected_size_bytes} bytes)"),
+            actual: format!("size mismatch ({} bytes)", meta.len()),
+        });
+    }
+    let cap_usize =
+        usize::try_from(expected_size_bytes).map_err(|_| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: format!(
+                "model size {expected_size_bytes} exceeds addressable memory on this target"
+            ),
+        })?;
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: format!("failed to seek model fd to start: {e}"),
+        })?;
+    let mut bytes = Vec::with_capacity(cap_usize);
+    std::io::Read::by_ref(file)
+        .take(expected_size_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+    let _ = file.seek(SeekFrom::Start(0));
+
+    if bytes.len() as u64 != expected_size_bytes {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: model_id.to_string(),
+            expected: format!("{expected_size_bytes} bytes"),
+            actual: format!("{} bytes read into immutable buffer", bytes.len()),
+        });
+    }
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if actual_sha != expected_sha256 {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: model_id.to_string(),
+            expected: expected_sha256.to_string(),
+            actual: actual_sha,
+        });
+    }
+
+    let arc_bytes: Arc<[u8]> = Arc::from(bytes);
+    Ok((
+        arc_bytes,
+        VerifiedModelBadge {
+            model_id: model_id.to_string(),
+            quant_format: quant_format.to_string(),
+            sha256_verified: true,
+            size_bytes: expected_size_bytes,
+            kv_precision: kv_precision.to_string(),
+        },
+    ))
+}
+
+/// Stream-write a model artifact from `reader` into a staging file and atomically commit it
+/// to `dest_path`, strictly enforcing the `expected_size_bytes` ceiling **during** writes
+/// (aborting immediately if `expected_size_bytes` is exceeded by even 1 byte), verifying
+/// `expected_sha256` before rename, and re-verifying SHA-256 after relocation.
+pub fn write_and_verify_model_artifact_capped<R: Read>(
+    model_id: &str,
+    quant_format: &str,
+    kv_precision: &str,
+    mut reader: R,
+    dest_path: &Path,
+    expected_sha256: &str,
+    expected_size_bytes: u64,
+) -> Result<(File, VerifiedModelBadge), PrivacyError> {
+    let parent = dest_path
+        .parent()
+        .ok_or_else(|| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: "destination model path has no parent directory".to_string(),
+        })?;
+    let file_name = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: "invalid destination model filename".to_string(),
+        })?;
+    let mut rnd = [0u8; 8];
+    use rand::Rng as _;
+    rand::rng().fill_bytes(&mut rnd);
+    let stage_path = parent.join(format!(".{file_name}.stage.{}", hex::encode(rnd)));
+
+    let stage_res = (|| -> Result<(), PrivacyError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let mut out = opts
+            .open(&stage_path)
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("failed to create model staging file: {e}"),
+            })?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 128 * 1024];
+        let mut written: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| PrivacyError::ArtifactReadError {
+                    model_id: model_id.to_string(),
+                    reason: e.to_string(),
+                })?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > expected_size_bytes {
+                return Err(PrivacyError::ChecksumMismatch {
+                    model_id: model_id.to_string(),
+                    expected: format!("{expected_size_bytes} bytes"),
+                    actual: format!("write exceeded expected_size_bytes ceiling ({written} bytes)"),
+                });
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])
+                .map_err(|e| PrivacyError::ArtifactReadError {
+                    model_id: model_id.to_string(),
+                    reason: e.to_string(),
+                })?;
+        }
+        if written != expected_size_bytes {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: format!("{expected_size_bytes} bytes"),
+                actual: format!("truncated model stream ({written} bytes)"),
+            });
+        }
+        let actual_sha = hex::encode(hasher.finalize());
+        if actual_sha != expected_sha256 {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: expected_sha256.to_string(),
+                actual: actual_sha,
+            });
+        }
+        out.flush().map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+        out.sync_all()
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: e.to_string(),
+            })?;
+        Ok(())
+    })();
+
+    if let Err(err) = stage_res {
+        let _ = fs::remove_file(&stage_path);
+        return Err(err);
+    }
+
+    relocate_and_reverify_model_file(
+        model_id,
+        quant_format,
+        kv_precision,
+        &stage_path,
+        dest_path,
+        expected_sha256,
+        expected_size_bytes,
+    )
+}
+
+/// Relocate a staged model artifact from `staged_path` to `final_path`, verifying
+/// `O_NOFOLLOW`, exact `expected_size_bytes`, and `expected_sha256` BOTH before relocation
+/// AND again by rehashing the relocated destination file (cleaning up fail-closed on mismatch).
+pub fn relocate_and_reverify_model_file(
+    model_id: &str,
+    quant_format: &str,
+    kv_precision: &str,
+    staged_path: &Path,
+    final_path: &Path,
+    expected_sha256: &str,
+    expected_size_bytes: u64,
+) -> Result<(File, VerifiedModelBadge), PrivacyError> {
+    // 1. Pre-relocation verification of staged file.
+    let (_pre_fd, _pre_badge) = open_and_verify_model_file_against_digest(
+        model_id,
+        quant_format,
+        kv_precision,
+        staged_path,
+        expected_sha256,
+        expected_size_bytes,
+    )?;
+
+    if let Ok(dest_meta) = fs::symlink_metadata(final_path) {
+        if dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir() {
+            let _ = fs::remove_file(staged_path);
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: "refusing to relocate model onto symlinked or directory target".to_string(),
+            });
+        }
+    }
+
+    fs::rename(staged_path, final_path).map_err(|e| {
+        let _ = fs::remove_file(staged_path);
+        PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: format!("model relocation rename failed: {e}"),
+        }
+    })?;
+
+    if let Some(parent) = final_path.parent() {
+        crate::vault::sync_dir_path_nofollow(parent).map_err(|e| {
+            PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("model directory fsync failed after relocation: {e}"),
+            }
+        })?;
+    }
+
+    // 2. Mandatory post-relocation SHA-256 + expected_size_bytes re-verification!
+    match open_and_verify_model_file_against_digest(
+        model_id,
+        quant_format,
+        kv_precision,
+        final_path,
+        expected_sha256,
+        expected_size_bytes,
+    ) {
+        Ok(verified) => Ok(verified),
+        Err(err) => {
+            let _ = fs::remove_file(final_path);
+            Err(err)
+        }
+    }
 }
 
 /// Open a local GGUF model file once (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW` on Unix),
@@ -2406,7 +2791,7 @@ pub fn open_and_verify_model_file_against_digest(
         });
     }
 
-    let (actual, total_bytes) = stream_sha256_and_rewind(model_id, &mut file)?;
+    let (actual, total_bytes) = stream_sha256_and_rewind(model_id, &mut file, expected_size_bytes)?;
     let meta_after = file
         .metadata()
         .map_err(|e| PrivacyError::ArtifactReadError {
@@ -16083,5 +16468,144 @@ mod airlock_tests {
         worker.join().expect("join transfer worker");
         assert_eq!(handle_ctrl.active_transfers(), 0);
         assert!(handle_ctrl.begin_scoped_transfer().is_err());
+    }
+
+    #[test]
+    fn p1_5_and_p1_6_tx_accounting_basis_size_ceiling_and_immutable_model_reverify() {
+        let mut ledger = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
+        assert_eq!(ledger.tx_accounting_basis, TxAccountingBasis::Measured);
+
+        // 1. Authoritative socket outcome tags `Measured`; non-socket `record_lan_egress` tags `Estimated`.
+        ledger
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.42:7777/api/mesh/pair".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 512,
+                rx_bytes: 256,
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.42".to_string()),
+                ..Default::default()
+            })
+            .expect("record measured LAN socket outcome");
+        assert_eq!(ledger.lan_bytes_sent, 512);
+        assert_eq!(ledger.lan_bytes_received, 256);
+        assert_eq!(ledger.tx_accounting_basis, TxAccountingBasis::Measured);
+        assert_eq!(
+            StrictPrivacySnapshot::from_ledger(&ledger).tx_accounting_basis,
+            TxAccountingBasis::Measured
+        );
+
+        ledger
+            .record_lan_egress(64)
+            .expect("non-socket estimate marks Estimated");
+        assert_eq!(ledger.tx_accounting_basis, TxAccountingBasis::Estimated);
+
+        // 2. VerifiedModelDownload enforces unlocked window + exact pinned URL + cumulative `expected_size_bytes` ceiling.
+        let pinned_fg = find_pinned_model("functiongemma-270m-it").expect("pinned FunctionGemma");
+        ledger.unlock_verified_download_window();
+        ledger
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some(pinned_fg.url.to_string()),
+                purpose: Some(EgressPurpose::VerifiedModelDownload),
+                tx_bytes: 256,
+                rx_bytes: pinned_fg.size_bytes,
+                http_status: Some(200),
+                ..Default::default()
+            })
+            .expect("exact pinned size_bytes ceiling permitted");
+
+        let ceiling_err = ledger
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some(pinned_fg.url.to_string()),
+                purpose: Some(EgressPurpose::VerifiedModelDownload),
+                tx_bytes: 0,
+                rx_bytes: 1,
+                http_status: Some(200),
+                ..Default::default()
+            })
+            .expect_err("1 byte beyond pinned size_bytes ceiling must fail closed");
+        assert!(matches!(
+            ceiling_err,
+            PrivacyError::SocketPolicyViolation {
+                kind: "model_size_ceiling_exceeded",
+                ..
+            }
+        ));
+
+        // 3. Capped model write + immutable `Arc<[u8]>` FD read + post-relocation SHA-256 re-verification.
+        let dir =
+            std::env::temp_dir().join(format!("sw_privacy_p1_6_model_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp model dir");
+
+        let payload = b"GGUF-IMMUTABLE-PINNED-WEIGHTS-V1";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let staged_path = dir.join("staged.gguf");
+        let final_path = dir.join("final.gguf");
+
+        // Oversized stream (> expected_size_bytes) is rejected before replacing target.
+        let over_err = write_and_verify_model_artifact_capped(
+            "test-model",
+            "Q6_K",
+            "Q8_0",
+            &mut std::io::Cursor::new(b"GGUF-IMMUTABLE-PINNED-WEIGHTS-V1-EXTRA"),
+            &staged_path,
+            &expected_sha,
+            payload.len() as u64,
+        )
+        .expect_err("oversized stream must be rejected");
+        assert!(matches!(over_err, PrivacyError::ChecksumMismatch { .. }));
+        assert!(!staged_path.exists());
+
+        write_and_verify_model_artifact_capped(
+            "test-model",
+            "Q6_K",
+            "Q8_0",
+            &mut std::io::Cursor::new(payload.as_slice()),
+            &staged_path,
+            &expected_sha,
+            payload.len() as u64,
+        )
+        .expect("exact pinned model write");
+
+        let (_relocated_fd, relocated_badge) = relocate_and_reverify_model_file(
+            "test-model",
+            "Q6_K",
+            "Q8_0",
+            &staged_path,
+            &final_path,
+            &expected_sha,
+            payload.len() as u64,
+        )
+        .expect("relocate and reverify model file");
+        assert!(relocated_badge.sha256_verified);
+
+        let mut fd = std::fs::File::open(&final_path).expect("open verified model fd");
+        let (immutable_buf, fd_badge) = read_and_verify_model_fd_immutable(
+            "test-model",
+            "Q6_K",
+            "Q8_0",
+            &mut fd,
+            &expected_sha,
+            payload.len() as u64,
+        )
+        .expect("immutable Arc<[u8]> read + SHA-256 verification");
+        assert!(fd_badge.sha256_verified);
+
+        // Mutate the SAME inode on disk in-place after verification: `immutable_buf` stays 100% intact!
+        {
+            use std::io::Write;
+            let mut mutator = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&final_path)
+                .expect("open same inode for in-place write");
+            mutator
+                .write_all(b"CORRUPTED-SAME-INODE-DISK-BYTES!")
+                .expect("overwrite same inode");
+            mutator.sync_all().expect("sync corrupted disk bytes");
+        }
+        assert_eq!(&*immutable_buf, payload.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1043,7 +1043,7 @@ public enum UniversalCommandPaletteEngine {
             UniversalPaletteCommand(
                 id: "stt_s3plus_whisper_large_turbo",
                 title: "S3+ Large-v3-Turbo (Studio / LAN)",
-                subtitle: "475 MiB 4-bit GGUF or RFC-1918 mTLS LAN · High-accuracy scribe",
+                subtitle: "475 MiB 4-bit GGUF or RFC-1918 LAN Ed25519 + Hardware-Attested Pairing · High-accuracy scribe",
                 category: .offlineTranscribe,
                 studioIndex: 10,
                 requiresConfirm: false,

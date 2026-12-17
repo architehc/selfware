@@ -66,6 +66,30 @@ DECISION_BLOCKED_MISSING_DIGEST = "blocked_missing_or_empty_digest"
 DECISION_BLOCKED_HASH_MISMATCH = "blocked_artifact_hash_mismatch"
 DECISION_BLOCKED_FAILED_SUITE = "blocked_failed_verification_suite"
 
+VALID_RECEIPT_STATUSES: Tuple[str, ...] = (
+    "passed",
+    "failed",
+    "unverified",
+    "dry_run",
+    "skipped",
+)
+_NON_EXECUTED_MODES: Tuple[str, ...] = (
+    "dry_run",
+    "dry-run",
+    "simulated",
+    "simulation",
+    "mock",
+    "preview",
+    "unexecuted",
+    "not_run",
+    "skipped",
+    "unverified",
+)
+_NM_DEFINED_GLOBAL_C99_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+\s+T\s+_?(sw_mobile_[a-z0-9_]+)\s*$",
+    re.MULTILINE,
+)
+
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_REPO_ROOT = SCRIPT_DIR.parent
 
@@ -380,6 +404,56 @@ def verify_abi_and_readme_parity(
     }
 
 
+def verify_nm_c99_symbol_exports(
+    repo_root: pathlib.Path,
+    nm_output_text: str,
+    *,
+    label: str = "binary",
+    expected_c99_count: int = EXPECTED_C99_SYMBOL_COUNT,
+) -> Dict[str, Any]:
+    """Verify `nm -gU` / `nm -D --defined-only` output exports all 146 declared `sw_mobile_*` C99 symbols."""
+    crate_header_path = repo_root / "crates" / "selfware-mobile" / "include" / "selfware_mobile.h"
+    if not crate_header_path.is_file():
+        return {
+            "ok": False,
+            "label": label,
+            "errors": [f"missing_required_file:{crate_header_path}"],
+        }
+    declared_list = extract_c99_header_symbols(crate_header_path.read_text(encoding="utf-8"))
+    declared_set = set(declared_list)
+    exported_matches = _NM_DEFINED_GLOBAL_C99_RE.findall(nm_output_text)
+    exported_set = set(exported_matches)
+
+    missing_symbols = sorted(declared_set - exported_set)
+    undeclared_symbols = sorted(exported_set - declared_set)
+    errors: List[str] = []
+    if len(declared_set) != expected_c99_count:
+        errors.append(
+            f"declared_header_c99_count_mismatch:got={len(declared_set)},expected={expected_c99_count}"
+        )
+    if missing_symbols:
+        joined_missing = ",".join(missing_symbols)
+        errors.append(f"{label}_missing_exported_c99_symbols:{joined_missing}")
+    if undeclared_symbols:
+        joined_extra = ",".join(undeclared_symbols)
+        errors.append(f"{label}_undeclared_exported_c99_symbols:{joined_extra}")
+    if len(exported_set) != expected_c99_count:
+        errors.append(
+            f"{label}_exported_c99_count_mismatch:got={len(exported_set)},expected={expected_c99_count}"
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "label": label,
+        "expected_c99_symbol_count": expected_c99_count,
+        "declared_c99_symbol_count": len(declared_set),
+        "exported_c99_symbol_count": len(exported_set),
+        "missing_symbols": missing_symbols,
+        "undeclared_symbols": undeclared_symbols,
+        "errors": errors,
+    }
+
+
 def _parse_major_minor(ver_str: str) -> Tuple[int, int]:
     parts = ver_str.strip().split(".")
     major = int(parts[0])
@@ -680,10 +754,211 @@ def _is_passed_value(val: Any) -> bool:
     return False
 
 
+def _as_strict_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
+def _assertions_all_passed(assertions_obj: Any) -> Tuple[bool, List[str]]:
+    """Validate structured assertion outcomes (`dict` or `list`) fail-closed."""
+    reasons: List[str] = []
+    if isinstance(assertions_obj, Mapping):
+        if len(assertions_obj) == 0:
+            return False, ["empty_assertions_mapping"]
+        for name, outcome in assertions_obj.items():
+            if isinstance(outcome, Mapping):
+                raw = outcome.get("passed", outcome.get("status", outcome.get("outcome")))
+            else:
+                raw = outcome
+            if not _is_passed_value(raw):
+                reasons.append(f"assertion_{name}={raw!r}")
+        return len(reasons) == 0, reasons
+    if isinstance(assertions_obj, Sequence) and not isinstance(assertions_obj, (str, bytes)):
+        if len(assertions_obj) == 0:
+            return False, ["empty_assertions_list"]
+        for idx, item in enumerate(assertions_obj):
+            if isinstance(item, Mapping):
+                raw = item.get("passed", item.get("status", item.get("outcome")))
+            else:
+                raw = item
+            if not _is_passed_value(raw):
+                reasons.append(f"assertions[{idx}]={raw!r}")
+        return len(reasons) == 0, reasons
+    return False, [f"invalid_assertions_container:{type(assertions_obj).__name__}"]
+
+
+def derive_session_receipt_status(
+    *,
+    exit_code: Optional[int],
+    passed_tests: int = 0,
+    failed_tests: int = 0,
+    skipped_tests: int = 0,
+    dry_run: bool = False,
+    skipped: bool = False,
+    simulated: bool = False,
+    executed: bool = True,
+    log_present: bool = True,
+    artifacts_verified: bool = True,
+    assertions: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Derive an honest receipt status (`passed`, `failed`, `unverified`, `dry_run`, `skipped`) strictly from actual execution outcomes (`AGENTS.md` Rule 3).
+
+    Never emits `"status": "VERIFIED"` or `"passed": True` for dry-run, skipped, simulated,
+    unexecuted, missing-log, unverified-artifact, or partially failing sessions.
+    """
+    reasons: List[str] = []
+    ec_int = _as_strict_int(exit_code) if exit_code is not None else None
+    p_int = _as_strict_int(passed_tests)
+    f_int = _as_strict_int(failed_tests)
+    s_int = _as_strict_int(skipped_tests)
+
+    assertion_failed = False
+    assertion_checked = False
+    if assertions is not None:
+        assertion_checked = True
+        a_ok, a_reasons = _assertions_all_passed(assertions)
+        if not a_ok:
+            assertion_failed = True
+            reasons.extend(a_reasons)
+
+    has_hard_failure = False
+    if exit_code is not None and (ec_int is None or ec_int != 0):
+        has_hard_failure = True
+        reasons.append(f"nonzero_exit_code:{exit_code!r}")
+    if f_int is None or f_int > 0 or f_int < 0:
+        has_hard_failure = True
+        reasons.append(f"failed_tests:{failed_tests!r}")
+    if assertion_failed:
+        has_hard_failure = True
+
+    if has_hard_failure:
+        status = "failed"
+    elif dry_run:
+        status = "dry_run"
+        reasons.append("dry_run_session_not_executed")
+    elif skipped or (s_int is not None and s_int > 0):
+        status = "skipped"
+        reasons.append(f"skipped_session_or_tests:skipped_tests={skipped_tests!r}")
+    elif not executed or exit_code is None:
+        status = "unverified"
+        reasons.append("session_not_executed")
+    elif simulated:
+        status = "unverified"
+        reasons.append("simulated_session_not_hardware_or_live_verified")
+    elif not log_present:
+        status = "unverified"
+        reasons.append("missing_session_execution_log")
+    elif not artifacts_verified:
+        status = "unverified"
+        reasons.append("missing_or_unverified_artifact_sha256")
+    elif p_int is None or p_int <= 0:
+        status = "unverified"
+        reasons.append(f"no_executed_passing_assertions:passed_tests={passed_tests!r}")
+    else:
+        status = "passed"
+
+    is_verified = status == "passed"
+    return {
+        "status": status,
+        "verified": is_verified,
+        "all_assertions_passed": is_verified and (not assertion_checked or not assertion_failed),
+        "exit_code": ec_int,
+        "passed_tests": p_int if (is_verified and p_int is not None) else (p_int or 0),
+        "failed_tests": f_int if f_int is not None else 0,
+        "skipped_tests": s_int if s_int is not None else 0,
+        "reasons": reasons,
+    }
+
+
+def _check_execution_mapping_honesty(
+    entry: Mapping[str, Any],
+    prefix: str,
+    checked: Dict[str, Any],
+    failures: List[str],
+) -> None:
+    """Reject dry-run, skipped, simulated, unexecuted, missing-log, or partially failing session/receipt fields."""
+    for false_required_flag in (
+        "dry_run",
+        "dryRun",
+        "simulated",
+        "unexecuted",
+        "is_local_preview",
+        "isLocalPreview",
+        "log_missing",
+        "logMissing",
+    ):
+        if false_required_flag in entry:
+            flag_val = entry[false_required_flag]
+            checked[f"{prefix}{false_required_flag}"] = flag_val
+            if flag_val is not False:
+                failures.append(f"{prefix}{false_required_flag}={flag_val!r}")
+
+    for true_required_flag in ("executed", "verified", "session_log_present", "log_present"):
+        if true_required_flag in entry:
+            flag_val = entry[true_required_flag]
+            checked[f"{prefix}{true_required_flag}"] = flag_val
+            if not (isinstance(flag_val, bool) and flag_val is True):
+                failures.append(f"{prefix}{true_required_flag}={flag_val!r}")
+
+    for mode_key in ("execution_mode", "mode"):
+        if mode_key in entry and entry[mode_key] is not None:
+            mode_val = str(entry[mode_key]).strip().lower()
+            checked[f"{prefix}{mode_key}"] = entry[mode_key]
+            if mode_val in _NON_EXECUTED_MODES:
+                failures.append(f"{prefix}{mode_key}={entry[mode_key]!r}")
+
+    if "exit_code" in entry:
+        ec_val = entry["exit_code"]
+        checked[f"{prefix}exit_code"] = ec_val
+        ec_int = _as_strict_int(ec_val)
+        if ec_int is None or ec_int != 0:
+            failures.append(f"{prefix}exit_code={ec_val!r}")
+
+    for zero_count_key in ("failed", "failed_tests", "failures", "errors", "skipped", "skipped_tests"):
+        if zero_count_key in entry:
+            cnt_val = entry[zero_count_key]
+            checked[f"{prefix}{zero_count_key}"] = cnt_val
+            cnt_int = _as_strict_int(cnt_val)
+            if cnt_int is None or cnt_int != 0:
+                failures.append(f"{prefix}{zero_count_key}={cnt_val!r}")
+
+    for pos_count_key in ("passed_tests", "executed_tests"):
+        if pos_count_key in entry:
+            pos_val = entry[pos_count_key]
+            checked[f"{prefix}{pos_count_key}"] = pos_val
+            pos_int = _as_strict_int(pos_val)
+            if pos_int is None or pos_int <= 0:
+                failures.append(f"{prefix}{pos_count_key}={pos_val!r}")
+
+    if "passed" in entry and not isinstance(entry["passed"], bool):
+        p_val = entry["passed"]
+        checked[f"{prefix}passed"] = p_val
+        p_int = _as_strict_int(p_val)
+        if p_int is None or p_int <= 0:
+            failures.append(f"{prefix}passed={p_val!r}")
+
+    if "session_log" in entry:
+        slog = entry["session_log"]
+        checked[f"{prefix}session_log_nonempty"] = bool(isinstance(slog, str) and slog.strip())
+        if not isinstance(slog, str) or not slog.strip():
+            failures.append(f"{prefix}session_log_empty_or_missing")
+
+    for assert_key in ("assertions", "assertion_outcomes"):
+        if assert_key in entry:
+            a_ok, a_reasons = _assertions_all_passed(entry[assert_key])
+            checked[f"{prefix}{assert_key}"] = a_ok
+            if not a_ok:
+                for reason in a_reasons:
+                    failures.append(f"{prefix}{reason}")
+
+
 def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, List[str], Dict[str, Any]]:
     """Evaluate all BrowserStack / simulator / emulator / CI outcomes in `receipt_dict` fail-closed."""
     checked: Dict[str, Any] = {}
     failures: List[str] = []
+
+    _check_execution_mapping_honesty(receipt_dict, "", checked, failures)
 
     bool_keys = (
         "android_tests_passed",
@@ -700,6 +975,12 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
             checked[bk] = val
             if not (isinstance(val, bool) and val is True):
                 failures.append(f"{bk}={val!r}")
+
+    if "passed" in receipt_dict and isinstance(receipt_dict["passed"], bool):
+        val = receipt_dict["passed"]
+        checked["passed"] = val
+        if val is not True:
+            failures.append(f"passed={val!r}")
 
     str_keys = (
         "outcome",
@@ -727,6 +1008,7 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
                 label = f"{map_key}.{name}"
                 if isinstance(val, Mapping):
                     raw_v = val.get("outcome", val.get("status", val.get("passed")))
+                    _check_execution_mapping_honesty(val, f"{label}.", checked, failures)
                 else:
                     raw_v = val
                 checked[label] = raw_v
@@ -741,13 +1023,18 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
             label = f"sessions[{idx}]"
             if isinstance(sess, Mapping):
                 raw_v = sess.get("outcome", sess.get("status", sess.get("passed")))
+                _check_execution_mapping_honesty(sess, f"{label}.", checked, failures)
             else:
                 raw_v = sess
             checked[label] = raw_v
             if not _is_passed_value(raw_v):
                 failures.append(f"{label}={raw_v!r}")
 
-    if not checked:
+    has_positive_outcome_claim = any(
+        k in receipt_dict
+        for k in (*bool_keys, *str_keys, "outcomes", "suites", "sessions")
+    ) or ("passed" in receipt_dict)
+    if not checked or not has_positive_outcome_claim:
         failures.append("no_verification_outcomes_present_in_receipt")
 
     return (len(failures) == 0), failures, checked
@@ -917,6 +1204,31 @@ def _parse_kv_pairs(pairs: Sequence[str], flag_name: str) -> Dict[str, str]:
     return parsed
 
 
+def _derive_overall_status_from_outcomes(outcomes: Mapping[str, str]) -> str:
+    """Derive canonical overall receipt status (`passed`, `failed`, `dry_run`, `skipped`, `unverified`) from suite outcomes."""
+    normalized: List[str] = []
+    for raw_k, raw_v in outcomes.items():
+        clean_v = str(raw_v).strip().lower()
+        if clean_v == "dry-run":
+            clean_v = "dry_run"
+        if clean_v not in VALID_RECEIPT_STATUSES:
+            raise ValueError(
+                f"invalid_outcome_status_for_{raw_k}:{raw_v!r}; expected one of {VALID_RECEIPT_STATUSES}"
+            )
+        normalized.append(clean_v)
+    if not normalized:
+        return "unverified"
+    if any(v == "failed" for v in normalized):
+        return "failed"
+    if any(v == "dry_run" for v in normalized):
+        return "dry_run"
+    if any(v == "skipped" for v in normalized):
+        return "skipped"
+    if any(v != "passed" for v in normalized):
+        return "unverified"
+    return "passed"
+
+
 def emit_artifact_bound_receipt(
     out_path: pathlib.Path,
     artifact_paths: Mapping[str, Union[str, os.PathLike[str]]],
@@ -927,6 +1239,12 @@ def emit_artifact_bound_receipt(
         raise ValueError("cannot_emit_receipt_without_artifacts")
     if not outcomes:
         raise ValueError("cannot_emit_receipt_without_outcomes")
+
+    derived_status = _derive_overall_status_from_outcomes(outcomes)
+    normalized_outcomes: Dict[str, str] = {}
+    for k, v in outcomes.items():
+        clean_v = str(v).strip().lower()
+        normalized_outcomes[str(k)] = "dry_run" if clean_v == "dry-run" else clean_v
 
     artifacts_payload: Dict[str, Dict[str, str]] = {}
     for raw_k, raw_p in artifact_paths.items():
@@ -941,8 +1259,10 @@ def emit_artifact_bound_receipt(
     receipt = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": utc_now_iso(),
+        "status": derived_status,
+        "verified": derived_status == "passed",
         "artifacts": artifacts_payload,
-        "outcomes": {str(k): str(v) for k, v in outcomes.items()},
+        "outcomes": normalized_outcomes,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -995,25 +1315,65 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=",".join(CANONICAL_FOUR_ARTIFACTS),
         help="Comma-separated required artifact keys for --verify-receipt (default: apk,android_test_apk,ipa,xcframework).",
     )
+    ap.add_argument(
+        "--verify-nm-c99-exports",
+        action="append",
+        default=[],
+        help="Verify `nm -gU` / `nm -D --defined-only` dump file exports all 146 declared `sw_mobile_*` C99 symbols (PATH or LABEL=PATH, repeatable).",
+    )
     return ap
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if not (args.check_repo_contracts or args.emit_receipt or args.verify_receipt):
+    if not (
+        args.check_repo_contracts
+        or args.emit_receipt
+        or args.verify_receipt
+        or args.verify_nm_c99_exports
+    ):
         args.check_repo_contracts = True
 
     overall_ok = True
     output: Dict[str, Any] = {}
+    resolved_repo_root = pathlib.Path(args.repo_root).resolve()
 
     if args.check_repo_contracts:
         repo_res = check_all_repo_contracts(
-            pathlib.Path(args.repo_root).resolve(),
+            resolved_repo_root,
             require_package_swift_ios17=bool(args.require_package_swift_ios17),
         )
         output["repo_contracts"] = repo_res
         if not repo_res["ok"]:
             overall_ok = False
+
+    if args.verify_nm_c99_exports:
+        nm_reports: List[Dict[str, Any]] = []
+        for raw_spec in args.verify_nm_c99_exports:
+            if "=" in raw_spec:
+                nm_label, nm_path_str = raw_spec.split("=", 1)
+                nm_label = nm_label.strip() or "binary"
+                nm_path_str = nm_path_str.strip()
+            else:
+                nm_path_str = raw_spec.strip()
+                nm_label = pathlib.Path(nm_path_str).name or "binary"
+            nm_path = pathlib.Path(nm_path_str)
+            if nm_path.is_symlink() or not nm_path.is_file():
+                rep = {
+                    "ok": False,
+                    "label": nm_label,
+                    "errors": [f"missing_or_symlink_nm_dump:{nm_path}"],
+                }
+            else:
+                rep = verify_nm_c99_symbol_exports(
+                    resolved_repo_root,
+                    nm_path.read_text(encoding="utf-8", errors="replace"),
+                    label=nm_label,
+                )
+            nm_reports.append(rep)
+            if not rep["ok"]:
+                overall_ok = False
+        output["nm_c99_symbol_checks"] = nm_reports
 
     try:
         artifact_map = _parse_kv_pairs(args.artifact, "--artifact") if args.artifact else {}

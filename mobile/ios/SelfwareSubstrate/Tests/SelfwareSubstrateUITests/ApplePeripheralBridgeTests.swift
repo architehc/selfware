@@ -1,3 +1,5 @@
+import CoreLocation
+import CoreMedia
 import Foundation
 @testable import SelfwareCoreBridge
 import XCTest
@@ -557,5 +559,167 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         XCTAssertEqual((devPayload["jetsam_available_ram_mb"] as? NSNumber)?.uint64Value, 3_280)
         XCTAssertEqual((devPayload["available_ram_mb"] as? NSNumber)?.uint64Value, 3_280)
         XCTAssertNil(devPayload["jetsam_note"])
+    }
+
+    // MARK: - 14. Camera & GNSS Sample Freshness (`0 <= age <= 30s`)
+
+    func testCameraAndGnssSampleFreshnessEnforceZeroToThirtySecondWindow() throws {
+        let now = Date(timeIntervalSince1970: 1_765_900_000.0)
+        XCTAssertEqual(ApplePeripheralBridge.maxSensorSampleAgeSeconds, 30.0, accuracy: 0.0001)
+
+        // 1. Fresh camera capture timestamps (0s, 5s, 30s) succeed; stale (31s) and future (-3s) fail closed.
+        XCTAssertEqual(
+            try ApplePeripheralBridge.validateCameraCaptureTimestamp(
+                captureTimestamp: now,
+                now: now
+            ),
+            0.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            try ApplePeripheralBridge.validateCameraCaptureTimestamp(
+                captureTimestamp: now.addingTimeInterval(-5.0),
+                now: now
+            ),
+            5.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            try ApplePeripheralBridge.validateCameraCaptureTimestamp(
+                captureTimestamp: now.addingTimeInterval(-30.0),
+                now: now
+            ),
+            30.0,
+            accuracy: 0.0001
+        )
+        XCTAssertThrowsError(
+            try ApplePeripheralBridge.validateCameraCaptureTimestamp(
+                captureTimestamp: now.addingTimeInterval(-31.0),
+                now: now
+            )
+        )
+        XCTAssertThrowsError(
+            try ApplePeripheralBridge.validateCameraCaptureTimestamp(
+                captureTimestamp: now.addingTimeInterval(3.0),
+                now: now
+            )
+        )
+
+        // Host-clock camera sample age validation (`CMSampleBuffer` / `AVCapturePhoto` path)
+        XCTAssertEqual(
+            try ApplePeripheralBridge.validateCameraSampleHostClockAge(
+                sampleHostTimeSeconds: 1_000.0,
+                nowHostTimeSeconds: 1_012.5
+            ),
+            12.5,
+            accuracy: 0.0001
+        )
+        XCTAssertThrowsError(
+            try ApplePeripheralBridge.validateCameraSampleHostClockAge(
+                sampleHostTimeSeconds: 1_000.0,
+                nowHostTimeSeconds: 1_030.5
+            )
+        )
+        XCTAssertThrowsError(
+            try ApplePeripheralBridge.validateCameraSampleHostClockAge(
+                sampleHostTimeSeconds: 1_005.0,
+                nowHostTimeSeconds: 1_000.0
+            )
+        )
+
+        let freshCamObj = try parseJsonObject(
+            ApplePeripheralBridge.buildVerifiedCameraCaptureResultJson(
+                captureTimestamp: now.addingTimeInterval(-4.0),
+                width: 1920,
+                height: 1080,
+                now: now,
+                latencyUs: 15
+            )
+        )
+        XCTAssertEqual(freshCamObj["ok"] as? Bool, true)
+        let freshCamPayload = try XCTUnwrap(freshCamObj["payload"] as? [String: Any])
+        XCTAssertEqual(freshCamPayload["freshness_verified"] as? Bool, true)
+        XCTAssertEqual((freshCamPayload["sample_age_seconds"] as? NSNumber)?.doubleValue ?? -1, 4.0, accuracy: 0.001)
+
+        let staleCamObj = try parseJsonObject(
+            ApplePeripheralBridge.buildVerifiedCameraCaptureResultJson(
+                captureTimestamp: now.addingTimeInterval(-45.0),
+                width: 1920,
+                height: 1080,
+                now: now
+            )
+        )
+        XCTAssertEqual(staleCamObj["ok"] as? Bool, false)
+        XCTAssertNotNil(staleCamObj["error"] as? String)
+
+        // 2. Fresh GNSS CLLocation fixes (0s, 5s, 30s) succeed; stale cached fixes (31s, 600s), future (-3s), and negative horizontalAccuracy fail closed.
+        let freshCoord = CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
+        let freshLoc = CLLocation(
+            coordinate: freshCoord,
+            altitude: 18.0,
+            horizontalAccuracy: 5.0,
+            verticalAccuracy: 8.0,
+            timestamp: now.addingTimeInterval(-5.0)
+        )
+        XCTAssertEqual(
+            try ApplePeripheralBridge.validateGnssLocationFreshness(freshLoc, now: now),
+            5.0,
+            accuracy: 0.0001
+        )
+
+        let boundaryLoc = CLLocation(
+            coordinate: freshCoord,
+            altitude: 18.0,
+            horizontalAccuracy: 5.0,
+            verticalAccuracy: 8.0,
+            timestamp: now.addingTimeInterval(-30.0)
+        )
+        XCTAssertEqual(
+            try ApplePeripheralBridge.validateGnssLocationFreshness(boundaryLoc, now: now),
+            30.0,
+            accuracy: 0.0001
+        )
+
+        for staleAge in [31.0, 600.0] {
+            let staleLoc = CLLocation(
+                coordinate: freshCoord,
+                altitude: 18.0,
+                horizontalAccuracy: 5.0,
+                verticalAccuracy: 8.0,
+                timestamp: now.addingTimeInterval(-staleAge)
+            )
+            XCTAssertThrowsError(try ApplePeripheralBridge.validateGnssLocationFreshness(staleLoc, now: now))
+            let staleGnssObj = try parseJsonObject(
+                ApplePeripheralBridge.buildVerifiedGnssFixResultJson(from: staleLoc, now: now)
+            )
+            XCTAssertEqual(staleGnssObj["ok"] as? Bool, false)
+            XCTAssertTrue((staleGnssObj["error"] as? String)?.contains("stale") == true)
+        }
+
+        let futureLoc = CLLocation(
+            coordinate: freshCoord,
+            altitude: 18.0,
+            horizontalAccuracy: 5.0,
+            verticalAccuracy: 8.0,
+            timestamp: now.addingTimeInterval(3.0)
+        )
+        XCTAssertThrowsError(try ApplePeripheralBridge.validateGnssLocationFreshness(futureLoc, now: now))
+
+        let invalidAccLoc = CLLocation(
+            coordinate: freshCoord,
+            altitude: 18.0,
+            horizontalAccuracy: -1.0,
+            verticalAccuracy: 8.0,
+            timestamp: now
+        )
+        XCTAssertThrowsError(try ApplePeripheralBridge.validateGnssLocationFreshness(invalidAccLoc, now: now))
+
+        let validGnssObj = try parseJsonObject(
+            ApplePeripheralBridge.buildVerifiedGnssFixResultJson(from: freshLoc, now: now, latencyUs: 22)
+        )
+        XCTAssertEqual(validGnssObj["ok"] as? Bool, true)
+        let validGnssPayload = try XCTUnwrap(validGnssObj["payload"] as? [String: Any])
+        XCTAssertEqual(validGnssPayload["freshness_verified"] as? Bool, true)
+        XCTAssertEqual((validGnssPayload["fix_age_seconds"] as? NSNumber)?.doubleValue ?? -1, 5.0, accuracy: 0.001)
     }
 }

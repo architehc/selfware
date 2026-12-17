@@ -31,10 +31,11 @@ jobs:
   test:
     name: Test ${{ matrix.os }} / ${{ matrix.features }}
     runs-on: ${{ matrix.os }}
-    # Cold `macos-15 / extras` compiles + runs all unit, integration, and doc
-    # tests in ~62m (warm `macos-15 / default` measured 47m on 47748425942);
-    # 90m leaves ~1.45x cold-cache headroom so Post Cache build saves cleanly.
-    timeout-minutes: 90
+    # Cold `macos-15` compiles + runs all unit, integration, and doc tests in
+    # ~92m after the unified v0.9.20 + mobile codebase expansion (measured on
+    # 929ef8769 where workflow_e2e_test reached 11/17 at 90m); 150m leaves
+    # ~1.6x cold-cache headroom so Post Cache build saves cleanly.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -234,17 +235,22 @@ jobs:
 
           $swSrc = Join-Path $workRoot "stub_selfware.rs"
           Set-Content -Path $swSrc -Value 'fn main() { println!("selfware 0.9.20-win-test"); }' -Encoding UTF8
-          & rustc -O $swSrc -o (Join-Path $pkgDir "selfware.exe")
+          & rustc -O -C target-feature=+crt-static $swSrc -o (Join-Path $pkgDir "selfware.exe")
           if ($LASTEXITCODE -ne 0) { throw "rustc stub selfware.exe failed" }
 
           $llamaSrc = Join-Path $workRoot "stub_llama.rs"
           Set-Content -Path $llamaSrc -Value 'fn main() { println!("llama-server b12859"); }' -Encoding UTF8
-          & rustc -O $llamaSrc -o (Join-Path $pkgDir "bin\llama-server.exe")
+          & rustc -O -C target-feature=+crt-static $llamaSrc -o (Join-Path $pkgDir "bin\llama-server.exe")
           if ($LASTEXITCODE -ne 0) { throw "rustc stub llama-server.exe failed" }
 
-          Set-Content -Path (Join-Path $pkgDir "vcruntime140.dll") -Value "MZ-VCRUNTIME" -Encoding ASCII
-          Set-Content -Path (Join-Path $pkgDir "vcruntime140_1.dll") -Value "MZ-VCRUNTIME1" -Encoding ASCII
-          Set-Content -Path (Join-Path $pkgDir "msvcp140.dll") -Value "MZ-MSVCP" -Encoding ASCII
+          foreach ($dllName in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            $sysDll = Join-Path $env:SystemRoot ("System32\" + $dllName)
+            if (Test-Path -LiteralPath $sysDll -PathType Leaf) {
+              Copy-Item -LiteralPath $sysDll -Destination (Join-Path $pkgDir $dllName) -Force
+            } else {
+              Set-Content -Path (Join-Path $pkgDir $dllName) -Value ("MZ-" + $dllName) -Encoding ASCII
+            }
+          }
           Set-Content -Path (Join-Path $pkgDir "models\functiongemma-270m-it-UD-Q6_K_XL.gguf") -Value "GGUF-TEST-WEIGHTS" -Encoding ASCII
 
           $serveDir = Join-Path $workRoot "serve"

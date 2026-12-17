@@ -54,7 +54,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: "Selfware Substrate captures your voice strictly on-device so Phi can morph micro-apps locally with zero cloud egress."
         NSSpeechRecognitionUsageDescription: "Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers."
-        NSLocalNetworkUsageDescription: "Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled."
+        NSLocalNetworkUsageDescription: "Selfware Substrate optionally discovers and pairs with your own local Selfware desktop node over RFC-1918 LAN Ed25519 + Hardware-Attested Pairing when Private LAN Pairing is explicitly enabled (0 B cloud egress)."
         NSFaceIDUsageDescription: "Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants."
         NSCameraUsageDescription: "Selfware Substrate uses the camera strictly on-device for local QR pairing, document OCR, and air-gapped recovery shard scanning with zero cloud egress."
         NSBluetoothAlwaysUsageDescription: "Selfware Substrate scans and decodes allowlisted Bluetooth LE peripherals strictly on-device when explicitly granted, with 0 B cloud egress."
@@ -81,7 +81,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Resources/SelfwareSubstrate.release.entitlements
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SELFWARE_IOS_APP_ENTRY"
         ENABLE_USER_SCRIPT_SANDBOXING: false
+        ENABLE_DEBUG_DYLIB: false
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        OTHER_LDFLAGS: "$(inherited) -ObjC -Wl,-export_dynamic -Wl,-u,_sw_mobile_cancel_active -Wl,-u,_sw_mobile_notify_lifecycle_urgent -Wl,-u,_sw_mobile_voice_command_v2 -Wl,-u,_sw_mobile_voice_command_with_context_v2 -Wl,-u,_sw_mobile_build_or_edit_micro_app_v2 -Wl,-u,_sw_mobile_cancel_operation -Wl,-u,_sw_mobile_sign_mesh_poll_headers -Wl,-u,_sw_mobile_record_network_outcome -Wl,-u,_sw_mobile_build_widget_action_json"
     dependencies:
       - package: SelfwareSubstrate
         product: SelfwareCoreBridge
@@ -89,6 +91,7 @@ targets:
         product: SelfwareSubstrateUI
       - framework: Frameworks/SelfwareCore.xcframework
         embed: false
+      - sdk: DeviceCheck.framework
       - sdk: Metal.framework
       - sdk: Speech.framework
       - sdk: Vision.framework

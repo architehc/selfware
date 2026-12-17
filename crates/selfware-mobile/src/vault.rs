@@ -201,6 +201,10 @@ pub struct StoredBundleEnvelope {
     pub bundle: MicroAppBundle,
     /// Lowercase hex SHA-256 digest of canonical bundle JSON for extra integrity audit.
     pub sha256_bundle: String,
+    /// True when this snapshot version was archived alongside a required `v<version>.data.enc`
+    /// data snapshot (`P1 #6`: missing `v<version>.data.enc` makes the snapshot pair incomplete).
+    #[serde(default)]
+    pub has_data_snapshot: bool,
 }
 
 impl StoredBundleEnvelope {
@@ -338,6 +342,105 @@ impl std::fmt::Debug for EncryptedVault {
     }
 }
 
+/// Domain-separated recovery key derivation iteration count (`PBKDF2-HMAC-SHA256`, OWASP 2023+ baseline).
+pub const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
+
+/// Canonical KDF identifier emitted in `SWPQ1:` v2 and recovery envelopes.
+pub const RECOVERY_KDF_V2_ID: &str = "pbkdf2-hmac-sha256-v2";
+
+/// Returns `true` when `key` is too short, all-zero, or matches well-known public/documentation
+/// example keys (`000102..1f`, `010203..20`, `deadbeef * 8`).
+pub fn is_forbidden_weak_or_example_key(key: &[u8]) -> bool {
+    if key.len() < 32 || key.iter().all(|&b| b == 0) || key.iter().all(|&b| b == 0xff) {
+        return true;
+    }
+    let head = &key[..32];
+    let is_seq_zero = head.iter().enumerate().all(|(i, &b)| b == (i as u8));
+    let is_seq_one = head.iter().enumerate().all(|(i, &b)| b == ((i + 1) as u8));
+    let is_deadbeef = head.chunks_exact(4).all(|c| c == [0xde, 0xad, 0xbe, 0xef]);
+    is_seq_zero || is_seq_one || is_deadbeef
+}
+
+/// Pure-Rust RFC 2898 `PBKDF2-HMAC-SHA256` with precomputed inner/outer SHA-256 midstates
+/// and `Zeroizing` intermediate state (`0` new external crates).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    assert!(iterations >= 1, "PBKDF2 iteration count must be >= 1");
+    const BLOCK_SIZE: usize = 64;
+    let mut padded_key = Zeroizing::new([0u8; BLOCK_SIZE]);
+    if password.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(password);
+        padded_key[..32].copy_from_slice(&digest);
+    } else {
+        padded_key[..password.len()].copy_from_slice(password);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= padded_key[i];
+        opad[i] ^= padded_key[i];
+    }
+
+    let mut inner_base = Sha256::new();
+    inner_base.update(*ipad);
+    let mut outer_base = Sha256::new();
+    outer_base.update(*opad);
+
+    for (chunk_idx, chunk) in out.chunks_mut(32).enumerate() {
+        let block_index = (chunk_idx as u32).saturating_add(1);
+        let mut ih = inner_base.clone();
+        ih.update(salt);
+        ih.update(block_index.to_be_bytes());
+        let inner_digest = ih.finalize();
+
+        let mut oh = outer_base.clone();
+        oh.update(inner_digest);
+        let mut u = Zeroizing::new([0u8; 32]);
+        u.copy_from_slice(&oh.finalize());
+        let mut t = Zeroizing::new(*u);
+
+        for _ in 1..iterations {
+            let mut ih_round = inner_base.clone();
+            ih_round.update(*u);
+            let inner_round = ih_round.finalize();
+
+            let mut oh_round = outer_base.clone();
+            oh_round.update(inner_round);
+            u.copy_from_slice(&oh_round.finalize());
+            for j in 0..32 {
+                t[j] ^= u[j];
+            }
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+}
+
+/// Pure-Rust RFC 5869 `HKDF-Expand-SHA256` producing a single domain-separated 32-byte subkey
+/// from a 32-byte pseudorandom key (`prk`).
+pub fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    const BLOCK_SIZE: usize = 64;
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
+    for i in 0..32 {
+        ipad[i] ^= prk[i];
+        opad[i] ^= prk[i];
+    }
+
+    let mut ih = Sha256::new();
+    ih.update(*ipad);
+    ih.update(info);
+    ih.update([0x01u8]);
+    let mut inner_digest = Zeroizing::new([0u8; 32]);
+    inner_digest.copy_from_slice(&ih.finalize());
+
+    let mut oh = Sha256::new();
+    oh.update(*opad);
+    oh.update(*inner_digest);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    okm.copy_from_slice(&oh.finalize());
+    okm
+}
+
 impl EncryptedVault {
     /// Open or initialize an encrypted vault at `root_dir` using a 32-byte device key
     /// supplied by iOS Secure Enclave / Android StrongBox Keystore.
@@ -350,7 +453,7 @@ impl EncryptedVault {
         root_dir: impl AsRef<Path>,
         key: Zeroizing<[u8; 32]>,
     ) -> Result<Self, VaultError> {
-        if key.iter().all(|&b| b == 0) {
+        if is_forbidden_weak_or_example_key(&*key) {
             return Err(VaultError::WeakKey);
         }
         let root_dir = root_dir.as_ref().to_path_buf();
@@ -363,27 +466,26 @@ impl EncryptedVault {
     pub fn generate_device_key() -> Zeroizing<[u8; 32]> {
         let mut raw = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(&mut *raw);
+        if is_forbidden_weak_or_example_key(&*raw) {
+            raw[0] ^= 0xa5;
+        }
         raw
     }
 
-    /// Deterministically derive a 32-byte key from a passphrase and salt via iterated
-    /// SHA-256 (suitable for deterministic tests and local backup recovery).
+    /// Deterministically derive a 32-byte key from a passphrase and salt via domain-separated
+    /// `PBKDF2-HMAC-SHA256` (`210_000` rounds) + `HKDF-SHA256` subkey expansion.
     pub fn derive_key_from_passphrase(passphrase: &[u8], salt: &[u8]) -> Zeroizing<[u8; 32]> {
-        let mut state = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"selfware-mobile-vault-kdf-v1");
-        hasher.update(salt);
-        hasher.update(passphrase);
-        state.copy_from_slice(&hasher.finalize());
-
-        for round in 0u32..10_000 {
-            let mut h = Sha256::new();
-            h.update(state);
-            h.update(salt);
-            h.update(round.to_le_bytes());
-            state.copy_from_slice(&h.finalize());
-        }
-        Zeroizing::new(state)
+        let mut domain_salt = Vec::with_capacity(32 + salt.len());
+        domain_salt.extend_from_slice(b"selfware-mobile-vault-kdf-v2:");
+        domain_salt.extend_from_slice(salt);
+        let mut prk = Zeroizing::new([0u8; 32]);
+        pbkdf2_hmac_sha256(
+            passphrase,
+            &domain_salt,
+            RECOVERY_PBKDF2_ITERATIONS,
+            &mut *prk,
+        );
+        hkdf_expand_sha256(&prk, b"selfware-mobile:vault-passphrase-subkey-v2")
     }
 
     /// Return the vault's root directory path.
@@ -404,7 +506,7 @@ impl EncryptedVault {
         &mut self,
         new_key: Zeroizing<[u8; 32]>,
     ) -> Result<(), VaultError> {
-        if new_key.iter().all(|&b| b == 0) {
+        if is_forbidden_weak_or_example_key(&*new_key) {
             return Err(VaultError::WeakKey);
         }
         (*self.key).zeroize();
@@ -415,9 +517,9 @@ impl EncryptedVault {
     /// Re-seed a wiped [`EncryptedVault`] with a fresh non-zero 32-byte device key
     /// and recreate its private `apps/` directory structure.
     ///
-    /// Rejects all-zero keys with [`VaultError::WeakKey`].
+    /// Rejects all-zero or public-example keys with [`VaultError::WeakKey`].
     pub fn rekey_after_wipe(&mut self, new_key: Zeroizing<[u8; 32]>) -> Result<(), VaultError> {
-        if new_key.iter().all(|&b| b == 0) {
+        if is_forbidden_weak_or_example_key(&*new_key) {
             return Err(VaultError::WeakKey);
         }
         ensure_private_dir_confined(&self.root_dir, &self.root_dir)?;
@@ -553,6 +655,101 @@ impl EncryptedVault {
                 reason: format!("corrupt paired mesh session JSON: {e}"),
             })?;
         Ok(Some(session))
+    }
+
+    /// Cryptographically wipe and delete `<vault>/mesh_paired_session.enc` if present.
+    pub fn clear_paired_mesh_session(&self) -> Result<bool, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
+        let path = self.root_dir.join("mesh_paired_session.enc");
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(false);
+        }
+        verify_confined_path_no_symlinks(&self.root_dir, &path, false)?;
+        wipe_single_path(&path)?;
+        sync_dir_path_nofollow(&self.root_dir)?;
+        Ok(true)
+    }
+
+    /// Cryptographically wipe and delete `<vault>/mesh_biometric.enc` if present.
+    pub fn clear_enrolled_hardware_biometric(&self) -> Result<bool, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
+        let path = self.root_dir.join("mesh_biometric.enc");
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(false);
+        }
+        verify_confined_path_no_symlinks(&self.root_dir, &path, false)?;
+        wipe_single_path(&path)?;
+        sync_dir_path_nofollow(&self.root_dir)?;
+        Ok(true)
+    }
+
+    /// Atomically encrypt and persist the authoritative [`crate::privacy::PrivacyLedger`] under
+    /// `<vault>/privacy_ledger.enc` while holding `<vault>/.vault.lock`, propagating all I/O errors.
+    pub fn save_privacy_ledger<T: Serialize>(&self, ledger: &T) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let path = self.root_dir.join("privacy_ledger.enc");
+        let plaintext = Zeroizing::new(serde_json::to_vec(ledger)?);
+        let ciphertext = self.encrypt_bytes("_privacy_ledger", "ledger_v1", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &path, &ciphertext)
+    }
+
+    /// Load and decrypt `<vault>/privacy_ledger.enc` if present.
+    pub fn load_privacy_ledger<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Option<T>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        let path = self.root_dir.join("privacy_ledger.enc");
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(None);
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(
+            "_privacy_ledger",
+            "ledger_v1",
+            &blob,
+            "privacy_ledger.enc",
+        )?);
+        let ledger: T =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: "privacy_ledger.enc".to_string(),
+                reason: format!("corrupt privacy ledger JSON: {e}"),
+            })?;
+        Ok(Some(ledger))
+    }
+
+    /// Atomically write an export file inside `<vault_root>/exports/<relative_under_exports>`
+    /// while holding the cooperative exclusive vault lock (`<vault>/.vault.lock`), traversing
+    /// parent components via `O_NOFOLLOW | O_DIRECTORY` descriptors, writing via temp file +
+    /// `sync_all()` + `rename()` + parent directory `sync_all()`, and propagating directory
+    /// `fsync` errors.
+    pub fn write_export_file_atomic_locked(
+        &self,
+        relative_under_exports: &Path,
+        bytes: &[u8],
+    ) -> Result<PathBuf, VaultError> {
+        validate_relative_vault_path(relative_under_exports)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let exports_root = self.root_dir.join("exports");
+        let target = exports_root.join(relative_under_exports);
+        let parent = target.parent().ok_or_else(|| VaultError::Io {
+            path: target.display().to_string(),
+            reason: "export target has no parent directory".to_string(),
+        })?;
+        ensure_private_dir_confined(&self.root_dir, parent)?;
+        atomic_write_file_confined(&self.root_dir, &target, bytes)?;
+        Ok(target)
     }
 
     /// Read the raw opaque `SWMV\x01` AES-256-GCM encrypted vault artifact (`"bundle"` or `"data"`)
@@ -732,7 +929,7 @@ impl EncryptedVault {
         }
         validate_micro_app_bundle(bundle, privacy_mode)?;
         let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
-        let (version, _new_rev) = self.save_bundle_unlocked(bundle, privacy_mode)?;
+        let (version, _new_rev) = self.save_bundle_unlocked(bundle, privacy_mode, false)?;
         Ok(version)
     }
 
@@ -792,8 +989,8 @@ impl EncryptedVault {
                 effective_bundle.version = prev_env.version.saturating_add(1);
                 validate_micro_app_bundle(&effective_bundle, privacy_mode)?;
             }
-            self.write_immutable_data_snapshot_unlocked(&bundle.id, prev_env.version)?;
-            let (_ver, new_rev) = self.save_bundle_unlocked(&effective_bundle, privacy_mode)?;
+            let (_ver, new_rev) =
+                self.save_bundle_unlocked(&effective_bundle, privacy_mode, true)?;
             Ok(new_rev)
         } else {
             if let Some(exp) = expected_revision.filter(|&r| r != 0) {
@@ -802,7 +999,7 @@ impl EncryptedVault {
                     actual: 0,
                 });
             }
-            let (_ver, new_rev) = self.save_bundle_unlocked(bundle, privacy_mode)?;
+            let (_ver, new_rev) = self.save_bundle_unlocked(bundle, privacy_mode, true)?;
             Ok(new_rev)
         }
     }
@@ -811,6 +1008,7 @@ impl EncryptedVault {
         &self,
         bundle: &MicroAppBundle,
         privacy_mode: PrivacyMode,
+        include_data_snapshot: bool,
     ) -> Result<(u64, u64), VaultError> {
         if self.is_key_zeroized() {
             return Err(VaultError::WeakKey);
@@ -832,7 +1030,7 @@ impl EncryptedVault {
                     new_version: bundle.version,
                 });
             }
-            self.write_immutable_snapshot_unlocked(&bundle.id, &prev_env)?;
+            self.archive_snapshot_pair_unlocked(&bundle.id, &prev_env, include_data_snapshot)?;
             Some(prev_env.effective_revision())
         } else {
             None
@@ -883,7 +1081,7 @@ impl EncryptedVault {
         validate_app_id(&bundle.id)?;
         let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
         let bundle_path = self.app_dir(&bundle.id)?.join("bundle.enc");
-        let prev_version = if confined_path_exists(&self.root_dir, &bundle_path)? {
+        if confined_path_exists(&self.root_dir, &bundle_path)? {
             let prev = self.load_bundle_envelope_unlocked(&bundle.id)?;
             if let Some(exp) = expected_prev_version {
                 if prev.version != exp {
@@ -894,7 +1092,6 @@ impl EncryptedVault {
                 }
             }
             bundle.version = prev.version.saturating_add(1);
-            Some(prev.version)
         } else {
             if let Some(exp) = expected_prev_version {
                 if exp != 0 {
@@ -907,13 +1104,9 @@ impl EncryptedVault {
             if bundle.version == 0 {
                 bundle.version = 1;
             }
-            None
-        };
-        validate_micro_app_bundle(&bundle, privacy_mode)?;
-        if let Some(prev_ver) = prev_version {
-            self.write_immutable_data_snapshot_unlocked(&bundle.id, prev_ver)?;
         }
-        self.save_bundle_unlocked(&bundle, privacy_mode)?;
+        validate_micro_app_bundle(&bundle, privacy_mode)?;
+        self.save_bundle_unlocked(&bundle, privacy_mode, true)?;
         Ok(bundle)
     }
 
@@ -1176,7 +1369,7 @@ impl EncryptedVault {
                         .max(envelope.effective_revision()),
                 );
                 if current.version != envelope.version {
-                    self.write_immutable_snapshot_unlocked(app_id, &current)?;
+                    self.archive_snapshot_pair_unlocked(app_id, &current, true)?;
                 }
             }
         }
@@ -1295,10 +1488,7 @@ impl EncryptedVault {
                     files_wiped = files_wiped.saturating_add(1);
                 }
             }
-            #[cfg(unix)]
-            if let Ok(dir) = File::open(&self.root_dir) {
-                let _ = dir.sync_all();
-            }
+            sync_dir_path_nofollow(&self.root_dir)?;
         }
 
         (*self.key).zeroize();
@@ -1432,8 +1622,27 @@ impl EncryptedVault {
             if let Some(fname) = entry.file_name().to_str() {
                 if let Some(stem) = fname.strip_prefix('v').and_then(|s| s.strip_suffix(".enc")) {
                     if let Ok(v) = stem.parse::<u64>() {
-                        verify_confined_path_no_symlinks(&self.root_dir, &entry.path(), false)?;
-                        versions.push(v);
+                        let snap_file_path = entry.path();
+                        verify_confined_path_no_symlinks(&self.root_dir, &snap_file_path, false)?;
+                        let data_partner = snap_dir.join(format!("v{v}.data.enc"));
+                        if confined_path_exists(&self.root_dir, &data_partner)? {
+                            versions.push(v);
+                        } else if let Ok(raw) =
+                            read_regular_file_confined(&self.root_dir, &snap_file_path)
+                        {
+                            let artifact = format!("{app_id}/snapshots/v{v}.enc");
+                            if let Ok(plain) =
+                                self.decrypt_bytes(app_id, "snapshot", &raw, &artifact)
+                            {
+                                if let Ok(env) =
+                                    serde_json::from_slice::<StoredBundleEnvelope>(&plain)
+                                {
+                                    if !env.has_data_snapshot {
+                                        versions.push(v);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1442,12 +1651,75 @@ impl EncryptedVault {
         Ok(versions)
     }
 
+    fn list_all_snapshot_candidate_versions_unlocked(
+        &self,
+        app_id: &str,
+    ) -> Result<Vec<u64>, VaultError> {
+        let snap_dir = self.app_dir(app_id)?.join("snapshots");
+        if !confined_path_exists(&self.root_dir, &snap_dir)? {
+            return Ok(Vec::new());
+        }
+        let entries = read_dir_confined(&self.root_dir, &snap_dir)?;
+        let mut versions = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: snap_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if let Some(fname) = entry.file_name().to_str() {
+                let parsed_ver = fname
+                    .strip_prefix('v')
+                    .and_then(|s| s.strip_suffix(".data.enc"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| {
+                        fname
+                            .strip_prefix('v')
+                            .and_then(|s| s.strip_suffix(".enc"))
+                            .and_then(|s| s.parse::<u64>().ok())
+                    });
+                if let Some(v) = parsed_ver {
+                    verify_confined_path_no_symlinks(&self.root_dir, &entry.path(), false)?;
+                    versions.push(v);
+                }
+            }
+        }
+        versions.sort_unstable();
+        versions.dedup();
+        Ok(versions)
+    }
+
+    fn is_active_pair_intact_unlocked(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<StoredBundleEnvelope>, VaultError> {
+        let app_dir = self.app_dir(app_id)?;
+        let bundle_path = app_dir.join("bundle.enc");
+        let data_path = app_dir.join("data.enc");
+        if !confined_path_exists(&self.root_dir, &bundle_path)?
+            || !confined_path_exists(&self.root_dir, &data_path)?
+        {
+            return Ok(None);
+        }
+        let env = match self.load_bundle_envelope_unlocked(app_id) {
+            Ok(env) => env,
+            Err(err @ VaultError::Io { .. })
+            | Err(err @ VaultError::DowngradeUnsupported { .. }) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        match self.load_data_unlocked(app_id) {
+            Ok(_) => Ok(Some(env)),
+            Err(err @ VaultError::Io { .. })
+            | Err(err @ VaultError::DowngradeUnsupported { .. }) => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Atomically roll back `app_id` to the exact previous known-good snapshot version.
     ///
-    /// If the current `bundle.enc` is intact, chooses the highest snapshot version strictly
-    /// less than the active version (and archives the active version first if not already
-    /// snapshotted). If `bundle.enc` is corrupted (even when the newest snapshot `vN.enc` is
-    /// ALSO corrupted), scans snapshots in strictly descending order via
+    /// If the current `(bundle.enc, data.enc)` active pair is intact, chooses the highest intact
+    /// `(vK.enc, vK.data.enc)` snapshot pair strictly less than the active version (and archives
+    /// the active pair first if not already snapshotted). If either half of the active pair is
+    /// missing or corrupted, scans all snapshot pairs in strictly descending order via
     /// [`Self::recover_newest_intact_bundle`].
     pub fn rollback_latest(&self, app_id: &str) -> Result<MicroAppBundle, VaultError> {
         if self.is_key_zeroized() {
@@ -1455,15 +1727,21 @@ impl EncryptedVault {
         }
         validate_app_id(app_id)?;
         let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
-        let versions = self.list_snapshot_versions_unlocked(app_id)?;
+        let app_dir = self.app_dir(app_id)?;
+        if !confined_path_exists(&self.root_dir, &app_dir)? {
+            return Err(VaultError::NoSnapshotAvailable {
+                app_id: app_id.to_string(),
+            });
+        }
+        let versions = self.list_all_snapshot_candidate_versions_unlocked(app_id)?;
         if versions.is_empty() {
             return Err(VaultError::NoSnapshotAvailable {
                 app_id: app_id.to_string(),
             });
         }
 
-        match self.load_bundle_envelope_unlocked(app_id) {
-            Ok(current) => {
+        match self.is_active_pair_intact_unlocked(app_id)? {
+            Some(current) => {
                 let mut last_err: Option<VaultError> = None;
                 for target_version in versions
                     .iter()
@@ -1482,23 +1760,19 @@ impl EncryptedVault {
                     app_id: app_id.to_string(),
                 }))
             }
-            Err(VaultError::AppNotFound { .. }) => Err(VaultError::AppNotFound {
-                app_id: app_id.to_string(),
-            }),
-            Err(err @ VaultError::Io { .. }) => Err(err),
-            Err(_) => self
+            None => self
                 .recover_newest_intact_bundle_unlocked(app_id)
                 .map(|(bundle, _ver)| bundle),
         }
     }
 
-    /// Recover `app_id` from corruption by verifying primary `bundle.enc` and, if corrupt or
-    /// missing, scanning all `snapshots/v<k>.enc` in strictly **descending** version order
-    /// (`vN, v(N-1), ..., v1`) under an exclusive OS `flock` (`P1 #7`).
+    /// Recover `app_id` from corruption by verifying primary `(bundle.enc, data.enc)` and, if
+    /// either half is missing or corrupt, scanning all `(snapshots/v<k>.enc, snapshots/v<k>.data.enc)`
+    /// pairs in strictly **descending** version order (`vN, v(N-1), ..., v1`) under an exclusive
+    /// OS `flock`.
     ///
-    /// Skips any corrupted snapshot (including a corrupted latest `vN.enc` or corrupted paired
-    /// `v<k>.data.enc`) and atomically restores the newest cryptographically valid snapshot
-    /// along with its paired `v<k>.data.enc` (if present), returning `(recovered_bundle, version)`.
+    /// Skips any incomplete or corrupted snapshot pair (missing either half or failing AEAD/schema)
+    /// and atomically restores the highest intact `(vK.enc, vK.data.enc)` pair.
     pub fn recover_newest_intact_bundle(
         &self,
         app_id: &str,
@@ -1522,34 +1796,13 @@ impl EncryptedVault {
             });
         }
 
-        let bundle_path = app_dir.join("bundle.enc");
-        let data_path = app_dir.join("data.enc");
-        if confined_path_exists(&self.root_dir, &bundle_path)? {
-            match self.load_bundle_envelope_unlocked(app_id) {
-                Ok(env) => {
-                    let data_ok = if confined_path_exists(&self.root_dir, &data_path)? {
-                        match self.load_data_unlocked(app_id) {
-                            Ok(_) => true,
-                            Err(err @ VaultError::Io { .. })
-                            | Err(err @ VaultError::DowngradeUnsupported { .. }) => {
-                                return Err(err);
-                            }
-                            Err(_) => false,
-                        }
-                    } else {
-                        true
-                    };
-                    if data_ok {
-                        return Ok((env.bundle, env.version));
-                    }
-                }
-                Err(err @ VaultError::Io { .. })
-                | Err(err @ VaultError::DowngradeUnsupported { .. }) => return Err(err),
-                Err(_) => {}
-            }
+        if let Some(env) = self.is_active_pair_intact_unlocked(app_id)? {
+            return Ok((env.bundle, env.version));
         }
 
-        let mut versions = self.list_snapshot_versions_unlocked(app_id)?;
+        let bundle_path = app_dir.join("bundle.enc");
+        let data_path = app_dir.join("data.enc");
+        let mut versions = self.list_all_snapshot_candidate_versions_unlocked(app_id)?;
         if versions.is_empty() {
             return Err(VaultError::NoSnapshotAvailable {
                 app_id: app_id.to_string(),
@@ -1569,12 +1822,19 @@ impl EncryptedVault {
                     let restored_plain = Zeroizing::new(serde_json::to_vec(&env)?);
                     let restored_cipher = self.encrypt_bytes(app_id, "bundle", &restored_plain)?;
                     atomic_write_file_confined(&self.root_dir, &bundle_path, &restored_cipher)?;
-                    if let Some(data_cipher) = restored_data_cipher {
-                        atomic_write_file_confined(&self.root_dir, &data_path, &data_cipher)?;
-                    }
+                    let data_cipher_to_write = match restored_data_cipher {
+                        Some(c) => c,
+                        None => {
+                            let fresh_data = MicroAppDataStore::new(app_id);
+                            let fresh_plain = Zeroizing::new(serde_json::to_vec(&fresh_data)?);
+                            self.encrypt_bytes(app_id, "data", &fresh_plain)?
+                        }
+                    };
+                    atomic_write_file_confined(&self.root_dir, &data_path, &data_cipher_to_write)?;
                     return Ok((env.bundle, candidate_ver));
                 }
-                Err(err @ VaultError::Io { .. }) => return Err(err),
+                Err(err @ VaultError::Io { .. })
+                | Err(err @ VaultError::DowngradeUnsupported { .. }) => return Err(err),
                 Err(err) => {
                     last_err = Some(err);
                 }
@@ -1593,10 +1853,23 @@ impl EncryptedVault {
     ) -> Result<(StoredBundleEnvelope, Option<Vec<u8>>), VaultError> {
         let app_dir = self.app_dir(app_id)?;
         let snap_path = app_dir.join("snapshots").join(format!("v{version}.enc"));
-        if !confined_path_exists(&self.root_dir, &snap_path)? {
+        let data_snap_path = app_dir
+            .join("snapshots")
+            .join(format!("v{version}.data.enc"));
+        let snap_exists = confined_path_exists(&self.root_dir, &snap_path)?;
+        let data_snap_exists = confined_path_exists(&self.root_dir, &data_snap_path)?;
+        if !snap_exists && !data_snap_exists {
             return Err(VaultError::SnapshotNotFound {
                 app_id: app_id.to_string(),
                 version,
+            });
+        }
+        if !snap_exists {
+            return Err(VaultError::TamperDetected {
+                artifact: format!("{app_id}/snapshots/v{version}.enc"),
+                reason: format!(
+                    "incomplete snapshot pair for v{version}: bundle snapshot missing while v{version}.data.enc exists"
+                ),
             });
         }
 
@@ -1621,10 +1894,16 @@ impl EncryptedVault {
             });
         }
 
-        let data_snap_path = app_dir
-            .join("snapshots")
-            .join(format!("v{version}.data.enc"));
-        let restored_data_cipher = if confined_path_exists(&self.root_dir, &data_snap_path)? {
+        if env.has_data_snapshot && !data_snap_exists {
+            return Err(VaultError::TamperDetected {
+                artifact: format!("{app_id}/snapshots/v{version}.data.enc"),
+                reason: format!(
+                    "incomplete snapshot pair for v{version}: required data snapshot missing while v{version}.enc exists"
+                ),
+            });
+        }
+
+        let restored_data_cipher = if data_snap_exists {
             let data_snap_artifact = format!("{app_id}/snapshots/v{version}.data.enc");
             let raw_data = read_regular_file_confined(&self.root_dir, &data_snap_path)?;
             let data_plain = Zeroizing::new(self.decrypt_bytes(
@@ -1651,8 +1930,9 @@ impl EncryptedVault {
 
     /// Atomically roll back `app_id` to a specific immutable snapshot `version`.
     ///
-    /// Decrypts and verifies the target snapshot BEFORE touching `bundle.enc`. If the
-    /// snapshot is missing or tampered, `bundle.enc` remains untouched.
+    /// Decrypts and verifies the target snapshot pair `(v<version>.enc, v<version>.data.enc)`
+    /// BEFORE touching `bundle.enc` or `data.enc`. If either half is missing or tampered,
+    /// active files remain untouched.
     pub fn rollback_to_version(
         &self,
         app_id: &str,
@@ -1674,19 +1954,19 @@ impl EncryptedVault {
         let app_dir = self.app_dir(app_id)?;
         let (mut env, restored_data_cipher) =
             self.load_verified_snapshot_pair_unlocked(app_id, version)?;
+        env.has_data_snapshot = false;
 
-        // Preserve current intact bundle (and data if paired rollback) as immutable snapshots
-        // before rolling back, enabling non-destructive forward/backward navigation.
+        // Preserve current intact active pair as immutable snapshots before rolling back,
+        // enabling non-destructive forward/backward navigation without snapshotting half-corrupt state.
         let mut active_rev = Some(env.effective_revision());
-        if let Ok(current) = self.load_bundle_envelope_unlocked(app_id) {
+        if let Some(current) = self.is_active_pair_intact_unlocked(app_id)? {
             active_rev = Some(current.effective_revision().max(env.effective_revision()));
             if current.version != version {
-                self.write_immutable_snapshot_unlocked(app_id, &current)?;
-                if restored_data_cipher.is_some()
-                    && confined_path_exists(&self.root_dir, &app_dir.join("data.enc"))?
-                {
-                    let _ = self.write_immutable_data_snapshot_unlocked(app_id, current.version);
-                }
+                self.archive_snapshot_pair_unlocked(
+                    app_id,
+                    &current,
+                    restored_data_cipher.is_some(),
+                )?;
             }
         }
 
@@ -1725,6 +2005,22 @@ impl EncryptedVault {
         })
     }
 
+    fn archive_snapshot_pair_unlocked(
+        &self,
+        app_id: &str,
+        envelope: &StoredBundleEnvelope,
+        include_data_snapshot: bool,
+    ) -> Result<(), VaultError> {
+        let wrote_data = if include_data_snapshot {
+            self.write_immutable_data_snapshot_unlocked(app_id, envelope.version)?
+        } else {
+            false
+        };
+        let mut snap_env = envelope.clone();
+        snap_env.has_data_snapshot = wrote_data;
+        self.write_immutable_snapshot_unlocked(app_id, &snap_env)
+    }
+
     fn write_immutable_snapshot_unlocked(
         &self,
         app_id: &str,
@@ -1750,30 +2046,30 @@ impl EncryptedVault {
         &self,
         app_id: &str,
         version: u64,
-    ) -> Result<(), VaultError> {
+    ) -> Result<bool, VaultError> {
         if self.is_key_zeroized() {
             return Err(VaultError::WeakKey);
         }
         let app_dir = self.app_dir(app_id)?;
-        let data_path = app_dir.join("data.enc");
-        if !confined_path_exists(&self.root_dir, &data_path)? {
-            return Ok(());
-        }
-        let store = self.load_data_unlocked(app_id)?;
-        if store.records.values().all(Vec::is_empty) && store.kv.is_empty() {
-            return Ok(());
-        }
         let snap_dir = app_dir.join("snapshots");
         ensure_private_dir_confined(&self.root_dir, &snap_dir)?;
         let data_snap_path = snap_dir.join(format!("v{version}.data.enc"));
         if confined_path_exists(&self.root_dir, &data_snap_path)? {
             // Immutable: never overwrite an existing versioned data snapshot.
-            return Ok(());
+            return Ok(true);
+        }
+        let data_path = app_dir.join("data.enc");
+        if !confined_path_exists(&self.root_dir, &data_path)? {
+            return Ok(false);
+        }
+        let store = self.load_data_unlocked(app_id)?;
+        if store.records.values().all(Vec::is_empty) && store.kv.is_empty() {
+            return Ok(false);
         }
         let plaintext = Zeroizing::new(serde_json::to_vec(&store)?);
         let ciphertext = self.encrypt_bytes(app_id, "data_snapshot", &plaintext)?;
         atomic_write_file_confined(&self.root_dir, &data_snap_path, &ciphertext)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Encrypt and atomically write plaintext bytes at a relative vault path with `O_NOFOLLOW`
@@ -2157,6 +2453,7 @@ fn build_envelope_with_revision(
         ui_json,
         bundle: bundle.clone(),
         sha256_bundle,
+        has_data_snapshot: false,
     })
 }
 
@@ -2212,6 +2509,186 @@ fn verify_envelope_integrity(
 ///
 /// Crucially, ancestors *above* `root_dir` (such as `/var` -> `/private/var` on macOS) are
 /// never walked so temporary vault roots on macOS work while all vault subdirectories and
+#[cfg(unix)]
+fn path_component_to_cstring(
+    part: &std::ffi::OsStr,
+    context_path: &Path,
+) -> Result<std::ffi::CString, VaultError> {
+    use std::os::unix::ffi::OsStrExt;
+    if part.is_empty() || part == "." || part == ".." {
+        return Err(VaultError::Io {
+            path: context_path.display().to_string(),
+            reason: "refusing non-normal path component inside vault".to_string(),
+        });
+    }
+    std::ffi::CString::new(part.as_bytes()).map_err(|_| VaultError::Io {
+        path: context_path.display().to_string(),
+        reason: "path contains embedded NUL byte".to_string(),
+    })
+}
+
+#[cfg(unix)]
+fn open_nofollow_dir_fd(dir: &Path) -> Result<std::os::fd::OwnedFd, VaultError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| VaultError::Io {
+        path: dir.display().to_string(),
+        reason: "directory path contains embedded NUL byte".to_string(),
+    })?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let reason = if err.raw_os_error() == Some(libc::ELOOP)
+            || err.raw_os_error() == Some(libc::EMLINK)
+            || err.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            format!("refusing to use symlinked or non-directory vault path: {err}")
+        } else {
+            err.to_string()
+        };
+        return Err(VaultError::Io {
+            path: dir.display().to_string(),
+            reason,
+        });
+    }
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&owned), &mut st) };
+    if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(VaultError::Io {
+            path: dir.display().to_string(),
+            reason: "refusing to use symlinked or non-directory vault root".to_string(),
+        });
+    }
+    Ok(owned)
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_dir_raw_fd_checked(
+    raw_fd: std::os::fd::RawFd,
+    dir_label: &Path,
+) -> Result<(), VaultError> {
+    let rc = unsafe { libc::fsync(raw_fd) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(VaultError::Io {
+            path: dir_label.display().to_string(),
+            reason: format!("directory fsync failed: {err}"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_dir_path_nofollow(dir: &Path) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = open_nofollow_dir_fd(dir)?;
+        sync_dir_raw_fd_checked(fd.as_raw_fd(), dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Walk `root_dir` down to `dir_rel` one component at a time using `openat` with
+/// `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY`, optionally creating missing
+/// intermediate directories with `mkdirat(..., 0o700)` and `fchmod(..., 0o700)`.
+#[cfg(unix)]
+fn traverse_confined_dir_fd(
+    root_dir: &Path,
+    dir_rel: &Path,
+    create_missing: bool,
+) -> Result<std::os::fd::OwnedFd, VaultError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut cur_fd = open_nofollow_dir_fd(root_dir)?;
+    let mut cur_path = root_dir.to_path_buf();
+
+    for comp in dir_rel.components() {
+        let part = match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(p) => p,
+            _ => {
+                return Err(VaultError::Io {
+                    path: root_dir.join(dir_rel).display().to_string(),
+                    reason: "refusing non-normal path component inside vault".to_string(),
+                });
+            }
+        };
+        cur_path.push(part);
+        let c_part = path_component_to_cstring(part, &cur_path)?;
+        let mut next_raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_part.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if create_missing && err.kind() == std::io::ErrorKind::NotFound {
+                let mk_rc = unsafe {
+                    libc::mkdirat(cur_fd.as_raw_fd(), c_part.as_ptr(), 0o700 as libc::mode_t)
+                };
+                if mk_rc != 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(VaultError::Io {
+                            path: cur_path.display().to_string(),
+                            reason: mk_err.to_string(),
+                        });
+                    }
+                }
+                next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_part.as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+                    )
+                };
+                if next_raw < 0 {
+                    let reopen_err = std::io::Error::last_os_error();
+                    return Err(VaultError::Io {
+                        path: cur_path.display().to_string(),
+                        reason: format!(
+                            "vault directory path resolved to a symlink or non-directory: {reopen_err}"
+                        ),
+                    });
+                }
+            } else {
+                let reason = if err.raw_os_error() == Some(libc::ELOOP)
+                    || err.raw_os_error() == Some(libc::EMLINK)
+                    || err.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    format!("refusing to traverse or access symlinked or non-directory vault path: {err}")
+                } else {
+                    err.to_string()
+                };
+                return Err(VaultError::Io {
+                    path: cur_path.display().to_string(),
+                    reason,
+                });
+            }
+        }
+        let next_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(next_raw) };
+        if create_missing {
+            let _ = unsafe { libc::fchmod(next_fd.as_raw_fd(), 0o700 as libc::mode_t) };
+        }
+        cur_fd = next_fd;
+    }
+
+    Ok(cur_fd)
+}
+
 /// files beneath `root_dir` remain strictly symlink-free.
 pub(crate) fn verify_confined_path_no_symlinks(
     root_dir: &Path,
@@ -2223,144 +2700,361 @@ pub(crate) fn verify_confined_path_no_symlinks(
         reason: "target path escapes vault root directory".to_string(),
     })?;
 
-    match fs::symlink_metadata(root_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(VaultError::Io {
-                    path: root_dir.display().to_string(),
-                    reason: "refusing to use symlinked or non-directory vault root".to_string(),
-                });
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if allow_missing_tail {
-                return Ok(());
-            }
-            return Err(VaultError::Io {
-                path: root_dir.display().to_string(),
-                reason: e.to_string(),
-            });
-        }
-        Err(e) => {
-            return Err(VaultError::Io {
-                path: root_dir.display().to_string(),
-                reason: e.to_string(),
-            });
-        }
-    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
 
-    let components: Vec<std::path::Component<'_>> = rel.components().collect();
-    let mut cur = root_dir.to_path_buf();
-    for (idx, comp) in components.iter().enumerate() {
-        match comp {
-            std::path::Component::Normal(part) => cur.push(part),
-            _ => {
-                return Err(VaultError::Io {
-                    path: target.display().to_string(),
-                    reason: "refusing non-normal path component inside vault".to_string(),
-                });
-            }
-        }
-        let is_last = idx + 1 == components.len();
-        match fs::symlink_metadata(&cur) {
+        let mut cur_fd = match fs::symlink_metadata(root_dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return Err(VaultError::Io {
-                        path: cur.display().to_string(),
-                        reason: "refusing to traverse or access symlinked vault path".to_string(),
+                        path: root_dir.display().to_string(),
+                        reason: "refusing to use symlinked or non-directory vault root".to_string(),
                     });
                 }
-                if !is_last && !meta.file_type().is_dir() {
-                    return Err(VaultError::Io {
-                        path: cur.display().to_string(),
-                        reason: "expected directory component inside vault".to_string(),
-                    });
-                }
+                open_nofollow_dir_fd(root_dir)?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if allow_missing_tail {
-                    break;
+                    return Ok(());
                 }
                 return Err(VaultError::Io {
-                    path: cur.display().to_string(),
+                    path: root_dir.display().to_string(),
                     reason: e.to_string(),
                 });
             }
             Err(e) => {
                 return Err(VaultError::Io {
-                    path: cur.display().to_string(),
+                    path: root_dir.display().to_string(),
+                    reason: e.to_string(),
+                });
+            }
+        };
+
+        let components: Vec<std::path::Component<'_>> = rel
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        let mut cur = root_dir.to_path_buf();
+        for (idx, comp) in components.iter().enumerate() {
+            let part = match comp {
+                std::path::Component::Normal(p) => *p,
+                _ => {
+                    return Err(VaultError::Io {
+                        path: target.display().to_string(),
+                        reason: "refusing non-normal path component inside vault".to_string(),
+                    });
+                }
+            };
+            cur.push(part);
+            let c_part = path_component_to_cstring(part, &cur)?;
+            let is_last = idx + 1 == components.len();
+
+            if !is_last {
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_part.as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+                    )
+                };
+                if next_raw < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::NotFound && allow_missing_tail {
+                        break;
+                    }
+                    let reason = if err.raw_os_error() == Some(libc::ELOOP)
+                        || err.raw_os_error() == Some(libc::EMLINK)
+                    {
+                        "refusing to traverse or access symlinked vault path".to_string()
+                    } else if err.raw_os_error() == Some(libc::ENOTDIR) {
+                        "expected directory component inside vault".to_string()
+                    } else {
+                        err.to_string()
+                    };
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason,
+                    });
+                }
+                cur_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(next_raw) };
+            } else {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(
+                        cur_fd.as_raw_fd(),
+                        c_part.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::NotFound && allow_missing_tail {
+                        break;
+                    }
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: err.to_string(),
+                    });
+                }
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: "refusing to traverse or access symlinked vault path".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(root_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(VaultError::Io {
+                        path: root_dir.display().to_string(),
+                        reason: "refusing to use symlinked or non-directory vault root".to_string(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if allow_missing_tail {
+                    return Ok(());
+                }
+                return Err(VaultError::Io {
+                    path: root_dir.display().to_string(),
+                    reason: e.to_string(),
+                });
+            }
+            Err(e) => {
+                return Err(VaultError::Io {
+                    path: root_dir.display().to_string(),
                     reason: e.to_string(),
                 });
             }
         }
+
+        let components: Vec<std::path::Component<'_>> = rel.components().collect();
+        let mut cur = root_dir.to_path_buf();
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                std::path::Component::Normal(part) => cur.push(part),
+                _ => {
+                    return Err(VaultError::Io {
+                        path: target.display().to_string(),
+                        reason: "refusing non-normal path component inside vault".to_string(),
+                    });
+                }
+            }
+            let is_last = idx + 1 == components.len();
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(VaultError::Io {
+                            path: cur.display().to_string(),
+                            reason: "refusing to traverse or access symlinked vault path"
+                                .to_string(),
+                        });
+                    }
+                    if !is_last && !meta.file_type().is_dir() {
+                        return Err(VaultError::Io {
+                            path: cur.display().to_string(),
+                            reason: "expected directory component inside vault".to_string(),
+                        });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if allow_missing_tail {
+                        break;
+                    }
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(e) => {
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Check whether `target` exists inside `root_dir`, rejecting any symlink at `root_dir` or at
-/// any component (intermediate or leaf) along `target`.
+/// any component (intermediate or leaf) along `target` via fd-pinned `O_NOFOLLOW | O_DIRECTORY` traversal.
 pub(crate) fn confined_path_exists(root_dir: &Path, target: &Path) -> Result<bool, VaultError> {
     let rel = target.strip_prefix(root_dir).map_err(|_| VaultError::Io {
         path: target.display().to_string(),
         reason: "target path escapes vault root directory".to_string(),
     })?;
 
-    match fs::symlink_metadata(root_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mut cur_fd = match fs::symlink_metadata(root_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(VaultError::Io {
+                        path: root_dir.display().to_string(),
+                        reason: "refusing to use symlinked or non-directory vault root".to_string(),
+                    });
+                }
+                open_nofollow_dir_fd(root_dir)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
                 return Err(VaultError::Io {
                     path: root_dir.display().to_string(),
-                    reason: "refusing to use symlinked or non-directory vault root".to_string(),
+                    reason: e.to_string(),
                 });
             }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(VaultError::Io {
-                path: root_dir.display().to_string(),
-                reason: e.to_string(),
-            });
-        }
-    }
+        };
 
-    let components: Vec<std::path::Component<'_>> = rel.components().collect();
-    let mut cur = root_dir.to_path_buf();
-    for (idx, comp) in components.iter().enumerate() {
-        match comp {
-            std::path::Component::Normal(part) => cur.push(part),
-            _ => {
-                return Err(VaultError::Io {
-                    path: target.display().to_string(),
-                    reason: "refusing non-normal path component inside vault".to_string(),
-                });
-            }
-        }
-        let is_last = idx + 1 == components.len();
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+        let components: Vec<std::path::Component<'_>> = rel
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        let mut cur = root_dir.to_path_buf();
+        for (idx, comp) in components.iter().enumerate() {
+            let part = match comp {
+                std::path::Component::Normal(p) => *p,
+                _ => {
+                    return Err(VaultError::Io {
+                        path: target.display().to_string(),
+                        reason: "refusing non-normal path component inside vault".to_string(),
+                    });
+                }
+            };
+            cur.push(part);
+            let c_part = path_component_to_cstring(part, &cur)?;
+            let is_last = idx + 1 == components.len();
+            if !is_last {
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_part.as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+                    )
+                };
+                if next_raw < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(false);
+                    }
+                    let reason = if err.raw_os_error() == Some(libc::ELOOP)
+                        || err.raw_os_error() == Some(libc::EMLINK)
+                    {
+                        "refusing to traverse or access symlinked vault path".to_string()
+                    } else if err.raw_os_error() == Some(libc::ENOTDIR) {
+                        "expected directory component inside vault".to_string()
+                    } else {
+                        err.to_string()
+                    };
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason,
+                    });
+                }
+                cur_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(next_raw) };
+            } else {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(
+                        cur_fd.as_raw_fd(),
+                        c_part.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(false);
+                    }
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: err.to_string(),
+                    });
+                }
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
                     return Err(VaultError::Io {
                         path: cur.display().to_string(),
                         reason: "refusing to traverse or access symlinked vault path".to_string(),
                     });
                 }
-                if !is_last && !meta.file_type().is_dir() {
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(root_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return Err(VaultError::Io {
-                        path: cur.display().to_string(),
-                        reason: "expected directory component inside vault".to_string(),
+                        path: root_dir.display().to_string(),
+                        reason: "refusing to use symlinked or non-directory vault root".to_string(),
                     });
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
                 return Err(VaultError::Io {
-                    path: cur.display().to_string(),
+                    path: root_dir.display().to_string(),
                     reason: e.to_string(),
                 });
             }
         }
+
+        let components: Vec<std::path::Component<'_>> = rel.components().collect();
+        let mut cur = root_dir.to_path_buf();
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                std::path::Component::Normal(part) => cur.push(part),
+                _ => {
+                    return Err(VaultError::Io {
+                        path: target.display().to_string(),
+                        reason: "refusing non-normal path component inside vault".to_string(),
+                    });
+                }
+            }
+            let is_last = idx + 1 == components.len();
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(VaultError::Io {
+                            path: cur.display().to_string(),
+                            reason: "refusing to traverse or access symlinked vault path"
+                                .to_string(),
+                        });
+                    }
+                    if !is_last && !meta.file_type().is_dir() {
+                        return Err(VaultError::Io {
+                            path: cur.display().to_string(),
+                            reason: "expected directory component inside vault".to_string(),
+                        });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => {
+                    return Err(VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(true)
     }
-    Ok(true)
 }
 
 pub(crate) fn ensure_private_dir_confined(root_dir: &Path, dir: &Path) -> Result<(), VaultError> {
@@ -2405,75 +3099,157 @@ pub(crate) fn ensure_private_dir_confined(root_dir: &Path, dir: &Path) -> Result
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(root_dir, fs::Permissions::from_mode(0o700));
+        use std::os::fd::AsRawFd;
+        let root_fd = open_nofollow_dir_fd(root_dir)?;
+        let _ = unsafe { libc::fchmod(root_fd.as_raw_fd(), 0o700 as libc::mode_t) };
+        drop(root_fd);
+        let _dir_fd = traverse_confined_dir_fd(root_dir, rel, true)?;
+        verify_confined_path_no_symlinks(root_dir, dir, false)?;
+        Ok(())
     }
 
-    let mut cur = root_dir.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            std::path::Component::Normal(part) => cur.push(part),
-            _ => {
-                return Err(VaultError::Io {
-                    path: dir.display().to_string(),
-                    reason: "refusing non-normal path component inside vault".to_string(),
-                });
-            }
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    #[cfg(not(unix))]
+    {
+        let mut cur = root_dir.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(part) => cur.push(part),
+                _ => {
                     return Err(VaultError::Io {
-                        path: cur.display().to_string(),
-                        reason: "refusing to use symlinked or non-directory vault path".to_string(),
+                        path: dir.display().to_string(),
+                        reason: "refusing non-normal path component inside vault".to_string(),
                     });
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(create_err) = fs::create_dir(&cur) {
-                    if create_err.kind() != std::io::ErrorKind::AlreadyExists {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                         return Err(VaultError::Io {
                             path: cur.display().to_string(),
-                            reason: create_err.to_string(),
+                            reason: "refusing to use symlinked or non-directory vault path"
+                                .to_string(),
                         });
                     }
                 }
-                let meta = fs::symlink_metadata(&cur).map_err(|err| VaultError::Io {
-                    path: cur.display().to_string(),
-                    reason: err.to_string(),
-                })?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(create_err) = fs::create_dir(&cur) {
+                        if create_err.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(VaultError::Io {
+                                path: cur.display().to_string(),
+                                reason: create_err.to_string(),
+                            });
+                        }
+                    }
+                    let meta = fs::symlink_metadata(&cur).map_err(|err| VaultError::Io {
+                        path: cur.display().to_string(),
+                        reason: err.to_string(),
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(VaultError::Io {
+                            path: cur.display().to_string(),
+                            reason: "vault directory path resolved to a symlink or non-directory"
+                                .to_string(),
+                        });
+                    }
+                }
+                Err(e) => {
                     return Err(VaultError::Io {
                         path: cur.display().to_string(),
-                        reason: "vault directory path resolved to a symlink or non-directory"
-                            .to_string(),
+                        reason: e.to_string(),
                     });
                 }
             }
-            Err(e) => {
-                return Err(VaultError::Io {
-                    path: cur.display().to_string(),
-                    reason: e.to_string(),
-                });
-            }
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(0o700));
+
+        verify_confined_path_no_symlinks(root_dir, dir, false)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn read_regular_file_confined_with_cap(
+    root_dir: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, VaultError> {
+    verify_confined_path_no_symlinks(root_dir, path, false)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let rel = path.strip_prefix(root_dir).map_err(|_| VaultError::Io {
+            path: path.display().to_string(),
+            reason: "target path escapes vault root directory".to_string(),
+        })?;
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let leaf = rel.file_name().ok_or_else(|| VaultError::Io {
+            path: path.display().to_string(),
+            reason: "refusing to read directory as regular file".to_string(),
+        })?;
+        let parent_fd = traverse_confined_dir_fd(root_dir, parent_rel, false)?;
+        let c_leaf = path_component_to_cstring(leaf, path)?;
+        let raw_fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(VaultError::Io {
+                path: path.display().to_string(),
+                reason: std::io::Error::last_os_error().to_string(),
+            });
         }
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        let meta = file.metadata().map_err(|e| VaultError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(VaultError::Io {
+                path: path.display().to_string(),
+                reason: "refusing to read non-regular or symlinked vault file".to_string(),
+            });
+        }
+        if meta.len() > max_bytes {
+            return Err(VaultError::TamperDetected {
+                artifact: path.display().to_string(),
+                reason: format!(
+                    "vault file exceeds safety cap ({} > {max_bytes} bytes)",
+                    meta.len()
+                ),
+            });
+        }
+
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|e| VaultError::Io {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        if data.len() as u64 > max_bytes {
+            return Err(VaultError::TamperDetected {
+                artifact: path.display().to_string(),
+                reason: "vault file grew past safety cap during read".to_string(),
+            });
+        }
+        Ok(data)
     }
 
-    verify_confined_path_no_symlinks(root_dir, dir, false)?;
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = max_bytes;
+        read_regular_file(path)
+    }
 }
 
 pub(crate) fn read_regular_file_confined(
     root_dir: &Path,
     path: &Path,
 ) -> Result<Vec<u8>, VaultError> {
-    verify_confined_path_no_symlinks(root_dir, path, false)?;
-    read_regular_file(path)
+    read_regular_file_confined_with_cap(root_dir, path, MAX_VAULT_FILE_BYTES)
 }
 
 pub(crate) fn atomic_write_file_confined(
@@ -2486,29 +3262,160 @@ pub(crate) fn atomic_write_file_confined(
         reason: "target file has no parent directory".to_string(),
     })?;
     verify_confined_path_no_symlinks(root_dir, parent, false)?;
-    let parent_meta = fs::symlink_metadata(parent).map_err(|e| VaultError::Io {
-        path: parent.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
-        return Err(VaultError::Io {
-            path: parent.display().to_string(),
-            reason: "vault parent directory is a symlink or non-directory".to_string(),
-        });
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let rel = target.strip_prefix(root_dir).map_err(|_| VaultError::Io {
+            path: target.display().to_string(),
+            reason: "target path escapes vault root directory".to_string(),
+        })?;
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let leaf = rel.file_name().ok_or_else(|| VaultError::Io {
+            path: target.display().to_string(),
+            reason: "invalid target filename".to_string(),
+        })?;
+        let leaf_str = leaf.to_str().ok_or_else(|| VaultError::Io {
+            path: target.display().to_string(),
+            reason: "invalid UTF-8 target filename".to_string(),
+        })?;
+
+        let parent_fd = traverse_confined_dir_fd(root_dir, parent_rel, false)?;
+        let c_leaf = path_component_to_cstring(leaf, target)?;
+
+        // Reject overwriting a symlink or directory at `c_leaf` inside `parent_fd`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            let mode_fmt = st.st_mode & libc::S_IFMT;
+            if mode_fmt == libc::S_IFLNK || mode_fmt == libc::S_IFDIR {
+                return Err(VaultError::Io {
+                    path: target.display().to_string(),
+                    reason: "refusing to overwrite symlinked or directory vault target".to_string(),
+                });
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(VaultError::Io {
+                    path: target.display().to_string(),
+                    reason: err.to_string(),
+                });
+            }
+        }
+
+        let mut suffix_bytes = [0u8; 8];
+        rand::rng().fill_bytes(&mut suffix_bytes);
+        let tmp_name = format!(".{leaf_str}.tmp.{}", hex::encode(suffix_bytes));
+        let tmp_display = parent.join(&tmp_name);
+        let c_tmp = std::ffi::CString::new(tmp_name.as_bytes()).map_err(|_| VaultError::Io {
+            path: tmp_display.display().to_string(),
+            reason: "temporary filename contains embedded NUL".to_string(),
+        })?;
+
+        let write_res = (|| -> Result<(), VaultError> {
+            let tmp_raw_fd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if tmp_raw_fd < 0 {
+                return Err(VaultError::Io {
+                    path: tmp_display.display().to_string(),
+                    reason: std::io::Error::last_os_error().to_string(),
+                });
+            }
+            let mut file = unsafe { File::from_raw_fd(tmp_raw_fd) };
+            file.write_all(bytes).map_err(|e| VaultError::Io {
+                path: tmp_display.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            file.flush().map_err(|e| VaultError::Io {
+                path: tmp_display.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            file.sync_all().map_err(|e| VaultError::Io {
+                path: tmp_display.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            drop(file);
+
+            let ren_rc = unsafe {
+                libc::renameat(
+                    parent_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    parent_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if ren_rc != 0 {
+                return Err(VaultError::Io {
+                    path: target.display().to_string(),
+                    reason: std::io::Error::last_os_error().to_string(),
+                });
+            }
+
+            sync_dir_raw_fd_checked(parent_fd.as_raw_fd(), parent)?;
+            Ok(())
+        })();
+
+        if write_res.is_err() {
+            unsafe {
+                let _ = libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+        }
+        write_res
     }
-    if let Ok(target_meta) = fs::symlink_metadata(target) {
-        if target_meta.file_type().is_symlink() || target_meta.file_type().is_dir() {
+
+    #[cfg(not(unix))]
+    {
+        let parent_meta = fs::symlink_metadata(parent).map_err(|e| VaultError::Io {
+            path: parent.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
             return Err(VaultError::Io {
-                path: target.display().to_string(),
-                reason: "refusing to overwrite symlinked or directory vault target".to_string(),
+                path: parent.display().to_string(),
+                reason: "vault parent directory is a symlink or non-directory".to_string(),
             });
         }
+        if let Ok(target_meta) = fs::symlink_metadata(target) {
+            if target_meta.file_type().is_symlink() || target_meta.file_type().is_dir() {
+                return Err(VaultError::Io {
+                    path: target.display().to_string(),
+                    reason: "refusing to overwrite symlinked or directory vault target".to_string(),
+                });
+            }
+        }
+        atomic_write_file(target, bytes)
     }
-    atomic_write_file(target, bytes)
 }
 
 pub(crate) fn read_dir_confined(root_dir: &Path, dir: &Path) -> Result<fs::ReadDir, VaultError> {
     verify_confined_path_no_symlinks(root_dir, dir, false)?;
+    #[cfg(unix)]
+    {
+        let rel = dir.strip_prefix(root_dir).map_err(|_| VaultError::Io {
+            path: dir.display().to_string(),
+            reason: "directory escapes vault root directory".to_string(),
+        })?;
+        let _dir_fd = traverse_confined_dir_fd(root_dir, rel, false)?;
+    }
     let meta = fs::symlink_metadata(dir).map_err(|e| VaultError::Io {
         path: dir.display().to_string(),
         reason: e.to_string(),
@@ -2525,15 +3432,10 @@ pub(crate) fn read_dir_confined(root_dir: &Path, dir: &Path) -> Result<fs::ReadD
     })
 }
 
+#[cfg(not(unix))]
 fn read_regular_file(path: &Path) -> Result<Vec<u8>, VaultError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    }
-
     let file = opts.open(path).map_err(|e| VaultError::Io {
         path: path.display().to_string(),
         reason: e.to_string(),
@@ -2574,6 +3476,7 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, VaultError> {
     Ok(data)
 }
 
+#[cfg(not(unix))]
 fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let parent = target.parent().ok_or_else(|| VaultError::Io {
         path: target.display().to_string(),
@@ -2594,12 +3497,6 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let write_res = (|| -> Result<(), VaultError> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        }
         let mut file = opts.open(&tmp_path).map_err(|e| VaultError::Io {
             path: tmp_path.display().to_string(),
             reason: e.to_string(),
@@ -2622,13 +3519,6 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
             path: target.display().to_string(),
             reason: e.to_string(),
         })?;
-
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
         Ok(())
     })();
 
@@ -2746,10 +3636,7 @@ pub(crate) fn wipe_tree_recursive(dir: &Path) -> Result<(usize, usize), VaultErr
         }
     }
 
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    sync_dir_path_nofollow(dir)?;
 
     fs::remove_dir(dir).map_err(|e| VaultError::Io {
         path: dir.display().to_string(),
@@ -3571,6 +4458,149 @@ mod tests {
             recovered_data.kv.get("step").and_then(|v| v.as_str()),
             Some("v1_state")
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_6_incomplete_snapshot_pair_descent_dirfd_nofollow_and_kdf_v2() {
+        // 1. RFC 6070 / NIST SHA-256 vector for pure-Rust RFC 2898 `pbkdf2_hmac_sha256` (c = 4096).
+        let mut dk = [0u8; 32];
+        pbkdf2_hmac_sha256(b"password", b"salt", 4_096, &mut dk);
+        assert_eq!(
+            hex::encode(dk),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+        assert_eq!(RECOVERY_PBKDF2_ITERATIONS, 210_000);
+        assert_eq!(RECOVERY_KDF_V2_ID, "pbkdf2-hmac-sha256-v2");
+
+        // 2. Reject hardcoded public example keys (`000102..1f`, `010203..20`, `deadbeef * 8`).
+        let make_tmp = |label: &str| {
+            std::env::temp_dir().join(format!(
+                "selfware_vault_{label}_{}_{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ))
+        };
+        let tmp_dir = make_tmp("p1_6_descent_dirfd");
+        let sample_bundle = |id: &str, version: u64, title: &str| {
+            let mut b =
+                synthesize_micro_app("Build a private note tracker", None, TIER2_BUILDER_MODEL_ID);
+            b.id = id.to_string();
+            b.version = version;
+            b.title = title.to_string();
+            b
+        };
+        let seq_zero: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let seq_one: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        let deadbeef: [u8; 32] = [
+            0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
+            0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
+            0xde, 0xad, 0xbe, 0xef,
+        ];
+        for forbidden in [seq_zero, seq_one, deadbeef, [0u8; 32]] {
+            assert!(matches!(
+                EncryptedVault::open(&tmp_dir, forbidden),
+                Err(VaultError::WeakKey)
+            ));
+        }
+
+        let derived = EncryptedVault::derive_key_from_passphrase(
+            b"correct-horse-battery-staple-v2",
+            b"unique-16b-salt!",
+        );
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp_dir, derived)
+            .expect("open vault with PBKDF2-derived key");
+
+        // 3. Incomplete active/snapshot pair descent:
+        //    Create v1, v2, v3, v4 (writing complete `(v1.enc, v1.data.enc)` .. `(v3.enc, v3.data.enc)`).
+        for (ver, label) in [
+            (1u64, "v1_ok"),
+            (2, "v2_orphan"),
+            (3, "v3_orphan"),
+            (4, "v4_active"),
+        ] {
+            vault
+                .put_or_upgrade_bundle(
+                    sample_bundle("pair_descent", ver, &format!("Title {ver}")),
+                    PrivacyMode::SovereignDeviceOnly,
+                )
+                .expect("save bundle version");
+            let mut d = vault.load_data("pair_descent").expect("load data");
+            d.kv.insert("tag".to_string(), serde_json::json!(label));
+            vault.save_data("pair_descent", &d).expect("save data");
+        }
+
+        let app_dir = tmp_dir.join("apps").join("pair_descent");
+        let snaps_dir = app_dir.join("snapshots");
+        // Make v3 incomplete (missing `v3.data.enc`), v2 incomplete (missing `v2.enc`),
+        // and active v4 incomplete (missing `data.enc`).
+        fs::remove_file(snaps_dir.join("v3.data.enc")).expect("remove v3.data.enc");
+        fs::remove_file(snaps_dir.join("v2.enc")).expect("remove v2.enc");
+        fs::remove_file(app_dir.join("data.enc")).expect("remove active data.enc");
+
+        // `list_snapshot_versions` reports only intact pairs (`[1]`), and `recover_newest_intact_bundle`
+        // descends past incomplete v4, v3, and v2 to intact `(v1.enc, v1.data.enc)`!
+        assert_eq!(
+            vault
+                .list_snapshot_versions("pair_descent")
+                .expect("list intact snapshot pairs"),
+            vec![1]
+        );
+        let (healed_bundle, healed_ver) = vault
+            .recover_newest_intact_bundle("pair_descent")
+            .expect("recovery must descend to intact v1 pair when active data.enc is missing");
+        assert_eq!(healed_ver, 1);
+        assert_eq!(healed_bundle.version, 1);
+        let healed_data = vault
+            .load_data("pair_descent")
+            .expect("restored v1.data.enc must be intact");
+        assert_eq!(
+            healed_data.kv.get("tag").and_then(|v| v.as_str()),
+            Some("v1_ok")
+        );
+
+        // 4. Atomic locked export + Unix `O_NOFOLLOW | O_DIRECTORY` intermediate symlink rejection
+        //    + directory `fsync` error propagation.
+        let exported_path = vault
+            .write_export_file_atomic_locked(Path::new("nested/audit.json"), br#"{"ok":true}"#)
+            .expect("atomic locked export");
+        assert_eq!(
+            fs::read(&exported_path).expect("read exported file"),
+            br#"{"ok":true}"#
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                matches!(
+                    sync_dir_raw_fd_checked(-1, Path::new("invalid_fd_probe")),
+                    Err(VaultError::Io { .. })
+                ),
+                "directory fsync errors on invalid descriptors must propagate"
+            );
+
+            let outside_dir = make_tmp("p1_6_outside_target");
+            fs::create_dir_all(&outside_dir).expect("create outside dir");
+            let evil_parent = tmp_dir.join("exports").join("symlink_parent");
+            std::os::unix::fs::symlink(&outside_dir, &evil_parent)
+                .expect("create intermediate parent symlink");
+            let sym_err = vault
+                .write_export_file_atomic_locked(
+                    Path::new("symlink_parent/escape.json"),
+                    b"escaped",
+                )
+                .expect_err("O_NOFOLLOW | O_DIRECTORY must reject intermediate parent symlink");
+            assert!(
+                matches!(
+                    sym_err,
+                    VaultError::Io { .. } | VaultError::TamperDetected { .. }
+                ),
+                "expected Io/TamperDetected on symlinked parent component, got {sym_err:?}"
+            );
+            assert!(!outside_dir.join("escape.json").exists());
+            let _ = fs::remove_dir_all(&outside_dir);
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

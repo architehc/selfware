@@ -242,10 +242,6 @@ class DesignSystemAccessibilityTest {
             onDecideLiveApproval = { _, _ ->
                 liveDecideCalls += 1
                 error("Production decide FFI must NEVER be invoked in preview mode")
-            },
-            legacyFallbackSigner = { _, _ ->
-                liveDecideCalls += 1
-                "FORBIDDEN"
             }
         )
         assertTrue(dismissed)
@@ -430,24 +426,28 @@ class DesignSystemAccessibilityTest {
                 dnsResolver = { host -> arrayOf(InetAddress.getByName(host)) }
             ).also { it.bindCoreBridge(fakeBridge) }
 
+            var enrolledCertChainB64: List<String> = emptyList()
             var assertionBehavior = 0 // 0=null sig, 1=LEGACY_UNATTESTED, 2=empty chain, 3=valid StrongBox ECDSA
             val bioProvider = object : MeshBiometricHardwareProvider {
                 override suspend fun enrollOrLoadHardwareBiometricKey(
                     deviceId: String,
                     attestationChallenge: ByteArray
                 ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial =
-                    StrongBoxKeystoreManager.MeshBiometricKeyMaterial(
-                        alias = "test_mesh_bio",
-                        publicKeyUncompressedHex = bioUncompressedHex,
-                        publicKeySpkiDerBase64 = bioSpkiB64,
-                        attestationChallengeSha256Hex = "a".repeat(64),
-                        attestationChainDerBase64 = fakeCertChain,
-                        attestationRootPubkeyHex = bioUncompressedHex,
-                        securityLevel = StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX,
-                        provenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
-                        userAuthEnforcedByHardware = true,
-                        publicKeySpkiDerHex = bioSpkiHex
+                    enrollOrLoadHardwareBiometricKeyForChallengeNonce(deviceId, "a".repeat(64))
+
+                override suspend fun enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+                    deviceId: String,
+                    challengeNonceHex: String
+                ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial {
+                    val material = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                        leafKeyPair = bioEcKp,
+                        deviceId = deviceId,
+                        challengeNonceHex = challengeNonceHex,
+                        attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX
                     )
+                    enrolledCertChainB64 = material.attestationChainDerBase64
+                    return material
+                }
 
                 override suspend fun signApprovalAssertion(
                     transcriptUtf8: String,
@@ -460,6 +460,7 @@ class DesignSystemAccessibilityTest {
                         initSign(bioEcKp.private)
                     }
                     val sigHex = StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(ecdsa, transcriptUtf8)
+                    val chainToUse = enrolledCertChainB64.ifEmpty { fakeCertChain }
                     return when (assertionBehavior) {
                         1 -> HardwareBiometricSignedAssertion(
                             provenance = StrongBoxKeystoreManager.KeyProvenance.LEGACY_UNATTESTED,
@@ -467,7 +468,7 @@ class DesignSystemAccessibilityTest {
                             p256PublicKeyX963Hex = bioUncompressedHex,
                             p256PublicKeyDerHex = bioSpkiHex,
                             signatureDerHex = sigHex,
-                            attestationChainDerBase64 = fakeCertChain
+                            attestationChainDerBase64 = chainToUse
                         )
                         2 -> HardwareBiometricSignedAssertion(
                             provenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
@@ -483,7 +484,7 @@ class DesignSystemAccessibilityTest {
                             p256PublicKeyX963Hex = bioUncompressedHex,
                             p256PublicKeyDerHex = bioSpkiHex,
                             signatureDerHex = sigHex,
-                            attestationChainDerBase64 = fakeCertChain
+                            attestationChainDerBase64 = chainToUse
                         )
                     }
                 }
@@ -501,7 +502,10 @@ class DesignSystemAccessibilityTest {
             assertEquals(baseEndpoint, pairedSession.endpoint)
             assertTrue(recordedOutcomes.any { it.desktopSignatureHex.isNullOrBlank().not() })
 
-            val coordinator = ControlPlaneCoordinator(initialPreviewSandboxMode = false)
+            val coordinator = ControlPlaneCoordinator(
+                initialPreviewSandboxMode = false,
+                clockMs = { 1_700_000_050_000L }
+            )
             coordinator.pollApprovals(
                 airGapHardLock = false,
                 isPaired = true,
@@ -638,20 +642,23 @@ class DesignSystemAccessibilityTest {
                 initiallyHardLocked = false,
                 dnsResolver = { host -> arrayOf(InetAddress.getByName(host)) }
             )
+            val forgedLeafKp = KeyPairGenerator.getInstance("EC").apply {
+                initialize(ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair()
             val bioProvider = object : MeshBiometricHardwareProvider {
                 override suspend fun enrollOrLoadHardwareBiometricKey(
                     deviceId: String,
                     attestationChallenge: ByteArray
-                ) = StrongBoxKeystoreManager.MeshBiometricKeyMaterial(
-                    alias = "a",
-                    publicKeyUncompressedHex = "04" + "11".repeat(64),
-                    publicKeySpkiDerBase64 = Base64.getEncoder().encodeToString(ByteArray(32) { 1 }),
-                    attestationChallengeSha256Hex = "a".repeat(64),
-                    attestationChainDerBase64 = listOf("AA==", "AQ=="),
-                    attestationRootPubkeyHex = null,
-                    securityLevel = StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX,
-                    provenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
-                    userAuthEnforcedByHardware = true
+                ) = enrollOrLoadHardwareBiometricKeyForChallengeNonce(deviceId, "b".repeat(64))
+
+                override suspend fun enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+                    deviceId: String,
+                    challengeNonceHex: String
+                ) = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                    leafKeyPair = forgedLeafKp,
+                    deviceId = deviceId,
+                    challengeNonceHex = challengeNonceHex,
+                    attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX
                 )
 
                 override suspend fun signApprovalAssertion(

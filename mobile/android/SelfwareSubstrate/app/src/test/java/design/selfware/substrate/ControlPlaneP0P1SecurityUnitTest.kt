@@ -611,7 +611,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             onSubmitRemoteDecision = { _, _, _, _ ->
                 VerifiedLanHttpResponse(
                     statusCode = 200,
-                    bodyUtf8 = """{"ok":true,"receipt":"Desktop committed appr_verified_200"}""",
+                    bodyUtf8 = """{"status":"decided","approval_id":"${card.approvalId}","decision":"once","permission_answer":"once","payload_sha256":"${card.payloadSha256}","toctou_verified":true,"biometric_key_signature_valid":true,"hardware_attestation_verified":true,"biometric_verified":true,"cloud_bytes_sent":0,"receipt":"Desktop committed appr_verified_200"}""",
                     bodySha256 = "c".repeat(64),
                     transcriptMacHex = "d".repeat(64),
                     pinnedIpLiteral = "192.168.1.10"

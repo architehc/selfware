@@ -48,12 +48,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapNetworkController
+import design.selfware.substrate.bridge.AirGapNetworkException
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.LoadedModelsReport
 import design.selfware.substrate.bridge.ModelCompatibilityEntry
 import design.selfware.substrate.bridge.ModelCompatibilityReport
 import design.selfware.substrate.bridge.ModelCompatibilityStatus
+import design.selfware.substrate.bridge.PinnedInetAddressSslSocketFactory
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import kotlinx.coroutines.CancellationException
@@ -61,10 +63,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -76,6 +82,14 @@ import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import javax.net.ssl.HttpsURLConnection
+import kotlin.concurrent.withLock
+
+private val MODEL_INSTALL_WRITER_MUTEX = Mutex()
+private val MODEL_INSTALL_PROMOTION_LOCK = ReentrantLock()
+private val DEFAULT_MODEL_HTTP_CONNECTION_FACTORY: (URL) -> HttpURLConnection =
+    { url -> url.openConnection() as HttpURLConnection }
 
 data class AndroidModelCatalogEntry(
     val id: String,
@@ -86,7 +100,8 @@ data class AndroidModelCatalogEntry(
     val approxSizeBytes: Long,
     val minRamGiB: Int,
     val expectedSha256: String,
-    val downloadUrl: String
+    val downloadUrl: String,
+    val expectedSizeBytes: Long = approxSizeBytes
 )
 
 val DefaultAndroidModelCohort = listOf(
@@ -254,7 +269,7 @@ val DefaultBootRecipes = listOf(
     BootRecipeCardSpec(
         id = "desktop-lan",
         title = "Desktop LAN Offload",
-        subtitle = "Pair Mac/Linux workstation over RFC-1918 LAN",
+        subtitle = "RFC-1918 LAN Ed25519 + Hardware-Attested Pairing",
         footprint = "0 MiB phone RAM · LAN",
         minRamGiB = 0,
         modelIds = emptyList(),
@@ -391,11 +406,11 @@ internal fun verifyAndInstallDownloadedPartFile(
             StandardCopyOption.ATOMIC_MOVE
         )
     }
-): ModelDownloadState {
+): ModelDownloadState = MODEL_INSTALL_PROMOTION_LOCK.withLock {
     val partPath = partFile.toPath()
     val finalPath = finalFile.toPath()
     val parentDir = finalFile.parentFile ?: finalFile.absoluteFile.parentFile
-        ?: return ModelDownloadState.Failed("Missing parent directory for ${entry.filename}.")
+        ?: return@withLock ModelDownloadState.Failed("Missing parent directory for ${entry.filename}.")
     val parentPath = parentDir.toPath()
     val partParentPath = (partFile.parentFile ?: partFile.absoluteFile.parentFile)?.toPath()
 
@@ -404,26 +419,33 @@ internal fun verifyAndInstallDownloadedPartFile(
         Files.isSymbolicLink(partPath) ||
         Files.isSymbolicLink(finalPath)
     ) {
-        return ModelDownloadState.Failed("Refusing symbolic link in model install path for ${entry.filename}.")
+        return@withLock ModelDownloadState.Failed("Refusing symbolic link in model install path for ${entry.filename}.")
     }
     if (!Files.isRegularFile(partPath, LinkOption.NOFOLLOW_LINKS)) {
-        return ModelDownloadState.Failed("Downloaded part file is missing or not a regular file.")
+        return@withLock ModelDownloadState.Failed("Downloaded part file is missing or not a regular file.")
     }
     if (Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS) &&
         !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)
     ) {
-        return ModelDownloadState.Failed("Destination path for ${entry.filename} is not a regular file.")
+        return@withLock ModelDownloadState.Failed("Destination path for ${entry.filename} is not a regular file.")
     }
 
     val expected = entry.expectedSha256.trim()
     if (expected.isEmpty()) {
         deleteRegularFileNoFollow(partPath)
-        return ModelDownloadState.Failed("Missing pinned expected SHA-256.")
+        return@withLock ModelDownloadState.Failed("Missing pinned expected SHA-256.")
+    }
+    val partSizeBytes = Files.size(partPath)
+    if (entry.expectedSizeBytes > 0L && partSizeBytes != entry.expectedSizeBytes) {
+        deleteRegularFileNoFollow(partPath)
+        return@withLock ModelDownloadState.Failed(
+            "Pinned model size mismatch: .part length ($partSizeBytes B) != expectedSizeBytes (${entry.expectedSizeBytes} B)."
+        )
     }
     val digestHex = computeFileSha256Hex(partPath)
     if (!digestHex.equals(expected, ignoreCase = true)) {
         deleteRegularFileNoFollow(partPath)
-        return ModelDownloadState.Failed("SHA-256 mismatch: file rejected and deleted.")
+        return@withLock ModelDownloadState.Failed("SHA-256 mismatch: file rejected and deleted.")
     }
 
     if (!Files.exists(parentPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -571,7 +593,25 @@ internal fun verifyAndInstallDownloadedPartFile(
         throw t
     }
 
-    return ModelDownloadState.Installed(digestHex, true)
+    // Re-verify regular file, exact expectedSizeBytes, and SHA-256 over the relocated destination file (`P0 #3`)!
+    if (Files.isSymbolicLink(finalPath) || !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+        return@withLock ModelDownloadState.Failed("Relocated destination ${entry.filename} is not a regular file.")
+    }
+    if (entry.expectedSizeBytes > 0L && Files.size(finalPath) != entry.expectedSizeBytes) {
+        deleteRegularFileNoFollow(finalPath)
+        return@withLock ModelDownloadState.Failed(
+            "Relocated destination size (${Files.size(finalPath)} B) != expectedSizeBytes (${entry.expectedSizeBytes} B)."
+        )
+    }
+    val relocatedSha256Hex = computeFileSha256Hex(finalPath)
+    if (!relocatedSha256Hex.equals(expected, ignoreCase = true)) {
+        deleteRegularFileNoFollow(finalPath)
+        return@withLock ModelDownloadState.Failed(
+            "Post-relocation SHA-256 verification failed on destination ${entry.filename}; file rejected and deleted."
+        )
+    }
+
+    ModelDownloadState.Installed(relocatedSha256Hex, true)
 }
 
 private fun deleteRegularFileNoFollow(path: Path) {
@@ -1196,7 +1236,7 @@ fun ModelManagerScreen(
                     color = SelfwareColors.TextMuted
                 )
                 Text(
-                    text = "Paste a selfware://mesh/pair?... URI from your desktop Selfware server (RFC-1918 / Tailscale LAN only, DNS-resolved & IP-pinned).",
+                    text = "Paste a QR-pinned selfware://mesh/pair?v=1&ep=…&pk=<64-hex> URI from your desktop Selfware server (RFC-1918 LAN Ed25519 + Hardware-Attested Pairing, DNS-resolved & IP-pinned).",
                     style = MaterialTheme.typography.bodySmall,
                     color = SelfwareColors.TextSecondary
                 )
@@ -1269,20 +1309,9 @@ fun ModelManagerScreen(
                                         }
                                 }
                                 else -> {
-                                    scope.launch {
-                                        val parsedResult = withContext(Dispatchers.IO) {
-                                            runCatching { SelfwareCoreJni.meshParsePairingUri(trimmedInput) }
-                                        }
-                                        parsedResult.onSuccess { parsed ->
-                                            SelfwareHaptics.milestoneVerified(view)
-                                            localPairedEndpoint = parsed.endpoint
-                                            pairingStatusMessage = "Paired verified LAN peer ${parsed.endpoint} (fp:${parsed.fingerprint.take(12)})"
-                                            showLanPairingSheet = false
-                                        }.onFailure { err ->
-                                            SelfwareHaptics.milestoneGuardrail(view)
-                                            pairingStatusMessage = formatBlockedError(err.message)
-                                        }
-                                    }
+                                    SelfwareHaptics.milestoneGuardrail(view)
+                                    pairingStatusMessage =
+                                        "Blocked: Hardware-attested DeviceMeshHubClient pairing handler unavailable; refusing unverified local pairing."
                                 }
                             }
                         }
@@ -1464,7 +1493,12 @@ private suspend fun emitDownloadState(
     next: ModelDownloadState,
     onState: (ModelDownloadState) -> Unit
 ) {
-    withContext(Dispatchers.Main) {
+    val hasAndroidMainLooper = runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)
+    if (hasAndroidMainLooper) {
+        withContext(Dispatchers.Main) {
+            onState(next)
+        }
+    } else {
         onState(next)
     }
 }
@@ -1478,187 +1512,328 @@ internal suspend fun downloadResumableSha256(
     modelsDir: File,
     networkController: AirGapNetworkController,
     transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+    requestHeaders: Map<String, String> = emptyMap(),
+    maxHops: Int = AirGapNetworkController.MAX_HUGGING_FACE_REDIRECT_HOPS,
     onState: (ModelDownloadState) -> Unit
 ) = withContext(Dispatchers.IO) {
-    val activeJob = currentCoroutineContext()[Job]
-    val policyHandle = transferPolicyController.beginTransfer(
-        purpose = "gguf_download:${entry.id}",
-        url = entry.downloadUrl,
-        job = activeJob
-    )
-    if (policyHandle == null || networkController.isHardLocked) {
-        policyHandle?.close()
-        emitDownloadState(
-            ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock policy controller (0 B egress)."),
-            onState
+    MODEL_INSTALL_WRITER_MUTEX.withLock {
+        val activeJob = currentCoroutineContext()[Job]
+        val policyHandle = transferPolicyController.beginTransfer(
+            purpose = "gguf_download:${entry.id}",
+            url = entry.downloadUrl,
+            job = activeJob
         )
-        return@withContext
-    }
+        if (policyHandle == null || networkController.isHardLocked) {
+            policyHandle?.close()
+            emitDownloadState(
+                ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock policy controller (0 B egress)."),
+                onState
+            )
+            return@withLock
+        }
 
-    try {
-        policyHandle.executeTransfer { tx ->
-            if (entry.expectedSha256.trim().isEmpty()) {
-                emitDownloadState(ModelDownloadState.Failed("Missing pinned expected SHA-256."), onState)
-                return@executeTransfer
-            }
-            val modelsDirPath = modelsDir.toPath()
-            if (Files.isSymbolicLink(modelsDirPath)) {
-                emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link models directory."), onState)
-                return@executeTransfer
-            }
-            modelsDir.mkdirs()
-            val partFile = File(modelsDir, "${entry.filename}.part")
-            val finalFile = File(modelsDir, entry.filename)
-            if (Files.isSymbolicLink(partFile.toPath()) || Files.isSymbolicLink(finalFile.toPath())) {
-                emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link at ${entry.filename}."), onState)
-                return@executeTransfer
-            }
+        try {
+            policyHandle.executeTransfer { tx ->
+                if (entry.expectedSha256.trim().isEmpty()) {
+                    emitDownloadState(ModelDownloadState.Failed("Missing pinned expected SHA-256."), onState)
+                    return@executeTransfer
+                }
+                val modelsDirPath = modelsDir.toPath()
+                if (Files.isSymbolicLink(modelsDirPath)) {
+                    emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link models directory."), onState)
+                    return@executeTransfer
+                }
+                modelsDir.mkdirs()
+                val partFile = File(modelsDir, "${entry.filename}.part")
+                val finalFile = File(modelsDir, entry.filename)
+                if (Files.isSymbolicLink(partFile.toPath()) || Files.isSymbolicLink(finalFile.toPath())) {
+                    emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link at ${entry.filename}."), onState)
+                    return@executeTransfer
+                }
 
-            tx.ensurePermittedOrThrow()
-            networkController.downloadPinnedModelToFile(
-                modelId = entry.id,
-                downloadUrl = entry.downloadUrl,
-                partFile = partFile,
-                fallbackApproxBytes = entry.approxSizeBytes,
-                allowControlledHuggingFaceCdnRedirect = true
-            ) { written, totalExpected ->
                 tx.ensurePermittedOrThrow()
-                val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                onState(ModelDownloadState.Downloading(ratio))
-            }
+                networkController.downloadPinnedModelToFile(
+                    modelId = entry.id,
+                    downloadUrl = entry.downloadUrl,
+                    partFile = partFile,
+                    fallbackApproxBytes = entry.approxSizeBytes,
+                    allowControlledHuggingFaceCdnRedirect = true,
+                    expectedSizeBytes = entry.expectedSizeBytes,
+                    requestHeaders = requestHeaders,
+                    maxHops = maxHops
+                ) { written, totalExpected ->
+                    tx.ensurePermittedOrThrow()
+                    val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    onState(ModelDownloadState.Downloading(ratio))
+                }
 
-            tx.ensurePermittedOrThrow()
-            emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
-            val outcome = verifyAndInstallDownloadedPartFile(entry, partFile, finalFile)
-            emitDownloadState(outcome, onState)
+                tx.ensurePermittedOrThrow()
+                emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
+                val outcome = verifyAndInstallDownloadedPartFile(entry, partFile, finalFile)
+                emitDownloadState(outcome, onState)
+            }
+        } catch (cancelled: CancellationException) {
+            emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
+            throw cancelled
+        } catch (sec: SecurityException) {
+            emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
+        } catch (e: Exception) {
+            val msg = if (policyHandle.isCancelled || transferPolicyController.isHardLocked || networkController.isHardLocked) {
+                "Aborted by Air-Gap Hard Lock."
+            } else {
+                e.message ?: "Download failed"
+            }
+            emitDownloadState(ModelDownloadState.Failed(msg), onState)
         }
-    } catch (cancelled: CancellationException) {
-        emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
-        throw cancelled
-    } catch (sec: SecurityException) {
-        emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
-    } catch (e: Exception) {
-        val msg = if (policyHandle.isCancelled || transferPolicyController.isHardLocked || networkController.isHardLocked) {
-            "Aborted by Air-Gap Hard Lock."
-        } else {
-            e.message ?: "Download failed"
-        }
-        emitDownloadState(ModelDownloadState.Failed(msg), onState)
     }
 }
 
 /**
- * Custom-[connectionFactory] resumable SHA-256 downloader governed by [AirGapTransferPolicyController] (`P0 #2`).
+ * Custom-[connectionFactory] resumable SHA-256 downloader governed by [AirGapTransferPolicyController] (`P0 #2` & `P0 #3`):
+ * - Serializes model writers under [MODEL_INSTALL_WRITER_MUTEX]
+ * - Manual redirect loop (`instanceFollowRedirects = false`, `maxHops = 3`) over HTTPS only (`301`/`302`/`303`/`307`/`308`)
+ * - Validates every `Location` hop is `https://` on an allowlisted HF host (`huggingface.co`, `*.hf.co`, `*.huggingface.co`, `cas-bridge.xethub.hf.co`)
+ * - Strips auth/cookie headers across host transitions
+ * - Re-verifies Air-Gap Hard Lock is NOT active before opening each hop
+ * - Validates all DNS-resolved `InetAddress`es are global unicast (when using real connections or an explicit [dnsResolver])
+ * - Enforces exact pinned `entry.expectedSizeBytes` ceiling while streaming to `.part` (aborting & deleting `.part` immediately on oversize or length mismatch)
+ * - Re-computes SHA-256 over the relocated destination file before marking installed.
  */
 internal suspend fun downloadResumableSha256(
     entry: AndroidModelCatalogEntry,
     modelsDir: File,
     policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
-    connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection },
+    connectionFactory: (URL) -> HttpURLConnection = DEFAULT_MODEL_HTTP_CONNECTION_FACTORY,
+    dnsResolver: ((String) -> Array<InetAddress>)? = null,
+    requestHeaders: Map<String, String> = emptyMap(),
+    maxHops: Int = AirGapNetworkController.MAX_HUGGING_FACE_REDIRECT_HOPS,
     onState: (ModelDownloadState) -> Unit
 ) = withContext(Dispatchers.IO) {
-    val activeJob = currentCoroutineContext()[Job]
-    val handle = policyController.beginTransfer(
-        purpose = "gguf_download:${entry.id}",
-        url = entry.downloadUrl,
-        job = activeJob
-    )
-    if (handle == null) {
-        emitDownloadState(
-            ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock policy controller (0 B egress)."),
-            onState
+    MODEL_INSTALL_WRITER_MUTEX.withLock {
+        val activeJob = currentCoroutineContext()[Job]
+        val handle = policyController.beginTransfer(
+            purpose = "gguf_download:${entry.id}",
+            url = entry.downloadUrl,
+            job = activeJob
         )
-        return@withContext
-    }
+        if (handle == null || policyController.isHardLocked) {
+            handle?.close()
+            emitDownloadState(
+                ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock policy controller (0 B egress)."),
+                onState
+            )
+            return@withLock
+        }
 
-    try {
-        handle.executeTransfer { tx ->
-            if (entry.expectedSha256.trim().isEmpty()) {
-                emitDownloadState(ModelDownloadState.Failed("Missing pinned expected SHA-256."), onState)
-                return@executeTransfer
-            }
-            val modelsDirPath = modelsDir.toPath()
-            if (Files.isSymbolicLink(modelsDirPath)) {
-                emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link models directory."), onState)
-                return@executeTransfer
-            }
-            modelsDir.mkdirs()
-            val partFile = File(modelsDir, "${entry.filename}.part")
-            val finalFile = File(modelsDir, entry.filename)
-            if (Files.isSymbolicLink(partFile.toPath()) || Files.isSymbolicLink(finalFile.toPath())) {
-                emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link at ${entry.filename}."), onState)
-                return@executeTransfer
-            }
-            val existingBytes = if (Files.isRegularFile(partFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                Files.size(partFile.toPath())
-            } else {
-                0L
-            }
-
-            tx.ensurePermittedOrThrow()
-            val conn = connectionFactory(URL(entry.downloadUrl)).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                if (existingBytes > 0L) {
-                    setRequestProperty("Range", "bytes=$existingBytes-")
-                }
-            }
-            tx.attachConnection(conn)
-
-            try {
-                tx.ensurePermittedOrThrow()
-                val code = conn.responseCode
-                val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
-                if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
-                    emitDownloadState(ModelDownloadState.Failed("HTTP $code while downloading ${entry.filename}"), onState)
+        try {
+            handle.executeTransfer { tx ->
+                if (entry.expectedSha256.trim().isEmpty()) {
+                    emitDownloadState(ModelDownloadState.Failed("Missing pinned expected SHA-256."), onState)
                     return@executeTransfer
                 }
-
-                val contentLen = conn.contentLengthLong
-                val totalExpected = if (contentLen > 0L) {
-                    if (append) existingBytes + contentLen else contentLen
+                if (!AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
+                    emitDownloadState(
+                        ModelDownloadState.Failed("Blocked unpinned model download URL: ${entry.downloadUrl}"),
+                        onState
+                    )
+                    return@executeTransfer
+                }
+                val modelsDirPath = modelsDir.toPath()
+                if (Files.isSymbolicLink(modelsDirPath)) {
+                    emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link models directory."), onState)
+                    return@executeTransfer
+                }
+                modelsDir.mkdirs()
+                val partFile = File(modelsDir, "${entry.filename}.part")
+                val finalFile = File(modelsDir, entry.filename)
+                if (Files.isSymbolicLink(partFile.toPath()) || Files.isSymbolicLink(finalFile.toPath())) {
+                    emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link at ${entry.filename}."), onState)
+                    return@executeTransfer
+                }
+                if (entry.expectedSizeBytes > 0L &&
+                    Files.isRegularFile(partFile.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    Files.size(partFile.toPath()) > entry.expectedSizeBytes
+                ) {
+                    deleteRegularFileNoFollow(partFile.toPath())
+                }
+                val existingBytes = if (Files.isRegularFile(partFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    Files.size(partFile.toPath())
                 } else {
-                    entry.approxSizeBytes
+                    0L
                 }
 
-                conn.inputStream.use { input ->
-                    FileOutputStream(partFile, append).use { output ->
-                        val buf = ByteArray(128 * 1024)
-                        var written = if (append) existingBytes else 0L
-                        while (true) {
-                            tx.ensurePermittedOrThrow()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            tx.ensurePermittedOrThrow()
-                            output.write(buf, 0, n)
-                            written += n
-                            val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                            emitDownloadState(ModelDownloadState.Downloading(ratio), onState)
+                val effectiveDnsResolver: ((String) -> Array<InetAddress>)? = when {
+                    dnsResolver != null -> dnsResolver
+                    connectionFactory === DEFAULT_MODEL_HTTP_CONNECTION_FACTORY -> { host -> InetAddress.getAllByName(host) }
+                    else -> null
+                }
+
+                var currentTargetUrl = URL(entry.downloadUrl)
+                var activeHeaders = requestHeaders.toMap()
+                var hops = 0
+                val effectiveMaxHops = maxHops.coerceIn(0, AirGapNetworkController.MAX_HUGGING_FACE_REDIRECT_HOPS)
+                var conn: HttpURLConnection? = null
+
+                try {
+                    while (true) {
+                        tx.ensurePermittedOrThrow()
+                        if (policyController.isHardLocked) {
+                            throw SecurityException("Aborted by Air-Gap Hard Lock.")
                         }
-                        output.fd.sync()
-                    }
-                }
-            } finally {
-                runCatching { conn.disconnect() }
-            }
+                        val hopHost = AirGapNetworkController.stripIpv6Brackets(currentTargetUrl.host ?: "").trim()
+                        if (hopHost.isEmpty() || !AirGapNetworkController.isAllowedHuggingFaceRedirectHost(hopHost)) {
+                            throw SecurityException("Blocked untrusted redirect host '$hopHost'")
+                        }
+                        val resolvedHopAddresses: List<InetAddress>? = if (effectiveDnsResolver != null) {
+                            AirGapNetworkController.validateAllResolvedGlobalUnicastOrThrow(hopHost, effectiveDnsResolver)
+                        } else {
+                            null
+                        }
 
-            tx.ensurePermittedOrThrow()
-            emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
-            val outcome = verifyAndInstallDownloadedPartFile(entry, partFile, finalFile)
-            emitDownloadState(outcome, onState)
+                        tx.ensurePermittedOrThrow()
+                        if (policyController.isHardLocked) {
+                            throw SecurityException("Aborted by Air-Gap Hard Lock.")
+                        }
+
+                        val opened = connectionFactory(currentTargetUrl).apply {
+                            instanceFollowRedirects = false
+                            connectTimeout = 15_000
+                            readTimeout = 30_000
+                            useCaches = false
+                            requestMethod = "GET"
+                            setRequestProperty("User-Agent", "SelfwareSubstrateAndroid/1.0")
+                            for ((k, v) in activeHeaders) {
+                                setRequestProperty(k, v)
+                            }
+                            if (existingBytes > 0L) {
+                                setRequestProperty("Range", "bytes=$existingBytes-")
+                            }
+                        }
+                        if (opened is HttpsURLConnection && !resolvedHopAddresses.isNullOrEmpty()) {
+                            PinnedInetAddressSslSocketFactory.installOnConnection(
+                                conn = opened,
+                                originalHost = hopHost,
+                                pinnedAddress = resolvedHopAddresses.first(),
+                                allowedResolvedAddresses = resolvedHopAddresses,
+                                connectTimeoutMs = 15_000
+                            )
+                        }
+                        conn = opened
+                        tx.attachConnection(opened)
+
+                        tx.ensurePermittedOrThrow()
+                        val code = opened.responseCode
+                        if (code in 300..399) {
+                            val location = opened.getHeaderField("Location")
+                            runCatching { opened.disconnect() }
+                            conn = null
+                            if (code !in AirGapNetworkController.VALIDATED_HF_REDIRECT_STATUS_CODES ||
+                                location.isNullOrBlank() ||
+                                hops >= effectiveMaxHops
+                            ) {
+                                throw AirGapNetworkException.RedirectBlocked(code)
+                            }
+                            val resolvedRedirect = try {
+                                currentTargetUrl.toURI().resolve(location.trim()).toString()
+                            } catch (err: Exception) {
+                                throw AirGapNetworkException.RedirectBlocked(code)
+                            }
+                            if (!AirGapNetworkController.isAllowedHuggingFaceCdnRedirectUrl(resolvedRedirect)) {
+                                throw AirGapNetworkException.RedirectBlocked(code)
+                            }
+                            val nextUrl = URL(resolvedRedirect)
+                            activeHeaders = AirGapNetworkController.sanitizeHeadersAcrossHostTransition(
+                                headers = activeHeaders,
+                                previousHost = hopHost,
+                                nextHost = nextUrl.host.orEmpty()
+                            )
+                            currentTargetUrl = nextUrl
+                            hops += 1
+                            continue
+                        }
+                        break
+                    }
+
+                    val activeConn = conn ?: error("Download connection was not initialized")
+                    val code = activeConn.responseCode
+                    val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
+                    if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                        emitDownloadState(ModelDownloadState.Failed("HTTP $code while downloading ${entry.filename}"), onState)
+                        return@executeTransfer
+                    }
+
+                    val contentLen = activeConn.contentLengthLong
+                    if (entry.expectedSizeBytes > 0L && contentLen > 0L) {
+                        val projectedTotal = if (append) existingBytes + contentLen else contentLen
+                        if (projectedTotal != entry.expectedSizeBytes) {
+                            deleteRegularFileNoFollow(partFile.toPath())
+                            throw IOException(
+                                "Pinned model size mismatch: Content-Length projected $projectedTotal B != expectedSizeBytes ${entry.expectedSizeBytes} B"
+                            )
+                        }
+                    }
+                    val totalExpected = when {
+                        entry.expectedSizeBytes > 0L -> entry.expectedSizeBytes
+                        contentLen > 0L -> if (append) existingBytes + contentLen else contentLen
+                        else -> entry.approxSizeBytes
+                    }
+
+                    activeConn.inputStream.use { input ->
+                        FileOutputStream(partFile, append).use { output ->
+                            val buf = ByteArray(128 * 1024)
+                            var written = if (append) existingBytes else 0L
+                            while (true) {
+                                tx.ensurePermittedOrThrow()
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                tx.ensurePermittedOrThrow()
+                                if (entry.expectedSizeBytes > 0L && written + n > entry.expectedSizeBytes) {
+                                    output.close()
+                                    deleteRegularFileNoFollow(partFile.toPath())
+                                    throw IOException(
+                                        "Model stream exceeded expectedSizeBytes (${entry.expectedSizeBytes} B); aborted and deleted .part"
+                                    )
+                                }
+                                output.write(buf, 0, n)
+                                written += n
+                                val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                emitDownloadState(ModelDownloadState.Downloading(ratio), onState)
+                            }
+                            output.fd.sync()
+                        }
+                    }
+
+                    if (entry.expectedSizeBytes > 0L) {
+                        val finalPartSize = if (partFile.exists()) partFile.length() else -1L
+                        if (finalPartSize != entry.expectedSizeBytes) {
+                            deleteRegularFileNoFollow(partFile.toPath())
+                            throw IOException(
+                                "Downloaded .part length ($finalPartSize B) != expectedSizeBytes (${entry.expectedSizeBytes} B); deleted .part"
+                            )
+                        }
+                    }
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+
+                tx.ensurePermittedOrThrow()
+                emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
+                val outcome = verifyAndInstallDownloadedPartFile(entry, partFile, finalFile)
+                emitDownloadState(outcome, onState)
+            }
+        } catch (cancelled: CancellationException) {
+            emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
+            throw cancelled
+        } catch (sec: SecurityException) {
+            emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
+        } catch (e: Exception) {
+            val msg = if (handle.isCancelled || policyController.isHardLocked) {
+                "Aborted by Air-Gap Hard Lock."
+            } else {
+                e.message ?: "Download failed"
+            }
+            emitDownloadState(ModelDownloadState.Failed(msg), onState)
         }
-    } catch (cancelled: CancellationException) {
-        emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
-        throw cancelled
-    } catch (sec: SecurityException) {
-        emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
-    } catch (e: Exception) {
-        val msg = if (handle.isCancelled || policyController.isHardLocked) {
-            "Aborted by Air-Gap Hard Lock."
-        } else {
-            e.message ?: "Download failed"
-        }
-        emitDownloadState(ModelDownloadState.Failed(msg), onState)
     }
 }
 

@@ -124,6 +124,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import design.selfware.substrate.bridge.ActionDispatchResult
 import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.AirlockShareReport
@@ -134,6 +135,7 @@ import design.selfware.substrate.bridge.JepaPredictionReport
 import design.selfware.substrate.bridge.MeshBiometricHardwareProvider
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.TransactionalDecisionOutcome
+import design.selfware.substrate.bridge.VoiceCommandResult
 import design.selfware.substrate.bridge.WidgetOperationFence
 import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
 import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
@@ -1413,7 +1415,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val activeClient = client
         val currentThermal = thermalLevel
         lifecycleScope.launch(Dispatchers.Default) {
-            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, currentThermal)
+            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.BACKGROUND, currentThermal)
             activeClient?.cancelActiveOperation()
         }
         client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.BACKGROUND, thermalLevel)
@@ -3521,6 +3523,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 )
             }
 
+            override suspend fun enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+                deviceId: String,
+                challengeNonceHex: String
+            ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial =
+                keystoreManager.enrollHardwareAttestedMeshBiometricKey(
+                    deviceId = deviceId,
+                    challengeNonceHex = challengeNonceHex,
+                    activity = this@MainActivity
+                )
+
             override suspend fun signApprovalAssertion(
                 transcriptUtf8: String,
                 approvalId: String,
@@ -3713,6 +3725,43 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         return nextClient
     }
 
+    private fun captureCommittedPrivacyPairingState(): PrivacyPairingCommittedState =
+        PrivacyPairingCommittedState(
+            privacyMode = client?.privacyMode
+                ?: if (!airGapHardLock && sovereignLanPairingEnabled) {
+                    PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                } else {
+                    PrivacyMode.SOVEREIGN_DEVICE_ONLY
+                },
+            airGapHardLock = airGapHardLock,
+            sovereignLanPairingEnabled = sovereignLanPairingEnabled,
+            pairedLanEndpoint = pairedLanEndpoint,
+            livePendingApprovals = livePendingApprovals
+        )
+
+    private suspend fun rollbackPrivacyPairingRuntimeToLocked(snapshot: PrivacyPairingCommittedState) {
+        if (snapshot.airGapHardLock) {
+            AirGapTransferPolicyController.global.setAirGapMode(
+                hardLock = true,
+                allowDownloadsOrLan = false
+            )
+            AirGapNetworkController.shared.engageHardLock()
+            deviceMeshClient?.clearPairedSession()
+        } else {
+            AirGapTransferPolicyController.global.setAirGapMode(
+                hardLock = false,
+                allowDownloadsOrLan = true
+            )
+            AirGapNetworkController.shared.setHardLocked(false)
+        }
+        runCatching {
+            ensureClientForModeLocked(
+                mode = snapshot.privacyMode,
+                forceAirGapLocked = snapshot.airGapHardLock
+            )
+        }
+    }
+
     private fun handleUiPrivacyModeChanged(nextMode: PrivacyMode) {
         val forceLocked = when {
             nextMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING -> false
@@ -3720,19 +3769,38 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             else -> true
         }
         val effectiveMode = if (forceLocked) PrivacyMode.SOVEREIGN_DEVICE_ONLY else nextMode
-        airGapHardLock = forceLocked
-        sovereignLanPairingEnabled = !forceLocked && (effectiveMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
-        if (forceLocked) {
-            pairedLanEndpoint = null
-            livePendingApprovals = emptyList()
-        }
+        val snapshot = captureCommittedPrivacyPairingState()
+        val targetState = PrivacyPairingCommittedState(
+            privacyMode = effectiveMode,
+            airGapHardLock = forceLocked,
+            sovereignLanPairingEnabled = !forceLocked && (effectiveMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING),
+            pairedLanEndpoint = if (forceLocked) null else snapshot.pairedLanEndpoint,
+            livePendingApprovals = if (forceLocked) emptyList() else snapshot.livePendingApprovals
+        )
         lifecycleScope.launch(Dispatchers.IO) {
             clientInitMutex.withLock {
-                try {
-                    ensureClientForModeLocked(effectiveMode, forceAirGapLocked = forceLocked)
+                val txResult = executeTransactionalPrivacyOrPairingTransition(
+                    snapshot = snapshot,
+                    applyAttempt = {
+                        ensureClientForModeLocked(effectiveMode, forceAirGapLocked = forceLocked)
+                        targetState to Unit
+                    },
+                    rollbackToSnapshot = { prior ->
+                        rollbackPrivacyPairingRuntimeToLocked(prior)
+                    },
+                    commitUiState = { state ->
+                        withContext(Dispatchers.Main) {
+                            airGapHardLock = state.airGapHardLock
+                            sovereignLanPairingEnabled = state.sovereignLanPairingEnabled
+                            pairedLanEndpoint = state.pairedLanEndpoint
+                            livePendingApprovals = state.livePendingApprovals
+                        }
+                    }
+                )
+                txResult.onSuccess {
                     refreshFromCore()
                     loadLocalModels()
-                } catch (err: Exception) {
+                }.onFailure { err ->
                     withContext(Dispatchers.Main) {
                         lastOperationFailed = true
                         clientInitError = err.message ?: err.javaClass.simpleName
@@ -3815,28 +3883,67 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private suspend fun pairDesktopOverLanSuspend(uri: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val activeMeshClient = clientInitMutex.withLock {
-                ensureClientForModeLocked(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING, forceAirGapLocked = false)
-                deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization.")
-            }
-            val session = activeMeshClient.pairWithDesktop(
+        val deviceSlug = resolveStableDeviceSlug()
+        // Validate QR-pinned pairing URI (`pk=<64-hex>`) BEFORE unlocking network window or mutating core mode (`P1 #5` & `P1 #8`).
+        val qrCheck = runCatching {
+            DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
                 pairingUri = uri,
-                deviceId = resolveStableDeviceSlug(),
-                deviceName = "Selfware Android",
-                platform = "android"
+                deviceId = deviceSlug
             )
-            val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
-            withContext(Dispatchers.Main) {
-                pairedLanEndpoint = session.endpoint
-                livePendingApprovals = emptyList()
-                if (updatedLedger != null) {
-                    ledger = updatedLedger
-                    ledgerMeasuredFromCore = true
+        }
+        if (qrCheck.isFailure) {
+            return@withContext Result.failure(
+                qrCheck.exceptionOrNull() ?: IllegalStateException("Invalid QR-pinned pairing URI")
+            )
+        }
+
+        val snapshot = withContext(Dispatchers.Main) { captureCommittedPrivacyPairingState() }
+        executeTransactionalPrivacyOrPairingTransition(
+            snapshot = snapshot,
+            applyAttempt = {
+                val activeMeshClient = clientInitMutex.withLock {
+                    ensureClientForModeLocked(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING, forceAirGapLocked = false)
+                    deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization.")
+                }
+                val session = activeMeshClient.pairWithDesktop(
+                    pairingUri = uri,
+                    deviceId = deviceSlug,
+                    deviceName = "Selfware Android",
+                    platform = "android"
+                )
+                val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    if (updatedLedger != null) {
+                        ledger = updatedLedger
+                        ledgerMeasuredFromCore = true
+                    }
+                }
+                val committedState = PrivacyPairingCommittedState(
+                    privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING,
+                    airGapHardLock = false,
+                    sovereignLanPairingEnabled = true,
+                    pairedLanEndpoint = session.endpoint,
+                    livePendingApprovals = emptyList()
+                )
+                val summary =
+                    "Paired & desktop ack verified at ${session.endpoint} (${session.desktopFingerprintHex.take(12)}… · ${session.biometricKeyProvenance.wireValue})"
+                committedState to summary
+            },
+            rollbackToSnapshot = { prior ->
+                clientInitMutex.withLock {
+                    deviceMeshClient?.clearPairedSession()
+                    rollbackPrivacyPairingRuntimeToLocked(prior)
+                }
+            },
+            commitUiState = { state ->
+                withContext(Dispatchers.Main) {
+                    airGapHardLock = state.airGapHardLock
+                    sovereignLanPairingEnabled = state.sovereignLanPairingEnabled
+                    pairedLanEndpoint = state.pairedLanEndpoint
+                    livePendingApprovals = state.livePendingApprovals
                 }
             }
-            "Paired & desktop ack verified at ${session.endpoint} (${session.desktopFingerprintHex.take(12)}… · ${session.biometricKeyProvenance.wireValue})"
-        }
+        )
     }
 
     private suspend fun pollLiveMeshApprovalsSuspend(): Result<List<MobilePendingApproval>> =
@@ -3888,7 +3995,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             runCatching {
                 val activeClient = client ?: error("Native substrate client unavailable.")
                 val appId = ckpt.appId ?: activeApp?.appId ?: error("No vaulted Micro-App selected for rollback.")
+                require(isValidMicroAppId(appId)) { "Invalid Micro-App identifier '$appId'." }
                 val reverted = activeClient.rollbackMicroApp(appId, ckpt.targetVersion)
+                check(isValidMicroAppId(reverted.appId) && reverted.appId == appId) {
+                    "Rollback returned mismatched appId '${reverted.appId}' (expected '$appId')."
+                }
                 val updatedList = activeClient.listMicroApps()
                 withContext(Dispatchers.Main) {
                     bumpOpGeneration()
@@ -4721,8 +4832,17 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         return@withContext
                     }
 
-                    lastOperationSucceeded = result.ok
-                    lastOperationFailed = !result.ok
+                    if (!canCommitVoiceCommandStateMutation(result)) {
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        val errMsg = result.error
+                            ?: result.spokenReply.ifBlank { "Operation rejected (result.ok=${result.ok} or invalid appId)." }
+                        statusMessage = errMsg
+                        return@withContext
+                    }
+
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
 
                     // 2. Bounded multi-step chain execution (`1..=3` steps + atomic HEAD~1 rollback)
                     result.chainResult?.let { chain ->
@@ -4824,16 +4944,26 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         option: ClarificationOptionModel
     ) {
         val activeClient = client ?: return
+        if (!isValidMicroAppId(prompt.appId)) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = "Rejected malformed appId '${prompt.appId}'."
+            return
+        }
         activeClarification = null
         isAppBuildingOrMigrating = true
         activeWaitingDetail = "Unfolding micro-app adjustment: ${option.label}..."
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
-                activeClient.applyClarification(
+                val updated = activeClient.applyClarification(
                     appId = prompt.appId,
                     domain = prompt.domain,
                     choiceId = option.id
                 )
+                check(isValidMicroAppId(updated.appId) && updated.appId == prompt.appId) {
+                    "Clarification returned mismatched appId '${updated.appId}' (expected '${prompt.appId}')."
+                }
+                updated
             }.onSuccess { updated ->
                 withContext(Dispatchers.Main) {
                     isAppBuildingOrMigrating = false
@@ -4861,6 +4991,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         searchQuery: String?,
         activeTab: String?
     ) {
+        if (!isValidMicroAppId(appId)) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = "Rejected widget action for malformed appId '$appId'."
+            widgetRollbackSignal += 1
+            return
+        }
         if (appId == SEED_27_WIDGETS_APP_ID) {
             handleSeed27WidgetAction(actionId, inputs, activeTab)
             return
@@ -4912,8 +5049,17 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         activeAppId = activeApp?.appId,
                         currentVersion = activeApp?.version
                     )
-                    if (!accepted) {
+                    if (!accepted || !canCommitActionDispatchMutation(appId, activeApp?.appId, result)) {
                         widgetRollbackSignal += 1
+                        if (accepted && !result.ok) {
+                            lastOperationSucceeded = false
+                            lastOperationFailed = true
+                            statusMessage = result.error ?: "Widget action '$actionId' rejected by substrate."
+                        } else if (accepted) {
+                            lastOperationSucceeded = false
+                            lastOperationFailed = true
+                            statusMessage = "Rejected widget action response with mismatched appId '${result.appId}'."
+                        }
                         return@withContext
                     }
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
@@ -4953,6 +5099,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun applyDirectCustomization(appId: String, patchJson: String): String? {
+        if (!isValidMicroAppId(appId)) {
+            val msg = "Invalid Micro-App identifier '$appId'."
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = msg
+            return msg
+        }
         val activeClient = client ?: return "Native Selfware core handle unavailable."
         return try {
             val resp = activeClient.editMicroAppDirectJson(appId, patchJson)
@@ -4963,7 +5116,18 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 statusMessage = msg
                 return msg
             }
+            val respAppId = resp.optString("app_id", resp.optString("appId", appId))
+            if (!isValidMicroAppId(respAppId) || respAppId != appId) {
+                val msg = "Direct customization returned mismatched appId '$respAppId' (expected '$appId')."
+                lastOperationSucceeded = false
+                lastOperationFailed = true
+                statusMessage = msg
+                return msg
+            }
             val updated = activeClient.getMicroApp(appId)
+            check(isValidMicroAppId(updated.appId) && updated.appId == appId) {
+                "Loaded Micro-App '${updated.appId}' did not match '$appId'."
+            }
             val updatedList = activeClient.listMicroApps()
             lastOperationSucceeded = true
             lastOperationFailed = false
@@ -4980,6 +5144,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun rollbackApp(appId: String) {
+        if (!isValidMicroAppId(appId)) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = "Invalid Micro-App identifier '$appId'."
+            return
+        }
         val activeClient = client ?: return
         val turnGeneration = bumpOpGeneration()
         val wasPendingReinit = healthWipePendingReinit
@@ -4988,6 +5158,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val reverted = activeClient.rollbackMicroApp(appId)
+                check(isValidMicroAppId(reverted.appId) && reverted.appId == appId) {
+                    "Rollback returned mismatched appId '${reverted.appId}' (expected '$appId')."
+                }
                 val updatedList = activeClient.listMicroApps()
                 withContext(Dispatchers.Main) {
                     isAppBuildingOrMigrating = false
@@ -5592,6 +5765,80 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 "Native substrate vault initialization failed: $clientInitError"
             else ->
                 "Native Rust substrate is not initialized."
+        }
+
+        private val VALID_MICRO_APP_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+        internal data class PrivacyPairingCommittedState(
+            val privacyMode: PrivacyMode,
+            val airGapHardLock: Boolean,
+            val sovereignLanPairingEnabled: Boolean,
+            val pairedLanEndpoint: String? = null,
+            val livePendingApprovals: List<MobilePendingApproval> = emptyList()
+        )
+
+        /**
+         * Executes a privacy-mode or LAN-pairing transition transactionally (`P1 #8`):
+         * commits [commitUiState] ONLY when [applyAttempt] succeeds, and invokes both
+         * [rollbackToSnapshot] and [commitUiState] with [snapshot] on any failure.
+         */
+        internal suspend fun <T> executeTransactionalPrivacyOrPairingTransition(
+            snapshot: PrivacyPairingCommittedState,
+            applyAttempt: suspend () -> Pair<PrivacyPairingCommittedState, T>,
+            rollbackToSnapshot: suspend (PrivacyPairingCommittedState) -> Unit,
+            commitUiState: suspend (PrivacyPairingCommittedState) -> Unit
+        ): Result<T> = try {
+            val (nextState, value) = applyAttempt()
+            commitUiState(nextState)
+            Result.success(value)
+        } catch (err: Throwable) {
+            if (err is kotlinx.coroutines.CancellationException) {
+                runCatching { rollbackToSnapshot(snapshot) }
+                runCatching { commitUiState(snapshot) }
+                throw err
+            }
+            runCatching { rollbackToSnapshot(snapshot) }
+            runCatching { commitUiState(snapshot) }
+            Result.failure(err)
+        }
+
+        internal fun isValidMicroAppId(appId: String?): Boolean {
+            if (appId.isNullOrBlank()) return false
+            val trimmed = appId.trim()
+            if (trimmed != appId || trimmed.contains("..")) return false
+            return VALID_MICRO_APP_ID_REGEX.matches(trimmed)
+        }
+
+        internal fun canCommitVoiceCommandStateMutation(result: VoiceCommandResult): Boolean {
+            if (!result.ok || result.safetyAbstained) return false
+            val bundleId = result.bundle?.appId
+            if (bundleId != null && !isValidMicroAppId(bundleId)) return false
+            val activeId = result.activeAppId
+            if (activeId != null && !isValidMicroAppId(activeId)) return false
+            if (bundleId != null && activeId != null && bundleId != activeId) return false
+            val renderedId = result.renderedState?.appId
+            if (renderedId != null && renderedId.isNotBlank()) {
+                if (!isValidMicroAppId(renderedId)) return false
+                val expectedId = bundleId ?: activeId
+                if (expectedId != null && renderedId != expectedId) return false
+            }
+            return true
+        }
+
+        internal fun canCommitActionDispatchMutation(
+            requestedAppId: String,
+            activeAppId: String?,
+            result: ActionDispatchResult
+        ): Boolean {
+            if (!result.ok) return false
+            if (!isValidMicroAppId(requestedAppId) || !isValidMicroAppId(result.appId)) return false
+            if (result.appId != requestedAppId) return false
+            if (activeAppId != null && activeAppId != requestedAppId) return false
+            val renderedId = result.renderedState.appId
+            if (renderedId.isNotBlank() && (!isValidMicroAppId(renderedId) || renderedId != requestedAppId)) {
+                return false
+            }
+            return true
         }
 
         private fun defaultEmptyLedger() = PrivacyLedger(

@@ -1135,7 +1135,7 @@ impl GpuComputeExecutor {
         is_mmap: bool,
         explicit_ordinal: Option<usize>,
         is_auto: bool,
-        skip_legacy_perf_bench: bool,
+        #[cfg_attr(not(unix), allow(unused_variables))] skip_legacy_perf_bench: bool,
     ) -> Result<Self> {
         let allow_cpu = std::env::var("SELFWARE_VULKAN_ALLOW_CPU")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

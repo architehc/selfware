@@ -1418,6 +1418,7 @@ impl PathValidator {
         })
     }
 
+    #[cfg(unix)]
     pub fn open_parent_dir(
         &self,
         path: &str,
