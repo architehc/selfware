@@ -4264,6 +4264,10 @@ pub fn route_voice_intent_deterministic_with_active(
             "change the",
             "change theme",
             "change color",
+            "change accent",
+            "set accent",
+            "set theme",
+            "set color",
             "rename ",
         ],
     );
@@ -4750,10 +4754,35 @@ fn add_targets_uninstalled_app(lower: &str, matched_app: Option<&str>) -> bool {
         "footer",
         "ui",
         "layout",
+        "dashboard",
+        "this dashboard",
+        "card",
+        "form",
+        "tab",
+        "sidebar",
+        "toolbar",
+        "section",
+        "canvas",
+        "dark",
+        "light",
+        "dark mode",
+        "light mode",
     ];
     for prep in [" into ", " to ", " on ", " in "] {
         if let Some(idx) = lower.rfind(prep) {
+            let before = lower[..idx].trim_end();
+            if [
+                "accent", "color", "colour", "theme", "palette", "title", "name", "columns",
+            ]
+            .iter()
+            .any(|kw| before.ends_with(kw))
+            {
+                return false;
+            }
             let mut target = strip_trailing_polite_suffix(&lower[idx + prep.len()..]);
+            if target.starts_with('#') {
+                return false;
+            }
             for art in ["my ", "the ", "this "] {
                 if let Some(stripped) = target.strip_prefix(art) {
                     target = stripped.trim();

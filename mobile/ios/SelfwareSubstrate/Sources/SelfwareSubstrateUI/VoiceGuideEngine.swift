@@ -1963,19 +1963,28 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         return "On it — shaping your app privately on-device."
     }
 
+    private static var shouldSkipSimulatorHardwarePlaybackUnderXCTest: Bool {
+        #if targetEnvironment(simulator)
+        return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        #else
+        return false
+        #endif
+    }
+
     /// Speaks an immediate natural speculative acknowledgment (TTFA < 150 ms) without dropping streaming UI.
     public func speakSpeculativeAcknowledgment(forInstruction instruction: String) {
         let ack = Self.speculativeAcknowledgment(forInstruction: instruction)
         let clauses = Self.planNaturalSpeechClauses(ack)
         guard !clauses.isEmpty else { return }
 
-        if speechSynthesizer.isSpeaking {
+        if !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest, speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
         visemeStepTask?.cancel()
         visemeStepTask = nil
         latestSpokenReply = ack
         speakingTranscript = ack
+        guard !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest else { return }
 
         let voice = selectLocalVoice(for: locale)
         enqueueOfflineUtterances(clauses: clauses, voice: voice)
@@ -1988,13 +1997,14 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         let clauses = Self.planNaturalSpeechClauses(shaped)
         guard !clauses.isEmpty else { return }
 
-        if speechSynthesizer.isSpeaking {
+        if !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest, speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
         visemeStepTask?.cancel()
         visemeStepTask = nil
         latestSpokenReply = shaped
         speakingTranscript = shaped
+        guard !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest else { return }
 
         let voice = selectLocalVoice(for: locale)
         enqueueOfflineUtterances(clauses: clauses, voice: voice)
@@ -2018,11 +2028,12 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         speakingTranscript = shaped
         state = .speaking(reply: shaped)
 
-        if speechSynthesizer.isSpeaking {
+        if !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest, speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
         visemeStepTask?.cancel()
         visemeStepTask = nil
+        guard !Self.shouldSkipSimulatorHardwarePlaybackUnderXCTest else { return }
 
         let voice = selectLocalVoice(for: locale)
         let clauses = Self.planNaturalSpeechClauses(shaped)

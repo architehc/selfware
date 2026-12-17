@@ -2620,6 +2620,7 @@ public struct SubstrateRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
     @State private var activeSheet: SubstrateModalSheet?
@@ -3994,19 +3995,21 @@ public struct SubstrateRootView: View {
                 }
             }
             LivingTelemetryShimmerRibbon(accentColor: coordinator.dynamicAccentColor, calmMode: calmMode)
-            SovereignFlowyLoadingView(
-                context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
-                    for: .voiceThinkingMorph,
-                    subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
-                    zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
-                    isCancellable: true
-                ),
-                compact: true,
-                scrollable: false,
-                onCancel: {
-                    coordinator.voiceEngine.cancel()
-                }
-            )
+            if !dynamicTypeSize.isAccessibilitySize {
+                SovereignFlowyLoadingView(
+                    context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
+                        for: .voiceThinkingMorph,
+                        subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
+                        zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
+                        isCancellable: true
+                    ),
+                    compact: true,
+                    scrollable: false,
+                    onCancel: {
+                        coordinator.voiceEngine.cancel()
+                    }
+                )
+            }
             Text("\"\(coordinator.morphPrompt)\"")
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textPrimary)
@@ -4018,6 +4021,7 @@ public struct SubstrateRootView: View {
                     .lineLimit(2)
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(SelfwarePalette.panelAlt)

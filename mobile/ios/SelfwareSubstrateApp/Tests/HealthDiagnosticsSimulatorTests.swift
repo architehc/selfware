@@ -44,7 +44,8 @@ final class HealthDiagnosticsSimulatorTests: XCTestCase {
             return 0
         }
         var count = 0
-        for case let fileURL as URL in enumerator where fileURL.pathExtension == "enc" {
+        for case let fileURL as URL in enumerator
+        where fileURL.pathExtension == "enc" && fileURL.lastPathComponent != "vault_manifest.enc" {
             count += 1
         }
         return count

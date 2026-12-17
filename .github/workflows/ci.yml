@@ -379,6 +379,10 @@ jobs:
     # Cold-cache `cargo bench --no-run` (full workspace + criterion) measured
     # 22m59s on 47748425942; 45m leaves ~2x cold-cache headroom.
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_BENCH_DEBUG: "0"
+      CARGO_PROFILE_BENCH_LTO: "false"
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
 
     steps:
       - name: Checkout
@@ -400,9 +404,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compile benchmarks
-        env:
-          CARGO_PROFILE_BENCH_DEBUG: "0"
-          CARGO_BUILD_JOBS: "2"
         run: cargo bench --benches --features extras --no-run
 
   # Which paths a push/PR touched, so the Lean job runs only when the formal

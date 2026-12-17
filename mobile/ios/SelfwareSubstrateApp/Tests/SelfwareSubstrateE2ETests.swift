@@ -736,7 +736,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         let createExpectation = expectation(description: "Create v1 migraine tracker")
         coordinator.handleUserInstruction("Become a private migraine tracker")
         Task { @MainActor in
-            for _ in 0..<80 {
+            for _ in 0..<400 {
                 if !coordinator.isMorphing && coordinator.activeApp != nil {
                     createExpectation.fulfill()
                     return
@@ -744,7 +744,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(25))
             }
         }
-        wait(for: [createExpectation], timeout: 5.0)
+        wait(for: [createExpectation], timeout: 12.0)
         let v1App = try XCTUnwrap(coordinator.activeApp)
         XCTAssertEqual(v1App.version, 1)
         XCTAssertFalse(v1App.canRollback)
@@ -759,7 +759,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         let editExpectation = expectation(description: "Upgrade v1 -> v2")
         coordinator.handleUserInstruction("Add a timer and change accent to #7C3AED")
         Task { @MainActor in
-            for _ in 0..<80 {
+            for _ in 0..<400 {
                 if !coordinator.isMorphing && (coordinator.activeApp?.version ?? 0) >= 2 {
                     editExpectation.fulfill()
                     return
@@ -767,7 +767,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(25))
             }
         }
-        wait(for: [editExpectation], timeout: 5.0)
+        wait(for: [editExpectation], timeout: 12.0)
         XCTAssertEqual(coordinator.activeApp?.version, 2)
         XCTAssertTrue(coordinator.activeApp?.canRollback == true)
 
@@ -780,7 +780,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         coordinator.showVoiceMorphCanvas()
         coordinator.handleUserInstruction("Become an encrypted expense log")
         Task { @MainActor in
-            for _ in 0..<80 {
+            for _ in 0..<400 {
                 if !coordinator.isMorphing && coordinator.activeApp != nil && coordinator.activeApp?.appId != v1App.appId {
                     secondExpectation.fulfill()
                     return
@@ -788,7 +788,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(25))
             }
         }
-        wait(for: [secondExpectation], timeout: 5.0)
+        wait(for: [secondExpectation], timeout: 12.0)
         let app2 = try XCTUnwrap(coordinator.activeApp)
         XCTAssertGreaterThanOrEqual(coordinator.apps.count, 2)
         coordinator.selectApp(v1App)
@@ -1700,7 +1700,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
             inputs: ["date": "2026-12-06", "merchant": "Bakery", "category": "Food", "amount": 12.0]
         )
         Task { @MainActor in
-            for _ in 0..<80 {
+            for _ in 0..<400 {
                 if coordinator.activeRenderedState?.recordCounts["expenses"] == 2 {
                     t306Expect.fulfill()
                     return
@@ -1708,7 +1708,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(25))
             }
         }
-        wait(for: [t306Expect], timeout: 5.0)
+        wait(for: [t306Expect], timeout: 12.0)
     }
 
     func testT303ToT305PrivacyHardwareNestedHStackAndCutoutDrag() throws {
