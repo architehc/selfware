@@ -201,19 +201,20 @@ pub use device_probe::{
     KV_BENCHMARK_TOKENS,
 };
 pub use ed25519_mesh::{
-    build_approval_decision_transcript, build_hardware_biometric_attestation_transcript,
+    build_app_attest_key_bind_transcript, build_approval_decision_transcript,
+    build_decide_ack_transcript, build_hardware_biometric_attestation_transcript,
     build_offload_transcript, build_pair_transcript, build_paired_ack_transcript,
-    build_poll_approvals_transcript, build_vault_sync_transcript,
-    canonicalize_hardware_key_provenance, ct_eq, ed25519_fingerprint_hex, ed25519_public_key,
-    ed25519_sign, ed25519_verify, hmac_sha256, is_supported_p256_biometric_algorithm,
-    is_valid_ed25519_public_key, is_valid_p256_public_key, p256_encode_der_signature,
-    p256_normalize_uncompressed_pubkey, p256_public_key_compressed, p256_public_key_uncompressed,
-    p256_sign_sha256_rfc6979, p256_verify_sha256, totp_6digit, verify_totp_window,
-    HardwareBiometricAttestationProof, MeshCryptoError, MeshPairingUri,
-    ALLOWED_HARDWARE_KEY_PROVENANCE, BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS,
-    DEFAULT_TOTP_STEP_SECS, ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN,
-    MESH_PAIRING_URI_PREFIX, MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN,
-    P256_RAW_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN,
+    build_poll_approvals_ack_transcript, build_poll_approvals_transcript,
+    build_vault_sync_transcript, canonicalize_hardware_key_provenance, ct_eq,
+    ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hmac_sha256,
+    is_supported_p256_biometric_algorithm, is_valid_ed25519_public_key, is_valid_p256_public_key,
+    p256_encode_der_signature, p256_normalize_uncompressed_pubkey, p256_public_key_compressed,
+    p256_public_key_uncompressed, p256_sign_sha256_rfc6979, p256_verify_sha256, totp_6digit,
+    validate_apple_app_id, verify_totp_window, HardwareBiometricAttestationProof, MeshCryptoError,
+    MeshPairingUri, ALLOWED_HARDWARE_KEY_PROVENANCE, BIOMETRIC_ALG_P256_ECDSA_SHA256,
+    DEFAULT_TOTP_SKEW_STEPS, DEFAULT_TOTP_STEP_SECS, ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN,
+    ED25519_SIGNATURE_LEN, MESH_PAIRING_URI_PREFIX, MESH_PAIRING_URI_VERSION,
+    P256_COMPRESSED_PUBLIC_KEY_LEN, P256_RAW_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN,
 };
 pub use endpoint_local_stack_enablement::{
     classify_candidate_endpoint_url, evaluate_bind_workload_routing_matrix,
@@ -267,7 +268,8 @@ pub use experiment_lab::{
 pub use ffi::{
     build_biometric_assertion_transcript, build_biometric_key_bind_transcript, LifecycleEvent,
     LifecycleSnapshot, RegisteredOpRecord, SwMobileHandle, SwMobileTokenCallback,
-    SwMobileTokenCallbackV2, MAX_AIRLOCK_SHARE_BYTES,
+    SwMobileTokenCallbackV2, MAX_ACTION_PAYLOAD_JSON_BYTES, MAX_AIRLOCK_SHARE_BYTES,
+    MAX_APP_ID_UTF8_BYTES, MAX_PROMPT_UTF8_BYTES,
 };
 pub use formal_conformance::{
     allow_boundary_crossing, apply_canonical_core_op, apply_canonical_sculpt_ops,
@@ -336,12 +338,13 @@ pub use grammar::{
     ALLOWED_UI_NODE_TYPES, CANONICAL_FG_SURFACE_MATERIALS,
 };
 pub use health_diagnostics::{
+    migrate_legacy_pq_recovery_snapshot_to_v2, open_pq_recovery_snapshot_with_legacy_migration,
     BiomedicalEvidenceItem, CalibrationProfile, DeterministicOverviewBuilder,
     EncryptedTimelineStore, EphemeralHealthSession, EvidenceRegulatoryStatus,
     HealthDiagnosticsError, HealthPersistenceMode, HealthTimelineRecord, HkdfSha256AesGcmPqAdapter,
     MedGemmaCapabilityGate, PostQuantumRecoveryProvider, RedFlagUrgencyEvaluator, UrgentEscalation,
-    ValidatedMultimodalParams, HEALTH_APP_ID, PQ_RECOVERY_TRAIT_DESCRIPTOR,
-    PQ_RECOVERY_TRAIT_PREFIX,
+    ValidatedMultimodalParams, HEALTH_APP_ID, LEGACY_PQ_SNAPSHOT_KDF_V1_ID,
+    PQ_RECOVERY_TRAIT_DESCRIPTOR, PQ_RECOVERY_TRAIT_PREFIX,
 };
 pub use jepa_predictor::{
     plan_natural_voice_clauses, JepaContextEncoder, JepaContextInput, JepaNextStepPredictor,
@@ -565,15 +568,16 @@ pub use vault::{
 };
 pub use vault_backup::{
     compute_backup_intent_sha256, confirm_and_seal_swbk1_backup, derive_backup_recovery_key_v2,
-    list_swbk1_backups, prepare_export_backup_preview,
-    prepare_export_backup_preview_with_destination, restore_dry_run_swbk1_backup,
+    list_swbk1_backups, migrate_legacy_swbk1_backup_to_v2, open_swbk1_recovery_envelope_v2,
+    prepare_export_backup_preview, prepare_export_backup_preview_with_destination,
+    restore_dry_run_swbk1_backup, seal_swbk1_recovery_envelope_v2,
     transcript_requests_cloud_backup, validate_archive_id, verify_swbk1_backup,
     BackupArchiveSummary, BackupDestination, BackupError, BackupScope, BackupVersionConflict,
     ExportBackupDryRunPreview, RestoreDryRunReport, SealedBackupReceipt, Swbk1BackupFile,
     Swbk1BackupManifest, VerifyBackupReport, DEFAULT_BIOMETRIC_MAX_AGE_SECS,
     MAX_SWBK1_BACKUP_FILE_BYTES, SWBK1_CIPHER_SUITE_FIPS, SWBK1_ENVELOPE_AAD_LABEL,
-    SWBK1_FORMAT_TAG, SWBK1_MANIFEST_SIGNING_CONTEXT, SWBK1_RECOVERY_KDF_ID,
-    SWBK1_RECOVERY_KDF_ITERATIONS,
+    SWBK1_FORMAT_TAG, SWBK1_LEGACY_KDF_V1_ID, SWBK1_MANIFEST_SIGNING_CONTEXT,
+    SWBK1_RECOVERY_KDF_ID, SWBK1_RECOVERY_KDF_ITERATIONS,
 };
 pub use vault_query::{
     execute_vault_query, transcript_requests_external_share, VaultGroupBy, VaultQueryError,
@@ -7486,11 +7490,17 @@ mod tests {
         ));
         assert_eq!(ledger.egress_blocks, 1);
 
-        // AllowPrivateLanPairing allows paired_lan_offload.
+        // AllowPrivateLanPairing without authenticated paired session still rejects paired_lan_offload (`P0 #4`),
+        // and allows paired_lan_offload once `authenticated_lan_session` (`desktop_ack_verified == true`) is established.
         ledger.set_privacy_mode(PrivacyMode::AllowPrivateLanPairing);
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+        rt.set_authenticated_lan_session(true);
         let lan_rep = rt
             .switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger)
-            .expect("paired_lan_offload allowed when AllowPrivateLanPairing enabled");
+            .expect("paired_lan_offload allowed when AllowPrivateLanPairing + authenticated session active");
         assert_eq!(lan_rep.active_tier, ModelTier::PairedLanOffload);
         assert_eq!(lan_rep.router_kv_precision, "Q8_0");
 
@@ -9084,14 +9094,14 @@ mod tests {
             cancel_on_second: bool,
             destroy_on_first: bool,
         }
-        unsafe extern "C" fn reentry_cb(token: *const c_char, user_data: *mut c_void) -> bool {
+        unsafe extern "C" fn reentry_cb(token: *const c_char, user_data: *mut c_void) -> i32 {
             assert!(!token.is_null());
             let ctx = unsafe { &mut *(user_data as *mut ReentryCtx) };
             ctx.calls += 1;
             if ctx.destroy_on_first {
                 // Same-thread callback destroy MUST NOT deadlock or UAF!
                 unsafe { ffi::sw_mobile_destroy(ctx.handle) };
-                return false;
+                return 0;
             }
             let ledger = take_c_json(unsafe { ffi::sw_mobile_privacy_ledger_json(ctx.handle) });
             assert_eq!(ledger["ok"], true);
@@ -9101,7 +9111,11 @@ mod tests {
                 unsafe { ffi::sw_mobile_on_lifecycle_event(ctx.handle, 0) },
                 0
             );
-            !(ctx.cancel_on_second && ctx.calls >= 2)
+            if ctx.cancel_on_second && ctx.calls >= 2 {
+                0
+            } else {
+                1
+            }
         }
 
         // First test clean `on_token_v2` cancellation (`0`): must abort before vault commit!

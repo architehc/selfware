@@ -539,9 +539,15 @@ object Swpqp1MultiQrEngine {
         return sha256Hex(msg.toByteArray(StandardCharsets.UTF_8))
     }
 
+    internal fun generateRandomSeedHex(numBytes: Int = 32): String {
+        val bytes = ByteArray(numBytes.coerceAtLeast(32))
+        java.security.SecureRandom().nextBytes(bytes)
+        return bytesToHex(bytes)
+    }
+
     fun generateTenQrFrames(
         claims: List<Swpqp1Claim> = defaultEightClaims,
-        seedHex: String = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        seedHex: String = generateRandomSeedHex(),
         challengeNonceHex: String = "c0ffee2026swpqp1a1b2c3d4e5f60718",
         difficultyKib: Int = 512,
         mixingRounds: Int = 3

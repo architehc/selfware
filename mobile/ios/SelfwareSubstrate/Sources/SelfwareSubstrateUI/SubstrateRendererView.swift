@@ -2511,6 +2511,10 @@ public struct UiNodeView: View {
         let stabilityField = node.stabilityField ?? "stability_days"
         let difficultyField = node.difficultyField ?? "difficulty"
         let dueField = node.dueField ?? "due_day"
+        let stateCurrentDay = Double(
+            (appState["current_day"] ?? renderedState?.stringStateValues["current_day"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         return SubstrateFlashcardDeckView(
             nodeId: node.id,
             title: node.title,
@@ -2520,9 +2524,10 @@ public struct UiNodeView: View {
             stabilityField: stabilityField,
             difficultyField: difficultyField,
             dueField: dueField,
+            stateCurrentDay: stateCurrentDay,
             accentColor: accentColor,
             optimisticRollbackToken: optimisticRollbackToken,
-            onReviewCard: { cardId, grade, nextStability, nextDifficulty, nextDueDay, nextReps, nextLapses in
+            onReviewCard: { cardId, grade, nextStability, nextDifficulty, nextDueDay, nextReps, nextLapses, elapsedDays, reviewDay in
                 let actionId = node.reviewActionId ?? node.action ?? "review_card"
                 dispatchWithContext(
                     actionId: actionId,
@@ -2530,6 +2535,10 @@ public struct UiNodeView: View {
                         "id": cardId,
                         "grade": grade,
                         "fsrs_grade": grade,
+                        "rating": grade,
+                        "elapsed_days": elapsedDays,
+                        "current_day": reviewDay,
+                        "last_review_day": reviewDay,
                         stabilityField: nextStability,
                         difficultyField: nextDifficulty,
                         dueField: nextDueDay,
@@ -3421,11 +3430,11 @@ private struct SubstrateKanbanBoardView: View {
     }
 }
 
-/// FSRS-5 spaced-repetition scheduler matching `crates/selfware-mobile/src/micro_app.rs` (`fsrs5_review`).
-private enum SelfwareFsrs5 {
-    static let decay: Double = -0.5
-    static let factor: Double = 19.0 / 81.0
-    static let weights: [Double] = [
+/// FSRS-5 spaced-repetition scheduler matching `crates/selfware-mobile/src/micro_app.rs` (`fsrs5_review`, `P2 #9`).
+public enum SelfwareFsrs5 {
+    public static let decay: Double = -0.5
+    public static let factor: Double = 19.0 / 81.0
+    public static let weights: [Double] = [
         0.40255, 1.18385, 3.173, 15.69105,
         7.1949, 0.5345, 1.4604, 0.0046,
         1.54575, 0.1192, 1.01925,
@@ -3433,15 +3442,61 @@ private enum SelfwareFsrs5 {
         0.2315, 2.9898, 0.51655, 0.6621,
     ]
 
-    struct Outcome {
-        let stabilityDays: Double
-        let difficulty: Double
-        let scheduledDays: Int
-        let reps: Int
-        let lapses: Int
+    public struct Outcome: Equatable, Sendable {
+        public let stabilityDays: Double
+        public let difficulty: Double
+        public let retrievability: Double
+        public let intervalDays: Double
+        public let scheduledDays: Int
+        public let reps: Int
+        public let lapses: Int
+
+        public init(
+            stabilityDays: Double,
+            difficulty: Double,
+            retrievability: Double = 1.0,
+            intervalDays: Double = 1.0,
+            scheduledDays: Int,
+            reps: Int,
+            lapses: Int
+        ) {
+            self.stabilityDays = stabilityDays
+            self.difficulty = difficulty
+            self.retrievability = retrievability
+            self.intervalDays = intervalDays
+            self.scheduledDays = scheduledDays
+            self.reps = reps
+            self.lapses = lapses
+        }
     }
 
-    static func review(
+    /// Computes actual elapsed days `max(0.0, currentDay - lastReviewDay)` (including overdue days when `currentDay > dueDay`).
+    public static func computeElapsedDays(
+        currentDay: Double,
+        lastReviewDay: Double?,
+        dueDay: Double = 0.0,
+        stabilityDays: Double = 0.0
+    ) -> Double {
+        let safeCurrent = currentDay.isFinite ? currentDay : 0.0
+        if let last = lastReviewDay, last.isFinite {
+            return max(0.0, safeCurrent - last)
+        }
+        if dueDay.isFinite && (dueDay > 0.0 || stabilityDays > 0.0) {
+            let priorScheduled = stabilityDays.isFinite && stabilityDays > 0.0 ? max(1.0, stabilityDays.rounded()) : 1.0
+            let inferredLastReview = dueDay - priorScheduled
+            return max(0.0, safeCurrent - inferredLastReview)
+        }
+        return 0.0
+    }
+
+    public static func retrievability(elapsedDays: Double, stabilityDays: Double) -> Double {
+        let cleanElapsed = elapsedDays.isFinite ? max(elapsedDays, 0.0) : 0.0
+        guard cleanElapsed > 0.0 else { return 1.0 }
+        let s = max(stabilityDays, 0.1)
+        return min(max(pow(1.0 + factor * (cleanElapsed / s), decay), 0.0), 1.0)
+    }
+
+    public static func review(
         stabilityDays: Double?,
         difficulty: Double?,
         reps: Int,
@@ -3456,6 +3511,7 @@ private enum SelfwareFsrs5 {
 
         let nextS: Double
         let nextD: Double
+        let r: Double
         let nextReps: Int
         let nextLapses: Int
 
@@ -3463,6 +3519,7 @@ private enum SelfwareFsrs5 {
             nextS = max(weights[clampedGrade - 1], 0.1)
             let d0 = weights[4] - exp(weights[5] * (g - 1.0)) + 1.0
             nextD = min(max(d0, 1.0), 10.0)
+            r = 1.0
             nextReps = 1
             nextLapses = clampedGrade == 1 ? 1 : 0
         } else {
@@ -3470,7 +3527,7 @@ private enum SelfwareFsrs5 {
             let rawD = difficulty ?? 5.0
             let d = rawD.isFinite ? min(max(rawD, 1.0), 10.0) : 5.0
             let cleanElapsed = elapsedDays.isFinite ? max(elapsedDays, 0.0) : 0.0
-            let r = cleanElapsed <= 0.0 ? 1.0 : min(max(pow(1.0 + factor * (cleanElapsed / s), decay), 0.0), 1.0)
+            r = retrievability(elapsedDays: cleanElapsed, stabilityDays: s)
 
             let d0Easy = weights[4] - exp(weights[5] * 3.0) + 1.0
             let deltaD = -weights[6] * (g - 3.0)
@@ -3507,10 +3564,44 @@ private enum SelfwareFsrs5 {
         return Outcome(
             stabilityDays: nextS,
             difficulty: nextD,
+            retrievability: r,
+            intervalDays: intervalDays,
             scheduledDays: scheduledDays,
             reps: nextReps,
             lapses: nextLapses
         )
+    }
+
+    /// Computes actual `elapsedDays = max(0.0, currentDay - lastReviewDay)` (including overdue days when `currentDay > dueDay`),
+    /// runs FSRS-5 `review(...)`, and schedules `nextDueDay = Int(currentDay.rounded()) + scheduledDays`.
+    public static func reviewCard(
+        stabilityDays: Double?,
+        difficulty: Double?,
+        reps: Int,
+        lapses: Int,
+        currentDay: Double,
+        lastReviewDay: Double?,
+        dueDay: Double = 0.0,
+        grade: Int,
+        desiredRetention: Double = 0.9
+    ) -> (outcome: Outcome, elapsedDays: Double, nextDueDay: Int) {
+        let elapsed = computeElapsedDays(
+            currentDay: currentDay,
+            lastReviewDay: lastReviewDay,
+            dueDay: dueDay,
+            stabilityDays: stabilityDays ?? 0.0
+        )
+        let outcome = review(
+            stabilityDays: stabilityDays,
+            difficulty: difficulty,
+            reps: reps,
+            lapses: lapses,
+            elapsedDays: elapsed,
+            grade: grade,
+            desiredRetention: desiredRetention
+        )
+        let baseDay = currentDay.isFinite ? Int(max(0.0, currentDay).rounded()) : Int(max(0.0, dueDay).rounded())
+        return (outcome: outcome, elapsedDays: elapsed, nextDueDay: baseDay + outcome.scheduledDays)
     }
 }
 
@@ -3523,6 +3614,7 @@ private struct SubstrateFlashcardDeckView: View {
     let stabilityField: String
     let difficultyField: String
     let dueField: String
+    let stateCurrentDay: Double?
     let accentColor: Color
     let optimisticRollbackToken: UInt64
     let onReviewCard: (
@@ -3532,12 +3624,14 @@ private struct SubstrateFlashcardDeckView: View {
         _ nextDifficulty: Double,
         _ nextDueDay: Int,
         _ nextReps: Int,
-        _ nextLapses: Int
+        _ nextLapses: Int,
+        _ elapsedDays: Double,
+        _ reviewDay: Int
     ) -> Void
 
     @State private var currentIndex: Int = 0
     @State private var isFlipped: Bool = false
-    @State private var localStateOverrides: [String: (stability: Double, difficulty: Double, due: Int, reps: Int, lapses: Int)] = [:]
+    @State private var localStateOverrides: [String: (stability: Double, difficulty: Double, due: Int, reps: Int, lapses: Int, lastReviewDay: Double)] = [:]
 
     private struct FlashcardModel: Identifiable {
         let id: String
@@ -3546,6 +3640,8 @@ private struct SubstrateFlashcardDeckView: View {
         let stabilityDays: Double
         let difficulty: Double
         let dueDay: Int
+        let lastReviewDay: Double?
+        let recordCurrentDay: Double?
         let reps: Int
         let lapses: Int
     }
@@ -3565,6 +3661,10 @@ private struct SubstrateFlashcardDeckView: View {
             let stability = ov?.stability ?? rec[stabilityField]?.doubleValue ?? 0.0
             let difficulty = ov?.difficulty ?? rec[difficultyField]?.doubleValue ?? 5.0
             let due = ov?.due ?? Int(rec[dueField]?.doubleValue ?? 0.0)
+            let lastRev = ov?.lastReviewDay
+                ?? rec["last_review_day"]?.doubleValue
+                ?? rec["reviewed_day"]?.doubleValue
+            let recCurrent = rec["current_day"]?.doubleValue
             let reps = ov?.reps ?? Int(rec["reps"]?.doubleValue ?? 0.0)
             let lapses = ov?.lapses ?? Int(rec["lapses"]?.doubleValue ?? 0.0)
             return FlashcardModel(
@@ -3574,6 +3674,8 @@ private struct SubstrateFlashcardDeckView: View {
                 stabilityDays: stability,
                 difficulty: difficulty,
                 dueDay: due,
+                lastReviewDay: lastRev,
+                recordCurrentDay: recCurrent,
                 reps: reps,
                 lapses: lapses
             )
@@ -3691,21 +3793,38 @@ private struct SubstrateFlashcardDeckView: View {
                     ForEach(grades, id: \.grade) { entry in
                         Button {
                             SelfwareHaptics.tap()
-                            let outcome = SelfwareFsrs5.review(
+                            let effectiveCurrentDay: Double = {
+                                if let recCur = card.recordCurrentDay, recCur.isFinite {
+                                    return recCur
+                                }
+                                if let stateCur = stateCurrentDay, stateCur.isFinite {
+                                    return stateCur
+                                }
+                                if card.dueDay >= 10_000 {
+                                    return floor(Date().timeIntervalSince1970 / 86_400.0)
+                                }
+                                return Double(max(0, card.dueDay))
+                            }()
+                            let reviewed = SelfwareFsrs5.reviewCard(
                                 stabilityDays: card.stabilityDays,
                                 difficulty: card.difficulty,
                                 reps: card.reps,
                                 lapses: card.lapses,
-                                elapsedDays: 1.0,
+                                currentDay: effectiveCurrentDay,
+                                lastReviewDay: card.lastReviewDay,
+                                dueDay: Double(card.dueDay),
                                 grade: entry.grade
                             )
-                            let nextDue = card.dueDay + outcome.scheduledDays
+                            let outcome = reviewed.outcome
+                            let nextDue = reviewed.nextDueDay
+                            let reviewDayInt = Int(max(0.0, effectiveCurrentDay).rounded())
                             localStateOverrides[card.id] = (
                                 stability: outcome.stabilityDays,
                                 difficulty: outcome.difficulty,
                                 due: nextDue,
                                 reps: outcome.reps,
-                                lapses: outcome.lapses
+                                lapses: outcome.lapses,
+                                lastReviewDay: effectiveCurrentDay
                             )
                             onReviewCard(
                                 card.id,
@@ -3714,7 +3833,9 @@ private struct SubstrateFlashcardDeckView: View {
                                 outcome.difficulty,
                                 nextDue,
                                 outcome.reps,
-                                outcome.lapses
+                                outcome.lapses,
+                                reviewed.elapsedDays,
+                                reviewDayInt
                             )
                             isFlipped = false
                             if cards.count > 1 {

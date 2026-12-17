@@ -1,5 +1,5 @@
 /*
- * Selfware Mobile Core C99 ABI Header (selfware-mobile v0.10.0-alpha.1)
+ * Selfware Mobile Core C99 ABI Header (selfware-mobile v0.9.20)
  *
  * Crash-safe FFI bridge for iOS (Swift) and Android (JNI / Kotlin).
  * All JSON strings returned by `sw_mobile_*` functions are heap-allocated
@@ -55,16 +55,17 @@ typedef struct SwMobileHandle SwMobileHandle;
 typedef void (*SwMobileTokenCallback)(const char *token_utf8, void *user_data);
 
 /**
- * Optional streaming token callback v2 supporting synchronous caller-driven cancellation.
+ * Optional streaming token callback v2 supporting synchronous caller-driven cancellation (`int32_t`).
  *
- * Return `true` to continue streaming or `false` to abort generation immediately
- * without committing partial mutations to the encrypted vault.
+ * Return `1` (or any positive `> 0` status) to continue streaming; return `0` or any negative
+ * `< 0` error code to cancel generation immediately without committing partial mutations to
+ * the encrypted vault.
  *
  * @param token_utf8 Temporary NUL-terminated UTF-8 chunk (valid only during the callback).
  * @param user_data  Opaque caller context pointer passed to the synthesis call.
- * @return `true` to continue, `false` to cancel immediately.
+ * @return `1` (or `> 0`) to continue streaming; `0` or `< 0` error code to cancel immediately.
  */
-typedef bool (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);
+typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);
 
 /**
  * Initialize a Selfware Mobile runtime instance and open its AES-256-GCM vault.
@@ -137,7 +138,7 @@ char *sw_mobile_voice_command(
 
 /**
  * Execute a complete on-device voice command turn with caller-cancellable streaming
- * callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately without
+ * callbacks (`SwMobileTokenCallbackV2`; returning `0` or `< 0` cancels immediately without
  * committing partial vault state) and lock-free atomic cancellation observance.
  *
  * @param handle              Active runtime handle.
@@ -184,7 +185,7 @@ char *sw_mobile_voice_command_with_context(
 
 /**
  * Execute the full context-grounded Voice Morph loop with caller-cancellable streaming
- * callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately without
+ * callbacks (`SwMobileTokenCallbackV2`; returning `0` or `< 0` cancels immediately without
  * committing partial vault state) and lock-free atomic cancellation observance.
  *
  * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
@@ -251,7 +252,7 @@ char *sw_mobile_build_or_edit_micro_app(
 
 /**
  * Synthesize a new declarative Micro-App or edit an existing one with caller-cancellable
- * streaming token callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately
+ * streaming token callbacks (`SwMobileTokenCallbackV2`; returning `0` or `< 0` cancels immediately
  * without committing partial vault state) and lock-free atomic cancellation observance.
  *
  * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.

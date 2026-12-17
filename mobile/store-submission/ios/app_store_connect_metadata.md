@@ -3,6 +3,7 @@
 Ready-to-paste submission copy, Privacy Nutrition Label answers, Export Compliance guidance, and App Store Review Notes (specifically addressing **App Review Guideline 2.5.2**).
 
 > **Bundle Identifier:** `design.selfware.substrate`  
+> **Release Version:** `0.9.20` (`MARKETING_VERSION = "0.9.20"`, `CFBundleShortVersionString = "$(MARKETING_VERSION)"`)  
 > **Minimum iOS:** `17.0`  
 > **Device Family Note:** `project.yml` currently sets `TARGETED_DEVICE_FAMILY: "1,2"` (iPhone + iPad). Either upload 13" iPad Pro screenshots (`2064x2752`) alongside iPhone screenshots, or switch `TARGETED_DEVICE_FAMILY` to `"1"` before archiving if shipping iPhone-first.
 
@@ -81,7 +82,7 @@ OPEN & HONEST
 
 ### What's New in This Version (Release Notes)
 ```text
-Initial release of Selfware for iOS:
+Initial release of Selfware v0.9.20 for iOS (iOS 17.0+):
 • Voice-guided declarative micro-app creation across 25 native SwiftUI widgets
 • Local AES-256-GCM encrypted vault with Keychain-isolated keys and one-tap atomic version rollback
 • Live Sovereign Privacy Ledger with Air-Gap Hard Lock (0 B cloud egress)

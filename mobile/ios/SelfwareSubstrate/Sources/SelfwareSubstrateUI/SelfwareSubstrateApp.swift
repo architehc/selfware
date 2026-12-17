@@ -156,6 +156,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var previewLoadingCanvasStyle: SovereignLoadingCanvasStyle? = nil
     /// Optional focused Nano Banana kinetic waitscreen scene pre-selected via `SELFWARE_SIM_NANO_SCENE`.
     @Published public var previewNanoBananaScene: NanoBananaWaitScene? = nil
+    /// Latest measured device probe report (`sw_mobile_probe_device_json`) driving thermal/context clamps & tier readiness (`P1 #8`).
+    @Published public private(set) var latestDeviceProbe: DeviceProbeReport? = nil
     /// Unified Hardened Pass A–C & `DeviceMeshHub` Control Plane store (`P0 #2`–`#4`).
     @Published public var controlPlaneStore: ControlPlaneStore
     public var controlPlane: ControlPlaneStore { controlPlaneStore }
@@ -190,6 +192,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var nextWidgetOpGeneration: UInt64 = 0
     private var committedWidgetOpGeneration: UInt64 = 0
     private var appSelectionEpoch: UInt64 = 0
+    nonisolated(unsafe) private var thermalObserverToken: NSObjectProtocol? = nil
+
+    deinit {
+        if let token = thermalObserverToken {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
@@ -330,6 +339,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         refreshJepaSuggestions()
         loadLocalModels()
+
+        // P1 #8 bullet 5: Observe `ProcessInfo.thermalStateDidChangeNotification` directly on the coordinator
+        // AND inspect initial `thermalLevel` so `Serious` / `Critical` immediately notifies Rust and refreshes `probeDevice()`.
+        self.thermalObserverToken = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleThermalStateChange()
+            }
+        }
+        if self.thermalLevel == .serious || self.thermalLevel == .critical {
+            _ = self.client?.notifyLifecycleUrgent(lifecycleCode: .active, thermalCode: self.thermalLevel)
+            self.client?.onLifecycleEvent(.thermalChange, thermalLevel: self.thermalLevel)
+        }
+        if let initialProbe = try? self.client?.probeDevice() {
+            applyDeviceProbeClamp(initialProbe)
+        } else {
+            evaluateHonestInferenceReadiness()
+        }
     }
 
     private func wireSharedNetworkAndControlPlane() {
@@ -814,8 +844,64 @@ public final class SubstrateAppCoordinator: ObservableObject {
         return "{\"platform\":\"macos\"}"
     }
 
+    private var hasVerifiedBuilderWeightsLoaded: Bool {
+        let reportHasVerifiedBuilder = modelsReport?.hasVerifiedBuilderWeights ?? false
+        let ledgerHasVerifiedBuilder = ledger.activeModels.contains { entry in
+            guard entry.sha256Verified else { return false }
+            let idLower = entry.id.lowercased()
+            let roleLower = entry.role.lowercased()
+            return !idLower.contains("functiongemma") && roleLower != "router"
+        }
+        return reportHasVerifiedBuilder || ledgerHasVerifiedBuilder
+    }
+
     public var isNeuralLiveActive: Bool {
-        inferenceMode == .neuralLive
+        guard inferenceMode == .neuralLive else { return false }
+        if thermalLevel == .critical {
+            return false
+        }
+        if latestDeviceProbe?.isTier1RouterOnly == true || latestDeviceProbe?.builderLoaded == false {
+            return false
+        }
+        guard let report = modelsReport,
+              report.isNeuralLiveReady,
+              hasVerifiedBuilderWeightsLoaded
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// Enforces honest `Neural Live` vs `Offline Deterministic` readiness (`P1 #8` & `AGENTS.md` Rule 3):
+    /// Downgrades `inferenceMode` to `.offlineDeterministic` whenever thermal state is `.critical`,
+    /// active runtime tier is `Tier1RouterOnly`, or FD-SHA256-verified builder weights are not ready.
+    public func evaluateHonestInferenceReadiness() {
+        let builderWeightsVerified = (modelsReport?.isNeuralLiveReady ?? false)
+            && hasVerifiedBuilderWeightsLoaded
+            && (latestDeviceProbe?.builderLoaded != false)
+        if thermalLevel == .critical
+            || latestDeviceProbe?.isTier1RouterOnly == true
+            || !builderWeightsVerified
+        {
+            if inferenceMode == .neuralLive {
+                inferenceMode = .offlineDeterministic
+            }
+        }
+    }
+
+    public func applyDeviceProbeClamp(_ probe: DeviceProbeReport) {
+        latestDeviceProbe = probe
+        if probe.recommendedMaxContext > 0 {
+            let maxCtx = Int(probe.recommendedMaxContext)
+            if let existing = controlPlaneStore.contextWindowTokens {
+                if existing > maxCtx {
+                    controlPlaneStore.contextWindowTokens = maxCtx
+                }
+            } else {
+                controlPlaneStore.contextWindowTokens = maxCtx
+            }
+        }
+        evaluateHonestInferenceReadiness()
     }
 
     public var isThermalThrottled: Bool {
@@ -1213,7 +1299,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 self.modelHydrationLoadedMiB = nil
                 self.modelHydrationTotalMiB = nil
                 self.modelsReport = report
+                if let probed = try? client.probeDevice() {
+                    self.latestDeviceProbe = probed
+                }
                 self.inferenceMode = report.isNeuralLiveReady ? .neuralLive : .offlineDeterministic
+                self.evaluateHonestInferenceReadiness()
                 if let updatedLedger {
                     self.ledger = updatedLedger
                     self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
@@ -1493,11 +1583,19 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    public func handleThermalStateChange() {
-        let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
+    public func handleThermalStateChange(overrideThermal: MobileThermalLevel? = nil) {
+        let currentThermal = overrideThermal ?? deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
         deviceConditions.refresh()
+        if currentThermal == .serious || currentThermal == .critical {
+            _ = client?.notifyLifecycleUrgent(lifecycleCode: .active, thermalCode: currentThermal)
+        }
         client?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
+        if let probed = try? client?.probeDevice() {
+            applyDeviceProbeClamp(probed)
+        } else {
+            evaluateHonestInferenceReadiness()
+        }
     }
 
     @discardableResult
@@ -1808,6 +1906,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 self.isMorphing = false
                 self.inferenceMode = result.inferenceMode
+                self.evaluateHonestInferenceReadiness()
                 self.lastToolName = result.toolName
                 self.lastTimingsMs = result.timingsMs
                 if result.generatedTokens > 0 {
@@ -2360,6 +2459,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let expectedVersion = max(1, activeRenderedState?.version ?? activeBundle.version)
         nextWidgetOpGeneration &+= 1
         let fencedGen = nextWidgetOpGeneration
+        let runtimeOpGen = max(1, client.currentRuntimeOpGeneration)
         let capturedEpoch = appSelectionEpoch
         let priorAppState = activeAppState
         let priorRenderedState = activeRenderedState
@@ -2370,7 +2470,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 try client.dispatchFencedWidgetAction(
                     appId: currentAppId,
                     expectedVersion: expectedVersion,
-                    opGeneration: fencedGen,
+                    opGeneration: runtimeOpGen,
                     actionId: actionId,
                     inputs: inputs,
                     searchQuery: searchQuery,

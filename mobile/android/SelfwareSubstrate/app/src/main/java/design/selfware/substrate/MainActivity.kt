@@ -981,11 +981,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         pairedEndpoint = pairedLanEndpoint,
                         initialPreviewSandboxMode = controlPreviewSandboxMode,
                         onClose = { showControlPlaneSheet = false },
-                        initialLiveApprovals = if (livePendingApprovals.isNotEmpty()) {
-                            livePendingApprovals
-                        } else {
-                            listOf(DEFAULT_HARDENED_LIVE_GATE_APPROVAL)
-                        },
+                        initialLiveApprovals = livePendingApprovals,
                         liveCheckpoints = buildLiveVaultCheckpoints(apps),
                         liveBudget = ControlPlaneBudgetTelemetry(),
                         onPollLiveApprovals = { pollLiveMeshApprovalsSuspend() },
@@ -1430,8 +1426,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         client = null
         deviceMeshClient = null
         AirGapNetworkController.shared.bindCoreBridge(null)
-        closing?.cancelOperation(0L)
-        closing?.close()
+        teardownClientNonBlocking(closing)
         super.onDestroy()
     }
 
@@ -1764,6 +1759,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                         inputs = inputs,
                                         searchQuery = searchQuery,
                                         activeTab = activeTab
+                                    )
+                                },
+                                onDispatchWidgetAction = { actionId, widgetKind, inputs, searchQuery, activeTab ->
+                                    dispatchWidgetAction(
+                                        appId = currentBundle.appId,
+                                        actionId = actionId,
+                                        inputs = inputs,
+                                        searchQuery = searchQuery,
+                                        activeTab = activeTab,
+                                        widgetKind = widgetKind
                                     )
                                 },
                                 onVoicePrompt = { prompt -> requestMicAndStartVoice(seedPrompt = prompt) },
@@ -4214,8 +4219,29 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private var testSeedSandboxEnabled: Boolean = false
+
+    private fun failClosedMissingNativeClient(): Nothing? {
+        lastOperationSucceeded = false
+        lastOperationFailed = true
+        statusMessage = resolveSubstrateUnavailableMessage(
+            jniLoaded = SelfwareCoreJni.isNativeLoaded,
+            jniLoadError = SelfwareCoreJni.loadError,
+            clientInitError = clientInitError
+        )
+        return null
+    }
+
+    private fun activeNativeClientOrFailClosed(): SelfwareSubstrateClient? {
+        val active = client
+        if (active == null || !SelfwareCoreJni.isNativeLoaded) {
+            return failClosedMissingNativeClient()
+        }
+        return active
+    }
+
     private fun toggleInterfaceEnabled(appId: String?, interfaceId: String, enabled: Boolean) {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val appContext = applicationContext ?: this
         lifecycleScope.launch(Dispatchers.IO) {
             if (appId != null && enabled) {
@@ -4253,7 +4279,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun grantAppInterface(appId: String, interfaceId: String) {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val appContext = applicationContext ?: this
         lifecycleScope.launch(Dispatchers.IO) {
             val currentToggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
@@ -4294,7 +4320,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun revokeAppInterface(appId: String, interfaceId: String) {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val appContext = applicationContext ?: this
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { activeClient.revokePeripheralInterface(appId, interfaceId) }
@@ -4313,7 +4339,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun triggerGlobalKillSwitch() {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
         isVerifyingFormalAirlock = true
@@ -4338,7 +4364,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun reenableAllGlobalInterfaces() {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
         isVerifyingFormalAirlock = true
@@ -4576,14 +4602,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             return
         }
 
-        val activeClient = client ?: run {
+        val activeClient = activeNativeClientOrFailClosed() ?: run {
             activeVoiceClarification = null
-            lastOperationFailed = true
-            statusMessage = resolveSubstrateUnavailableMessage(
-                jniLoaded = SelfwareCoreJni.isLoaded,
-                jniLoadError = SelfwareCoreJni.loadError,
-                clientInitError = clientInitError
-            )
             return
         }
 
@@ -4631,7 +4651,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun rollbackActiveChain(chain: ChainedVoiceDispatchResult) {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val snapshotId = chain.rollbackSnapshotId?.takeIf { it.isNotBlank() }
         if (snapshotId == null) {
             activeChainExecution = chain.copy(
@@ -4714,15 +4734,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     ) {
         val trimmed = instruction.trim()
         if (trimmed.isEmpty()) return
-        val activeClient = client ?: run {
-            lastOperationFailed = true
-            statusMessage = resolveSubstrateUnavailableMessage(
-                jniLoaded = SelfwareCoreJni.isLoaded,
-                jniLoadError = SelfwareCoreJni.loadError,
-                clientInitError = clientInitError
-            )
-            return
-        }
+        val activeClient = activeNativeClientOrFailClosed() ?: return
 
         val turnGeneration = bumpOpGeneration()
         lastVoiceTranscript = trimmed
@@ -4929,7 +4941,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         prompt: ClarificationPromptModel,
         option: ClarificationOptionModel
     ) {
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         if (!isValidMicroAppId(prompt.appId)) {
             lastOperationSucceeded = false
             lastOperationFailed = true
@@ -4975,7 +4987,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         actionId: String,
         inputs: Map<String, Any?>,
         searchQuery: String?,
-        activeTab: String?
+        activeTab: String?,
+        widgetKind: String? = null
     ) {
         if (!isValidMicroAppId(appId)) {
             lastOperationSucceeded = false
@@ -4984,22 +4997,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             widgetRollbackSignal += 1
             return
         }
-        if (appId == SEED_27_WIDGETS_APP_ID) {
+        if (appId == SEED_27_WIDGETS_APP_ID && testSeedSandboxEnabled) {
             handleSeed27WidgetAction(actionId, inputs, activeTab)
             return
         }
-        val activeClient = client ?: run {
-            lastOperationFailed = true
-            statusMessage = resolveSubstrateUnavailableMessage(
-                jniLoaded = SelfwareCoreJni.isLoaded,
-                jniLoadError = SelfwareCoreJni.loadError,
-                clientInitError = clientInitError
-            )
+        val activeClient = activeNativeClientOrFailClosed() ?: run {
             widgetRollbackSignal += 1
             return
         }
         val currentBundle = activeApp
-        val fence = WidgetOperationFence(
+        val uiFence = WidgetOperationFence(
             opGeneration = opGenerationCounter.get(),
             appId = appId,
             expectedVersion = currentBundle?.takeIf { it.appId == appId }?.version ?: 1
@@ -5015,9 +5022,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                val nativeFence = uiFence.copy(opGeneration = activeClient.currentRuntimeOpGeneration)
                 val result = activeClient.dispatchFencedWidgetAction(
-                    fence = fence,
+                    fence = nativeFence,
                     actionId = actionId,
+                    widgetKind = widgetKind,
                     inputs = inputs,
                     searchQuery = searchQuery,
                     activeTab = activeTab
@@ -5030,7 +5039,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         isVisionOrSensorCapturing = false
                         activeWaitingDetail = null
                     }
-                    val accepted = fence.acceptsCompletion(
+                    val accepted = uiFence.acceptsCompletion(
                         currentGeneration = opGenerationCounter.get(),
                         activeAppId = activeApp?.appId,
                         currentVersion = activeApp?.version
@@ -5092,7 +5101,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             statusMessage = msg
             return msg
         }
-        val activeClient = client ?: return "Native Selfware core handle unavailable."
+        val activeClient = activeNativeClientOrFailClosed() ?: return statusMessage ?: "Native Selfware core handle unavailable."
         return try {
             val resp = activeClient.editMicroAppDirectJson(appId, patchJson)
             if (!resp.optBoolean("ok", false)) {
@@ -5136,7 +5145,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             statusMessage = "Invalid Micro-App identifier '$appId'."
             return
         }
-        val activeClient = client ?: return
+        val activeClient = activeNativeClientOrFailClosed() ?: return
         val turnGeneration = bumpOpGeneration()
         val wasPendingReinit = healthWipePendingReinit
         isAppBuildingOrMigrating = true
@@ -5216,6 +5225,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     internal fun loadTestSeed(seed: String) {
         if (seed == DeviceConditionBridge.TEST_SEED_27_WIDGETS) {
+            testSeedSandboxEnabled = true
             val bundle = build27WidgetSeedBundle()
             apps = listOf(bundle) + apps.filterNot { it.appId == bundle.appId }
             selectApp(bundle)
@@ -5265,15 +5275,35 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             }
             "review_card" -> {
                 val cardId = inputs["id"]?.toString()
-                val grade = (inputs["fsrs_grade"] as? Number)?.toInt() ?: 3
+                val grade = (inputs["fsrs_grade"] as? Number)?.toInt()?.coerceIn(1, 4) ?: 3
+                val currentDay = (inputs["current_day"] as? Number)?.toLong() ?: (System.currentTimeMillis() / 86_400_000L)
                 val cards = collections["cards"] ?: mutableListOf()
                 for (i in cards.indices) {
                     if (cards[i]["id"]?.toString() == cardId) {
-                        val prevS = (cards[i]["stability_days"] as? Number)?.toDouble() ?: 1.0
-                        val nextS = if (grade == 1) 0.5 else prevS * (1.0 + grade * 0.4)
+                        val prevS = (inputs["stability_days"] as? Number)?.toDouble()?.takeIf { it > 0.0 }
+                            ?: (cards[i]["stability_days"] as? Number)?.toDouble()?.takeIf { it > 0.0 }
+                            ?: 1.0
+                        val prevD = (inputs["difficulty"] as? Number)?.toDouble()?.coerceIn(1.0, 10.0)
+                            ?: (cards[i]["difficulty"] as? Number)?.toDouble()?.coerceIn(1.0, 10.0)
+                            ?: 5.0
+                        val prevReps = (inputs["reps"] as? Number)?.toInt()
+                            ?: (cards[i]["reps"] as? Number)?.toInt()
+                            ?: 0
+                        val prevLapses = (inputs["lapses"] as? Number)?.toInt()
+                            ?: (cards[i]["lapses"] as? Number)?.toInt()
+                            ?: 0
+                        val nextS = if (grade == 1) (prevS * 0.4).coerceAtLeast(0.5) else prevS * (1.0 + grade * 0.4)
+                        val nextD = (prevD + (3 - grade) * 0.45).coerceIn(1.0, 10.0)
+                        val nextReps = prevReps + 1
+                        val nextLapses = if (grade == 1) prevLapses + 1 else prevLapses
+                        val intervalDays = nextS.toInt().coerceAtLeast(1)
                         cards[i] = cards[i] + mapOf(
                             "stability_days" to nextS,
-                            "due_day" to "in ${nextS.toInt().coerceAtLeast(1)}d"
+                            "difficulty" to nextD,
+                            "reps" to nextReps,
+                            "lapses" to nextLapses,
+                            "last_review_day" to currentDay,
+                            "due_day" to (currentDay + intervalDays)
                         )
                     }
                 }
@@ -5330,6 +5360,50 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     companion object {
+        private val nativeTeardownExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "sw-native-destroy").apply { isDaemon = true }
+        }
+
+        internal fun teardownClientNonBlocking(
+            closing: SelfwareSubstrateClient?,
+            executor: java.util.concurrent.Executor = nativeTeardownExecutor
+        ) {
+            if (closing == null) return
+            teardownNativeCallbacksNonBlocking(
+                onCancelSynchronous = { closing.cancelOperation(0L) },
+                onCloseAsync = { closing.close() },
+                executor = executor
+            )
+        }
+
+        internal fun teardownNativeCallbacksNonBlocking(
+            onCancelSynchronous: () -> Unit,
+            onCloseAsync: () -> Unit,
+            executor: java.util.concurrent.Executor = nativeTeardownExecutor
+        ) {
+            runCatching { onCancelSynchronous() }
+            executor.execute {
+                runCatching { onCloseAsync() }
+            }
+        }
+
+        internal fun evaluateNoNativeMutationState(
+            jniLoaded: Boolean,
+            jniLoadError: String?,
+            clientInitError: String?,
+            previewOrTestSandboxEnabled: Boolean
+        ): Triple<Boolean, Boolean, String> {
+            if (previewOrTestSandboxEnabled) {
+                return Triple(true, false, "Isolated preview/test sandbox mutation applied.")
+            }
+            val msg = resolveSubstrateUnavailableMessage(
+                jniLoaded = jniLoaded,
+                jniLoadError = jniLoadError,
+                clientInitError = clientInitError
+            )
+            return Triple(false, true, msg)
+        }
+
         const val SEED_27_WIDGETS_APP_ID = "seed-27-widgets"
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
         const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"

@@ -3,8 +3,9 @@
 Ready-to-paste Play Store listing copy, **Google Play Data Safety Form** exact answers, Content Rating (IARC) guidance, and Play Console Permission Justifications.
 
 > **Application ID:** `design.selfware.substrate`  
+> **Release Version:** `0.9.20` (`versionCode = 920`)  
 > **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` + C99 JNI `libselfware_mobile_jni.so`)  
-> **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
+> **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
 
 ---
 
@@ -37,7 +38,7 @@ PRIVACY VERIFIED AT THE OS KERNEL LEVEL
 • Air-Gap Hard Lock (On by Default): Runs in Sovereign Device Only mode, blocking outbound downloads and LAN pairing completely.
 • Live Privacy Ledger + Android TrafficStats: Inspect both the Rust egress ledger and Android's kernel-level TrafficStats UID TX/RX byte counters directly inside the app (0 B cloud egress under Air-Gap Hard Lock).
 • Android StrongBox / Hardware TEE Encryption: Every micro-app bundle, record store, and version snapshot is encrypted at rest with AES-256-GCM using a 32-byte key wrapped by Android Keystore StrongBox (with hardware TEE fallback). Cloud backup and device transfer extraction are explicitly disabled.
-• 100% On-Device Speech Recognition: Uses Android's local createOnDeviceSpeechRecognizer API (Android 12+) and fails closed rather than streaming microphone audio to cloud servers.
+• 100% On-Device Speech Recognition: Uses Android's local SpeechRecognizer.createOnDeviceSpeechRecognizer API on Android 12+ (API 31+) with a 16 kHz local PCM fallback on Android 10–11 (API 29–30), failing closed rather than streaming microphone audio to cloud servers.
 
 OPTIONAL ON-DEVICE AI MODELS
 • Works immediately offline out of the box with no model downloads required.
@@ -51,9 +52,9 @@ OPEN & HONEST
 • Personal health or wellness trackers created in Selfware are for personal logging and organization only and are not medical devices or clinical advice.
 ```
 
-### Release Notes (`<en-US>`, Max 500 characters — 467 used)
+### Release Notes (`<en-US>`, Max 500 characters — 488 used)
 ```text
-Initial release of Selfware for Android (arm64-v8a, Android 12+):
+Initial release of Selfware v0.9.20 for Android (arm64-v8a, Android 10+ / API 29+):
 • Speak or type to create declarative personal micro-apps with 25 native Material 3 Compose widgets
 • AES-256-GCM encrypted local vault backed by Android StrongBox / Hardware TEE Keystore and one-tap rollback
 • Live Sovereign Privacy Ledger with Android TrafficStats verification (0 B cloud egress under Air-Gap Hard Lock)
@@ -106,7 +107,7 @@ Use these exact statements if Google Play Console prompts for permission justifi
 
 ### Currently Declared in `AndroidManifest.xml`
 - **`android.permission.RECORD_AUDIO`**:
-  > Requested at runtime only when the user taps the Voice Morph button to speak a micro-app instruction. Processed 100% on-device via Android's `SpeechRecognizer.createOnDeviceSpeechRecognizer` (API 31+) and local 16 kHz PCM capture (`VoiceGuideManager.kt`). Fails closed if on-device speech recognition is unavailable; zero audio is uploaded or shared.
+  > Requested at runtime only when the user taps the Voice Morph button to speak a micro-app instruction. Processed 100% on-device via Android's `SpeechRecognizer.createOnDeviceSpeechRecognizer` (guarded on API 31+) with a 16 kHz local PCM fallback on API 29–30 (`VoiceGuideManager.kt`). Fails closed if on-device speech recognition is unavailable; zero audio is uploaded or shared.
 - **`android.permission.INTERNET`**:
   > Strictly idle under default Air-Gap Hard Lock (`0 B` TX verified via `TrafficStats`). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over local RFC-1918 LAN mTLS with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide.
 

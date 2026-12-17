@@ -9,11 +9,13 @@ from __future__ import annotations
 import ast
 import contextlib
 import io
+import json
 import os
 import pathlib
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from typing import Dict
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -30,6 +32,12 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     """Populate a minimal synthetic repository tree matching all `v0.9.20` contracts."""
     (root / "Cargo.toml").write_text(
         '[package]\nname = "selfware"\nversion = "0.9.20"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    mobile_cargo = root / "crates" / "selfware-mobile" / "Cargo.toml"
+    mobile_cargo.parent.mkdir(parents=True, exist_ok=True)
+    mobile_cargo.write_text(
+        '[package]\nname = "selfware-mobile"\nversion = "0.9.20"\nedition = "2021"\n',
         encoding="utf-8",
     )
 
@@ -86,7 +94,14 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     gradle_kts = root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
     gradle_kts.parent.mkdir(parents=True, exist_ok=True)
     gradle_kts.write_text(
-        'android {\n    defaultConfig {\n        versionCode = 920\n        versionName = "0.9.20"\n    }\n}\n',
+        'android {\n'
+        '    defaultConfig {\n'
+        '        minSdk = 29\n'
+        '        targetSdk = 35\n'
+        '        versionCode = 920\n'
+        '        versionName = "0.9.20"\n'
+        '    }\n'
+        '}\n',
         encoding="utf-8",
     )
 
@@ -163,9 +178,13 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
 
         ver = res["version_alignment"]
         self.assertEqual(ver["cargo_toml_version"], "0.9.20")
+        self.assertEqual(ver["selfware_mobile_cargo_toml_version"], "0.9.20")
         self.assertTrue(ver["project_yml_marketing_versions"])
         self.assertEqual(set(ver["project_yml_marketing_versions"]), {"0.9.20"})
         self.assertEqual(ver["android_gradle_version_name"], "0.9.20")
+        self.assertEqual(ver["android_gradle_version_code"], 920)
+        self.assertEqual(ver["android_gradle_min_sdk"], 29)
+        self.assertEqual(ver["android_gradle_target_sdk"], 35)
 
         ios = res["ios_deployment_targets"]
         self.assertEqual(ios["project_yml_options_ios"], ["17.0"])
@@ -181,11 +200,20 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "--check-repo-contracts",
             "swift test",
             ":app:testDebugUnitTest",
-            ":app:connectedDebugAndroidTest",
+            "adb shell am instrument -w -r -e debug false",
+            "on_device_pre_test_sha256.json",
+            "on_device_post_test_sha256.json",
+            "--parse-am-instrument-log build/evidence/android_emulator_instrument.log",
+            "build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml",
+            "--derive-outcomes-from-json",
+            "--derive-outcomes-from-junit",
             "reactivecircus/android-emulator-runner@v2",
             "--required-artifacts apk,android_test_apk,xcframework",
         ):
             self.assertIn(required_snippet, ci_yml)
+        # Connected emulator job must NEVER rebuild/reinstall over staged APKs or hardcode --outcome ...=passed literals.
+        self.assertNotIn(":app:connectedDebugAndroidTest", ci_yml)
+        self.assertNotIn("--outcome ", ci_yml)
 
         uitest_swift = (
             REPO_ROOT
@@ -289,6 +317,39 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             )
             bad_ver = vma.verify_version_alignment(root)
             self.assertFalse(bad_ver["ok"])
+
+            # Crate version drift in crates/selfware-mobile/Cargo.toml ("0.10.0-alpha.1") fails closed
+            _make_synthetic_repo(root, pkg_ios_ver=17)
+            mobile_cargo = root / "crates" / "selfware-mobile" / "Cargo.toml"
+            mobile_cargo.write_text(
+                '[package]\nname = "selfware-mobile"\nversion = "0.10.0-alpha.1"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            bad_crate_ver = vma.verify_version_alignment(root)
+            self.assertFalse(bad_crate_ver["ok"])
+            self.assertTrue(
+                any("selfware_mobile_cargo_toml_version_mismatch" in e for e in bad_crate_ver["errors"]),
+                msg=str(bad_crate_ver),
+            )
+
+            # Android versionCode, minSdk, or targetSdk drift in app/build.gradle.kts fails closed
+            gradle_kts = root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
+            for old_s, new_s, expected_err in (
+                ("versionCode = 920", "versionCode = 915", "android_gradle_versionCode_mismatch"),
+                ("minSdk = 29", "minSdk = 31", "android_gradle_minSdk_mismatch"),
+                ("targetSdk = 35", "targetSdk = 34", "android_gradle_targetSdk_mismatch"),
+            ):
+                _make_synthetic_repo(root, pkg_ios_ver=17)
+                gradle_kts.write_text(
+                    gradle_kts.read_text(encoding="utf-8").replace(old_s, new_s),
+                    encoding="utf-8",
+                )
+                bad_gradle = vma.verify_version_alignment(root)
+                self.assertFalse(bad_gradle["ok"], msg=f"Expected fail-closed for {new_s}")
+                self.assertTrue(
+                    any(expected_err in e for e in bad_gradle["errors"]),
+                    msg=str(bad_gradle),
+                )
 
     def test_ms8_receipt_bound_to_artifacts_positive_and_fail_closed_matrix(self) -> None:
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
@@ -450,6 +511,330 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             )
             self.assertEqual(rc_drifted, 1)
 
+    def test_derive_outcomes_from_json_and_junit_pass_and_fail_closed_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            base = pathlib.Path(td)
+            arts = _make_four_artifacts(base)
+
+            # 1. Passing JSON + passing JUnit directory emits a verified passing receipt
+            json_ok = base / "ios_evidence_ok.json"
+            json_ok.write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 14,
+                        "passed_tests": 14,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped_tests": 0,
+                        "xctest_counts": {
+                            "SelfwareSubstrateTests.xctest": 9,
+                            "SelfwareSubstrateUITests.xctest": 5,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report_ok = base / "mobile_validation_report_ok.json"
+            report_ok.write_text(
+                json.dumps(
+                    {
+                        "overall_status": "PASS",
+                        "verified": True,
+                        "missing_artifact_hashes": [],
+                        "summary": {"total": 2, "passed": 2, "failed": 0, "skipped": 0},
+                        "stages": [
+                            {"id": "ios.s1", "status": "PASS"},
+                            {"id": "ios.s2", "status": "PASS"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            junit_dir_ok = base / "junit_ok"
+            junit_dir_ok.mkdir()
+            (junit_dir_ok / "TEST-unit.xml").write_text(
+                '<testsuite name="design.selfware.substrate.UnitTest" tests="7" failures="0" errors="0" skipped="0">'
+                '<testcase classname="design.selfware.substrate.UnitTest" name="t1" time="0.01"/>'
+                "</testsuite>\n",
+                encoding="utf-8",
+            )
+
+            rec_ok = base / "derived_ok_receipt.json"
+            rc_ok = vma.main(
+                [
+                    "--emit-receipt",
+                    str(rec_ok),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                    "--derive-outcomes-from-json",
+                    f"ios_tests={json_ok}",
+                    "--derive-outcomes-from-json",
+                    f"sim_report={report_ok}",
+                    "--derive-outcomes-from-junit",
+                    f"android_unit={junit_dir_ok}",
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            rec_ok_obj = json.loads(rec_ok.read_text(encoding="utf-8"))
+            self.assertEqual(rec_ok_obj["status"], "passed")
+            self.assertTrue(rec_ok_obj["verified"])
+            self.assertEqual(
+                rec_ok_obj["outcomes"],
+                {"ios_tests": "passed", "sim_report": "passed", "android_unit": "passed"},
+            )
+            rc_ver_ok = vma.main(
+                [
+                    "--verify-receipt",
+                    str(rec_ok),
+                    "--required-artifacts",
+                    "apk,android_test_apk,xcframework",
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                ]
+            )
+            self.assertEqual(rc_ver_ok, 0)
+
+            # 2. JSON fail-closed cases: 0 tests, 1 failure, 1 error, skipped tests, skipped validation stage, missing positive proof
+            bad_json_payloads = [
+                ("zero_executed", {"status": "passed", "verified": True, "executed_tests": 0, "failures": 0, "errors": 0}),
+                ("zero_xctest_bundle", {"status": "passed", "verified": True, "xctest_counts": {"SelfwareSubstrateTests.xctest": 0}}),
+                ("one_failure", {"status": "passed", "verified": True, "executed_tests": 5, "failures": 1, "errors": 0}),
+                ("one_error", {"status": "passed", "verified": True, "executed_tests": 5, "failures": 0, "errors": 1}),
+                ("one_skipped", {"status": "passed", "verified": True, "executed_tests": 5, "failures": 0, "errors": 0, "skipped_tests": 1}),
+                ("no_counts", {"status": "passed", "verified": True}),
+                (
+                    "skipped_stage_report",
+                    {
+                        "overall_status": "INCOMPLETE_SKIP",
+                        "verified": False,
+                        "summary": {"total": 2, "passed": 1, "failed": 0, "skipped": 1},
+                        "stages": [
+                            {"id": "android.s1", "status": "PASS"},
+                            {"id": "android.s2", "status": "SKIP"},
+                        ],
+                    },
+                ),
+            ]
+            for label, payload in bad_json_payloads:
+                bad_j = base / f"bad_{label}.json"
+                bad_j.write_text(json.dumps(payload), encoding="utf-8")
+                bad_rec = base / f"rec_bad_json_{label}.json"
+                rc_bad = vma.main(
+                    [
+                        "--emit-receipt",
+                        str(bad_rec),
+                        "--artifact",
+                        f"apk={arts['apk']}",
+                        "--derive-outcomes-from-json",
+                        f"suite={bad_j}",
+                    ]
+                )
+                self.assertEqual(rc_bad, 1, msg=f"Expected fail-closed exit 1 for JSON {label}")
+                emitted_bad = json.loads(bad_rec.read_text(encoding="utf-8"))
+                self.assertNotEqual(emitted_bad["status"], "passed", msg=f"Must never emit passed for {label}")
+                self.assertFalse(emitted_bad["verified"], msg=f"Must never set verified=True for {label}")
+
+            # 3. JUnit fail-closed cases: 0 tests, 1 failure, 1 error, 1 skipped, empty dir, malformed XML
+            bad_junit_xmls = [
+                ("zero_tests", '<testsuite name="S" tests="0" failures="0" errors="0" skipped="0"/>'),
+                ("one_failure", '<testsuite name="S" tests="3" failures="1" errors="0" skipped="0"/>'),
+                ("child_failure_unreported_in_attr", '<testsuite name="S" tests="1" failures="0" errors="0" skipped="0"><testcase classname="C" name="t"><failure message="boom"/></testcase></testsuite>'),
+                ("one_error", '<testsuite name="S" tests="3" failures="0" errors="1" skipped="0"/>'),
+                ("one_skipped", '<testsuite name="S" tests="3" failures="0" errors="0" skipped="1"/>'),
+                ("malformed_xml", "<testsuite><unclosed>"),
+            ]
+            for label, xml_body in bad_junit_xmls:
+                xf = base / f"bad_{label}.xml"
+                xf.write_text(xml_body, encoding="utf-8")
+                bad_rec = base / f"rec_bad_junit_{label}.json"
+                rc_bad_x = vma.main(
+                    [
+                        "--emit-receipt",
+                        str(bad_rec),
+                        "--artifact",
+                        f"apk={arts['apk']}",
+                        "--derive-outcomes-from-junit",
+                        f"junit_suite={xf}",
+                    ]
+                )
+                self.assertEqual(rc_bad_x, 1, msg=f"Expected fail-closed exit 1 for JUnit {label}")
+                emitted_bad_x = json.loads(bad_rec.read_text(encoding="utf-8"))
+                self.assertNotEqual(emitted_bad_x["status"], "passed", msg=f"Must never emit passed for JUnit {label}")
+                self.assertFalse(emitted_bad_x["verified"])
+
+            empty_junit_dir = base / "empty_junit"
+            empty_junit_dir.mkdir()
+            rc_empty_dir = vma.main(
+                [
+                    "--emit-receipt",
+                    str(base / "rec_empty_junit.json"),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--derive-outcomes-from-junit",
+                    f"junit_suite={empty_junit_dir}",
+                ]
+            )
+            self.assertEqual(rc_empty_dir, 1)
+
+    def test_parse_am_instrument_raw_log_junit_and_device_sha256_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            base = pathlib.Path(td)
+            arts = _make_four_artifacts(base)
+            apk_sha = vma.compute_artifact_sha256(arts["apk"])
+            test_apk_sha = vma.compute_artifact_sha256(arts["android_test_apk"])
+
+            manifest_path = base / "android_apk_sha256_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "artifacts": {
+                            "apk": {"sha256": apk_sha},
+                            "android_test_apk": {"sha256": test_apk_sha},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pre_sha = base / "pre.json"
+            post_sha = base / "post.json"
+            for p_sha in (pre_sha, post_sha):
+                p_sha.write_text(
+                    json.dumps(
+                        {
+                            "installed_device_apk_sha256": apk_sha,
+                            "installed_device_test_apk_sha256": test_apk_sha,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            raw_pass_log = base / "instrument_pass.log"
+            raw_pass_log.write_text(
+                "INSTRUMENTATION_STATUS: class=design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest\r\n"
+                "INSTRUMENTATION_STATUS: current=1\r\n"
+                "INSTRUMENTATION_STATUS: numtests=2\r\n"
+                "INSTRUMENTATION_STATUS: test=nativeLibrariesDlopenCleanlyWithoutUnsatisfiedLinkError\r\n"
+                "INSTRUMENTATION_STATUS_CODE: 1\r\n"
+                "INSTRUMENTATION_STATUS: class=design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest\r\n"
+                "INSTRUMENTATION_STATUS: current=1\r\n"
+                "INSTRUMENTATION_STATUS: numtests=2\r\n"
+                "INSTRUMENTATION_STATUS: test=nativeLibrariesDlopenCleanlyWithoutUnsatisfiedLinkError\r\n"
+                "INSTRUMENTATION_STATUS_CODE: 0\r\n"
+                "INSTRUMENTATION_STATUS: class=design.selfware.substrate.SelfwareSubstrateInstrumentedTest\r\n"
+                "INSTRUMENTATION_STATUS: current=2\r\n"
+                "INSTRUMENTATION_STATUS: numtests=2\r\n"
+                "INSTRUMENTATION_STATUS: test=rustJniEndToEndVoiceMorphActionRollbackAndZeroEgress\r\n"
+                "INSTRUMENTATION_STATUS_CODE: 1\r\n"
+                "INSTRUMENTATION_STATUS: class=design.selfware.substrate.SelfwareSubstrateInstrumentedTest\r\n"
+                "INSTRUMENTATION_STATUS: current=2\r\n"
+                "INSTRUMENTATION_STATUS: numtests=2\r\n"
+                "INSTRUMENTATION_STATUS: test=rustJniEndToEndVoiceMorphActionRollbackAndZeroEgress\r\n"
+                "INSTRUMENTATION_STATUS_CODE: 0\r\n"
+                "INSTRUMENTATION_RESULT: stream=\r\n"
+                "Time: 1.85\r\n\r\n"
+                "OK (2 tests)\r\n\r\n"
+                "INSTRUMENTATION_CODE: -1\r\n",
+                encoding="utf-8",
+            )
+
+            junit_out = base / "connected-junit" / "TEST-installed-artifact-androidTest.xml"
+            ev_out = base / "android_connected_test_evidence.json"
+            rc_inst_ok = vma.main(
+                [
+                    "--parse-am-instrument-log",
+                    str(raw_pass_log),
+                    "--write-instrument-junit-xml",
+                    str(junit_out),
+                    "--write-connected-evidence-json",
+                    str(ev_out),
+                    "--upstream-apk-manifest",
+                    str(manifest_path),
+                    "--pre-test-device-sha256",
+                    str(pre_sha),
+                    "--post-test-device-sha256",
+                    str(post_sha),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                ]
+            )
+            self.assertEqual(rc_inst_ok, 0)
+            ev_obj = json.loads(ev_out.read_text(encoding="utf-8"))
+            self.assertEqual(ev_obj["status"], "passed")
+            self.assertTrue(ev_obj["verified"])
+            self.assertEqual(ev_obj["executed_tests"], 2)
+            self.assertEqual(ev_obj["installed_device_apk_sha256"], apk_sha)
+            self.assertEqual(ev_obj["installed_device_test_apk_sha256"], test_apk_sha)
+            xml_root = ET.parse(junit_out).getroot()
+            self.assertEqual(xml_root.attrib["tests"], "2")
+            self.assertEqual(xml_root.attrib["failures"], "0")
+            self.assertEqual(xml_root.attrib["errors"], "0")
+
+            # Both generated files derive "passed" cleanly
+            self.assertEqual(vma.derive_outcome_from_json_path(ev_out)["status"], "passed")
+            self.assertEqual(vma.derive_outcome_from_junit_path(junit_out.parent)["status"], "passed")
+
+            # Post-test on-device SHA-256 drift (e.g. mid-run rebuild/reinstall swap) fails closed!
+            drifted_post = base / "post_drifted.json"
+            drifted_post.write_text(
+                json.dumps(
+                    {
+                        "installed_device_apk_sha256": "f" * 64,
+                        "installed_device_test_apk_sha256": test_apk_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ev_drift = base / "evidence_drift.json"
+            rc_drift = vma.main(
+                [
+                    "--parse-am-instrument-log",
+                    str(raw_pass_log),
+                    "--write-connected-evidence-json",
+                    str(ev_drift),
+                    "--upstream-apk-manifest",
+                    str(manifest_path),
+                    "--pre-test-device-sha256",
+                    str(pre_sha),
+                    "--post-test-device-sha256",
+                    str(drifted_post),
+                ]
+            )
+            self.assertEqual(rc_drift, 1)
+            self.assertFalse(json.loads(ev_drift.read_text(encoding="utf-8"))["verified"])
+
+            # Failure (-2), Error (-1), Ignored (-3), Crash (unfinished code 1), and 0-test streams all fail closed
+            for bad_stream in (
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: 1\n"
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS: stack=AssertionError\nINSTRUMENTATION_STATUS_CODE: -2\n"
+                "INSTRUMENTATION_RESULT: stream=\nFAILURES!!!\nTests run: 1,  Failures: 1\nINSTRUMENTATION_CODE: -1\n",
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: 1\n"
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: -1\n"
+                "INSTRUMENTATION_RESULT: stream=\nFAILURES!!!\nINSTRUMENTATION_CODE: -1\n",
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: 1\n"
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: -3\n"
+                "INSTRUMENTATION_RESULT: stream=\nOK (0 tests)\nINSTRUMENTATION_CODE: -1\n",
+                "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: 1\n"
+                "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n",
+                "INSTRUMENTATION_RESULT: stream=\nOK (0 tests)\nINSTRUMENTATION_CODE: -1\n",
+            ):
+                parsed_bad = vma.parse_am_instrument_raw_log(bad_stream)
+                self.assertFalse(parsed_bad["ok"], msg=f"Expected fail-closed for stream: {bad_stream!r}")
+                self.assertNotEqual(parsed_bad["status"], "passed")
+
     def test_zero_fstring_backslashes_and_stdlib_only_imports(self) -> None:
         stdlib_allowed = {
             "__future__",
@@ -468,6 +853,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "typing",
             "unittest",
             "verify_mobile_artifact_bound_evidence",
+            "xml",
         }
         for py_path in (
             SCRIPTS_DIR / "verify_mobile_artifact_bound_evidence.py",

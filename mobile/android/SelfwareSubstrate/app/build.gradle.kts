@@ -164,3 +164,13 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+tasks.withType<Test>().configureEach {
+    val hostJniDir = (project.findProperty("selfwareHostJniDir") as? String)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("SELFWARE_HOST_JNI_DIR")?.trim()?.takeIf { it.isNotEmpty() }
+    if (hostJniDir != null) {
+        systemProperty("selfware.host.jni.dir", hostJniDir)
+    }
+}

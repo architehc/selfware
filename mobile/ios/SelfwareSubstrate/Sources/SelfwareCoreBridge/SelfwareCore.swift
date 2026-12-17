@@ -192,6 +192,7 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
     case untrustedKeyProvenance(String)
     case biometricSignatureFailed(String)
     case operationCancelled
+    case cancellationUnavailable(String)
     case initializationFailed
     case handleDestroyed
     case nullResponse(operation: String)
@@ -213,6 +214,8 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
             return "Hardware biometric signing failed: \(detail)"
         case .operationCancelled:
             return "Native operation cancelled."
+        case .cancellationUnavailable(let detail):
+            return "Native operation cancellation unavailable: \(detail)"
         case .initializationFailed:
             return "sw_mobile_init returned NULL handle."
         case .handleDestroyed:
@@ -240,13 +243,16 @@ public enum VaultKeyProvenance: String, Codable, CaseIterable, Sendable, Equatab
 }
 
 /// Explicit cryptographic key provenance tag (`AGENTS.md` Rule 3).
-/// `.legacyMigrated` and `.keychainSoftware` keys are strictly refused for production remote approval release.
+/// `.legacyMigrated`, `.keychainSoftware`, `.developmentFileFallback`, and `.simulatorFallback`
+/// keys are strictly refused for production remote approval release.
 public enum KeyOriginProvenance: String, Codable, CaseIterable, Sendable, Equatable {
     case secureEnclaveHardware = "secure_enclave_hardware"
     case keychainSoftware = "keychain_software"
     case legacyMigrated = "legacy_migrated"
+    case developmentFileFallback = "development_file_fallback"
+    case simulatorFallback = "simulator_fallback"
 
-    /// Only hardware-backed Secure Enclave keys may release production remote approvals (`"once"`).
+    /// Only hardware-backed Secure Enclave keys may release production remote approvals.
     public var isAllowedForRemoteApprovalRelease: Bool {
         self == .secureEnclaveHardware
     }
@@ -259,6 +265,10 @@ public enum KeyOriginProvenance: String, Codable, CaseIterable, Sendable, Equata
             return "KEYCHAIN SOFTWARE (NO REMOTE RELEASE)"
         case .legacyMigrated:
             return "LEGACY MIGRATED (BLOCKED FOR APPROVALS)"
+        case .developmentFileFallback:
+            return "DEV FILE FALLBACK (BLOCKED FOR APPROVALS)"
+        case .simulatorFallback:
+            return "SIMULATOR KEY (BLOCKED FOR APPROVALS)"
         }
     }
 }
@@ -386,8 +396,14 @@ public struct VaultKeyLoadProvenance: Equatable, Sendable {
                 resolvedOrigin = .secureEnclaveHardware
             case .legacyKeychainMigrated:
                 resolvedOrigin = .legacyMigrated
-            case .keychainThisDeviceOnly, .developmentFileFallback:
+            case .keychainThisDeviceOnly:
                 resolvedOrigin = .keychainSoftware
+            case .developmentFileFallback:
+                #if targetEnvironment(simulator)
+                resolvedOrigin = .simulatorFallback
+                #else
+                resolvedOrigin = .developmentFileFallback
+                #endif
             }
         } else if fromKeychain {
             if let cls = measuredKeychainAccessibleClass, !cls.hasSuffix("ThisDeviceOnly") {
@@ -398,7 +414,11 @@ public struct VaultKeyLoadProvenance: Equatable, Sendable {
                 resolvedOrigin = .keychainSoftware
             }
         } else {
-            resolvedOrigin = .keychainSoftware
+            #if targetEnvironment(simulator)
+            resolvedOrigin = .simulatorFallback
+            #else
+            resolvedOrigin = .developmentFileFallback
+            #endif
         }
         self.keyOrigin = resolvedOrigin
 
@@ -414,6 +434,8 @@ public struct VaultKeyLoadProvenance: Equatable, Sendable {
                 self.provenance = .legacyKeychainMigrated
             case .keychainSoftware:
                 self.provenance = .keychainThisDeviceOnly
+            case .developmentFileFallback, .simulatorFallback:
+                self.provenance = .developmentFileFallback
             }
         }
         self.measuredKeychainAccessibleClass = measuredKeychainAccessibleClass
@@ -564,6 +586,8 @@ public final class SelfwareKeychainVaultKey: Sendable {
                 return .legacyKeychainMigrated
             case .keychainSoftware:
                 return .keychainThisDeviceOnly
+            case .developmentFileFallback, .simulatorFallback:
+                return .developmentFileFallback
             }
         }()
         return VaultKeyLoadProvenance(
@@ -589,10 +613,15 @@ public final class SelfwareKeychainVaultKey: Sendable {
         var probeURL = url
         probeURL.removeAllCachedResourceValues()
         let excluded = (try? probeURL.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup
+        #if targetEnvironment(simulator)
+        let fallbackOrigin: KeyOriginProvenance = .simulatorFallback
+        #else
+        let fallbackOrigin: KeyOriginProvenance = .developmentFileFallback
+        #endif
         return VaultKeyLoadProvenance(
             provenance: .developmentFileFallback,
             fromKeychain: false,
-            keyOrigin: .keychainSoftware,
+            keyOrigin: fallbackOrigin,
             measuredKeychainAccessibleClass: nil,
             measuredKeychainSynchronizable: nil,
             measuredBackupExcluded: excluded,
@@ -690,9 +719,9 @@ public final class SelfwareKeychainVaultKey: Sendable {
                         provenance: .legacyKeychainMigrated,
                         fromKeychain: true,
                         keyOrigin: .legacyMigrated,
-                        measuredKeychainAccessibleClass: "AfterFirstUnlockThisDeviceOnly",
-                        measuredKeychainSynchronizable: false,
-                        measuredBackupExcluded: true
+                        measuredKeychainAccessibleClass: nil,
+                        measuredKeychainSynchronizable: nil,
+                        measuredBackupExcluded: nil
                     )
                 )
             }
@@ -736,9 +765,9 @@ public final class SelfwareKeychainVaultKey: Sendable {
                 provenance: .keychainThisDeviceOnly,
                 fromKeychain: true,
                 keyOrigin: .keychainSoftware,
-                measuredKeychainAccessibleClass: "AfterFirstUnlockThisDeviceOnly",
-                measuredKeychainSynchronizable: false,
-                measuredBackupExcluded: true
+                measuredKeychainAccessibleClass: nil,
+                measuredKeychainSynchronizable: nil,
+                measuredBackupExcluded: nil
             )
         )
     }
@@ -843,10 +872,7 @@ public final class SelfwareKeychainVaultKey: Sendable {
             }
             try rawKey.write(to: fallbackFileURL, options: [.atomic])
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackFileURL.path)
-            var excluded = fallbackFileURL
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? excluded.setResourceValues(values)
+            _ = try Self.applyAndMeasureBackupExclusion(at: fallbackFileURL)
             let provenance = Self.inspectFallbackFileProvenance(at: fallbackFileURL)
             return (rawKey, provenance)
         }
@@ -916,21 +942,33 @@ public final class SelfwareKeychainVaultKey: Sendable {
         }
     }
 
-    /// Marks local model and vault directories as excluded from iCloud / Finder backups.
-    public static func ensureBackupExcludedDirectory(at url: URL) throws {
-        let fm = FileManager.default
-        let alreadyExisted = fm.fileExists(atPath: url.path)
-        if !alreadyExisted {
-            try fm.createDirectory(at: url, withIntermediateDirectories: true)
-        }
+    /// Sets `isExcludedFromBackup = true` on `url` and re-reads `url.resourceValues(forKeys: [.isExcludedFromBackupKey])`
+    /// after clearing cached resource values so backup exclusion is genuinely measured (`AGENTS.md` Rule 3 & 4).
+    @discardableResult
+    public static func applyAndMeasureBackupExclusion(at url: URL) throws -> Bool {
         var mutableURL = url
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        if alreadyExisted {
-            try? mutableURL.setResourceValues(values)
-        } else {
-            try mutableURL.setResourceValues(values)
+        try mutableURL.setResourceValues(values)
+        mutableURL.removeAllCachedResourceValues()
+        let measured = (try mutableURL.resourceValues(forKeys: [.isExcludedFromBackupKey])).isExcludedFromBackup ?? false
+        guard measured else {
+            throw SelfwareCoreError.keyProvisioningLockFailed(
+                "Measured isExcludedFromBackup returned false after setting backup exclusion on '\(url.lastPathComponent)'."
+            )
         }
+        return measured
+    }
+
+    /// Marks local model and vault directories as excluded from iCloud / Finder backups,
+    /// re-reading and returning the measured `isExcludedFromBackup` value.
+    @discardableResult
+    public static func ensureBackupExcludedDirectory(at url: URL) throws -> Bool {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        return try applyAndMeasureBackupExclusion(at: url)
     }
 }
 
@@ -940,6 +978,8 @@ public final class SelfwareKeychainVaultKey: Sendable {
 public enum AirGapTransferPurpose: String, Codable, CaseIterable, Sendable, Equatable {
     case verifiedModelDownload = "verified_model_download"
     case sovereignLanControl = "sovereign_lan_control"
+    case authorizedSocialAirlockPull = "authorized_social_airlock_pull"
+    case authorizedEndpointProbe = "authorized_endpoint_probe"
     case cloudTelemetryUpload = "cloud_telemetry_upload"
     case externalWebhookPost = "external_webhook_post"
     case thirdPartyCrashReport = "third_party_crash_report"
@@ -952,6 +992,10 @@ public enum AirGapTransferPurpose: String, Codable, CaseIterable, Sendable, Equa
             return .verifiedModelDownload
         case "sovereign_lan_control", "lan_control", "lan_mesh", "lan_pairing":
             return .sovereignLanControl
+        case "authorized_social_airlock_pull", "social_airlock_pull":
+            return .authorizedSocialAirlockPull
+        case "authorized_endpoint_probe", "endpoint_probe":
+            return .authorizedEndpointProbe
         case "cloud_telemetry_upload", "telemetry":
             return .cloudTelemetryUpload
         case "external_webhook_post", "webhook":
@@ -965,6 +1009,8 @@ public enum AirGapTransferPurpose: String, Codable, CaseIterable, Sendable, Equa
         }
     }
 }
+
+public typealias AirGapPolicyController = AirGapTransferPolicyController
 
 /// Measured quiescence receipt returned after engaging Air-Gap Hard Lock (`P0 #2`).
 public struct AirGapQuiescenceSnapshot: Codable, Equatable, Sendable {
@@ -1214,6 +1260,13 @@ public final class AirGapTransferPolicyController: @unchecked Sendable {
                 let scheme = url.scheme?.lowercased() ?? ""
                 allowed = (_lanControlExplicitlyUnlocked || _downloadWindowExplicitlyUnlocked)
                     && (scheme == "http" || scheme == "https")
+            case .authorizedSocialAirlockPull:
+                let scheme = url.scheme?.lowercased() ?? ""
+                allowed = scheme == "https"
+            case .authorizedEndpointProbe:
+                let scheme = url.scheme?.lowercased() ?? ""
+                allowed = (_downloadWindowExplicitlyUnlocked || _lanControlExplicitlyUnlocked)
+                    && scheme == "https"
             case .cloudTelemetryUpload,
                  .externalWebhookPost,
                  .thirdPartyCrashReport,
@@ -1259,12 +1312,37 @@ public final class AirGapTransferPolicyController: @unchecked Sendable {
         )
     }
 
+    /// Gatekeeper alias authorizing an outbound `URLSessionTask` under the current Air-Gap epoch
+    /// and registering it for atomic Hard-Lock cancellation.
+    @discardableResult
+    public func authorizeAndRegisterTask(
+        task: URLSessionTask,
+        purpose: AirGapTransferPurpose,
+        url: URL,
+        session: URLSession? = nil,
+        ownerKey: String? = nil,
+        expectedSha256Pinned: Bool = true
+    ) -> UUID? {
+        registerTransfer(
+            task: task,
+            purpose: purpose,
+            url: url,
+            session: session,
+            ownerKey: ownerKey,
+            expectedSha256Pinned: expectedSha256Pinned
+        )
+    }
+
     /// Marks a registered transfer completed/terminated so active transfer accounting drains to zero.
     public func completeTransfer(_ id: UUID?) {
         guard let id else { return }
         lock.lock()
         activeTransfers.removeValue(forKey: id)
         lock.unlock()
+    }
+
+    public func completeTask(_ id: UUID?) {
+        completeTransfer(id)
     }
 
     /// Synchronously engages Air-Gap Hard Lock, cancelling all in-flight tasks, invalidating sessions,
@@ -3975,6 +4053,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
     public let vaultEncrypted: Bool?
     public let activeModels: [VerifiedModelEntry]
     public let lastAuditTimestamp: String?
+    public let verifiedDownloadBytesSent: UInt64
+    public let pinnedDownloadBytesReceived: UInt64
+    public let txAccountingBasis: String?
     /// `true` iff all 3 critical egress fields (`privacy_mode`, `cloud_bytes_sent`, `air_gap_locked`)
     /// were explicitly present and type-valid (`P1 #8`). Never fabricates `0 B` when `false`.
     public let hasCompleteCoreTelemetrySchema: Bool
@@ -3996,6 +4077,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         vaultEncrypted: Bool? = nil,
         activeModels: [VerifiedModelEntry],
         lastAuditTimestamp: String? = nil,
+        verifiedDownloadBytesSent: UInt64 = 0,
+        pinnedDownloadBytesReceived: UInt64 = 0,
+        txAccountingBasis: String? = nil,
         hasCompleteCoreTelemetrySchema: Bool = true,
         missingRequiredTelemetryFields: [String] = []
     ) {
@@ -4014,6 +4098,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         self.vaultEncrypted = vaultEncrypted
         self.activeModels = activeModels
         self.lastAuditTimestamp = lastAuditTimestamp
+        self.verifiedDownloadBytesSent = verifiedDownloadBytesSent
+        self.pinnedDownloadBytesReceived = pinnedDownloadBytesReceived
+        self.txAccountingBasis = txAccountingBasis
         self.hasCompleteCoreTelemetrySchema = hasCompleteCoreTelemetrySchema
         self.missingRequiredTelemetryFields = missingRequiredTelemetryFields
     }
@@ -4057,6 +4144,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
             vaultEncrypted: true,
             activeModels: activeModels,
             lastAuditTimestamp: lastAuditTimestamp,
+            verifiedDownloadBytesSent: verifiedDownloadBytesSent,
+            pinnedDownloadBytesReceived: pinnedDownloadBytesReceived,
+            txAccountingBasis: txAccountingBasis,
             hasCompleteCoreTelemetrySchema: hasCompleteCoreTelemetrySchema,
             missingRequiredTelemetryFields: missingRequiredTelemetryFields
         )
@@ -4075,6 +4165,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         case vaultEncrypted, vault_encrypted
         case activeModels, active_models, verified_models
         case lastAuditTimestamp, last_audit_timestamp
+        case verifiedDownloadBytesSent, verified_download_bytes_sent
+        case pinnedDownloadBytesReceived, pinned_download_bytes_received
+        case txAccountingBasis, tx_accounting_basis
     }
 
     private static func parsePrivacyModeString(_ raw: String) -> PrivacyMode? {
@@ -4171,6 +4264,17 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         self.lastAuditTimestamp =
             (try? c.decodeIfPresent(String.self, forKey: .lastAuditTimestamp))
             ?? (try? c.decodeIfPresent(String.self, forKey: .last_audit_timestamp))
+        self.verifiedDownloadBytesSent =
+            (try? c.decodeIfPresent(UInt64.self, forKey: .verified_download_bytes_sent))
+            ?? (try? c.decodeIfPresent(UInt64.self, forKey: .verifiedDownloadBytesSent))
+            ?? 0
+        self.pinnedDownloadBytesReceived =
+            (try? c.decodeIfPresent(UInt64.self, forKey: .pinned_download_bytes_received))
+            ?? (try? c.decodeIfPresent(UInt64.self, forKey: .pinnedDownloadBytesReceived))
+            ?? 0
+        self.txAccountingBasis =
+            (try? c.decodeIfPresent(String.self, forKey: .tx_accounting_basis))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .txAccountingBasis))
         self.missingRequiredTelemetryFields = missingFields
         self.hasCompleteCoreTelemetrySchema = missingFields.isEmpty
     }
@@ -4206,6 +4310,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         try c.encodeIfPresent(vaultEncrypted, forKey: .vault_encrypted)
         try c.encode(activeModels, forKey: .verified_models)
         try c.encodeIfPresent(lastAuditTimestamp, forKey: .last_audit_timestamp)
+        try c.encode(verifiedDownloadBytesSent, forKey: .verified_download_bytes_sent)
+        try c.encode(pinnedDownloadBytesReceived, forKey: .pinned_download_bytes_received)
+        try c.encodeIfPresent(txAccountingBasis, forKey: .tx_accounting_basis)
     }
 }
 
@@ -4670,6 +4777,11 @@ private struct RustNestedPlan: Decodable {
     let backend: String?
 }
 
+private struct RustNestedNeuralStatus: Decodable {
+    let router_loaded: Bool?
+    let builder_loaded: Bool?
+}
+
 public struct DeviceProbeReport: Codable, Equatable, Sendable {
     public let totalRamBytes: UInt64
     public let availableRamBytes: UInt64
@@ -4678,6 +4790,22 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
     public let recommendedMaxContext: UInt32
     public let gpuBackend: String
     public let hardware: MeasuredHardwareCapability?
+    public let activeTier: String?
+    public let routerLoaded: Bool?
+    public let builderLoaded: Bool?
+    public let urgentThermalCode: UInt8?
+
+    public var isTier1RouterOnly: Bool {
+        guard let norm = activeTier?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+        else {
+            return false
+        }
+        return norm == "tier1routeronly" || norm == "routeronly"
+    }
 
     public init(
         totalRamBytes: UInt64,
@@ -4686,7 +4814,11 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         recommendedKvPrecision: KvPrecision? = nil,
         recommendedMaxContext: UInt32,
         gpuBackend: String,
-        hardware: MeasuredHardwareCapability? = nil
+        hardware: MeasuredHardwareCapability? = nil,
+        activeTier: String? = nil,
+        routerLoaded: Bool? = nil,
+        builderLoaded: Bool? = nil,
+        urgentThermalCode: UInt8? = nil
     ) {
         self.totalRamBytes = totalRamBytes
         self.availableRamBytes = availableRamBytes
@@ -4695,6 +4827,10 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         self.recommendedMaxContext = recommendedMaxContext
         self.gpuBackend = gpuBackend
         self.hardware = hardware
+        self.activeTier = activeTier
+        self.routerLoaded = routerLoaded
+        self.builderLoaded = builderLoaded
+        self.urgentThermalCode = urgentThermalCode
     }
 
     enum CodingKeys: String, CodingKey {
@@ -4704,7 +4840,9 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         case recommendedKvPrecision, recommended_kv_precision
         case recommendedMaxContext, recommended_max_context
         case gpuBackend, gpu_backend
-        case profile, plan, hardware
+        case profile, plan, hardware, neural
+        case activeTier, active_tier
+        case urgentThermalCode, urgent_thermal_code
     }
 
     public init(from decoder: Decoder) throws {
@@ -4712,8 +4850,17 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         let nestedProfile = try? c.decodeIfPresent(RustNestedProfile.self, forKey: .profile)
         let nestedPlan = try? c.decodeIfPresent(RustNestedPlan.self, forKey: .plan)
         let nestedHardware = try? c.decodeIfPresent(MeasuredHardwareCapability.self, forKey: .hardware)
+        let nestedNeural = try? c.decodeIfPresent(RustNestedNeuralStatus.self, forKey: .neural)
 
         self.hardware = nestedHardware
+        self.activeTier =
+            (try? c.decodeIfPresent(String.self, forKey: .active_tier))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .activeTier))
+        self.routerLoaded = nestedNeural?.router_loaded
+        self.builderLoaded = nestedNeural?.builder_loaded
+        self.urgentThermalCode =
+            (try? c.decodeIfPresent(UInt8.self, forKey: .urgent_thermal_code))
+            ?? (try? c.decodeIfPresent(UInt8.self, forKey: .urgentThermalCode))
         self.totalRamBytes =
             (try? c.decode(UInt64.self, forKey: .totalRamBytes))
             ?? (try? c.decode(UInt64.self, forKey: .total_ram_bytes))
@@ -5109,8 +5256,20 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
         self.error = error
     }
 
+    public var hasVerifiedBuilderWeights: Bool {
+        verifiedModels.contains { entry in
+            guard entry.sha256Verified else { return false }
+            let idLower = entry.id.lowercased()
+            let roleLower = entry.role.lowercased()
+            if idLower.contains("functiongemma") || roleLower == "router" {
+                return false
+            }
+            return true
+        }
+    }
+
     public var isNeuralLiveReady: Bool {
-        if routerReady && builderReady { return true }
+        if ok && routerReady && builderReady { return true }
         return ok
             && builderReady
             && memoryMode.caseInsensitiveCompare("single_resident_swap") == .orderedSame
@@ -8596,6 +8755,7 @@ public enum MeshProtocolError: Error, LocalizedError, Equatable, Sendable {
     case approvalExpired(expiresAtMs: UInt64, nowMs: UInt64)
     case decisionTimestampOutOfWindow(decidedAtMs: UInt64, nowMs: UInt64, expiresAtMs: UInt64)
     case hardwareAttestationUnverified
+    case modeTransitionFenced
 
     public var errorDescription: String? {
         switch self {
@@ -8641,6 +8801,8 @@ public enum MeshProtocolError: Error, LocalizedError, Equatable, Sendable {
             return "Decision timestamp out of valid skew/expiry window (decided_at_ms=\(decidedAtMs), now_ms=\(nowMs), expires_at_ms=\(expiresAtMs)); approval kept pending."
         case .hardwareAttestationUnverified:
             return "Desktop hub did not verify hardware biometric attestation (hardware_attestation_verified == false); approval kept pending."
+        case .modeTransitionFenced:
+            return "Discarded superseded mesh response across Preview Mode transition."
         }
     }
 }
@@ -8884,19 +9046,103 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
 public enum MeshProtocolSchemas {
     public static let schemaVersion = 1
     public static let appleAppAttestFormat = "apple_app_attest_cbor_v1"
+    public static let defaultAppleAppAttestAppId = "SELFWARE10.design.selfware.substrate"
 
-    /// Canonical sorted-key JSON client data bound into `DCAppAttestService.shared.attestKey(keyId, clientDataHash: SHA256(canonicalClientDataJson))` (`P0 #1`).
+    /// Validates Apple App Attest App ID `<TeamID>.<BundleID>` format (e.g. `"SELFWARE10.design.selfware.substrate"`).
+    public static func isValidAppleAppAttestAppId(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == raw,
+              trimmed.count <= 256,
+              !trimmed.contains(".."),
+              !trimmed.hasPrefix("."),
+              !trimmed.hasSuffix("."),
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) })
+        else {
+            return false
+        }
+        let parts = trimmed.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let teamId = parts[0]
+        let bundleId = parts[1]
+        guard (6...16).contains(teamId.count),
+              teamId.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) })
+        else {
+            return false
+        }
+        let bundleSegments = bundleId.split(separator: ".", omittingEmptySubsequences: false)
+        guard bundleSegments.count >= 2 else { return false }
+        return bundleSegments.allSatisfy { seg in
+            guard let first = seg.utf8.first else { return false }
+            let firstAlnum = (first >= 0x30 && first <= 0x39)
+                || (first >= 0x41 && first <= 0x5A)
+                || (first >= 0x61 && first <= 0x7A)
+            guard firstAlnum else { return false }
+            return seg.utf8.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39)
+                    || (b >= 0x41 && b <= 0x5A)
+                    || (b >= 0x61 && b <= 0x7A)
+                    || b == 0x2D
+                    || b == 0x5F
+            }
+        }
+    }
+
+    /// Resolves `<TeamID>.<BundleID>` from explicit override, environment, or Info.plist, falling back to `defaultAppleAppAttestAppId`.
+    public static func resolveAppleAppAttestAppId(
+        explicitAppId: String? = nil,
+        bundle: Bundle = .main
+    ) -> String {
+        if let exp = explicitAppId?.trimmingCharacters(in: .whitespacesAndNewlines), !exp.isEmpty {
+            return exp
+        }
+        if let envAppId = ProcessInfo.processInfo.environment["SELFWARE_APPLE_APP_ATTEST_APP_ID"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidAppleAppAttestAppId(envAppId)
+        {
+            return envAppId
+        }
+        if let infoAppId = (bundle.object(forInfoDictionaryKey: "SelfwareAppAttestAppId") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidAppleAppAttestAppId(infoAppId)
+        {
+            return infoAppId
+        }
+        let rawPrefix = ((bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "TeamIdentifierPrefix") as? String))?
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n\r"))
+        if let prefix = rawPrefix,
+           !prefix.isEmpty,
+           let bundleId = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleId.isEmpty
+        {
+            let candidate = "\(prefix).\(bundleId)"
+            if isValidAppleAppAttestAppId(candidate) {
+                return candidate
+            }
+        }
+        return defaultAppleAppAttestAppId
+    }
+
+    /// Canonical sorted-key JSON client data bound into `DCAppAttestService.shared.attestKey(keyId, clientDataHash: SHA256(canonicalClientDataJson))` (`P0 #1` & `P0 #2`).
+    /// Binds `"app_id"` (`<TeamID>.<BundleID>`) AND `"biometric_enrollment_signature_hex"` directly inside `clientDataJson` BEFORE computing `SHA256(clientDataJson)`.
     public static func buildAppAttestClientDataJson(
         deviceId: String,
         platform: String = "ios",
         biometricPubkeyHex: String,
-        challengeNonceHex: String
+        challengeNonceHex: String,
+        appId: String? = nil,
+        biometricEnrollmentSignatureHex: String
     ) -> String {
+        let resolvedAppId = resolveAppleAppAttestAppId(explicitAppId: appId)
         let dev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let plat = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let bio = biometricPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let nonce = challengeNonceHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sig = biometricEnrollmentSignatureHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let dict: [String: String] = [
+            "app_id": resolvedAppId,
+            "biometric_enrollment_signature_hex": sig,
             "biometric_pubkey_hex": bio,
             "challenge_nonce_hex": nonce,
             "device_id": dev,
@@ -8907,7 +9153,7 @@ public enum MeshProtocolSchemas {
         {
             return str
         }
-        return "{\"biometric_pubkey_hex\":\"\(bio)\",\"challenge_nonce_hex\":\"\(nonce)\",\"device_id\":\"\(dev)\",\"platform\":\"\(plat)\"}"
+        return "{\"app_id\":\"\(resolvedAppId)\",\"biometric_enrollment_signature_hex\":\"\(sig)\",\"biometric_pubkey_hex\":\"\(bio)\",\"challenge_nonce_hex\":\"\(nonce)\",\"device_id\":\"\(dev)\",\"platform\":\"\(plat)\"}"
     }
 
     public static func buildBiometricEnrollmentChallengeTranscript(
@@ -8915,13 +9161,26 @@ public enum MeshProtocolSchemas {
         platform: String = "ios",
         biometricPubkeyHex: String,
         challengeNonceHex: String,
-        timestampMs: UInt64
+        timestampMs: UInt64 = 0
     ) -> String {
+        _ = timestampMs
         let dev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let plat = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let bio = biometricPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let nonce = challengeNonceHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "selfware-mesh-se-p256-enroll:v1:\(dev):\(plat):\(bio):\(nonce):\(timestampMs)"
+        return "selfware-mesh-biometric-attestation:v1:\(dev):\(plat):\(bio):\(nonce)"
+    }
+
+    public static func buildBiometricKeyBindTranscript(
+        deviceId: String,
+        devicePublicKeyHex: String,
+        biometricPubkeyHex: String,
+        timestampMs: UInt64
+    ) -> String {
+        let dev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dpk = devicePublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bpk = biometricPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "selfware-mesh-biometric-bind:v1:\(dev):\(dpk):\(bpk):\(timestampMs)"
     }
 
     public static func buildPairedAckTranscript(
@@ -8937,6 +9196,45 @@ public enum MeshProtocolSchemas {
         timestampMs: UInt64
     ) -> String {
         "selfware-mesh-poll-approvals:v1:\(deviceId):\(timestampMs)"
+    }
+
+    public static func computeApprovalsDigestSha256(
+        approvals: [MobilePendingApproval]
+    ) -> String {
+        let lines = approvals.map { card in
+            "\(card.approvalId):\(card.payloadSha256.lowercased()):\(card.biometricChallengeNonce.lowercased()):\(card.expiresAtUnixMs)"
+        }.joined(separator: "\n")
+        return SHA256.hash(data: Data(lines.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func buildPollAckTranscript(
+        deviceId: String,
+        requestTimestampMs: UInt64,
+        polledAtUnixMs: UInt64,
+        count: Int,
+        approvalsDigestSha256: String
+    ) -> String {
+        let dev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = approvalsDigestSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "selfware-mesh-poll-ack:v1:\(dev):\(requestTimestampMs):\(polledAtUnixMs):\(count):\(digest)"
+    }
+
+    public static func buildDecideAckTranscript(
+        approvalId: String,
+        deviceId: String,
+        decision: String,
+        permissionAnswer: String,
+        payloadSha256: String,
+        toctouVerified: Bool,
+        hardwareAttestationVerified: Bool,
+        decidedAtUnixMs: UInt64
+    ) -> String {
+        let appr = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dec = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let perm = permissionAnswer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sha = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "selfware-mesh-decide-ack:v1:\(appr):\(dev):\(dec):\(perm):\(sha):\(toctouVerified):\(hardwareAttestationVerified):\(decidedAtUnixMs)"
     }
 
     public static func buildBiometricAssertionTranscript(
@@ -9056,19 +9354,40 @@ public struct MeshPairAckEnvelope: Codable, Equatable, Sendable {
     }
 }
 
-/// Response from `GET /api/mesh/approvals` on desktop `DeviceMeshHub`: `{ approvals, count, cloud_bytes_sent }`.
+/// Response from `GET /api/mesh/approvals` on desktop `DeviceMeshHub`:
+/// `{ approvals, count, polled_at_unix_ms, approvals_digest_sha256, desktop_public_key_hex, desktop_fingerprint_hex, desktop_signature_hex, cloud_bytes_sent }`.
 public struct MeshApprovalsPollEnvelope: Codable, Equatable, Sendable {
     public let approvals: [MobilePendingApproval]
     public let count: Int
+    public let polledAtUnixMs: UInt64?
+    public let approvalsDigestSha256: String?
+    public let desktopPublicKeyHex: String?
+    public let desktopFingerprintHex: String?
+    public let desktopSignatureHex: String?
     public let cloudBytesSent: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case approvals
         case count
+        case polledAtUnixMs = "polled_at_unix_ms"
+        case polledAtMs = "polled_at_ms"
+        case approvalsDigestSha256 = "approvals_digest_sha256"
+        case desktopPublicKeyHex = "desktop_public_key_hex"
+        case desktopFingerprintHex = "desktop_fingerprint_hex"
+        case desktopSignatureHex = "desktop_signature_hex"
         case cloudBytesSent = "cloud_bytes_sent"
     }
 
-    public init(approvals: [MobilePendingApproval], count: Int, cloudBytesSent: UInt64? = 0) throws {
+    public init(
+        approvals: [MobilePendingApproval],
+        count: Int,
+        polledAtUnixMs: UInt64? = nil,
+        approvalsDigestSha256: String? = nil,
+        desktopPublicKeyHex: String? = nil,
+        desktopFingerprintHex: String? = nil,
+        desktopSignatureHex: String? = nil,
+        cloudBytesSent: UInt64? = 0
+    ) throws {
         guard count == approvals.count else {
             throw MeshProtocolError.countMismatch(declared: count, actual: approvals.count)
         }
@@ -9080,6 +9399,11 @@ public struct MeshApprovalsPollEnvelope: Codable, Equatable, Sendable {
         }
         self.approvals = approvals
         self.count = count
+        self.polledAtUnixMs = polledAtUnixMs
+        self.approvalsDigestSha256 = approvalsDigestSha256
+        self.desktopPublicKeyHex = desktopPublicKeyHex
+        self.desktopFingerprintHex = desktopFingerprintHex
+        self.desktopSignatureHex = desktopSignatureHex
         self.cloudBytesSent = cloudBytesSent
     }
 
@@ -9087,6 +9411,12 @@ public struct MeshApprovalsPollEnvelope: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let decodedApprovals = try c.decode([MobilePendingApproval].self, forKey: .approvals)
         let decodedCount = try c.decode(Int.self, forKey: .count)
+        let decodedPolledAt = (try? c.decodeIfPresent(UInt64.self, forKey: .polledAtUnixMs))
+            ?? (try? c.decodeIfPresent(UInt64.self, forKey: .polledAtMs))
+        let decodedDigest = try c.decodeIfPresent(String.self, forKey: .approvalsDigestSha256)
+        let decodedDesktopPk = try c.decodeIfPresent(String.self, forKey: .desktopPublicKeyHex)
+        let decodedDesktopFp = try c.decodeIfPresent(String.self, forKey: .desktopFingerprintHex)
+        let decodedDesktopSig = try c.decodeIfPresent(String.self, forKey: .desktopSignatureHex)
         let decodedCloud = try c.decodeIfPresent(UInt64.self, forKey: .cloudBytesSent)
         guard decodedCount == decodedApprovals.count else {
             throw DecodingError.dataCorruptedError(
@@ -9111,7 +9441,87 @@ public struct MeshApprovalsPollEnvelope: Codable, Equatable, Sendable {
         }
         self.approvals = decodedApprovals
         self.count = decodedCount
+        self.polledAtUnixMs = decodedPolledAt
+        self.approvalsDigestSha256 = decodedDigest
+        self.desktopPublicKeyHex = decodedDesktopPk
+        self.desktopFingerprintHex = decodedDesktopFp
+        self.desktopSignatureHex = decodedDesktopSig
         self.cloudBytesSent = decodedCloud
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(approvals, forKey: .approvals)
+        try c.encode(count, forKey: .count)
+        try c.encodeIfPresent(polledAtUnixMs, forKey: .polledAtUnixMs)
+        try c.encodeIfPresent(approvalsDigestSha256, forKey: .approvalsDigestSha256)
+        try c.encodeIfPresent(desktopPublicKeyHex, forKey: .desktopPublicKeyHex)
+        try c.encodeIfPresent(desktopFingerprintHex, forKey: .desktopFingerprintHex)
+        try c.encodeIfPresent(desktopSignatureHex, forKey: .desktopSignatureHex)
+        try c.encodeIfPresent(cloudBytesSent, forKey: .cloudBytesSent)
+    }
+
+    /// Cryptographically verifies the desktop Ed25519 signature over the poll response transcript (`P1 #8`):
+    /// `"selfware-mesh-poll-ack:v1:\(deviceId):\(requestTimestampMs):\(polledAtUnixMs):\(count):\(approvalsDigestSha256Lower)"`.
+    public func verifyDesktopSignature(
+        expectedDesktopPubkeyHex: String,
+        deviceId: String,
+        requestTimestampMs: UInt64,
+        maxClockSkewMs: UInt64 = MeshDecideAckEnvelope.maxDecisionClockSkewMs
+    ) throws {
+        let pinnedPk = expectedDesktopPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let pkData = MeshHexCodec.decodeHex(pinnedPk, expectedBytes: 32),
+              let verifyingKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pkData)
+        else {
+            throw MeshProtocolError.desktopSignatureInvalid("Malformed QR-pinned desktop Ed25519 public key.")
+        }
+        if let suppliedPk = desktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !suppliedPk.isEmpty,
+           suppliedPk.caseInsensitiveCompare(pinnedPk) != .orderedSame
+        {
+            throw MeshProtocolError.desktopPublicKeyMismatch(expected: pinnedPk, actual: suppliedPk)
+        }
+        let expectedFp = SHA256.hash(data: pkData).map { String(format: "%02x", $0) }.joined()
+        if let suppliedFp = desktopFingerprintHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !suppliedFp.isEmpty
+        {
+            guard expectedFp.hasPrefix(suppliedFp) || suppliedFp.hasPrefix(String(expectedFp.prefix(16))) else {
+                throw MeshProtocolError.desktopSignatureInvalid("Poll response desktop_fingerprint_hex mismatches QR-pinned desktop public key.")
+            }
+        }
+        guard let polledAt = polledAtUnixMs, polledAt > 0 else {
+            throw MeshProtocolError.desktopSignatureInvalid("Poll response missing valid polled_at_unix_ms.")
+        }
+        if requestTimestampMs > 0 && maxClockSkewMs > 0 {
+            let skew = polledAt >= requestTimestampMs ? (polledAt - requestTimestampMs) : (requestTimestampMs - polledAt)
+            guard skew <= maxClockSkewMs else {
+                throw MeshProtocolError.desktopSignatureInvalid(
+                    "Poll response polled_at_unix_ms (\(polledAt)) outside bounded skew of request timestamp (\(requestTimestampMs))."
+                )
+            }
+        }
+        let computedDigest = MeshProtocolSchemas.computeApprovalsDigestSha256(approvals: approvals)
+        guard let rawDigest = approvalsDigestSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawDigest.isEmpty,
+              rawDigest == computedDigest
+        else {
+            throw MeshProtocolError.desktopSignatureInvalid("Poll response approvals_digest_sha256 missing or mismatched against cards.")
+        }
+        guard let rawSig = desktopSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let sigData = MeshHexCodec.decodeHex(rawSig, expectedBytes: 64)
+        else {
+            throw MeshProtocolError.desktopSignatureInvalid("Poll response missing or malformed 64-byte desktop_signature_hex.")
+        }
+        let transcript = MeshProtocolSchemas.buildPollAckTranscript(
+            deviceId: deviceId,
+            requestTimestampMs: requestTimestampMs,
+            polledAtUnixMs: polledAt,
+            count: count,
+            approvalsDigestSha256: computedDigest
+        )
+        guard verifyingKey.isValidSignature(sigData, for: Data(transcript.utf8)) else {
+            throw MeshProtocolError.desktopSignatureInvalid("Ed25519 signature verification failed on approvals poll response.")
+        }
     }
 }
 
@@ -9129,6 +9539,9 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
     public let hardwareAttestationVerified: Bool
     public let biometricVerified: Bool
     public let decidedAtUnixMs: UInt64
+    public let desktopPublicKeyHex: String?
+    public let desktopFingerprintHex: String?
+    public let desktopSignatureHex: String?
     public let cloudBytesSent: UInt64?
 
     enum CodingKeys: String, CodingKey {
@@ -9144,6 +9557,9 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         case decidedAtUnixMs = "decided_at_unix_ms"
         case decidedAtMs = "decided_at_ms"
         case timestampMs = "timestamp_ms"
+        case desktopPublicKeyHex = "desktop_public_key_hex"
+        case desktopFingerprintHex = "desktop_fingerprint_hex"
+        case desktopSignatureHex = "desktop_signature_hex"
         case cloudBytesSent = "cloud_bytes_sent"
     }
 
@@ -9158,6 +9574,9 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         hardwareAttestationVerified: Bool,
         biometricVerified: Bool,
         decidedAtUnixMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
+        desktopPublicKeyHex: String? = nil,
+        desktopFingerprintHex: String? = nil,
+        desktopSignatureHex: String? = nil,
         cloudBytesSent: UInt64? = 0
     ) {
         self.status = status
@@ -9170,6 +9589,9 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.hardwareAttestationVerified = hardwareAttestationVerified
         self.biometricVerified = biometricVerified
         self.decidedAtUnixMs = decidedAtUnixMs
+        self.desktopPublicKeyHex = desktopPublicKeyHex
+        self.desktopFingerprintHex = desktopFingerprintHex
+        self.desktopSignatureHex = desktopSignatureHex
         self.cloudBytesSent = cloudBytesSent
     }
 
@@ -9189,6 +9611,9 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
             ?? (try? c.decodeIfPresent(UInt64.self, forKey: .decidedAtMs))
             ?? (try? c.decodeIfPresent(UInt64.self, forKey: .timestampMs))
             ?? 0
+        self.desktopPublicKeyHex = try c.decodeIfPresent(String.self, forKey: .desktopPublicKeyHex)
+        self.desktopFingerprintHex = try c.decodeIfPresent(String.self, forKey: .desktopFingerprintHex)
+        self.desktopSignatureHex = try c.decodeIfPresent(String.self, forKey: .desktopSignatureHex)
         self.cloudBytesSent = try c.decodeIfPresent(UInt64.self, forKey: .cloudBytesSent)
     }
 
@@ -9204,16 +9629,69 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         try c.encode(hardwareAttestationVerified, forKey: .hardwareAttestationVerified)
         try c.encode(biometricVerified, forKey: .biometricVerified)
         try c.encode(decidedAtUnixMs, forKey: .decidedAtUnixMs)
+        try c.encodeIfPresent(desktopPublicKeyHex, forKey: .desktopPublicKeyHex)
+        try c.encodeIfPresent(desktopFingerprintHex, forKey: .desktopFingerprintHex)
+        try c.encodeIfPresent(desktopSignatureHex, forKey: .desktopSignatureHex)
         try c.encodeIfPresent(cloudBytesSent, forKey: .cloudBytesSent)
     }
 
-    /// Verifies that the desktop hub transactionally committed the decision (`toctouVerified == true`),
-    /// enforced bounded expiry/skew windows, and attested hardware biometrics on `"once"` (`P0 #2` & `P0 #3`).
+    /// Cryptographically verifies the desktop Ed25519 signature over the decision response transcript (`P0 #3` & `P1 #8`):
+    /// `"selfware-mesh-decide-ack:v1:\(approvalId):\(deviceId):\(decision.lowercased()):\(permissionAnswer.lowercased()):\(payloadSha256.lowercased()):\(toctouVerified):\(hardwareAttestationVerified):\(decidedAtUnixMs)"`.
+    public func verifyDesktopSignature(
+        expectedDesktopPubkeyHex: String,
+        deviceId: String
+    ) throws {
+        let pinnedPk = expectedDesktopPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let pkData = MeshHexCodec.decodeHex(pinnedPk, expectedBytes: 32),
+              let verifyingKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pkData)
+        else {
+            throw MeshProtocolError.desktopSignatureInvalid("Malformed QR-pinned desktop Ed25519 public key.")
+        }
+        if let suppliedPk = desktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !suppliedPk.isEmpty,
+           suppliedPk.caseInsensitiveCompare(pinnedPk) != .orderedSame
+        {
+            throw MeshProtocolError.desktopPublicKeyMismatch(expected: pinnedPk, actual: suppliedPk)
+        }
+        let expectedFp = SHA256.hash(data: pkData).map { String(format: "%02x", $0) }.joined()
+        if let suppliedFp = desktopFingerprintHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !suppliedFp.isEmpty
+        {
+            guard expectedFp.hasPrefix(suppliedFp) || suppliedFp.hasPrefix(String(expectedFp.prefix(16))) else {
+                throw MeshProtocolError.desktopSignatureInvalid("Decide ack desktop_fingerprint_hex mismatches QR-pinned desktop public key.")
+            }
+        }
+        guard let rawSig = desktopSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let sigData = MeshHexCodec.decodeHex(rawSig, expectedBytes: 64)
+        else {
+            throw MeshProtocolError.desktopSignatureInvalid("Decide ack missing or malformed 64-byte desktop_signature_hex.")
+        }
+        let transcript = MeshProtocolSchemas.buildDecideAckTranscript(
+            approvalId: approvalId,
+            deviceId: deviceId,
+            decision: decision,
+            permissionAnswer: permissionAnswer,
+            payloadSha256: payloadSha256,
+            toctouVerified: toctouVerified,
+            hardwareAttestationVerified: hardwareAttestationVerified,
+            decidedAtUnixMs: decidedAtUnixMs
+        )
+        guard verifyingKey.isValidSignature(sigData, for: Data(transcript.utf8)) else {
+            throw MeshProtocolError.desktopSignatureInvalid("Ed25519 signature verification failed on decide ack response.")
+        }
+    }
+
+    /// Verifies that the desktop hub transactionally committed the decision, enforced bounded
+    /// `decidedAtUnixMs > 0` expiry/skew windows, and attested `toctouVerified == true` + hardware
+    /// biometrics strictly on `"once"` (allowing `toctouVerified == false` on `"deny"` once
+    /// `verifyDesktopSignature` succeeds so operator denials commit cleanly; `P0 #2`, `P0 #3`, `P1 #8`).
     public func verifyForCommit(
         expectedApproval: MobilePendingApproval,
         requestedDecision: String,
         nowUnixMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
-        maxClockSkewMs: UInt64 = MeshDecideAckEnvelope.maxDecisionClockSkewMs
+        maxClockSkewMs: UInt64 = MeshDecideAckEnvelope.maxDecisionClockSkewMs,
+        expectedDesktopPubkeyHex: String? = nil,
+        deviceId: String? = nil
     ) throws {
         let canonical = requestedDecision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard canonical == "once" || canonical == "deny" else {
@@ -9234,7 +9712,23 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         if let cloudBytesSent, cloudBytesSent != 0 {
             throw MeshProtocolError.unexpectedCloudBytes(cloudBytesSent)
         }
-        guard toctouVerified else {
+        var desktopSigVerified = false
+        if let expectedDesktopPubkeyHex,
+           let deviceId,
+           !expectedDesktopPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            try verifyDesktopSignature(
+                expectedDesktopPubkeyHex: expectedDesktopPubkeyHex,
+                deviceId: deviceId
+            )
+            desktopSigVerified = true
+        }
+        if canonical == "once" {
+            guard toctouVerified else {
+                throw MeshProtocolError.toctouUnverified
+            }
+        } else if !toctouVerified && !desktopSigVerified {
             throw MeshProtocolError.toctouUnverified
         }
         guard expectedApproval.expiresAtUnixMs > 0,
@@ -9390,6 +9884,8 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
     public let desktopPublicKeyHex: String?
     public let desktopFingerprintHex: String?
     public let desktopSignatureHex: String?
+    public let unlockVerifiedDownloadWindow: Bool?
+    public let tlsPeerCertificateSummary: String?
 
     public init(
         purpose: String,
@@ -9408,7 +9904,9 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
         timestampMs: UInt64? = nil,
         desktopPublicKeyHex: String? = nil,
         desktopFingerprintHex: String? = nil,
-        desktopSignatureHex: String? = nil
+        desktopSignatureHex: String? = nil,
+        unlockVerifiedDownloadWindow: Bool? = nil,
+        tlsPeerCertificateSummary: String? = nil
     ) {
         self.purpose = purpose
         self.url = url
@@ -9428,6 +9926,8 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
         self.desktopPublicKeyHex = desktopPublicKeyHex
         self.desktopFingerprintHex = desktopFingerprintHex
         self.desktopSignatureHex = desktopSignatureHex
+        self.unlockVerifiedDownloadWindow = unlockVerifiedDownloadWindow
+        self.tlsPeerCertificateSummary = tlsPeerCertificateSummary
     }
 }
 
@@ -9453,7 +9953,7 @@ public struct AppleAppAttestArtifact: Codable, Equatable, Sendable {
     }
 }
 
-/// Protocol hook for Apple `DCAppAttestService` hardware platform attestation (`P0 #1`),
+/// Protocol hook for Apple `DCAppAttestService` hardware platform attestation (`P0 #1` & `P0 #2`),
 /// failing closed honestly when `isSupported == false` while enabling deterministic unit-test injection.
 public protocol AppAttestProviding: Sendable {
     var isSupported: Bool { get }
@@ -9461,9 +9961,29 @@ public protocol AppAttestProviding: Sendable {
         clientDataHash: Data,
         clientDataJson: String
     ) async throws -> AppleAppAttestArtifact
+    func generateAssertion(
+        keyId: String,
+        clientDataHash: Data
+    ) async throws -> Data
 }
 
-/// Production `DCAppAttestService.shared` platform attestation provider (`P0 #1`).
+public extension AppAttestProviding {
+    func generateAssertion(
+        keyId: String,
+        clientDataHash: Data
+    ) async throws -> Data {
+        _ = keyId
+        _ = clientDataHash
+        throw MeshProtocolError.appAttestUnsupported(
+            "DCAppAttestService.generateAssertion not supported by this provider."
+        )
+    }
+}
+
+public typealias AppleAppAttestProviding = AppAttestProviding
+public typealias AppleAppAttestServiceAdapter = AppleDCAppAttestProvider
+
+/// Production `DCAppAttestService.shared` platform attestation provider (`P0 #1` & `P0 #2`).
 /// Never fabricates a self-signed root tuple when `isSupported == false`.
 public struct AppleDCAppAttestProvider: AppAttestProviding {
     public init() {}
@@ -9551,6 +10071,51 @@ public struct AppleDCAppAttestProvider: AppAttestProviding {
             "DeviceCheck.DCAppAttestService unavailable on this platform."
         )
     }
+
+    public func generateAssertion(
+        keyId: String,
+        clientDataHash: Data
+    ) async throws -> Data {
+        guard isSupported else {
+            throw MeshProtocolError.appAttestUnsupported(
+                "DCAppAttestService.shared.isSupported is false on this runtime; generateAssertion refused."
+            )
+        }
+        let cleanKeyId = keyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKeyId.isEmpty else {
+            throw MeshProtocolError.appAttestFailed("DCAppAttestService.generateAssertion requires non-empty keyId.")
+        }
+        guard clientDataHash.count == 32 else {
+            throw MeshProtocolError.appAttestFailed("DCAppAttestService.generateAssertion requires 32-byte SHA-256 clientDataHash.")
+        }
+        #if canImport(DeviceCheck) && !targetEnvironment(simulator)
+        if #available(iOS 14.0, macOS 11.0, *) {
+            let service = DCAppAttestService.shared
+            return try await withCheckedThrowingContinuation { cont in
+                service.generateAssertion(cleanKeyId, clientDataHash: clientDataHash) { assertionData, error in
+                    if let error {
+                        cont.resume(
+                            throwing: MeshProtocolError.appAttestFailed(
+                                "DCAppAttestService.generateAssertion failed: \(error.localizedDescription)"
+                            )
+                        )
+                    } else if let assertionData, !assertionData.isEmpty {
+                        cont.resume(returning: assertionData)
+                    } else {
+                        cont.resume(
+                            throwing: MeshProtocolError.appAttestFailed(
+                                "DCAppAttestService.generateAssertion returned empty assertion object."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        #endif
+        throw MeshProtocolError.appAttestUnsupported(
+            "DeviceCheck.DCAppAttestService unavailable on this platform."
+        )
+    }
 }
 
 /// Injectable Secure Enclave P-256 key operation hook enabling deterministic unit tests of `SecureEnclaveBiometricKeyManager`.
@@ -9577,6 +10142,7 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
     public let biometricEnrollmentSignatureHex: String
     public let attestationChallengeTranscript: String
     public let biometricModality: String
+    public let appAttestAppId: String?
     public let appAttestObjectB64: String?
     public let appAttestKeyId: String?
     public let appAttestClientDataJson: String?
@@ -9597,6 +10163,7 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         biometricEnrollmentSignatureHex: String? = nil,
         attestationChallengeTranscript: String,
         biometricModality: String = "face_id",
+        appAttestAppId: String? = nil,
         appAttestObjectB64: String? = nil,
         appAttestKeyId: String? = nil,
         appAttestClientDataJson: String? = nil,
@@ -9612,6 +10179,20 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         self.biometricEnrollmentSignatureHex = resolvedSig
         self.attestationChallengeTranscript = attestationChallengeTranscript
         self.biometricModality = biometricModality
+        if let explicitAppId = appAttestAppId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitAppId.isEmpty {
+            self.appAttestAppId = explicitAppId
+        } else if let clientJson = appAttestClientDataJson,
+                  let data = clientJson.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let jsonAppId = (obj["app_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !jsonAppId.isEmpty
+        {
+            self.appAttestAppId = jsonAppId
+        } else if attestationFormat == MeshProtocolSchemas.appleAppAttestFormat {
+            self.appAttestAppId = MeshProtocolSchemas.resolveAppleAppAttestAppId()
+        } else {
+            self.appAttestAppId = nil
+        }
         self.appAttestObjectB64 = appAttestObjectB64
         self.appAttestKeyId = appAttestKeyId
         self.appAttestClientDataJson = appAttestClientDataJson
@@ -9619,11 +10200,14 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
     }
 
     /// Validates that enrollment carries genuine `apple_app_attest_cbor_v1` platform attestation artifacts
-    /// bound to `(device_id, platform, biometric_pubkey_hex, challenge_nonce_hex)` alongside a valid Secure Enclave
-    /// P-256 `biometric_enrollment_signature_hex` (refusing legacy self-signed formats fail-closed).
+    /// bound to `(app_id, device_id, platform, biometric_pubkey_hex, challenge_nonce_hex, biometric_enrollment_signature_hex)`
+    /// alongside a valid Secure Enclave P-256 signature over the canonical enrollment transcript
+    /// `"selfware-mesh-biometric-attestation:v1:\(deviceId):ios:\(p256PublicKeyX963Hex.lowercased()):\(challengeNonceHex.lowercased())"`
+    /// (refusing legacy self-signed formats or unbound App Attest clientData fail-closed).
     public func verifyPlatformAppAttestBinding(
         expectedDeviceId: String,
-        expectedPlatform: String = "ios"
+        expectedPlatform: String = "ios",
+        expectedAppId: String? = nil
     ) throws {
         guard provenance.isAllowedForRemoteApprovalRelease else {
             throw MeshProtocolError.untrustedBiometricKeyProvenance(provenance)
@@ -9631,6 +10215,21 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         guard attestationFormat == MeshProtocolSchemas.appleAppAttestFormat else {
             throw MeshProtocolError.appAttestFailed(
                 "Expected attestation_format '\(MeshProtocolSchemas.appleAppAttestFormat)', got '\(attestationFormat)' (self-signed enrollment proofs are forbidden)."
+            )
+        }
+        guard let resolvedAppId = appAttestAppId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              MeshProtocolSchemas.isValidAppleAppAttestAppId(resolvedAppId)
+        else {
+            throw MeshProtocolError.appAttestFailed(
+                "Invalid or missing app_attest_app_id (expected Apple '<TeamID>.<BundleID>' format)."
+            )
+        }
+        if let expectedAppId = expectedAppId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedAppId.isEmpty,
+           resolvedAppId != expectedAppId
+        {
+            throw MeshProtocolError.appAttestFailed(
+                "app_attest_app_id '\(resolvedAppId)' mismatches expected '\(expectedAppId)'."
             )
         }
         guard let keyId = appAttestKeyId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -9652,11 +10251,18 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
             throw MeshProtocolError.appAttestFailed("Missing or malformed app_attest_client_data_json.")
         }
 
+        let boundAppId = (parsed["app_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let boundDevice = (parsed["device_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let boundPlatform = (parsed["platform"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let boundPubkey = (parsed["biometric_pubkey_hex"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let boundNonce = (parsed["challenge_nonce_hex"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let boundEnrollSig = (parsed["biometric_enrollment_signature_hex"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
+        guard MeshProtocolSchemas.isValidAppleAppAttestAppId(boundAppId), boundAppId == resolvedAppId else {
+            throw MeshProtocolError.appAttestFailed(
+                "app_attest_client_data_json missing valid '<TeamID>.<BundleID>' app_id matching app_attest_app_id."
+            )
+        }
         guard boundDevice == expectedDeviceId.trimmingCharacters(in: .whitespacesAndNewlines) else {
             throw MeshProtocolError.appAttestFailed("app_attest_client_data_json device_id mismatch.")
         }
@@ -9677,11 +10283,31 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
             }
         }
 
+        let canonicalSigHex = biometricEnrollmentSignatureHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !boundEnrollSig.isEmpty, boundEnrollSig == canonicalSigHex else {
+            throw MeshProtocolError.appAttestFailed(
+                "app_attest_client_data_json missing or mismatching biometric_enrollment_signature_hex binding App Attest to Secure Enclave key."
+            )
+        }
+
+        let expectedCanonicalTranscript = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+            deviceId: boundDevice,
+            platform: boundPlatform,
+            biometricPubkeyHex: boundPubkey,
+            challengeNonceHex: boundNonce
+        )
+        guard attestationChallengeTranscript == expectedCanonicalTranscript else {
+            throw MeshProtocolError.appAttestFailed(
+                "attestationChallengeTranscript mismatches canonical selfware-mesh-biometric-attestation:v1 transcript."
+            )
+        }
+
         guard let pubData = MeshHexCodec.decodeHex(p256PublicKeyX963Hex),
-              let sigDerData = MeshHexCodec.decodeHex(biometricEnrollmentSignatureHex),
+              let sigBytes = MeshHexCodec.decodeHex(canonicalSigHex),
               let ckPub = try? P256.Signing.PublicKey(x963Representation: pubData),
-              let ckSig = try? P256.Signing.ECDSASignature(derRepresentation: sigDerData),
-              ckPub.isValidSignature(ckSig, for: Data(attestationChallengeTranscript.utf8))
+              let ckSig = (try? P256.Signing.ECDSASignature(derRepresentation: sigBytes))
+                  ?? (sigBytes.count == 64 ? (try? P256.Signing.ECDSASignature(rawRepresentation: sigBytes)) : nil),
+              ckPub.isValidSignature(ckSig, for: Data(expectedCanonicalTranscript.utf8))
         else {
             throw MeshProtocolError.missingBiometricSignature(
                 "Invalid Secure Enclave P-256 biometric_enrollment_signature_hex."
@@ -9700,6 +10326,7 @@ public struct BiometricHardwareAssertion: Codable, Equatable, Sendable {
     public let signatureRawHex: String
     public let transcript: String
     public let timestampMs: UInt64
+    public let appAttestAssertionB64: String?
     public let ed25519BiometricPubkeyHex: String?
     public let ed25519AssertionSigHex: String?
 
@@ -9713,6 +10340,7 @@ public struct BiometricHardwareAssertion: Codable, Equatable, Sendable {
         signatureRawHex: String,
         transcript: String,
         timestampMs: UInt64,
+        appAttestAssertionB64: String? = nil,
         ed25519BiometricPubkeyHex: String? = nil,
         ed25519AssertionSigHex: String? = nil
     ) {
@@ -9725,6 +10353,7 @@ public struct BiometricHardwareAssertion: Codable, Equatable, Sendable {
         self.signatureRawHex = signatureRawHex
         self.transcript = transcript
         self.timestampMs = timestampMs
+        self.appAttestAssertionB64 = appAttestAssertionB64
         self.ed25519BiometricPubkeyHex = ed25519BiometricPubkeyHex
         self.ed25519AssertionSigHex = ed25519AssertionSigHex
     }
@@ -9770,18 +10399,23 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
     public let keyTag: String
     public let lockDirectory: URL?
     public let appAttestProvider: any AppAttestProviding
+    public let appAttestAppId: String
     private let enclaveKeyProvider: (any BiometricEnclaveKeyProviding)?
+    private let keyIdLock = NSLock()
+    private var enrolledAppAttestKeyId: String?
 
     public init(
         keyTag: String = defaultKeyTag,
         lockDirectory: URL? = nil,
         appAttestProvider: (any AppAttestProviding)? = nil,
-        enclaveKeyProvider: (any BiometricEnclaveKeyProviding)? = nil
+        enclaveKeyProvider: (any BiometricEnclaveKeyProviding)? = nil,
+        appAttestAppId: String? = nil
     ) {
         self.keyTag = keyTag
         self.lockDirectory = lockDirectory
         self.appAttestProvider = appAttestProvider ?? AppleDCAppAttestProvider()
         self.enclaveKeyProvider = enclaveKeyProvider
+        self.appAttestAppId = MeshProtocolSchemas.resolveAppleAppAttestAppId(explicitAppId: appAttestAppId)
     }
 
     public static func detectHardwareBiometricModality() -> String {
@@ -9946,6 +10580,18 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
         return MeshHexCodec.encodeHex(Data(bytes))
     }
 
+    private func setEnrolledAppAttestKeyId(_ keyId: String?) {
+        keyIdLock.lock()
+        enrolledAppAttestKeyId = keyId
+        keyIdLock.unlock()
+    }
+
+    private func getEnrolledAppAttestKeyId() -> String? {
+        keyIdLock.lock()
+        defer { keyIdLock.unlock() }
+        return enrolledAppAttestKeyId
+    }
+
     public func enrollHardwareBiometricKey(
         deviceId: String,
         timestampMs: UInt64
@@ -10066,17 +10712,26 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
             throw MeshProtocolError.missingBiometricSignature("Secure Enclave P-256 enrollment self-verification failed.")
         }
 
+        let enrollmentSigHex = MeshHexCodec.encodeHex(sigDer)
+        guard MeshProtocolSchemas.isValidAppleAppAttestAppId(appAttestAppId) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Invalid Apple App Attest App ID '\(appAttestAppId)' (expected '<TeamID>.<BundleID>')."
+            )
+        }
         let canonicalClientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
             deviceId: deviceId,
             platform: "ios",
             biometricPubkeyHex: x963Hex,
-            challengeNonceHex: resolvedNonceHex
+            challengeNonceHex: resolvedNonceHex,
+            appId: appAttestAppId,
+            biometricEnrollmentSignatureHex: enrollmentSigHex
         )
         let clientDataHash = Data(SHA256.hash(data: Data(canonicalClientDataJson.utf8)))
         let appAttestArtifact = try await appAttestProvider.generateAndAttestKey(
             clientDataHash: clientDataHash,
             clientDataJson: canonicalClientDataJson
         )
+        setEnrolledAppAttestKeyId(appAttestArtifact.keyId)
 
         let enrollment = BiometricHardwareEnrollment(
             keyTag: keyTag,
@@ -10085,15 +10740,20 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
             p256PublicKeyX963Hex: x963Hex,
             p256PublicKeyDerHex: derHex,
             attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
-            biometricEnrollmentSignatureHex: MeshHexCodec.encodeHex(sigDer),
+            biometricEnrollmentSignatureHex: enrollmentSigHex,
             attestationChallengeTranscript: challengeTranscript,
             biometricModality: modality,
+            appAttestAppId: appAttestAppId,
             appAttestObjectB64: appAttestArtifact.attestationObjectBase64,
             appAttestKeyId: appAttestArtifact.keyId,
             appAttestClientDataJson: canonicalClientDataJson,
             challengeNonceHex: resolvedNonceHex
         )
-        try enrollment.verifyPlatformAppAttestBinding(expectedDeviceId: deviceId, expectedPlatform: "ios")
+        try enrollment.verifyPlatformAppAttestBinding(
+            expectedDeviceId: deviceId,
+            expectedPlatform: "ios",
+            expectedAppId: appAttestAppId
+        )
         return enrollment
     }
 
@@ -10110,12 +10770,71 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
         guard MeshHexCodec.isValidLowerOrUpperHex(approval.payloadSha256, byteCount: 32) else {
             throw MeshProtocolError.invalidApprovalCard("payload_sha256 must be 64 hex chars.")
         }
+        let canonicalDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if let enclaveKeyProvider {
+            let signed = try await enclaveKeyProvider.enrollAndSignBiometricChallenge(
+                reason: "Authorize '\(canonicalDecision.uppercased())' for \(approval.toolName) (\(approval.approvalId.prefix(12)))"
+            ) { _, _, modality in
+                let tx = MeshProtocolSchemas.buildBiometricAssertionTranscript(
+                    deviceId: deviceId,
+                    approvalId: approval.approvalId,
+                    biometricChallengeNonce: nonce,
+                    payloadSha256: approval.payloadSha256,
+                    decision: canonicalDecision,
+                    timestampMs: timestampMs,
+                    biometricModality: modality
+                )
+                return Data(tx.utf8)
+            }
+            guard signed.provenance.isAllowedForRemoteApprovalRelease else {
+                throw MeshProtocolError.untrustedBiometricKeyProvenance(signed.provenance)
+            }
+            let transcript = MeshProtocolSchemas.buildBiometricAssertionTranscript(
+                deviceId: deviceId,
+                approvalId: approval.approvalId,
+                biometricChallengeNonce: nonce,
+                payloadSha256: approval.payloadSha256,
+                decision: canonicalDecision,
+                timestampMs: timestampMs,
+                biometricModality: signed.modality
+            )
+            guard let pubData = MeshHexCodec.decodeHex(signed.p256PublicKeyX963Hex),
+                  let ckPub = try? P256.Signing.PublicKey(x963Representation: pubData),
+                  let ckSig = try? P256.Signing.ECDSASignature(derRepresentation: signed.signatureDer),
+                  ckPub.isValidSignature(ckSig, for: Data(transcript.utf8))
+            else {
+                throw MeshProtocolError.missingBiometricSignature("P-256 ECDSA-SHA256 self-verification failed.")
+            }
+            var assertionB64: String?
+            let currentKeyId = getEnrolledAppAttestKeyId()
+            if appAttestProvider.isSupported, let currentKeyId, !currentKeyId.isEmpty {
+                let assertionHash = Data(SHA256.hash(data: Data(transcript.utf8)))
+                if let cborAssertion = try? await appAttestProvider.generateAssertion(
+                    keyId: currentKeyId,
+                    clientDataHash: assertionHash
+                ), !cborAssertion.isEmpty {
+                    assertionB64 = cborAssertion.base64EncodedString()
+                }
+            }
+            return BiometricHardwareAssertion(
+                provenance: signed.provenance,
+                biometricModality: signed.modality,
+                p256PublicKeyX963Hex: signed.p256PublicKeyX963Hex,
+                p256PublicKeyDerHex: signed.p256PublicKeyDerHex,
+                signatureDerHex: MeshHexCodec.encodeHex(signed.signatureDer),
+                signatureRawHex: MeshHexCodec.encodeHex(ckSig.rawRepresentation),
+                transcript: transcript,
+                timestampMs: timestampMs,
+                appAttestAssertionB64: assertionB64
+            )
+        }
+
         #if targetEnvironment(simulator)
         throw MeshProtocolError.missingBiometricSignature(
             "iOS Simulator lacks physical Secure Enclave hardware; remote approval signing refused."
         )
         #else
-        let canonicalDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let (context, modality) = try await evaluateBiometricContext(
             reason: "Authorize '\(canonicalDecision.uppercased())' for \(approval.toolName) (\(approval.approvalId.prefix(12)))"
         )
@@ -10147,6 +10866,17 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
         guard exported.cryptoKitKey.isValidSignature(ckSig, for: Data(transcript.utf8)) else {
             throw MeshProtocolError.missingBiometricSignature("P-256 ECDSA-SHA256 self-verification failed.")
         }
+        var assertionB64: String?
+        let currentKeyId = getEnrolledAppAttestKeyId()
+        if appAttestProvider.isSupported, let currentKeyId, !currentKeyId.isEmpty {
+            let assertionHash = Data(SHA256.hash(data: Data(transcript.utf8)))
+            if let cborAssertion = try? await appAttestProvider.generateAssertion(
+                keyId: currentKeyId,
+                clientDataHash: assertionHash
+            ), !cborAssertion.isEmpty {
+                assertionB64 = cborAssertion.base64EncodedString()
+            }
+        }
         return BiometricHardwareAssertion(
             provenance: provenance,
             biometricModality: modality,
@@ -10155,7 +10885,8 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
             signatureDerHex: MeshHexCodec.encodeHex(sigDer),
             signatureRawHex: MeshHexCodec.encodeHex(ckSig.rawRepresentation),
             transcript: transcript,
-            timestampMs: timestampMs
+            timestampMs: timestampMs,
+            appAttestAssertionB64: assertionB64
         )
         #endif
     }
@@ -10245,6 +10976,7 @@ public struct AirGapHttpResponse: Equatable, Sendable {
     public let resolvedIp: String
     public let txBytes: UInt64
     public let rxBytes: UInt64
+    public let tlsPeerCertificateSummary: String?
 
     public init(
         statusCode: Int,
@@ -10252,7 +10984,8 @@ public struct AirGapHttpResponse: Equatable, Sendable {
         body: Data,
         resolvedIp: String,
         txBytes: UInt64,
-        rxBytes: UInt64
+        rxBytes: UInt64,
+        tlsPeerCertificateSummary: String? = nil
     ) {
         self.statusCode = statusCode
         self.headers = headers
@@ -10260,6 +10993,7 @@ public struct AirGapHttpResponse: Equatable, Sendable {
         self.resolvedIp = resolvedIp
         self.txBytes = txBytes
         self.rxBytes = rxBytes
+        self.tlsPeerCertificateSummary = tlsPeerCertificateSummary
     }
 }
 
@@ -10623,10 +11357,14 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         let originalUrl: String
         let expectedTlsHost: String?
         let resolvedIp: String
+        let authorizedCanonicalIps: Set<String>
         let method: String
         let txBytes: UInt64
         let maxBytes: Int
         let recordOutcomeOnCompletion: Bool
+        var measuredRemoteIp: String?
+        var tlsPeerCertificateSummary: String?
+        var peerIpViolation: AirGapNetworkError?
         var buffer = Data()
         var httpResponse: HTTPURLResponse?
         var exceededCap = false
@@ -10640,6 +11378,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             originalUrl: String,
             expectedTlsHost: String?,
             resolvedIp: String,
+            authorizedCanonicalIps: Set<String>,
             method: String,
             txBytes: UInt64,
             maxBytes: Int,
@@ -10651,6 +11390,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             self.originalUrl = originalUrl
             self.expectedTlsHost = expectedTlsHost
             self.resolvedIp = resolvedIp
+            self.authorizedCanonicalIps = authorizedCanonicalIps
             self.method = method
             self.txBytes = txBytes
             self.maxBytes = maxBytes
@@ -10670,8 +11410,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         private var fileDescriptor: Int32 = -1
         var currentHost: String
         var resolvedIp: String?
+        var allowedCanonicalIpsByHost: [String: Set<String>]
+        var measuredRemoteIp: String?
+        var tlsPeerCertificateSummary: String?
         var redirectCount: Int = 0
         var txBytes: UInt64
+        var recordedTxBytes: UInt64
         var rxBytes: UInt64 = 0
         var expectedResponseBytes: Int64 = -1
         var httpResponse: HTTPURLResponse?
@@ -10686,10 +11430,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             url: String,
             currentHost: String,
             resolvedIp: String?,
+            allowedCanonicalIpsByHost: [String: Set<String>],
             expectedSizeBytes: UInt64?,
             partFileURL: URL,
             fileDescriptor: Int32,
             initialTxBytes: UInt64,
+            recordedTxBytes: UInt64,
             callbacks: DownloadCallbacks
         ) {
             self.trackingId = trackingId
@@ -10697,10 +11443,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             self.url = url
             self.currentHost = currentHost
             self.resolvedIp = resolvedIp
+            self.allowedCanonicalIpsByHost = allowedCanonicalIpsByHost
             self.expectedSizeBytes = expectedSizeBytes
             self.partFileURL = partFileURL
             self.fileDescriptor = fileDescriptor
             self.txBytes = initialTxBytes
+            self.recordedTxBytes = recordedTxBytes
             self.callbacks = callbacks
         }
 
@@ -11179,11 +11927,102 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         return false
     }
 
+    /// Canonicalizes an IPv4 or IPv6 numeric literal (normalizing IPv4-mapped IPv6 `::ffff:a.b.c.d` to `a.b.c.d`).
+    public static func canonicalizeIpAddress(_ raw: String) -> String? {
+        let unbracketed = stripIpv6Brackets(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let withoutZone = unbracketed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? unbracketed
+        guard !withoutZone.isEmpty else { return nil }
+
+        var v4 = Darwin.in_addr()
+        if withoutZone.withCString({ Darwin.inet_pton(AF_INET, $0, &v4) }) == 1 {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &v4, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            return String(cString: buf).lowercased()
+        }
+
+        var v6 = Darwin.in6_addr()
+        if withoutZone.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes: [UInt8] = withUnsafeBytes(of: &v6) { Array($0) }
+            if bytes.count == 16 && bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+                return "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &v6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            return String(cString: buf).lowercased()
+        }
+        return nil
+    }
+
+    /// Extracts a deterministic leaf peer certificate subject + SPKI/cert SHA-256 summary from an evaluated `SecTrust`.
+    public static func summarizeTlsPeerTrust(_ serverTrust: SecTrust) -> String? {
+        guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+              let leaf = chain.first
+        else {
+            return nil
+        }
+        let subject = (SecCertificateCopySubjectSummary(leaf) as String?) ?? "unknown"
+        if let pubKey = SecCertificateCopyKey(leaf),
+           let keyData = SecKeyCopyExternalRepresentation(pubKey, nil) as Data?
+        {
+            let spkiSha = SHA256.hash(data: keyData).map { String(format: "%02x", $0) }.joined()
+            return "subject=\(subject);pubkey_sha256=\(spkiSha)"
+        }
+        let certData = SecCertificateCopyData(leaf) as Data
+        let certSha = SHA256.hash(data: certData).map { String(format: "%02x", $0) }.joined()
+        return "subject=\(subject);cert_sha256=\(certSha)"
+    }
+
+    /// Validates an OS-reported connected peer `remoteAddress` from `URLSessionTaskTransactionMetrics` (`P1 #5` & `P1 #8`).
+    /// - Custom `URLProtocol` test mocks report `isRealSocketTransaction == false` and `remoteAddress == nil`, returning `.success(nil)`.
+    /// - Real TCP/TLS socket transactions require a non-empty `remoteAddress` inside the boundary AND matching `authorizedCanonicalIps`.
+    public static func validateConnectedPeerIp(
+        remoteAddress: String?,
+        isRealSocketTransaction: Bool,
+        authorizedCanonicalIps: Set<String>,
+        requireMeshBoundary: Bool,
+        host: String
+    ) -> Result<String?, AirGapNetworkError> {
+        let trimmed = remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            if isRealSocketTransaction {
+                return .failure(.disallowedResolvedIp(host: host, ip: "missing_remote_address"))
+            }
+            return .success(nil)
+        }
+        guard let canonical = canonicalizeIpAddress(trimmed) else {
+            return .failure(.disallowedResolvedIp(host: host, ip: trimmed))
+        }
+        if requireMeshBoundary {
+            guard isAllowedMeshIp(canonical) else {
+                return .failure(.disallowedResolvedIp(host: host, ip: canonical))
+            }
+        } else {
+            guard HuggingFaceRedirectValidator.isGloballyRoutablePublicIp(canonical) else {
+                return .failure(.disallowedResolvedIp(host: host, ip: canonical))
+            }
+        }
+        if !authorizedCanonicalIps.isEmpty && !authorizedCanonicalIps.contains(canonical) {
+            return .failure(.disallowedResolvedIp(host: host, ip: canonical))
+        }
+        return .success(canonical)
+    }
+
     /// Validates URL authority, resolves via `dnsResolver`, and verifies EVERY resolved IP passes `isAllowedMeshIp`.
     /// - For cleartext `http://`, rewrites `pinnedUrl` to the verified literal IP with `Host` header preserved.
     /// - For TLS `https://`, NEVER rewrites `https://<hostname>/...` `URL.host` to a raw IP literal (`P1 #5`),
     ///   preserving canonical hostname in `pinnedUrl` for proper TLS SNI and X.509 `ServerTrust` hostname verification!
     public func resolveAndPinMeshUrl(_ url: URL) throws -> (pinnedUrl: URL, hostHeader: String, resolvedIp: String) {
+        let full = try resolveAndPinMeshUrlWithAuthorizedIps(url)
+        return (pinnedUrl: full.pinnedUrl, hostHeader: full.hostHeader, resolvedIp: full.resolvedIp)
+    }
+
+    private func resolveAndPinMeshUrlWithAuthorizedIps(
+        _ url: URL
+    ) throws -> (pinnedUrl: URL, hostHeader: String, resolvedIp: String, authorizedCanonicalIps: Set<String>) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
@@ -11234,10 +12073,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         guard !resolvedIps.isEmpty else {
             throw AirGapNetworkError.dnsResolutionFailed(host: cleanHost, detail: "No addresses resolved")
         }
+        var canonicalSet: Set<String> = []
         for ip in resolvedIps {
-            guard Self.isAllowedMeshIp(ip) else {
+            guard Self.isAllowedMeshIp(ip), let canonical = Self.canonicalizeIpAddress(ip) else {
                 throw AirGapNetworkError.disallowedResolvedIp(host: cleanHost, ip: ip)
             }
+            canonicalSet.insert(canonical)
         }
 
         let primaryIp = Self.stripIpv6Brackets(resolvedIps[0])
@@ -11250,7 +12091,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             guard let httpsUrl = httpsPinned.url else {
                 throw AirGapNetworkError.invalidUrl(url.absoluteString)
             }
-            return (pinnedUrl: httpsUrl, hostHeader: hostHeader, resolvedIp: cleanIpNoZone)
+            return (
+                pinnedUrl: httpsUrl,
+                hostHeader: hostHeader,
+                resolvedIp: cleanIpNoZone,
+                authorizedCanonicalIps: canonicalSet
+            )
         }
 
         var pinned = components
@@ -11258,7 +12104,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         guard let pinnedUrl = pinned.url else {
             throw AirGapNetworkError.invalidUrl(url.absoluteString)
         }
-        return (pinnedUrl: pinnedUrl, hostHeader: hostHeader, resolvedIp: cleanIpNoZone)
+        return (
+            pinnedUrl: pinnedUrl,
+            hostHeader: hostHeader,
+            resolvedIp: cleanIpNoZone,
+            authorizedCanonicalIps: canonicalSet
+        )
     }
 
     // MARK: - Mesh Request Execution (<= 1 MiB Cap, 0 Redirects, Single-Source Accounting)
@@ -11278,9 +12129,9 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             throw AirGapNetworkError.hardLockEngaged
         }
 
-        let pinned: (pinnedUrl: URL, hostHeader: String, resolvedIp: String)
+        let pinned: (pinnedUrl: URL, hostHeader: String, resolvedIp: String, authorizedCanonicalIps: Set<String>)
         do {
-            pinned = try resolveAndPinMeshUrl(url)
+            pinned = try resolveAndPinMeshUrlWithAuthorizedIps(url)
         } catch {
             recordBlocked(purpose: purpose, url: url.absoluteString, method: method, reason: error.localizedDescription, hardLocked: false)
             throw error
@@ -11325,6 +12176,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
                 originalUrl: url.absoluteString,
                 expectedTlsHost: expectedTlsHost,
                 resolvedIp: pinned.resolvedIp,
+                authorizedCanonicalIps: pinned.authorizedCanonicalIps,
                 method: method,
                 txBytes: txBytes,
                 maxBytes: max(1, min(maxResponseBytes, Self.maxMeshResponseBytes)),
@@ -11455,19 +12307,39 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         let trackingId = nextTrackingId
         nextTrackingId += 1
         activeTasks[trackingId] = task
+        let hop0CanonicalIps = Set(hop0Ips.compactMap { Self.canonicalizeIpAddress($0) })
         downloadContextsByTaskId[task.taskIdentifier] = DownloadTaskContext(
             trackingId: trackingId,
             modelId: modelId,
             url: url.absoluteString,
             currentHost: initialHost,
             resolvedIp: hop0Ips.first,
+            allowedCanonicalIpsByHost: [initialHost: hop0CanonicalIps],
             expectedSizeBytes: (expectedSizeBytes ?? 0) > 0 ? expectedSizeBytes : nil,
             partFileURL: targetPartURL,
             fileDescriptor: partFd,
             initialTxBytes: initialTxBytes,
+            recordedTxBytes: initialTxBytes,
             callbacks: callbacks
         )
         stateLock.unlock()
+
+        // P1 #5 & P1 #8: Persist model-download HTTP request TX immediately into PrivacyLedger
+        // (`txAccountingBasis = "estimated_headers_measured_body"`).
+        emitOutcome(
+            NetworkSocketOutcome(
+                purpose: "verified_model_download",
+                url: url.absoluteString,
+                resolvedIp: hop0Ips.first,
+                method: "GET",
+                txBytes: initialTxBytes,
+                rxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                blocked: false,
+                hardLocked: false,
+                unlockVerifiedDownloadWindow: true
+            )
+        )
 
         task.resume()
         return task
@@ -11498,7 +12370,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         )
     }
 
-    public func emitOutcome(_ outcome: NetworkSocketOutcome) {
+    @discardableResult
+    public func emitOutcomeChecked(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? {
         stateLock.lock()
         let client = nativeClientBox
         let sink = outcomeSink
@@ -11514,8 +12387,13 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         }
         stateLock.unlock()
 
-        _ = try? client?.recordNetworkOutcome(outcome)
+        let ledger = try client?.recordNetworkOutcome(outcome)
         sink?(outcome)
+        return ledger
+    }
+
+    public func emitOutcome(_ outcome: NetworkSocketOutcome) {
+        _ = try? emitOutcomeChecked(outcome)
     }
 }
 
@@ -11561,9 +12439,80 @@ extension AirGapNetworkController: URLSessionDataDelegate {
         SecTrustSetPolicies(serverTrust, sslPolicy)
         var trustErr: CFError?
         if SecTrustEvaluateWithError(serverTrust, &trustErr) {
+            let certSummary = Self.summarizeTlsPeerTrust(serverTrust)
+            stateLock.lock()
+            meshContextsByTaskId[task.taskIdentifier]?.tlsPeerCertificateSummary = certSummary
+            downloadContextsByTaskId[task.taskIdentifier]?.tlsPeerCertificateSummary = certSummary
+            stateLock.unlock()
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        stateLock.lock()
+        let meshCtx = meshContextsByTaskId[task.taskIdentifier]
+        let dlCtx = downloadContextsByTaskId[task.taskIdentifier]
+        stateLock.unlock()
+
+        for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
+            let isRealSocket = (tx.remoteAddress != nil)
+                || (tx.connectEndDate != nil)
+                || (tx.localAddress != nil)
+                || (tx.remotePort != nil)
+            if let meshCtx {
+                let host = tx.request.url?.host?.lowercased() ?? meshCtx.expectedTlsHost ?? meshCtx.originalUrl
+                switch Self.validateConnectedPeerIp(
+                    remoteAddress: tx.remoteAddress,
+                    isRealSocketTransaction: isRealSocket,
+                    authorizedCanonicalIps: meshCtx.authorizedCanonicalIps,
+                    requireMeshBoundary: true,
+                    host: host
+                ) {
+                case .success(let measured):
+                    if let measured {
+                        stateLock.lock()
+                        meshCtx.measuredRemoteIp = measured
+                        stateLock.unlock()
+                    }
+                case .failure(let err):
+                    stateLock.lock()
+                    if meshCtx.peerIpViolation == nil {
+                        meshCtx.peerIpViolation = err
+                        blockedRequests += 1
+                    }
+                    stateLock.unlock()
+                }
+            } else if let dlCtx {
+                stateLock.lock()
+                let txHost = (tx.request.url?.host ?? dlCtx.currentHost).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let allowedForHost = dlCtx.allowedCanonicalIpsByHost[txHost] ?? Set()
+                stateLock.unlock()
+                switch Self.validateConnectedPeerIp(
+                    remoteAddress: tx.remoteAddress,
+                    isRealSocketTransaction: isRealSocket,
+                    authorizedCanonicalIps: allowedForHost,
+                    requireMeshBoundary: false,
+                    host: txHost
+                ) {
+                case .success(let measured):
+                    if let measured {
+                        stateLock.lock()
+                        dlCtx.measuredRemoteIp = measured
+                        stateLock.unlock()
+                    }
+                case .failure(let err):
+                    stateLock.lock()
+                    blockedRequests += 1
+                    stateLock.unlock()
+                    dlCtx.abortAndUnlinkPartFile(error: err)
+                }
+            }
         }
     }
 
@@ -11608,10 +12557,30 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     return
                 }
                 dlCtx.redirectCount = validated.nextHopCount
-                dlCtx.currentHost = validated.sanitizedRequest.url?.host?.lowercased() ?? dlCtx.currentHost
+                let nextHost = validated.sanitizedRequest.url?.host?.lowercased() ?? dlCtx.currentHost
+                dlCtx.currentHost = nextHost
                 dlCtx.resolvedIp = validated.resolvedIps.first ?? dlCtx.resolvedIp
+                let hopCanonicalIps = Set(validated.resolvedIps.compactMap { Self.canonicalizeIpAddress($0) })
+                dlCtx.allowedCanonicalIpsByHost[nextHost, default: []].formUnion(hopCanonicalIps)
                 dlCtx.txBytes += hopTxBytes
+                dlCtx.recordedTxBytes += hopTxBytes
+                let catalogUrl = dlCtx.url
+                let hopIp = validated.resolvedIps.first
                 stateLock.unlock()
+                emitOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "verified_model_download",
+                        url: catalogUrl,
+                        resolvedIp: hopIp,
+                        method: "GET",
+                        txBytes: hopTxBytes,
+                        rxBytes: 0,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true
+                    )
+                )
                 completionHandler(validated.sanitizedRequest)
             } catch let netErr as AirGapNetworkError {
                 stateLock.lock()
@@ -11816,23 +12785,51 @@ extension AirGapNetworkController: URLSessionDataDelegate {
             m.continuation = nil
             let rxBytes = UInt64(m.buffer.count)
             let statusCode = m.httpResponse?.statusCode ?? (task.response as? HTTPURLResponse)?.statusCode
+            let effectiveIp = m.measuredRemoteIp ?? m.resolvedIp
 
             if m.cancelledByHardLock || lockedNow {
                 emitOutcome(
                     NetworkSocketOutcome(
                         purpose: m.purpose,
                         url: m.originalUrl,
-                        resolvedIp: m.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: m.method,
                         statusCode: statusCode,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
                         blocked: true,
                         blockReason: "cancelled_by_hard_lock",
-                        hardLocked: true
+                        hardLocked: true,
+                        tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
                     )
                 )
                 cont?.resume(throwing: AirGapNetworkError.cancelledByHardLock)
+                return
+            }
+
+            if let violation = m.peerIpViolation {
+                let reason: String
+                if case .disallowedResolvedIp(let host, let ip) = violation {
+                    reason = "dns_rebind_blocked_connected_peer_\(host)_\(ip)"
+                } else {
+                    reason = violation.localizedDescription
+                }
+                emitOutcome(
+                    NetworkSocketOutcome(
+                        purpose: m.purpose,
+                        url: m.originalUrl,
+                        resolvedIp: effectiveIp,
+                        method: m.method,
+                        statusCode: statusCode,
+                        txBytes: m.txBytes,
+                        rxBytes: rxBytes,
+                        blocked: true,
+                        blockReason: reason,
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
+                    )
+                )
+                cont?.resume(throwing: violation)
                 return
             }
 
@@ -11842,14 +12839,15 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: m.purpose,
                         url: m.originalUrl,
-                        resolvedIp: m.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: m.method,
                         statusCode: code,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
                         blocked: true,
                         blockReason: "redirect_blocked_\(code)",
-                        hardLocked: false
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
                     )
                 )
                 cont?.resume(throwing: AirGapNetworkError.redirectBlocked(statusCode: code))
@@ -11861,14 +12859,15 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: m.purpose,
                         url: m.originalUrl,
-                        resolvedIp: m.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: m.method,
                         statusCode: statusCode,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
                         blocked: true,
                         blockReason: "response_exceeded_1mib_cap",
-                        hardLocked: false
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
                     )
                 )
                 cont?.resume(throwing: AirGapNetworkError.responseTooLarge(maxBytes: m.maxBytes))
@@ -11880,14 +12879,15 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: m.purpose,
                         url: m.originalUrl,
-                        resolvedIp: m.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: m.method,
                         statusCode: statusCode,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
                         blocked: false,
                         blockReason: error.localizedDescription,
-                        hardLocked: false
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
                     )
                 )
                 cont?.resume(throwing: AirGapNetworkError.transportFailed(error.localizedDescription))
@@ -11906,13 +12906,14 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: m.purpose,
                         url: m.originalUrl,
-                        resolvedIp: m.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: m.method,
                         statusCode: code,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
                         blocked: false,
-                        hardLocked: false
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
                     )
                 )
             }
@@ -11921,30 +12922,35 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     statusCode: code,
                     headers: responseHeaders,
                     body: m.buffer,
-                    resolvedIp: m.resolvedIp,
+                    resolvedIp: effectiveIp,
                     txBytes: m.txBytes,
-                    rxBytes: rxBytes
+                    rxBytes: rxBytes,
+                    tlsPeerCertificateSummary: m.tlsPeerCertificateSummary
                 )
             )
         }
 
         if let d = dlCtx {
             let statusCode = d.httpResponse?.statusCode ?? (task.response as? HTTPURLResponse)?.statusCode
+            let effectiveIp = d.measuredRemoteIp ?? d.resolvedIp
+            let remainingTx = d.txBytes >= d.recordedTxBytes ? (d.txBytes - d.recordedTxBytes) : 0
             if d.cancelledByHardLock || lockedNow {
                 d.abortAndUnlinkPartFile(error: .cancelledByHardLock)
                 emitOutcome(
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: statusCode,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
                         blockReason: "cancelled_by_hard_lock",
-                        hardLocked: true
+                        hardLocked: true,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(AirGapNetworkError.cancelledByHardLock, nil, true)
@@ -11971,15 +12977,17 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: d.redirectBlockedCode ?? statusCode,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
                         blockReason: reasonCode,
-                        hardLocked: false
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(overrideErr, nil, false)
@@ -11993,15 +13001,17 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: statusCode,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
                         blockReason: "redirect_blocked_\(statusCode)",
-                        hardLocked: false
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(err, nil, false)
@@ -12016,15 +13026,17 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: statusCode,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: false,
                         blockReason: error.localizedDescription,
-                        hardLocked: false
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(error, resume, false)
@@ -12038,15 +13050,17 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: statusCode,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
                         blockReason: "http_status_\(statusCode)",
-                        hardLocked: false
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(err, nil, false)
@@ -12063,15 +13077,17 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: statusCode ?? 200,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
                         blockReason: "size_mismatch_expected_\(pinnedExpected)_actual_\(d.rxBytes)",
-                        hardLocked: false
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(mismatch, nil, false)
@@ -12086,15 +13102,17 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                     NetworkSocketOutcome(
                         purpose: "verified_model_download",
                         url: d.url,
-                        resolvedIp: d.resolvedIp,
+                        resolvedIp: effectiveIp,
                         method: "GET",
                         statusCode: statusCode ?? 200,
-                        txBytes: d.txBytes,
+                        txBytes: remainingTx,
                         rxBytes: d.rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: false,
                         blockReason: error.localizedDescription,
-                        hardLocked: false
+                        hardLocked: false,
+                        unlockVerifiedDownloadWindow: true,
+                        tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                     )
                 )
                 d.callbacks.onCompleteError(error, nil, false)
@@ -12105,14 +13123,16 @@ extension AirGapNetworkController: URLSessionDataDelegate {
                 NetworkSocketOutcome(
                     purpose: "verified_model_download",
                     url: d.url,
-                    resolvedIp: d.resolvedIp,
+                    resolvedIp: effectiveIp,
                     method: "GET",
                     statusCode: statusCode ?? 200,
-                    txBytes: d.txBytes,
+                    txBytes: remainingTx,
                     rxBytes: d.rxBytes,
                     txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                     blocked: false,
-                    hardLocked: false
+                    hardLocked: false,
+                    unlockVerifiedDownloadWindow: true,
+                    tlsPeerCertificateSummary: d.tlsPeerCertificateSummary
                 )
             )
             d.deliveredFile = true
@@ -12138,6 +13158,9 @@ public actor SubstrateBackgroundExecutor {
 private enum DynamicMobileCAbi {
     static var voiceCommandV2: SelfwareDynamicFfiSymbols.VoiceCommandV2Fn? {
         SelfwareDynamicFfiSymbols.voiceCommandV2
+    }
+    static var voiceCommandWithContextV2: SelfwareDynamicFfiSymbols.VoiceCommandWithContextV2Fn? {
+        SelfwareDynamicFfiSymbols.voiceCommandWithContextV2
     }
     static var buildOrEditMicroAppV2: SelfwareDynamicFfiSymbols.BuildOrEditMicroAppV2Fn? {
         SelfwareDynamicFfiSymbols.buildOrEditMicroAppV2
@@ -12261,7 +13284,9 @@ public struct QrPinnedMeshSession: Codable, Equatable, Sendable {
 /// C function-pointer reference table (`retainedStaticSymbolTable`) so static linkers (`ld64` / `-dead_strip`)
 /// never strip any `dlsym`-resolved `sw_mobile_*` export from the Mach-O image.
 public enum SelfwareDynamicFfiSymbols {
-    public typealias TokenCallbackV2Fn = @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Bool
+    /// Matches `typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);`
+    /// (`1` = continue, `0` = cancel, `< 0` = error).
+    public typealias TokenCallbackV2Fn = @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32
     public typealias CancelActiveFn = @convention(c) (OpaquePointer?) -> Bool
     public typealias NotifyLifecycleUrgentFn = @convention(c) (OpaquePointer?, UInt8, UInt8) -> Bool
     public typealias CancelOperationFn = @convention(c) (OpaquePointer?, UInt64) -> Int32
@@ -12458,14 +13483,20 @@ private final class TokenCallbackBox: @unchecked Sendable {
     private let stateLock = NSLock()
     private let handler: (String) -> Bool
     private let isExternallyCancelled: () -> Bool
+    private let onEnterCallback: () -> Void
+    private let onLeaveCallback: () -> Void
     private var _cancelled: Bool = false
 
     init(
         handler: @escaping (String) -> Bool,
-        isExternallyCancelled: @escaping () -> Bool = { false }
+        isExternallyCancelled: @escaping () -> Bool = { false },
+        onEnterCallback: @escaping () -> Void = {},
+        onLeaveCallback: @escaping () -> Void = {}
     ) {
         self.handler = handler
         self.isExternallyCancelled = isExternallyCancelled
+        self.onEnterCallback = onEnterCallback
+        self.onLeaveCallback = onLeaveCallback
     }
 
     var isCancelled: Bool {
@@ -12482,16 +13513,23 @@ private final class TokenCallbackBox: @unchecked Sendable {
 
     /// Invokes `handler(token)` and returns `true` = continue, `false` = cancel.
     func invoke(_ token: String) -> Bool {
+        invokeV2(token) > 0
+    }
+
+    /// Invokes `handler(token)` and returns `1` = continue, `0` = cancel, `< 0` = error (`P1 #6`).
+    func invokeV2(_ token: String) -> Int32 {
         if isCancelled || isExternallyCancelled() {
             markCancelled()
-            return false
+            return 0
         }
+        onEnterCallback()
+        defer { onLeaveCallback() }
         let shouldContinue = handler(token)
         if !shouldContinue || isExternallyCancelled() {
             markCancelled()
-            return false
+            return 0
         }
-        return !isCancelled
+        return isCancelled ? 0 : 1
     }
 }
 
@@ -12505,16 +13543,17 @@ private func selfwareOnTokenTrampoline(
     _ = box.invoke(String(cString: tokenUtf8))
 }
 
-/// Matches `typedef bool (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);` (`true` = continue, `false` = cancel).
+/// Matches `typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);`
+/// (`1` = continue, `0` = cancel, `< 0` = error).
 private func selfwareOnTokenTrampolineV2(
     tokenUtf8: UnsafePointer<CChar>?,
     userData: UnsafeMutableRawPointer?
-) -> Bool {
-    guard let userData else { return false }
+) -> Int32 {
+    guard let userData else { return -1 }
     let box = Unmanaged<TokenCallbackBox>.fromOpaque(userData).takeUnretainedValue()
-    if box.isCancelled { return false }
-    guard let tokenUtf8 else { return true }
-    return box.invoke(String(cString: tokenUtf8))
+    if box.isCancelled { return 0 }
+    guard let tokenUtf8 else { return 1 }
+    return box.invokeV2(String(cString: tokenUtf8))
 }
 
 // MARK: - Substrate Client Protocol & Safe C-ABI Wrapper
@@ -12525,6 +13564,7 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
     var measuredKeychainAccessibleClass: String? { get }
     var measuredBackupExcluded: Bool? { get }
     var measuredFallbackFileModeOctal: Int? { get }
+    var currentRuntimeOpGeneration: UInt64 { get }
     func probeDevice() throws -> DeviceProbeReport
     func loadModels(modelsDir: URL) throws -> LoadedModelsReport
     func voiceCommand(
@@ -12622,6 +13662,7 @@ public extension SelfwareSubstrateManaging {
     var measuredKeychainAccessibleClass: String? { nil }
     var measuredBackupExcluded: Bool? { nil }
     var measuredFallbackFileModeOctal: Int? { nil }
+    var currentRuntimeOpGeneration: UInt64 { 1 }
 
     func voiceCommandWithContext(
         transcript: String,
@@ -12688,8 +13729,21 @@ public extension SelfwareSubstrateManaging {
 
     func cancelOperation(_ operationId: UInt64 = 0) -> Int32 {
         _ = operationId
-        return 0
+        return -1
     }
+
+    @discardableResult
+    func cancelOperationChecked(_ operationId: UInt64 = 0) throws -> Int32 {
+        let rc = cancelOperation(operationId)
+        guard rc >= 0 else {
+            throw SelfwareCoreError.cancellationUnavailable(
+                "Native sw_mobile_cancel_operation is unavailable or client handle is closed."
+            )
+        }
+        return rc
+    }
+
+    func close() {}
 
     func jepaSuggestNextSteps(
         transcript: String,
@@ -12864,6 +13918,14 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     private var activeCallbacks: [UInt64: TokenCallbackBox] = [:]
     private var nextCallbackToken: UInt64 = 1
 
+    /// Tracks reentrant streaming callback depth (`activeCallbackDepth`), in-flight FFI calls (`inFlightFfiCallCount`),
+    /// and deferred teardown (`closingDeferred`) so `close()` / `destroy()` inside a token callback never deadlocks or UAFs (`P1 #8`).
+    private let lifecycleLock = NSLock()
+    private var activeCallbackDepth: Int = 0
+    private var inFlightFfiCallCount: Int = 0
+    private var closingDeferred: Bool = false
+    private var isClosed: Bool = false
+
     private var handle: OpaquePointer?
     private let decoder = JSONDecoder()
     private let keychain: SelfwareKeychainVaultKey
@@ -12871,6 +13933,62 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     private var loadedModelsDirectory: URL?
     private var activePersonaId: PersonaId?
     private var qrPinnedSession: QrPinnedMeshSession?
+    private let opGenLock = NSLock()
+    private var observedRuntimeOpGeneration: UInt64 = 1
+    private var needsOpGenerationRefresh: Bool = false
+
+    public var currentRuntimeOpGeneration: UInt64 {
+        opGenLock.lock()
+        let needsRefresh = needsOpGenerationRefresh
+        let cached = max(1, observedRuntimeOpGeneration)
+        opGenLock.unlock()
+        if needsRefresh {
+            _ = try? probeDevice()
+            opGenLock.lock()
+            let refreshed = max(1, observedRuntimeOpGeneration)
+            opGenLock.unlock()
+            return refreshed
+        }
+        return cached
+    }
+
+    private func recordRuntimeOpGenerationIfPresent(in json: String) {
+        guard json.contains("\"op_generation\""),
+              let data = json.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return
+        }
+        let parsed: UInt64?
+        if let u = obj["op_generation"] as? UInt64 {
+            parsed = u
+        } else if let i = obj["op_generation"] as? Int, i > 0 {
+            parsed = UInt64(i)
+        } else if let n = obj["op_generation"] as? NSNumber, n.uint64Value > 0 {
+            parsed = n.uint64Value
+        } else {
+            parsed = nil
+        }
+        if let gen = parsed, gen >= 1 {
+            opGenLock.lock()
+            observedRuntimeOpGeneration = gen
+            needsOpGenerationRefresh = false
+            opGenLock.unlock()
+        }
+    }
+
+    private func markRuntimeOpGenerationNeedsRefresh() {
+        opGenLock.lock()
+        needsOpGenerationRefresh = true
+        opGenLock.unlock()
+    }
+
+    private func resetRuntimeOpGenerationForFreshHandle() {
+        opGenLock.lock()
+        observedRuntimeOpGeneration = 1
+        needsOpGenerationRefresh = false
+        opGenLock.unlock()
+    }
 
     public var currentQrPinnedSession: QrPinnedMeshSession? {
         lock.lock()
@@ -12916,9 +14034,10 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         handle: OpaquePointer,
         backedByKeychain: Bool,
         provenance: VaultKeyProvenance,
-        details: VaultKeyLoadProvenance
+        details: VaultKeyLoadProvenance,
+        vaultDirBackupExcluded: Bool
     ) {
-        try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: vaultDirectory)
+        let vaultDirBackupExcluded = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: vaultDirectory)
 
         let serialized = try keychain.loadOrCreateKey32Serialized(in: vaultDirectory)
         var vaultKey = serialized.key
@@ -12947,7 +14066,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         guard let createdHandle else {
             throw SelfwareCoreError.initializationFailed
         }
-        return (createdHandle, backedByKeychain, serialized.provenance, serialized.details)
+        return (createdHandle, backedByKeychain, serialized.provenance, serialized.details, vaultDirBackupExcluded)
     }
 
     public init(
@@ -12958,7 +14077,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         maxContext: UInt32 = 4096,
         kvPrecision: KvPrecision = .rotatedQ4_0
     ) throws {
-        try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+        let modelsDirExcluded = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
         let provisioned = try Self.provisionKeyAndCreateHandle(
             vaultDirectory: vaultDirectory,
             keychain: keychain,
@@ -12975,7 +14094,8 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         self.vaultKeyProvenance = provisioned.details.keyOrigin
         self.vaultKeyStorageProvenance = provisioned.provenance
         self.measuredKeychainAccessibleClass = provisioned.details.measuredKeychainAccessibleClass
-        self.measuredBackupExcluded = provisioned.details.measuredBackupExcluded
+        let keyFileExcluded = provisioned.details.measuredBackupExcluded ?? true
+        self.measuredBackupExcluded = keyFileExcluded && modelsDirExcluded && provisioned.vaultDirBackupExcluded
         self.measuredFallbackFileModeOctal = provisioned.details.measuredFallbackFileModeOctal
         self.handle = provisioned.handle
         self.urgentHandlePtr = provisioned.handle
@@ -12983,7 +14103,31 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     }
 
     deinit {
-        destroy()
+        close()
+    }
+
+    public var isClosingDeferred: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return closingDeferred
+    }
+
+    public var isHandleClosed: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return isClosed
+    }
+
+    public var currentActiveCallbackDepth: Int {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return activeCallbackDepth
+    }
+
+    public var currentInFlightFfiCallCount: Int {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return inFlightFfiCallCount
     }
 
     private func swapAndDrainUrgentHandle(_ nextHandle: OpaquePointer?) {
@@ -13003,18 +14147,123 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return urgentCancelEpoch
     }
 
-    public func destroy() {
+    private func enterCallbackScope() {
+        lifecycleLock.lock()
+        activeCallbackDepth += 1
+        lifecycleLock.unlock()
+    }
+
+    private func leaveCallbackScope() {
+        var shouldFinalizeNow = false
+        lifecycleLock.lock()
+        activeCallbackDepth = max(0, activeCallbackDepth - 1)
+        if closingDeferred && !isClosed && activeCallbackDepth == 0 && inFlightFfiCallCount == 0 {
+            closingDeferred = false
+            isClosed = true
+            shouldFinalizeNow = true
+        }
+        lifecycleLock.unlock()
+
+        if shouldFinalizeNow {
+            finalizeHandleDestruction()
+        }
+    }
+
+    private func enterFfiScope(ensureActiveVaultForWrite: Bool) throws -> (handle: OpaquePointer, wasWiped: Bool) {
+        lifecycleLock.lock()
+        if isClosed || closingDeferred {
+            lifecycleLock.unlock()
+            throw SelfwareCoreError.handleDestroyed
+        }
+        inFlightFfiCallCount += 1
+        lifecycleLock.unlock()
+
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            let wasWiped = isVaultWiped
+            if ensureActiveVaultForWrite {
+                let active = try ensureActiveVaultHandleForWriteLocked()
+                return (active, wasWiped)
+            } else {
+                guard let existing = handle else {
+                    throw SelfwareCoreError.handleDestroyed
+                }
+                return (existing, wasWiped)
+            }
+        } catch {
+            leaveFfiScope()
+            throw error
+        }
+    }
+
+    private func leaveFfiScope() {
+        var shouldFinalizeNow = false
+        lifecycleLock.lock()
+        inFlightFfiCallCount = max(0, inFlightFfiCallCount - 1)
+        if closingDeferred && !isClosed && activeCallbackDepth == 0 && inFlightFfiCallCount == 0 {
+            closingDeferred = false
+            isClosed = true
+            shouldFinalizeNow = true
+        }
+        lifecycleLock.unlock()
+
+        if shouldFinalizeNow {
+            finalizeHandleDestruction()
+        }
+    }
+
+    private func finalizeHandleDestruction() {
+        lock.lock()
+        let active = handle
+        handle = nil
+        qrPinnedSession = nil
+        lock.unlock()
+
+        swapAndDrainUrgentHandle(nil)
+        if let active {
+            sw_mobile_destroy(active)
+        }
+    }
+
+    /// Reentrant-safe teardown (`P1 #8`):
+    /// If invoked from inside an active streaming token callback (`activeCallbackDepth > 0`) or while
+    /// another thread is inside an FFI call (`inFlightFfiCallCount > 0`), signals lock-free
+    /// `sw_mobile_cancel_operation(h, 0)`, sets `closingDeferred = true`, and defers `sw_mobile_destroy(h)`
+    /// until the outermost callback / FFI scope exits so teardown never deadlocks or frees under an active callback.
+    public func close() {
         AirGapTransferPolicyController.shared.unregisterNativeClient(self)
-        cancelAllActiveTokenCallbacks()
+        cancelAllActiveTokenCallbacks(matching: 0)
         _ = cancelOperation(0)
         _ = cancelActiveOperation()
-        lock.lock()
-        defer { lock.unlock() }
-        if let active = handle {
-            swapAndDrainUrgentHandle(nil)
-            sw_mobile_destroy(active)
-            handle = nil
+
+        var shouldDestroyImmediately = false
+        lifecycleLock.lock()
+        if isClosed {
+            lifecycleLock.unlock()
+            return
         }
+        if activeCallbackDepth > 0 || inFlightFfiCallCount > 0 {
+            closingDeferred = true
+            lifecycleLock.unlock()
+            // Prevent any new urgent calls from starting while deferred teardown drains.
+            urgentGateLock.lock()
+            urgentHandlePtr = nil
+            urgentGateLock.unlock()
+            return
+        }
+        isClosed = true
+        closingDeferred = false
+        shouldDestroyImmediately = true
+        lifecycleLock.unlock()
+
+        if shouldDestroyImmediately {
+            finalizeHandleDestruction()
+        }
+    }
+
+    public func destroy() {
+        close()
     }
 
     private func registerTokenCallbackBox(_ box: TokenCallbackBox) -> UInt64 {
@@ -13052,6 +14301,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     @discardableResult
     public func cancelOperation(_ operationId: UInt64 = 0) -> Int32 {
         cancelAllActiveTokenCallbacks(matching: operationId)
+        if operationId == 0 {
+            markRuntimeOpGenerationNeedsRefresh()
+        }
         urgentGateLock.lock()
         urgentCancelEpoch &+= 1
         guard let rawHandle = urgentHandlePtr else {
@@ -13070,10 +14322,10 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if let cancelFn = DynamicMobileCAbi.cancelOperation {
             return cancelFn(rawHandle, operationId)
         }
-        if let activeFn = SelfwareDynamicFfiSymbols.cancelActive {
-            return activeFn(rawHandle) ? 0 : -1
+        if operationId == 0, let activeFn = SelfwareDynamicFfiSymbols.cancelActive {
+            return activeFn(rawHandle) ? 1 : -1
         }
-        return 0
+        return -1
     }
 
     /// Lock-free atomic cancellation of any active streaming synthesis or voice command (`P1 #5`).
@@ -13081,6 +14333,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     @discardableResult
     public func cancelActiveOperation() -> Bool {
         cancelAllActiveTokenCallbacks(matching: 0)
+        markRuntimeOpGenerationNeedsRefresh()
         urgentGateLock.lock()
         urgentCancelEpoch &+= 1
         guard let rawHandle = urgentHandlePtr else {
@@ -13097,12 +14350,16 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
 
         if let cancelOp = DynamicMobileCAbi.cancelOperation {
-            _ = cancelOp(rawHandle, 0)
+            let rc = cancelOp(rawHandle, 0)
+            if let fn = SelfwareDynamicFfiSymbols.cancelActive {
+                return fn(rawHandle) || rc >= 0
+            }
+            return rc >= 0
         }
         if let fn = SelfwareDynamicFfiSymbols.cancelActive {
             return fn(rawHandle)
         }
-        return true
+        return false
     }
 
     /// Lock-free urgent OS lifecycle and thermal notification (`< 1 ms`, `P1 #5`).
@@ -13114,6 +14371,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     ) -> Bool {
         if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
             cancelAllActiveTokenCallbacks(matching: 0)
+            markRuntimeOpGenerationNeedsRefresh()
+        } else if thermalCode == .critical {
+            markRuntimeOpGenerationNeedsRefresh()
         }
         urgentGateLock.lock()
         lastObservedLifecycleCode = lifecycleCode
@@ -13189,7 +14449,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         activeAppId: String? = nil,
         onToken: ((String) -> Void)? = nil
     ) throws -> VoiceCommandResult {
-        if let v2Fn = SelfwareDynamicFfiSymbols.voiceCommandV2 {
+        if let v2Fn = DynamicMobileCAbi.voiceCommandV2 {
             let startEpoch = currentUrgentCancelEpoch()
             let box = TokenCallbackBox(
                 handler: { token in
@@ -13198,8 +14458,10 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 },
                 isExternallyCancelled: { [weak self] in
                     guard let self else { return true }
-                    return self.currentUrgentCancelEpoch() != startEpoch
-                }
+                    return self.currentUrgentCancelEpoch() != startEpoch || self.isClosingDeferred || self.isHandleClosed
+                },
+                onEnterCallback: { [weak self] in self?.enterCallbackScope() },
+                onLeaveCallback: { [weak self] in self?.leaveCallbackScope() }
             )
             let cbId = registerTokenCallbackBox(box)
             defer { unregisterTokenCallbackBox(cbId) }
@@ -13244,19 +14506,21 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             handler: onToken,
             isExternallyCancelled: { [weak self] in
                 guard let self else { return true }
-                return self.currentUrgentCancelEpoch() != startEpoch
-            }
+                return self.currentUrgentCancelEpoch() != startEpoch || self.isClosingDeferred || self.isHandleClosed
+            },
+            onEnterCallback: { [weak self] in self?.enterCallbackScope() },
+            onLeaveCallback: { [weak self] in self?.leaveCallbackScope() }
         )
         let cbId = registerTokenCallbackBox(box)
         defer { unregisterTokenCallbackBox(cbId) }
 
-        let opName = SelfwareDynamicFfiSymbols.voiceCommandV2 != nil ? "sw_mobile_voice_command_v2" : "sw_mobile_voice_command"
+        let opName = DynamicMobileCAbi.voiceCommandV2 != nil ? "sw_mobile_voice_command_v2" : "sw_mobile_voice_command"
         let json = try withExtendedLifetime(box) {
             let userData = Unmanaged.passUnretained(box).toOpaque()
             return try invokeStringOperation(opName, ensureActiveVaultForWrite: true) { h in
                 transcript.withCString { transcriptPtr in
                     let callWithAppPtr: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { appIdPtr in
-                        if let v2 = SelfwareDynamicFfiSymbols.voiceCommandV2 {
+                        if let v2 = DynamicMobileCAbi.voiceCommandV2 {
                             return v2(h, transcriptPtr, appIdPtr, selfwareOnTokenTrampolineV2, userData)
                         }
                         return sw_mobile_voice_command(
@@ -13373,13 +14637,15 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             },
             isExternallyCancelled: { [weak self] in
                 guard let self else { return true }
-                return self.currentUrgentCancelEpoch() != startEpoch
-            }
+                return self.currentUrgentCancelEpoch() != startEpoch || self.isClosingDeferred || self.isHandleClosed
+            },
+            onEnterCallback: { [weak self] in self?.enterCallbackScope() },
+            onLeaveCallback: { [weak self] in self?.leaveCallbackScope() }
         )
         let cbId = registerTokenCallbackBox(box)
         defer { unregisterTokenCallbackBox(cbId) }
         let json: String
-        if let v2Fn = SelfwareDynamicFfiSymbols.voiceCommandWithContextV2 {
+        if let v2Fn = DynamicMobileCAbi.voiceCommandWithContextV2 {
             json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
                 return try invokeStringOperation("sw_mobile_voice_command_with_context_v2", ensureActiveVaultForWrite: true) { h in
@@ -13704,13 +14970,15 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             handler: onToken,
             isExternallyCancelled: { [weak self] in
                 guard let self else { return true }
-                return self.currentUrgentCancelEpoch() != startEpoch
-            }
+                return self.currentUrgentCancelEpoch() != startEpoch || self.isClosingDeferred || self.isHandleClosed
+            },
+            onEnterCallback: { [weak self] in self?.enterCallbackScope() },
+            onLeaveCallback: { [weak self] in self?.leaveCallbackScope() }
         )
         let cbId = registerTokenCallbackBox(box)
         defer { unregisterTokenCallbackBox(cbId) }
 
-        let opName = SelfwareDynamicFfiSymbols.buildOrEditMicroAppV2 != nil
+        let opName = DynamicMobileCAbi.buildOrEditMicroAppV2 != nil
             ? "sw_mobile_build_or_edit_micro_app_v2"
             : "sw_mobile_build_or_edit_micro_app"
         let json = try withExtendedLifetime(box) {
@@ -13720,7 +14988,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                     let callWithBundle: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { appIdPtr in
                         if let neuralBundleJson, !neuralBundleJson.isEmpty {
                             return neuralBundleJson.withCString { bundlePtr in
-                                if let v2 = SelfwareDynamicFfiSymbols.buildOrEditMicroAppV2 {
+                                if let v2 = DynamicMobileCAbi.buildOrEditMicroAppV2 {
                                     return v2(h, promptPtr, appIdPtr, bundlePtr, selfwareOnTokenTrampolineV2, userData)
                                 }
                                 return sw_mobile_build_or_edit_micro_app(
@@ -13733,7 +15001,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                                 )
                             }
                         } else {
-                            if let v2 = SelfwareDynamicFfiSymbols.buildOrEditMicroAppV2 {
+                            if let v2 = DynamicMobileCAbi.buildOrEditMicroAppV2 {
                                 return v2(h, promptPtr, appIdPtr, nil, selfwareOnTokenTrampolineV2, userData)
                             }
                             return sw_mobile_build_or_edit_micro_app(
@@ -13927,44 +15195,31 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             )
         }
 
-        var basePayloadObj: [String: Any] = [
+        var payloadObj: [String: Any] = [
             "pairing_uri": pairingUri,
             "device_id": deviceId,
             "device_name": deviceName,
             "platform": platform,
         ]
         if timestampMs > 0 {
-            basePayloadObj["timestamp_ms"] = timestampMs
+            payloadObj["timestamp_ms"] = timestampMs
         }
-
-        var payloadObj = basePayloadObj
         if let hw = hardwareEnrollment {
-            payloadObj["attestation_format"] = hw.attestationFormat
-            payloadObj["hardware_attestation_format"] = hw.attestationFormat
-            payloadObj["biometric_key_algorithm"] = hw.algorithm
-            payloadObj["biometric_pubkey_hex"] = hw.p256PublicKeyX963Hex
+            var hwObj: [String: Any] = [
+                "algorithm": hw.algorithm,
+                "biometric_pubkey_hex": hw.p256PublicKeyX963Hex,
+                "key_provenance": hw.provenance.rawValue,
+                "hardware_backed": hw.provenance.isAllowedForRemoteApprovalRelease,
+                "attestation_format": hw.attestationFormat,
+                "biometric_enrollment_signature_hex": hw.biometricEnrollmentSignatureHex,
+            ]
+            if let appId = hw.appAttestAppId { hwObj["app_attest_app_id"] = appId }
+            if let objB64 = hw.appAttestObjectB64 { hwObj["app_attest_object_b64"] = objB64 }
+            if let keyId = hw.appAttestKeyId { hwObj["app_attest_key_id"] = keyId }
+            if let clientJson = hw.appAttestClientDataJson { hwObj["app_attest_client_data_json"] = clientJson }
+            if let nonceHex = hw.challengeNonceHex { hwObj["challenge_nonce_hex"] = nonceHex }
+            payloadObj["hardware_attestation"] = hwObj
             payloadObj["biometric_p256_pubkey_hex"] = hw.p256PublicKeyX963Hex
-            payloadObj["p256_public_key_hex"] = hw.p256PublicKeyX963Hex
-            payloadObj["biometric_p256_spki_hex"] = hw.p256PublicKeyDerHex
-            payloadObj["biometric_enrollment_signature_hex"] = hw.biometricEnrollmentSignatureHex
-            payloadObj["hardware_attestation_proof_hex"] = hw.attestationProofDerHex
-            payloadObj["biometric_attestation_proof_hex"] = hw.attestationProofDerHex
-            payloadObj["hardware_attestation_challenge"] = hw.attestationChallengeTranscript
-            payloadObj["biometric_modality"] = hw.biometricModality
-            payloadObj["key_provenance"] = hw.provenance.rawValue
-            payloadObj["hardware_backed"] = hw.provenance.isAllowedForRemoteApprovalRelease
-            if let objB64 = hw.appAttestObjectB64 {
-                payloadObj["app_attest_object_b64"] = objB64
-            }
-            if let keyId = hw.appAttestKeyId {
-                payloadObj["app_attest_key_id"] = keyId
-            }
-            if let clientJson = hw.appAttestClientDataJson {
-                payloadObj["app_attest_client_data_json"] = clientJson
-            }
-            if let nonceHex = hw.challengeNonceHex {
-                payloadObj["challenge_nonce_hex"] = nonceHex
-            }
         }
         let payloadData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
         guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
@@ -13973,65 +15228,23 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 detail: "UTF-8 request encoding failed"
             )
         }
-        var json = try invokeStringOperation("sw_mobile_pair_lan_node") { h in
+        let json = try invokeStringOperation("sw_mobile_pair_lan_node") { h in
             payloadJson.withCString { ptr in
                 sw_mobile_pair_lan_node(h, ptr)
             }
         }
-        // If linked against an older prebuilt static archive whose FFI struct predates `apple_app_attest_cbor_v1`,
-        // build the vault-backed Ed25519/TOTP/HMAC base handshake without fabricating any self-signed root tuple
-        // and attach the verified `DCAppAttestService` CBOR envelope directly onto `requestBody`.
-        if hardwareEnrollment != nil && json.contains("attestation_root_pubkey_hex") {
-            let baseData = try JSONSerialization.data(withJSONObject: basePayloadObj, options: [])
-            if let baseJson = String(data: baseData, encoding: .utf8) {
-                json = try invokeStringOperation("sw_mobile_pair_lan_node") { h in
-                    baseJson.withCString { ptr in
-                        sw_mobile_pair_lan_node(h, ptr)
-                    }
-                }
-            }
-        }
         try checkFfiError(json)
-        let decodedBundle = try decode(MeshPairHandshakeBundle.self, from: json, operation: "sw_mobile_pair_lan_node")
-
-        var enrichedBody = decodedBundle.requestBody
-        if let hw = hardwareEnrollment {
-            enrichedBody["attestation_format"] = .string(hw.attestationFormat)
-            enrichedBody["biometric_key_algorithm"] = .string(hw.algorithm)
-            enrichedBody["biometric_pubkey_hex"] = .string(hw.p256PublicKeyX963Hex)
-            enrichedBody["biometric_p256_pubkey_hex"] = .string(hw.p256PublicKeyX963Hex)
-            enrichedBody["biometric_p256_spki_hex"] = .string(hw.p256PublicKeyDerHex)
-            enrichedBody["biometric_enrollment_signature_hex"] = .string(hw.biometricEnrollmentSignatureHex)
-            enrichedBody["biometric_modality"] = .string(hw.biometricModality)
-            enrichedBody["key_provenance"] = .string(hw.provenance.rawValue)
-            enrichedBody["hardware_backed"] = .bool(hw.provenance.isAllowedForRemoteApprovalRelease)
-            if let objB64 = hw.appAttestObjectB64 {
-                enrichedBody["app_attest_object_b64"] = .string(objB64)
-            }
-            if let keyId = hw.appAttestKeyId {
-                enrichedBody["app_attest_key_id"] = .string(keyId)
-            }
-            if let clientJson = hw.appAttestClientDataJson {
-                enrichedBody["app_attest_client_data_json"] = .string(clientJson)
-            }
-            if let nonceHex = hw.challengeNonceHex {
-                enrichedBody["challenge_nonce_hex"] = .string(nonceHex)
+        let bundle = try decode(MeshPairHandshakeBundle.self, from: json, operation: "sw_mobile_pair_lan_node")
+        if hardwareEnrollment != nil {
+            guard case .string(let bindSig) = bundle.requestBody["biometric_key_bind_sig_hex"],
+                  !bindSig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  case .object = bundle.requestBody["biometric_hardware_attestation"]
+            else {
+                throw SelfwareCoreError.backendError(
+                    "sw_mobile_pair_lan_node did not return signed biometric_key_bind_sig_hex and nested biometric_hardware_attestation."
+                )
             }
         }
-
-        let bundle = MeshPairHandshakeBundle(
-            endpoint: decodedBundle.endpoint,
-            pairUrl: decodedBundle.pairUrl,
-            desktopPublicKeyHex: decodedBundle.desktopPublicKeyHex,
-            desktopFingerprintHex: decodedBundle.desktopFingerprintHex,
-            deviceId: decodedBundle.deviceId,
-            devicePublicKeyHex: decodedBundle.devicePublicKeyHex,
-            deviceFingerprintHex: decodedBundle.deviceFingerprintHex,
-            totpCode: decodedBundle.totpCode,
-            timestampMs: decodedBundle.timestampMs,
-            requestBody: enrichedBody,
-            cloudBytesSent: decodedBundle.cloudBytesSent
-        )
 
         lock.lock()
         qrPinnedSession = QrPinnedMeshSession(
@@ -14052,21 +15265,23 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         deviceId: String,
         timestampMs: UInt64 = 0
     ) throws -> MeshSignedPollHeaders {
-        guard let pinned = currentQrPinnedSession,
-              pinned.isValidPinnedIdentity,
-              pinned.desktopAckVerified
-        else {
+        let normalizedEp = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedEp.isEmpty else {
             throw MeshProtocolError.missingQrPinnedSession(
-                "Refusing mesh approval polling without an active verified QR-pinned session."
+                "Refusing mesh approval polling without a valid QR-pinned endpoint."
             )
         }
-        let normalizedEp = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedEp.isEmpty,
-              normalizedEp.caseInsensitiveCompare(pinned.endpoint) == .orderedSame
-        else {
-            throw MeshProtocolError.missingQrPinnedSession(
-                "Poll endpoint '\(endpoint)' does not match QR-pinned session endpoint '\(pinned.endpoint)'."
-            )
+        if let pinned = currentQrPinnedSession {
+            guard pinned.isValidPinnedIdentity, pinned.desktopAckVerified else {
+                throw MeshProtocolError.missingQrPinnedSession(
+                    "Refusing mesh approval polling without an active verified QR-pinned session."
+                )
+            }
+            guard normalizedEp.caseInsensitiveCompare(pinned.endpoint) == .orderedSame else {
+                throw MeshProtocolError.missingQrPinnedSession(
+                    "Poll endpoint '\(endpoint)' does not match QR-pinned session endpoint '\(pinned.endpoint)'."
+                )
+            }
         }
         guard let signFn = DynamicMobileCAbi.signMeshPollHeaders else {
             throw SelfwareCoreError.nullResponse(operation: "sw_mobile_sign_mesh_poll_headers")
@@ -14088,6 +15303,14 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             reqJson.withCString { ptr in
                 signFn(h, ptr)
             }
+        }
+        if let data = json.data(using: .utf8),
+           let env = try? JSONDecoder().decode(FfiErrorEnvelope.self, from: data),
+           env.ok == false,
+           let errCode = env.error,
+           errCode == "desktop_paired_ack_unverified" || errCode == "mesh_device_mismatch"
+        {
+            throw MeshProtocolError.missingQrPinnedSession(env.detail ?? errCode)
         }
         try checkFfiError(json)
         return try decode(MeshSignedPollHeaders.self, from: json, operation: "sw_mobile_sign_mesh_poll_headers")
@@ -14120,10 +15343,14 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
 
         let canonicalDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if canonicalDecision == "once",
-           let hw = hardwareAssertion,
-           !hw.provenance.isAllowedForRemoteApprovalRelease
-        {
+        if canonicalDecision == "once" || canonicalDecision == "approve_once" {
+            guard let hw = hardwareAssertion else {
+                throw SelfwareCoreError.untrustedKeyProvenance("missing_hardware_assertion")
+            }
+            if !hw.provenance.isAllowedForRemoteApprovalRelease {
+                throw SelfwareCoreError.untrustedKeyProvenance(hw.provenance.rawValue)
+            }
+        } else if let hw = hardwareAssertion, !hw.provenance.isAllowedForRemoteApprovalRelease {
             throw SelfwareCoreError.untrustedKeyProvenance(hw.provenance.rawValue)
         }
 
@@ -14144,13 +15371,15 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if let hw = hardwareAssertion {
             payloadObj["biometric_key_algorithm"] = hw.algorithm
             payloadObj["biometric_p256_pubkey_hex"] = hw.p256PublicKeyX963Hex
-            payloadObj["p256_public_key_hex"] = hw.p256PublicKeyX963Hex
             payloadObj["biometric_p256_spki_hex"] = hw.p256PublicKeyDerHex
             payloadObj["biometric_p256_sig_der_hex"] = hw.signatureDerHex
             payloadObj["biometric_p256_sig_raw_hex"] = hw.signatureRawHex
             payloadObj["biometric_assertion_p256_sig_hex"] = hw.signatureDerHex
             payloadObj["key_provenance"] = hw.provenance.rawValue
             payloadObj["hardware_backed"] = hw.provenance.isAllowedForRemoteApprovalRelease
+            if let appAttestAssertionB64 = hw.appAttestAssertionB64 {
+                payloadObj["app_attest_assertion_b64"] = appAttestAssertionB64
+            }
             if let edPk = hw.ed25519BiometricPubkeyHex {
                 payloadObj["biometric_pubkey_hex"] = edPk
             }
@@ -14171,7 +15400,24 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             }
         }
         try checkFfiError(json)
-        return try decode(MeshApprovalDecisionBundle.self, from: json, operation: "sw_mobile_decide_remote_approval")
+        let decodedBundle = try decode(MeshApprovalDecisionBundle.self, from: json, operation: "sw_mobile_decide_remote_approval")
+        if let assertionB64 = hardwareAssertion?.appAttestAssertionB64,
+           decodedBundle.requestBody["app_attest_assertion_b64"] == nil
+        {
+            var body = decodedBundle.requestBody
+            body["app_attest_assertion_b64"] = .string(assertionB64)
+            return MeshApprovalDecisionBundle(
+                approvalId: decodedBundle.approvalId,
+                decision: decodedBundle.decision,
+                biometricModality: decodedBundle.biometricModality,
+                deviceId: decodedBundle.deviceId,
+                devicePublicKeyHex: decodedBundle.devicePublicKeyHex,
+                timestampMs: decodedBundle.timestampMs,
+                requestBody: body,
+                cloudBytesSent: decodedBundle.cloudBytesSent
+            )
+        }
+        return decodedBundle
     }
 
     @discardableResult
@@ -14195,6 +15441,14 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
 
         guard let recordFn = DynamicMobileCAbi.recordNetworkOutcome else {
+            if hasDesktopAck {
+                lock.lock()
+                qrPinnedSession?.desktopAckVerified = false
+                lock.unlock()
+                throw MeshProtocolError.desktopSignatureInvalid(
+                    "Native sw_mobile_record_network_outcome symbol unavailable; refusing unpersisted desktop pairing ack."
+                )
+            }
             return nil
         }
         let isMeshPurpose = outcome.purpose.contains("mesh")
@@ -14216,6 +15470,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if isMeshPurpose {
             payloadObj["lan_bytes_sent"] = outcome.txBytes
             payloadObj["lan_bytes_received"] = outcome.rxBytes
+        }
+        if let unlockDl = outcome.unlockVerifiedDownloadWindow {
+            payloadObj["unlock_verified_download_window"] = unlockDl
         }
         if let resolvedIp = outcome.resolvedIp {
             payloadObj["resolved_ip"] = resolvedIp
@@ -14244,6 +15501,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if let desktopSignatureHex = outcome.desktopSignatureHex {
             payloadObj["desktop_signature_hex"] = desktopSignatureHex
         }
+        if let tlsSummary = outcome.tlsPeerCertificateSummary {
+            payloadObj["tls_peer_certificate_summary"] = tlsSummary
+        }
 
         let payloadData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
         guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
@@ -14257,11 +15517,25 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 recordFn(h, ptr)
             }
         }
-        try checkFfiError(json)
+        let parsedObj = json.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let nativeOk = (parsedObj?["ok"] as? Bool) ?? false
+        let pairedAckVerified = (parsedObj?["paired_ack_verified"] as? Bool) ?? false
+
         if hasDesktopAck {
+            guard nativeOk && pairedAckVerified else {
+                lock.lock()
+                qrPinnedSession?.desktopAckVerified = false
+                lock.unlock()
+                let errDetail = (parsedObj?["detail"] as? String)
+                    ?? (parsedObj?["error"] as? String)
+                    ?? "Native sw_mobile_record_network_outcome did not confirm paired_ack_verified == true."
+                throw MeshProtocolError.desktopSignatureInvalid(errDetail)
+            }
             lock.lock()
             qrPinnedSession?.desktopAckVerified = true
             lock.unlock()
+        } else {
+            try checkFfiError(json)
         }
         if let env = try? decode(FfiLedgerEnvelope.self, from: json, operation: "sw_mobile_record_network_outcome") {
             return env.ledger.withLiveVaultAttestation()
@@ -14288,11 +15562,21 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
         _ = notifyLifecycleUrgent(lifecycleCode: urgentCode, thermalCode: thermalLevel)
 
-        // Forward legacy synchronous lifecycle call when `self.lock` is immediately uncontended.
-        if lock.try() {
-            defer { lock.unlock() }
-            if let active = handle {
-                _ = sw_mobile_on_lifecycle_event(active, UInt32(event.rawValue))
+        // Forward legacy synchronous lifecycle call when `self.lock` is immediately uncontended and handle is live.
+        lifecycleLock.lock()
+        let canEnter = !isClosed && !closingDeferred
+        if canEnter {
+            inFlightFfiCallCount += 1
+        }
+        lifecycleLock.unlock()
+        if canEnter {
+            defer { leaveFfiScope() }
+            if lock.try() {
+                let active = handle
+                lock.unlock()
+                if let active {
+                    _ = sw_mobile_on_lifecycle_event(active, UInt32(event.rawValue))
+                }
             }
         }
     }
@@ -14774,12 +16058,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     /// Executes single-action cryptographic panic-wipe across Rust vault files, KV cache, ephemeral buffers,
     /// iOS Keychain vault key, and simulator/macOS fallback key file (`sw_mobile_health_wipe_all_json` + `deleteKey`).
     public func healthWipeAll() throws -> HealthWipeResponse {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let active = handle else {
-            throw SelfwareCoreError.handleDestroyed
-        }
-        guard let ownedPtr = sw_mobile_health_wipe_all_json(active) else {
+        let scope = try enterFfiScope(ensureActiveVaultForWrite: false)
+        defer { leaveFfiScope() }
+        guard let ownedPtr = sw_mobile_health_wipe_all_json(scope.handle) else {
             throw SelfwareCoreError.nullResponse(operation: "sw_mobile_health_wipe_all_json")
         }
         defer {
@@ -14788,11 +16069,13 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         let json = String(cString: ownedPtr)
         try checkFfiError(json)
         let response = try decode(HealthWipeResponse.self, from: json, operation: "sw_mobile_health_wipe_all_json")
+        lock.lock()
         isVaultWiped = true
         loadedModelsDirectory = nil
+        vaultKeyBackedByKeychain = false
+        lock.unlock()
         try keychain.deleteKey(fallbackFileURL: Self.developmentFallbackKeyURL(in: vaultDirectory))
         _ = SocialAirlockKeychainTokenStore().deleteAllTokens()
-        vaultKeyBackedByKeychain = false
         return response
     }
 
@@ -15180,9 +16463,11 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         vaultKeyProvenance = provisioned.details.keyOrigin
         vaultKeyStorageProvenance = provisioned.provenance
         measuredKeychainAccessibleClass = provisioned.details.measuredKeychainAccessibleClass
-        measuredBackupExcluded = provisioned.details.measuredBackupExcluded
+        let keyFileExcluded = provisioned.details.measuredBackupExcluded ?? true
+        measuredBackupExcluded = keyFileExcluded && provisioned.vaultDirBackupExcluded
         measuredFallbackFileModeOctal = provisioned.details.measuredFallbackFileModeOctal
         isVaultWiped = false
+        resetRuntimeOpGenerationForFreshHandle()
         return provisioned.handle
     }
 
@@ -15201,13 +16486,13 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         responseType: T.Type,
         body: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
     ) throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        let wasWiped = isVaultWiped
-        let active = try ensureActiveVaultHandleForWriteLocked()
-        guard let ownedPtr = body(active) else {
-            if wasWiped {
-                rollbackFreshHandleToWipedStateLocked(active)
+        let scope = try enterFfiScope(ensureActiveVaultForWrite: true)
+        defer { leaveFfiScope() }
+        guard let ownedPtr = body(scope.handle) else {
+            if scope.wasWiped {
+                lock.lock()
+                rollbackFreshHandleToWipedStateLocked(scope.handle)
+                lock.unlock()
             }
             throw SelfwareCoreError.nullResponse(operation: operation)
         }
@@ -15216,12 +16501,15 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             defer { sw_mobile_free_string(ownedPtr) }
             json = String(cString: ownedPtr)
         }
+        recordRuntimeOpGenerationIfPresent(in: json)
         do {
             try checkFfiError(json)
             return try decode(T.self, from: json, operation: operation)
         } catch {
-            if wasWiped {
-                rollbackFreshHandleToWipedStateLocked(active)
+            if scope.wasWiped {
+                lock.lock()
+                rollbackFreshHandleToWipedStateLocked(scope.handle)
+                lock.unlock()
             }
             throw error
         }
@@ -15245,24 +16533,17 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         ensureActiveVaultForWrite: Bool = false,
         body: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
     ) throws -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        let active: OpaquePointer
-        if ensureActiveVaultForWrite {
-            active = try ensureActiveVaultHandleForWriteLocked()
-        } else {
-            guard let existing = handle else {
-                throw SelfwareCoreError.handleDestroyed
-            }
-            active = existing
-        }
-        guard let ownedPtr = body(active) else {
+        let scope = try enterFfiScope(ensureActiveVaultForWrite: ensureActiveVaultForWrite)
+        defer { leaveFfiScope() }
+        guard let ownedPtr = body(scope.handle) else {
             throw SelfwareCoreError.nullResponse(operation: operation)
         }
         defer {
             sw_mobile_free_string(ownedPtr)
         }
-        return String(cString: ownedPtr)
+        let json = String(cString: ownedPtr)
+        recordRuntimeOpGenerationIfPresent(in: json)
+        return json
     }
 
     /// Build capability-tiered Router (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and

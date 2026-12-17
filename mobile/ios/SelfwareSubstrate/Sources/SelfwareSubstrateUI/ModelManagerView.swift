@@ -1062,10 +1062,12 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     hadDurableBackup = false
                 }
 
-                var excluded = destURL
-                var values = URLResourceValues()
-                values.isExcludedFromBackup = true
-                try? excluded.setResourceValues(values)
+                let measuredExcluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destURL)
+                guard measuredExcluded else {
+                    throw SelfwareCoreError.keyProvisioningLockFailed(
+                        "Measured isExcludedFromBackup returned false on '\(destURL.lastPathComponent)'."
+                    )
+                }
                 return .installed(sha256Hex: installedDigest, matchesExpected: true)
             } catch {
                 Self.deleteRegularFileNoFollow(at: stagedURL)

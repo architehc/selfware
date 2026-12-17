@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 import SelfwareCoreBridge
 import SwiftUI
 
@@ -684,9 +685,17 @@ public enum Swpqp1MultiQrEngine {
         return sha256Hex(Data(msg.utf8))
     }
 
+    /// Generates 32 CSPRNG bytes via `SecRandomCopyBytes` encoded as 64 lowercase hex characters (`P2 #9`).
+    public static func generateRandomSeed32Hex() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        precondition(status == errSecSuccess, "SecRandomCopyBytes failed with status \(status)")
+        return bytesToHex(Data(bytes))
+    }
+
     public static func generateTenQrFrames(
         claims: [Swpqp1Claim] = defaultEightClaims,
-        seedHex: String = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        seedHex: String? = nil,
         challengeNonceHex: String = "c0ffee2026swpqp1a1b2c3d4e5f60718",
         difficultyKib: Int = 512,
         mixingRounds: Int = 3
@@ -694,7 +703,14 @@ public enum Swpqp1MultiQrEngine {
         precondition(claims.count == FrontierAndPqQrConstants.swpqp1TotalClaims)
         precondition((64...65_536).contains(difficultyKib) && (2...32).contains(mixingRounds))
 
-        var mixedKey = sha256Bytes(Data("swpqp1-dkey|\(seedHex)|\(difficultyKib)".utf8))
+        let effectiveSeedHex: String = {
+            if let explicit = seedHex?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            return generateRandomSeed32Hex()
+        }()
+
+        var mixedKey = sha256Bytes(Data("swpqp1-dkey|\(effectiveSeedHex)|\(difficultyKib)".utf8))
         for r in 0..<mixingRounds {
             var next = mixedKey
             next.append(Data("round=\(r)|kib=\(difficultyKib)".utf8))
@@ -703,7 +719,7 @@ public enum Swpqp1MultiQrEngine {
         let vkFingerprint = "swpqvk1_" + String(bytesToHex(mixedKey).prefix(24))
 
         let salts: [Data] = (0..<8).map { idx in
-            sha256Bytes(Data("swpqp1-leaf-salt-v1|\(seedHex)|\(idx)".utf8))
+            sha256Bytes(Data("swpqp1-leaf-salt-v1|\(effectiveSeedHex)|\(idx)".utf8))
         }
         let level0: [Data] = (0..<8).map { idx in
             let c = claims[idx]

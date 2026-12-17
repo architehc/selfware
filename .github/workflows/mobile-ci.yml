@@ -372,17 +372,35 @@ jobs:
             rm -rf .build
           )
           python3 - "$SWIFTPM_TEST_LOG" <<'PY'
-          import pathlib, re, sys
+          import json, pathlib, re, sys
           log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-          xctest_runs = re.findall(r"Executed\s+([1-9][0-9]*)\s+tests?,\s+with\s+0\s+failures?", log)
-          swift_testing_runs = re.findall(r"Test run with\s+([1-9][0-9]*)\s+tests?\s+(?:in\s+\d+\s+suites?\s+)?passed", log)
+          xctest_runs = [int(n) for n in re.findall(r"Executed\s+([1-9][0-9]*)\s+tests?,\s+with\s+0\s+failures?", log)]
+          swift_testing_runs = [int(n) for n in re.findall(r"Test run with\s+([1-9][0-9]*)\s+tests?\s+(?:in\s+\d+\s+suites?\s+)?passed", log)]
           if " failures" in log and re.search(r"with\s+[1-9][0-9]*\s+failures?", log):
               print("Error: swift test reported non-zero failures", file=sys.stderr)
               sys.exit(1)
-          if not xctest_runs and not swift_testing_runs:
+          total_passed = sum(xctest_runs) + sum(swift_testing_runs)
+          if total_passed <= 0:
               print("Error: swift test did not report a positive executed test count with 0 failures", file=sys.stderr)
               sys.exit(1)
-          print(f"Verified SwiftPM tests passed (xctest={xctest_runs}, swift_testing={swift_testing_runs})")
+          pathlib.Path("build").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("build/ios_swiftpm_test_evidence.json").write_text(
+              json.dumps(
+                  {
+                      "status": "passed",
+                      "verified": True,
+                      "executed_tests": total_passed,
+                      "passed_tests": total_passed,
+                      "failures": 0,
+                      "errors": 0,
+                      "skipped_tests": 0,
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          print(f"Verified SwiftPM tests passed (total={total_passed}, xctest={xctest_runs}, swift_testing={swift_testing_runs})")
           PY
           rm -rf mobile/ios/SelfwareSubstrate/.build
 
@@ -573,6 +591,11 @@ jobs:
               "verified": True,
               "git_sha": "${GITHUB_SHA:-unknown}",
               "simulator_udid": sim_udid,
+              "executed_tests": sum(counts.values()),
+              "passed_tests": sum(counts.values()),
+              "failures": 0,
+              "errors": 0,
+              "skipped_tests": 0,
               "xctest_counts": counts,
               "artifacts": {
                   "xcframework": staged_info,
@@ -587,8 +610,8 @@ jobs:
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --emit-receipt build/ios_xcframework_receipt.json \
             --artifact xcframework=build/SelfwareCore.xcframework \
-            --outcome ios_swiftpm_tests=passed \
-            --outcome ios_simulator_tests=passed
+            --derive-outcomes-from-json ios_swiftpm_tests=build/ios_swiftpm_test_evidence.json \
+            --derive-outcomes-from-json ios_simulator_tests=build/ios_validation_evidence.json
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt build/ios_xcframework_receipt.json \
             --required-artifacts xcframework \
@@ -601,6 +624,7 @@ jobs:
           path: |
             build/SelfwareCore.xcframework
             build/ios_xcframework_receipt.json
+            build/ios_swiftpm_test_evidence.json
             build/ios_validation_evidence.json
             mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           if-no-files-found: error
@@ -824,6 +848,38 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Build host JNI shared libraries and run real Android adapter-to-Rust FFI contract test
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path crates/selfware-mobile/Cargo.toml --release
+          mkdir -p /tmp/selfware-host-jni
+          cp crates/selfware-mobile/target/release/libselfware_mobile.so /tmp/selfware-host-jni/libselfware_mobile.so 2>/dev/null \
+            || cp target/release/libselfware_mobile.so /tmp/selfware-host-jni/libselfware_mobile.so
+          cc -std=c99 -Wall -Wextra -Werror -shared -fPIC \
+            -I "${JAVA_HOME}/include" \
+            -I "${JAVA_HOME}/include/linux" \
+            -I crates/selfware-mobile/include \
+            mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
+            -L /tmp/selfware-host-jni \
+            -lselfware_mobile \
+            -Wl,-rpath,/tmp/selfware-host-jni \
+            -o /tmp/selfware-host-jni/libselfware_mobile_jni.so
+          if [ -x mobile/android/SelfwareSubstrate/gradlew ]; then
+            mobile/android/SelfwareSubstrate/gradlew -p mobile/android/SelfwareSubstrate \
+              :app:testDebugUnitTest \
+              --tests "design.selfware.substrate.RealHostJniMeshContractTest" \
+              --rerun-tasks \
+              -PselfwareHostJniDir=/tmp/selfware-host-jni \
+              --no-daemon --stacktrace
+          else
+            gradle -p mobile/android/SelfwareSubstrate \
+              :app:testDebugUnitTest \
+              --tests "design.selfware.substrate.RealHostJniMeshContractTest" \
+              --rerun-tasks \
+              -PselfwareHostJniDir=/tmp/selfware-host-jni \
+              --no-daemon --stacktrace
+          fi
+
       - name: Run Android JVM unit tests and assemble arm64-v8a debug + androidTest APKs
         run: |
           set -euo pipefail
@@ -878,7 +934,7 @@ jobs:
             --emit-receipt android_apk_build_receipt.json \
             --artifact apk=selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
-            --outcome android_jvm_unit_tests=passed
+            --derive-outcomes-from-junit android_jvm_unit_tests=mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt android_apk_build_receipt.json \
             --required-artifacts apk,android_test_apk \
@@ -966,11 +1022,13 @@ jobs:
       - name: Pre-flight verify upstream .apk, androidTest.apk, and .xcframework SHA-256 receipts & manifest
         run: |
           set -euo pipefail
+          mkdir -p build/evidence
           test -f mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so
           test -f mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --check-repo-contracts \
-            --require-package-swift-ios17
+            --require-package-swift-ios17 \
+            > build/evidence/repo_contracts_evidence.json
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
             --required-artifacts xcframework \
@@ -1008,17 +1066,11 @@ jobs:
               print(f"Verified downloaded {key} SHA-256: {expected}")
           PY
 
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Set up Gradle 8.10.2
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.10.2"
 
       - name: Run connected Android arm64-v8a emulator instrumentation tests against staged APKs
         uses: reactivecircus/android-emulator-runner@v2
@@ -1031,85 +1083,119 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
             set -euo pipefail
-            mkdir -p build/evidence
+            mkdir -p build/evidence build/evidence/connected-junit
             adb wait-for-device
+
+            # Install upstream staged APKs directly without invoking connectedDebugAndroidTest
+            # (which would rebuild and overwrite the staged upstream artifact on device).
             adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
             adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
-            adb shell am instrument -w -e debug false \
-              -e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.SelfwareSubstrateInstrumentedTest \
+
+            verify_installed_apks_on_device() {
+              local phase_label="$1"
+              local out_json="$2"
+              python3 - "$phase_label" "$out_json" <<'PY'
+            import hashlib, json, pathlib, re, subprocess, sys
+
+            phase_label, out_json = sys.argv[1], sys.argv[2]
+            manifest = json.loads(pathlib.Path("staged-android-apk/android_apk_sha256_manifest.json").read_text(encoding="utf-8"))
+            arts = manifest.get("artifacts") or {}
+            expected_apk = ((arts.get("apk") or {}).get("sha256") or "").strip().lower()
+            expected_test_apk = ((arts.get("android_test_apk") or {}).get("sha256") or "").strip().lower()
+            if not re.match(r"^[0-9a-f]{64}$", expected_apk) or not re.match(r"^[0-9a-f]{64}$", expected_test_apk):
+                print(f"Error ({phase_label}): invalid expected SHA-256 in android_apk_sha256_manifest.json", file=sys.stderr)
+                sys.exit(1)
+
+            def measure_on_device(pkg: str, expected: str) -> tuple[str, str]:
+                pm_raw = subprocess.check_output(["adb", "shell", "pm", "path", pkg], text=True)
+                paths = []
+                for raw_line in pm_raw.replace("\r", "").splitlines():
+                    s = raw_line.strip()
+                    if not s:
+                        continue
+                    if not s.startswith("package:"):
+                        print(f"Error ({phase_label}): unexpected pm path line for {pkg}: {s!r}", file=sys.stderr)
+                        sys.exit(1)
+                    dev_p = s[len("package:"):].strip()
+                    if not dev_p.startswith("/") or any(c in dev_p for c in ("'", '"', ";", "`", "$")):
+                        print(f"Error ({phase_label}): unsafe device APK path for {pkg}: {dev_p!r}", file=sys.stderr)
+                        sys.exit(1)
+                    paths.append(dev_p)
+                if not paths:
+                    print(f"Error ({phase_label}): package {pkg} not installed on device (empty pm path)", file=sys.stderr)
+                    sys.exit(1)
+                base = [p for p in paths if p.endswith("/base.apk")]
+                dev_apk = paths[0] if len(paths) == 1 else (base[0] if len(base) == 1 else "")
+                if not dev_apk:
+                    print(f"Error ({phase_label}): ambiguous split pm paths for {pkg}: {paths}", file=sys.stderr)
+                    sys.exit(1)
+
+                sha = ""
+                proc_sha = subprocess.run(
+                    ["adb", "shell", f"sha256sum '{dev_apk}'"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc_sha.returncode == 0 and proc_sha.stdout.strip():
+                    tok = proc_sha.stdout.replace("\r", "").strip().split()[0].lower()
+                    if re.match(r"^[0-9a-f]{64}$", tok):
+                        sha = tok
+                if not sha:
+                    raw_bytes = subprocess.check_output(["adb", "exec-out", "cat", dev_apk])
+                    if not raw_bytes:
+                        print(f"Error ({phase_label}): 0 bytes read from device APK {dev_apk}", file=sys.stderr)
+                        sys.exit(1)
+                    sha = hashlib.sha256(raw_bytes).hexdigest()
+
+                if sha != expected:
+                    print(
+                        f"Error ({phase_label}): on-device {pkg} ({dev_apk}) SHA-256 {sha} != manifest {expected} (fail-closed)",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                print(f"[{phase_label}] Verified on-device {pkg} ({dev_apk}) SHA-256: {sha}")
+                return dev_apk, sha
+
+            apk_dev_path, apk_dev_sha = measure_on_device("design.selfware.substrate", expected_apk)
+            test_dev_path, test_dev_sha = measure_on_device("design.selfware.substrate.test", expected_test_apk)
+            pathlib.Path(out_json).write_text(
+                json.dumps(
+                    {
+                        "phase": phase_label,
+                        "device_apk_path": apk_dev_path,
+                        "device_test_apk_path": test_dev_path,
+                        "installed_device_apk_sha256": apk_dev_sha,
+                        "installed_device_test_apk_sha256": test_dev_sha,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            PY
+            }
+
+            verify_installed_apks_on_device "pre_test" "build/evidence/on_device_pre_test_sha256.json"
+
+            adb shell am instrument -w -r -e debug false \
               design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
               | tee build/evidence/android_emulator_instrument.log
-            grep -qE "^OK \([0-9]+ tests?\)" build/evidence/android_emulator_instrument.log
-            if grep -q "FAILURES!!!" build/evidence/android_emulator_instrument.log; then
-              echo "Android connected instrumentation reported failures" >&2
-              exit 1
-            fi
-            (
-              cd mobile/android/SelfwareSubstrate
-              rm -rf app/build/outputs/androidTest-results/connected
-              if [ -x ./gradlew ]; then
-                ./gradlew :app:connectedDebugAndroidTest -PskipCmakeJni=true --no-daemon --stacktrace
-              else
-                gradle :app:connectedDebugAndroidTest -PskipCmakeJni=true --no-daemon --stacktrace
-              fi
-            )
+
+            verify_installed_apks_on_device "post_test" "build/evidence/on_device_post_test_sha256.json"
 
       - name: Verify non-zero connected instrumentation results and emit unified MS8 artifact-bound CI receipt
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, pathlib, subprocess, sys, xml.etree.ElementTree as ET
-          manifest = json.loads(pathlib.Path("staged-android-apk/android_apk_sha256_manifest.json").read_text(encoding="utf-8"))
-          xml_dir = pathlib.Path("mobile/android/SelfwareSubstrate/app/build/outputs/androidTest-results/connected")
-          xml_files = sorted(xml_dir.rglob("*.xml")) if xml_dir.is_dir() else []
-          if not xml_files:
-              print("Error: connectedDebugAndroidTest emitted 0 XML result files (fail-closed)", file=sys.stderr)
-              sys.exit(1)
-          executed = failures = errors = 0
-          for xf in xml_files:
-              root = ET.parse(xf).getroot()
-              suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
-              for st in suites:
-                  t = int(st.attrib.get("tests", "0") or 0)
-                  f = int(st.attrib.get("failures", "0") or 0)
-                  e = int(st.attrib.get("errors", "0") or 0)
-                  sk = int(st.attrib.get("skipped", "0") or 0)
-                  executed += max(0, t - f - e - sk)
-                  failures += f
-                  errors += e
-          if executed <= 0 or failures > 0 or errors > 0:
-              print(
-                  f"Error: connectedDebugAndroidTest gate failed (executed={executed}, failures={failures}, errors={errors})",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          built_apk = json.loads(
-              subprocess.check_output(
-                  [sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", "staged-android-apk/selfware-substrate-arm64-debug.apk"],
-                  text=True,
-              )
-          )
-          built_test_apk = json.loads(
-              subprocess.check_output(
-                  [sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", "staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk"],
-                  text=True,
-              )
-          )
-          evidence = {
-              "status": "passed",
-              "verified": True,
-              "executed_tests": executed,
-              "failures": failures,
-              "errors": errors,
-              "upstream_manifest_artifacts": manifest["artifacts"],
-              "connected_tested_artifacts": {
-                  "apk": built_apk,
-                  "android_test_apk": built_test_apk,
-              },
-          }
-          pathlib.Path("build/evidence/android_connected_test_evidence.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-          print(f"Verified connectedDebugAndroidTest: {executed} passed, 0 failures, APK sha256={built_apk['sha256']}")
-          PY
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --parse-am-instrument-log build/evidence/android_emulator_instrument.log \
+            --write-instrument-junit-xml build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml \
+            --write-connected-evidence-json build/evidence/android_connected_test_evidence.json \
+            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json \
+            --pre-test-device-sha256 build/evidence/on_device_pre_test_sha256.json \
+            --post-test-device-sha256 build/evidence/on_device_post_test_sha256.json \
+            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-android-apk/android_apk_build_receipt.json \
@@ -1126,10 +1212,11 @@ jobs:
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
             --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
-            --outcome repo_abi_and_version_contracts=passed \
-            --outcome ios_swiftpm_and_simulator_tests=passed \
-            --outcome android_jvm_unit_tests=passed \
-            --outcome android_connected_emulator_tests=passed
+            --derive-outcomes-from-json repo_abi_and_version_contracts=build/evidence/repo_contracts_evidence.json \
+            --derive-outcomes-from-json ios_swiftpm_and_simulator_tests=staged-ios/build/ios_xcframework_receipt.json \
+            --derive-outcomes-from-json android_jvm_unit_tests=staged-android-apk/android_apk_build_receipt.json \
+            --derive-outcomes-from-json android_connected_emulator_tests=build/evidence/android_connected_test_evidence.json \
+            --derive-outcomes-from-junit android_connected_emulator_junit=build/evidence/connected-junit
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt build/evidence/mobile_ci_artifact_bound_receipt.json \
@@ -1146,5 +1233,7 @@ jobs:
             build/evidence/mobile_ci_artifact_bound_receipt.json
             build/evidence/android_connected_test_evidence.json
             build/evidence/android_emulator_instrument.log
-            mobile/android/SelfwareSubstrate/app/build/outputs/androidTest-results/connected/**
+            build/evidence/on_device_pre_test_sha256.json
+            build/evidence/on_device_post_test_sha256.json
+            build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml
           if-no-files-found: error

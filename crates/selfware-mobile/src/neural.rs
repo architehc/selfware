@@ -268,7 +268,7 @@ pub enum NeuralLiveReadiness {
     Cancelled,
 }
 
-/// Active thermal and context ceiling applied to [`MobileNeuralRuntime`] (`P1 #5`).
+/// Active thermal and context ceiling applied to [`MobileNeuralRuntime`] (`P1 #5`, `P0 #4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedEngineClamp {
     /// Active maximum KV context window enforced across router and builder engines.
@@ -277,6 +277,10 @@ pub struct AppliedEngineClamp {
     pub max_decode_tokens: usize,
     /// Active maximum agentic/self-repair/tool-chain loop depth (`1..=4`).
     pub max_loop_depth: u8,
+    /// When `true` (`ThermalState::Critical` / `thermal_code >= 3`), Tier 2 builder and
+    /// MedGemma engines are evicted and barred from reloading or executing (`P0 #4`).
+    #[serde(default)]
+    pub evict_tier2_builder: bool,
 }
 
 impl Default for AppliedEngineClamp {
@@ -285,6 +289,7 @@ impl Default for AppliedEngineClamp {
             max_context_tokens: 32_768,
             max_decode_tokens: 2_048,
             max_loop_depth: 4,
+            evict_tier2_builder: false,
         }
     }
 }
@@ -322,6 +327,18 @@ pub enum NeuralError {
     TierSwitchRejected {
         /// Human-readable reason the tier switch was denied.
         reason: String,
+    },
+    /// Measured tokenized prompt plus minimum generation headroom exceeds `builder_max_context` (`P2 #9`, `AGENTS.md` Rule 4).
+    #[error(
+        "measured prompt tokens ({measured_prompt_tokens}) + {min_decode_tokens} minimum decode budget exceeds builder_max_context ({builder_max_context})"
+    )]
+    ContextOverflow {
+        /// Exact prompt token count measured via `engine.tokenizer().encode(...)`.
+        measured_prompt_tokens: usize,
+        /// Minimum decode token headroom required (`64`).
+        min_decode_tokens: usize,
+        /// Active `builder_max_context` ceiling.
+        builder_max_context: usize,
     },
     /// Builder output still failed strict schema/Air-Gap validation after bounded repair.
     #[error("builder JSON failed strict validation after {attempts} attempt(s): {last_error}")]
@@ -858,6 +875,9 @@ pub struct MobileNeuralRuntime {
     isolated_gpu_guard: Option<Arc<MetalLifecycleGuard>>,
     gpu_backgrounded: bool,
     cancel_token: Arc<AtomicBool>,
+    thermal_code: u8,
+    authenticated_lan_session: bool,
+    authenticated_lan_executions: u64,
     applied_thermal_clamp: AppliedEngineClamp,
 }
 
@@ -891,6 +911,12 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("last_grammar_stats", &self.last_grammar_stats)
             .field("gpu_backgrounded", &self.gpu_backgrounded)
             .field("cancelled", &self.cancel_token.load(Ordering::Acquire))
+            .field("thermal_code", &self.thermal_code)
+            .field("authenticated_lan_session", &self.authenticated_lan_session)
+            .field(
+                "authenticated_lan_executions",
+                &self.authenticated_lan_executions,
+            )
             .field("applied_thermal_clamp", &self.applied_thermal_clamp)
             .finish()
     }
@@ -944,6 +970,9 @@ impl MobileNeuralRuntime {
             isolated_gpu_guard: None,
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            thermal_code: 0,
+            authenticated_lan_session: false,
+            authenticated_lan_executions: 0,
             applied_thermal_clamp: AppliedEngineClamp::default(),
         }
     }
@@ -1045,6 +1074,9 @@ impl MobileNeuralRuntime {
             isolated_gpu_guard: Some(Arc::new(MetalLifecycleGuard::new())),
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            thermal_code: 0,
+            authenticated_lan_session: false,
+            authenticated_lan_executions: 0,
             applied_thermal_clamp: AppliedEngineClamp {
                 max_context_tokens: builder_max_context.max(32_768),
                 ..AppliedEngineClamp::default()
@@ -1082,6 +1114,55 @@ impl MobileNeuralRuntime {
         self.applied_thermal_clamp
     }
 
+    /// Return the last measured OS thermal code (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `>= 3 = Critical`).
+    pub const fn thermal_code(&self) -> u8 {
+        self.thermal_code
+    }
+
+    /// Update whether an active desktop-acknowledged (`desktop_ack_verified == true`)
+    /// paired LAN session is currently authenticated (`P0 #4`).
+    pub fn set_authenticated_lan_session(&mut self, active: bool) {
+        if !active {
+            self.authenticated_lan_executions = 0;
+        }
+        self.authenticated_lan_session = active;
+    }
+
+    /// Returns `true` iff an authenticated paired LAN session (`desktop_ack_verified == true`) is active.
+    pub const fn has_authenticated_lan_session(&self) -> bool {
+        self.authenticated_lan_session
+    }
+
+    /// Record a cryptographically verified remote inference execution receipt on the active paired LAN session.
+    pub fn record_authenticated_lan_execution(&mut self) {
+        if self.authenticated_lan_session {
+            self.authenticated_lan_executions = self.authenticated_lan_executions.saturating_add(1);
+        }
+    }
+
+    /// Number of cryptographically verified remote inference calls executed on the active paired LAN session.
+    pub const fn authenticated_lan_executions(&self) -> u64 {
+        self.authenticated_lan_executions
+    }
+
+    /// Return the honest LAN offload execution posture (`"disabled"`, `"staged_unauthenticated"`,
+    /// `"authenticated_ready"`, or `"authenticated_executed"`) (`P0 #4`, `AGENTS.md` Rule 3).
+    pub const fn lan_offload_posture(&self, has_staged_pairing: bool) -> &'static str {
+        if self.authenticated_lan_session {
+            if self.authenticated_lan_executions > 0 {
+                "authenticated_executed"
+            } else {
+                "authenticated_ready"
+            }
+        } else if has_staged_pairing
+            || matches!(self.privacy_mode, PrivacyMode::AllowPrivateLanPairing)
+        {
+            "staged_unauthenticated"
+        } else {
+            "disabled"
+        }
+    }
+
     /// Apply measured OS thermal state (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `>= 3 = Critical`)
     /// and requested context ceiling directly to the runtime's active engines (`P1 #5`).
     ///
@@ -1108,24 +1189,29 @@ impl MobileNeuralRuntime {
                 max_context_tokens: safe_requested.min(32_768),
                 max_decode_tokens: 2_048,
                 max_loop_depth: 4,
+                evict_tier2_builder: false,
             },
             1 => AppliedEngineClamp {
                 max_context_tokens: safe_requested.min(16_384),
                 max_decode_tokens: 1_400,
                 max_loop_depth: 3,
+                evict_tier2_builder: false,
             },
             2 => AppliedEngineClamp {
                 max_context_tokens: safe_requested.min(2_048),
                 max_decode_tokens: 512,
                 max_loop_depth: 2,
+                evict_tier2_builder: false,
             },
             _ => AppliedEngineClamp {
                 max_context_tokens: safe_requested.min(1_024),
                 max_decode_tokens: 128,
                 max_loop_depth: 1,
+                evict_tier2_builder: true,
             },
         };
 
+        self.thermal_code = thermal_code;
         self.applied_thermal_clamp = clamp;
         self.builder_max_context = clamp.max_context_tokens;
         self.router_max_context = ROUTER_MAX_CONTEXT.min(clamp.max_context_tokens);
@@ -1142,6 +1228,14 @@ impl MobileNeuralRuntime {
                 health.set_ephemeral_cpu_only(false);
                 let _ = health.advise_release_weight_pages();
                 self.health_ephemeral_active = false;
+            }
+            if matches!(
+                self.active_tier,
+                ModelTier::Tier2Builder1Gb
+                    | ModelTier::Tier2BuilderSlq1_6Gb
+                    | ModelTier::MedGemma2E4b
+            ) {
+                self.active_tier = ModelTier::Tier1RouterOnly;
             }
         } else if self
             .builder_engine
@@ -1701,6 +1795,21 @@ impl MobileNeuralRuntime {
         !self.is_backgrounded() && self.has_builder()
     }
 
+    /// Returns `true` **iff** local Tier 2 LFM3-1.7B builder execution is permitted under
+    /// foreground lifecycle, FD-bound SHA-256 verification, active model tier (`Tier2Builder*`),
+    /// and non-Critical thermal posture (`P0 #4`, `AGENTS.md` Rule 3 & Rule 5).
+    pub fn is_builder_execution_permitted(&self) -> bool {
+        !self.is_backgrounded()
+            && self.has_builder()
+            && self.builder_fd_sha256_verified
+            && matches!(
+                self.active_tier,
+                ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+            )
+            && self.thermal_code < 3
+            && !self.applied_thermal_clamp.evict_tier2_builder
+    }
+
     /// Current RAM residency policy.
     pub const fn residency_policy(&self) -> ResidencyPolicy {
         self.residency_policy
@@ -1843,8 +1952,10 @@ impl MobileNeuralRuntime {
 
     /// Downgrade `active_tier` from [`ModelTier::PairedLanOffload`] back to
     /// [`ModelTier::Tier1RouterOnly`] whenever no live authenticated paired LAN session
-    /// is verified (`P1 #7`, `AGENTS.md` Rule 3).
+    /// is verified (`P1 #7` / `P0 #4`, `AGENTS.md` Rule 3).
     pub fn downgrade_from_unauthenticated_lan_offload(&mut self) -> bool {
+        self.authenticated_lan_session = false;
+        self.authenticated_lan_executions = 0;
         if self.active_tier == ModelTier::PairedLanOffload {
             self.active_tier = ModelTier::Tier1RouterOnly;
             true
@@ -2168,7 +2279,12 @@ impl MobileNeuralRuntime {
             }
             self.builder_path = Some(builder_path);
             self.builder_model_id = Some(builder_id.to_string());
-            self.active_tier = tier;
+            self.active_tier =
+                if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+                    ModelTier::Tier1RouterOnly
+                } else {
+                    tier
+                };
         } else {
             self.active_tier = ModelTier::Tier1RouterOnly;
             warnings.push(format!(
@@ -2218,6 +2334,25 @@ impl MobileNeuralRuntime {
     /// Eagerly preload the Tier 2 LFM3-1.7B GSQ-RCO builder into RAM (useful for
     /// benchmarks or warming GPU shaders before the first voice build).
     pub fn preload_builder(&mut self) -> Result<String, NeuralError> {
+        if self.is_backgrounded() {
+            return Err(NeuralError::BuilderUnavailable(
+                "GPU paused while app is backgrounded".to_string(),
+            ));
+        }
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder preload blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if !matches!(
+            self.active_tier,
+            ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+        ) {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "LFM3-1.7B builder preload blocked while active_tier is {:?}",
+                self.active_tier
+            )));
+        }
         self.ensure_builder_loaded()?;
         let backend = self
             .builder_engine
@@ -2235,6 +2370,16 @@ impl MobileNeuralRuntime {
         gguf_path: &Path,
         kv_precision: KvPrecision,
     ) -> Result<(), NeuralError> {
+        if self.is_backgrounded() {
+            return Err(NeuralError::BuilderUnavailable(
+                "GPU paused while app is backgrounded".to_string(),
+            ));
+        }
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder load blocked under Critical thermal posture".to_string(),
+            ));
+        }
         let (mut file, file_len) = open_regular_gguf_nofollow(gguf_path).map_err(|err| {
             NeuralError::BuilderUnavailable(format!(
                 "LFM3 GGUF '{}' is unavailable: {err}",
@@ -2980,6 +3125,20 @@ impl MobileNeuralRuntime {
                     .to_string(),
             ));
         }
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder execution blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if !matches!(
+            self.active_tier,
+            ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+        ) {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "LFM3-1.7B builder execution blocked while active_tier is {:?}",
+                self.active_tier
+            )));
+        }
         self.ensure_builder_loaded()?;
         if is_op_cancelled() {
             return Err(NeuralError::Cancelled {
@@ -3060,12 +3219,26 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
 
+        // Measure full prompt tokens with the loaded tokenizer (`P2 #9`, `AGENTS.md` Rule 4).
+        let measured_prompt_tokens_1 = engine.tokenizer().encode(&chat_prompt).len();
+        if measured_prompt_tokens_1.saturating_add(64) > self.builder_max_context {
+            return Err(NeuralError::ContextOverflow {
+                measured_prompt_tokens: measured_prompt_tokens_1,
+                min_decode_tokens: 64,
+                builder_max_context: self.builder_max_context,
+            });
+        }
+        let attempt1_decode_budget = decode_budget.min(
+            self.builder_max_context
+                .saturating_sub(measured_prompt_tokens_1),
+        );
+
         // Attempt 1 with schema-guided JSON/enum token-mask decoding (temp = 0.2, clamped budget).
         let mut grammar_mask = MicroAppGrammarMask::new(grammar_vocab);
         let (res1, reused1) = run_lfm3_json_generation(
             engine,
             &chat_prompt,
-            decode_budget,
+            attempt1_decode_budget,
             0.2,
             42,
             &combined_with_aux,
@@ -3156,11 +3329,27 @@ impl MobileNeuralRuntime {
         let mut repair_prompt = format_chat_prompt_for_arch("lfm3", &repair_messages, None);
         repair_prompt.push_str(LFM3_JSON_PRIME);
 
+        // Measure full repair prompt tokens BEFORE Attempt 2 (`P2 #9`, `AGENTS.md` Rule 4).
+        let measured_repair_tokens = engine.tokenizer().encode(&repair_prompt).len();
+        if measured_repair_tokens.saturating_add(64) > self.builder_max_context {
+            self.last_grammar_stats = stats1;
+            self.cumulative_grammar_stats.merge(stats1);
+            return Err(NeuralError::ContextOverflow {
+                measured_prompt_tokens: measured_repair_tokens,
+                min_decode_tokens: 64,
+                builder_max_context: self.builder_max_context,
+            });
+        }
+        let repair_decode_budget = decode_budget.min(
+            self.builder_max_context
+                .saturating_sub(measured_repair_tokens),
+        );
+
         grammar_mask.reset();
         let (res2, reused2) = run_lfm3_json_generation(
             engine,
             &repair_prompt,
-            decode_budget,
+            repair_decode_budget,
             0.0,
             43,
             &combined_with_aux,
@@ -3274,6 +3463,20 @@ impl MobileNeuralRuntime {
                     .to_string(),
             ));
         }
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder execution blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if !matches!(
+            self.active_tier,
+            ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+        ) {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "LFM3-1.7B builder execution blocked while active_tier is {:?}",
+                self.active_tier
+            )));
+        }
         self.ensure_builder_loaded()?;
         if is_op_cancelled() {
             return Err(NeuralError::Cancelled {
@@ -3310,8 +3513,26 @@ impl MobileNeuralRuntime {
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("LFM3 engine missing".to_string()))?;
 
-        let (stream_res, _reused_prefix) =
-            run_lfm3_coder_generation(engine, &chat_prompt, token_budget, &combined_cancel)?;
+        // Measure full coder prompt tokens (`P2 #9`, `AGENTS.md` Rule 4 & Rule 5).
+        let measured_coder_tokens = engine.tokenizer().encode(&chat_prompt).len();
+        if measured_coder_tokens.saturating_add(64) > self.builder_max_context {
+            return Err(NeuralError::ContextOverflow {
+                measured_prompt_tokens: measured_coder_tokens,
+                min_decode_tokens: 64,
+                builder_max_context: self.builder_max_context,
+            });
+        }
+        let clamped_coder_budget = token_budget.min(
+            self.builder_max_context
+                .saturating_sub(measured_coder_tokens),
+        );
+
+        let (stream_res, _reused_prefix) = run_lfm3_coder_generation(
+            engine,
+            &chat_prompt,
+            clamped_coder_budget,
+            &combined_cancel,
+        )?;
 
         let compute_backend = NativeCausalModel::compute_backend(engine)
             .as_str()
@@ -3405,13 +3626,29 @@ impl MobileNeuralRuntime {
     ///   `active_tier` to [`ModelTier::Tier1RouterOnly`].
     pub fn on_thermal_change(&mut self, thermal: ThermalState) -> NeuralLifecycleReport {
         match thermal {
-            ThermalState::Nominal | ThermalState::Fair => NeuralLifecycleReport {
-                gpu_backgrounded: self.gpu_backgrounded,
-                weight_pages_released: false,
-                builder_evicted: false,
-                router_kv_reset: false,
-            },
+            ThermalState::Nominal => {
+                self.thermal_code = 0;
+                self.applied_thermal_clamp.evict_tier2_builder = false;
+                NeuralLifecycleReport {
+                    gpu_backgrounded: self.gpu_backgrounded,
+                    weight_pages_released: false,
+                    builder_evicted: false,
+                    router_kv_reset: false,
+                }
+            }
+            ThermalState::Fair => {
+                self.thermal_code = 1;
+                self.applied_thermal_clamp.evict_tier2_builder = false;
+                NeuralLifecycleReport {
+                    gpu_backgrounded: self.gpu_backgrounded,
+                    weight_pages_released: false,
+                    builder_evicted: false,
+                    router_kv_reset: false,
+                }
+            }
             ThermalState::Serious => {
+                self.thermal_code = 2;
+                self.applied_thermal_clamp.evict_tier2_builder = false;
                 self.builder_max_context = (self.builder_max_context / 2).max(4_096);
                 let mut weight_pages_released = false;
                 if let Some(builder) = self.builder_engine.as_mut() {
@@ -3426,6 +3663,8 @@ impl MobileNeuralRuntime {
                 }
             }
             ThermalState::Critical => {
+                self.thermal_code = 3;
+                self.applied_thermal_clamp.evict_tier2_builder = true;
                 self.builder_max_context = 2_048;
                 self.on_memory_warning()
             }
@@ -3470,7 +3709,10 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.thermal_state == ThermalState::Critical {
+                if device.thermal_state == ThermalState::Critical
+                    || self.thermal_code >= 3
+                    || self.applied_thermal_clamp.evict_tier2_builder
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate tier2_builder_1gb under Critical thermal posture"
                             .to_string(),
@@ -3564,7 +3806,10 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.thermal_state == ThermalState::Critical {
+                if device.thermal_state == ThermalState::Critical
+                    || self.thermal_code >= 3
+                    || self.applied_thermal_clamp.evict_tier2_builder
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate tier2_builder_slq under Critical thermal posture"
                             .to_string(),
@@ -3658,6 +3903,12 @@ impl MobileNeuralRuntime {
                         purpose: EgressPurpose::LanPairing,
                     }));
                 }
+                if !self.authenticated_lan_session {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate paired_lan_offload without an authenticated paired LAN session (desktop_ack_verified == true)"
+                            .to_string(),
+                    });
+                }
                 self.active_tier = ModelTier::PairedLanOffload;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -3668,7 +3919,7 @@ impl MobileNeuralRuntime {
                     router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
                     builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
                     builder_max_context: self.builder_max_context,
-                    notes: "Switched to paired private LAN offload (AllowPrivateLanPairing)."
+                    notes: "Switched to paired private LAN offload (AllowPrivateLanPairing, authenticated session ready)."
                         .to_string(),
                 })
             }
@@ -3679,7 +3930,10 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.thermal_state == ThermalState::Critical {
+                if device.thermal_state == ThermalState::Critical
+                    || self.thermal_code >= 3
+                    || self.applied_thermal_clamp.evict_tier2_builder
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate medgemma_2_e4b under Critical thermal posture"
                             .to_string(),
@@ -3741,6 +3995,30 @@ impl MobileNeuralRuntime {
         self.switch_model_tier(tier, device, ledger)
     }
 
+    /// Synchronize `authenticated_lan_session` and switch model tier (`P0 #4`).
+    pub fn switch_model_tier_authenticated(
+        &mut self,
+        requested_tier: ModelTier,
+        device: &MobileDeviceProfile,
+        ledger: &mut PrivacyLedger,
+        has_authenticated_lan_session: bool,
+    ) -> Result<ModelTierSwitchReport, NeuralError> {
+        self.set_authenticated_lan_session(has_authenticated_lan_session);
+        self.switch_model_tier(requested_tier, device, ledger)
+    }
+
+    /// Synchronize `authenticated_lan_session` and switch model tier by name/slug (`P0 #4`).
+    pub fn switch_model_tier_by_name_authenticated(
+        &mut self,
+        tier_or_slug: &str,
+        device: &MobileDeviceProfile,
+        ledger: &mut PrivacyLedger,
+        has_authenticated_lan_session: bool,
+    ) -> Result<ModelTierSwitchReport, NeuralError> {
+        self.set_authenticated_lan_session(has_authenticated_lan_session);
+        self.switch_model_tier_by_name(tier_or_slug, device, ledger)
+    }
+
     /// Real OS Foreground lifecycle hook:
     /// - Resumes Metal GPU command submission via [`resume_gpu_from_background`] (or isolated guard).
     pub fn on_foreground(&mut self) -> NeuralLifecycleReport {
@@ -3773,6 +4051,8 @@ impl MobileNeuralRuntime {
             let _ = health.advise_release_weight_pages();
         }
         self.active_tier = ModelTier::Tier1RouterOnly;
+        self.authenticated_lan_session = false;
+        self.authenticated_lan_executions = 0;
         self.router_path = None;
         self.router_verified_file = None;
         self.router_verified_bytes = None;
@@ -3973,6 +4253,11 @@ impl MobileNeuralRuntime {
                 "GPU/neural runtime paused while app is backgrounded".to_string(),
             ));
         }
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B execution blocked under Critical thermal posture".to_string(),
+            ));
+        }
         self.ensure_health_engine_loaded()?;
         let clamped_max_tokens =
             max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
@@ -4010,6 +4295,11 @@ impl MobileNeuralRuntime {
                 "GPU/neural runtime paused while app is backgrounded".to_string(),
             ));
         }
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B execution blocked under Critical thermal posture".to_string(),
+            ));
+        }
         self.ensure_health_engine_loaded()?;
         let clamped_max_tokens =
             max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
@@ -4039,6 +4329,11 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_health_engine_loaded(&mut self) -> Result<(), NeuralError> {
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B reload blocked under Critical thermal posture".to_string(),
+            ));
+        }
         let (base_ctx, kv) = self
             .health_capability
             .as_ref()
@@ -4174,6 +4469,20 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_builder_loaded(&mut self) -> Result<(), NeuralError> {
+        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder reload blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if !matches!(
+            self.active_tier,
+            ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+        ) {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "LFM3-1.7B builder reload blocked while active_tier is {:?}",
+                self.active_tier
+            )));
+        }
         let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
         let builder_ctx = self.builder_max_context.min(thermal_cap).max(64);
         self.builder_max_context = builder_ctx;
@@ -7148,6 +7457,80 @@ mod tests {
         rt.active_tier = ModelTier::PairedLanOffload;
         assert!(rt.downgrade_from_unauthenticated_lan_offload());
         assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+
+        // 6. `P0 #4`: Verified builder weights are STILL blocked under Tier 1 or Critical thermal
+        //    BEFORE `ensure_builder_loaded()` can reload weights, and `lan_offload_posture` reports
+        //    honest staged vs authenticated ready vs authenticated executed state.
+        rt.apply_measured_thermal_and_context_settings(0, 8_192);
+        let verified_builder_path = tmp_dir.join(BUILDER_1GB_GGUF_FILENAME);
+        let builder_badge = rt
+            .write_and_register_verified_model_against_digest(
+                TIER2_BUILDER_MODEL_ID,
+                "IQ4_XS_RCO",
+                "GsqQ4_0",
+                std::io::Cursor::new(&gguf_bytes),
+                &verified_builder_path,
+                &expected_sha,
+                expected_size,
+                false,
+                &mut ledger,
+            )
+            .expect("register verified synthetic builder");
+        assert!(builder_badge.sha256_verified);
+        assert!(rt.is_builder_fd_verified());
+        assert!(!rt.is_builder_loaded());
+
+        // Active tier is Tier1RouterOnly -> builder execution and preload must block WITHOUT loading!
+        assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+        assert!(!rt.is_builder_execution_permitted());
+        let tier1_err = rt
+            .synthesize_micro_app_with_lfm3_with_cancel(
+                "Create a private habit tracker",
+                None,
+                None,
+                None,
+                |_tok: &str| {},
+            )
+            .expect_err("builder synthesis must block while active_tier is Tier1RouterOnly");
+        assert!(
+            matches!(tier1_err, NeuralError::BuilderUnavailable(ref r) if r.contains("Tier1RouterOnly")),
+            "expected Tier1RouterOnly builder block, got {tier1_err:?}"
+        );
+        assert!(
+            !rt.is_builder_loaded(),
+            "ensure_builder_loaded must NOT have run while active_tier is Tier1RouterOnly"
+        );
+
+        // Promote to Tier2Builder1Gb -> permitted at Nominal thermal, blocked immediately under Critical thermal!
+        rt.active_tier = ModelTier::Tier2Builder1Gb;
+        assert!(rt.is_builder_execution_permitted());
+        let crit_clamp = rt.apply_measured_thermal_and_context_settings(3, 8_192);
+        assert!(crit_clamp.evict_tier2_builder);
+        assert!(!rt.is_builder_execution_permitted());
+        let crit_err = rt
+            .synthesize_micro_app_with_lfm3_with_cancel(
+                "Create a private habit tracker",
+                None,
+                None,
+                None,
+                |_tok: &str| {},
+            )
+            .expect_err("builder synthesis must block under Critical thermal");
+        assert!(
+            matches!(crit_err, NeuralError::BuilderUnavailable(ref r) if r.contains("Critical thermal")),
+            "expected Critical thermal builder block, got {crit_err:?}"
+        );
+        assert!(!rt.is_builder_loaded());
+
+        // Honest `lan_offload_posture` transitions (`disabled` -> `staged_unauthenticated` -> `authenticated_ready` -> `authenticated_executed`).
+        assert_eq!(rt.lan_offload_posture(false), "disabled");
+        assert_eq!(rt.lan_offload_posture(true), "staged_unauthenticated");
+        rt.set_authenticated_lan_session(true);
+        assert_eq!(rt.lan_offload_posture(true), "authenticated_ready");
+        rt.record_authenticated_lan_execution();
+        assert_eq!(rt.lan_offload_posture(true), "authenticated_executed");
+        rt.set_authenticated_lan_session(false);
+        assert_eq!(rt.lan_offload_posture(false), "disabled");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -353,7 +353,10 @@ static int32_t jni_token_trampoline_v2_i32(const char *token_utf8, void *user_da
     if (ctx->cancelled_by_callback) {
         return 0;
     }
-    if (token_utf8 == NULL || ctx->env == NULL || ctx->callback_obj == NULL || ctx->on_token_method == NULL) {
+    if (ctx->env == NULL || ctx->callback_obj == NULL || ctx->on_token_method == NULL) {
+        return 0;
+    }
+    if (token_utf8 == NULL) {
         return 1;
     }
     JNIEnv *env = ctx->env;
@@ -396,9 +399,10 @@ static int32_t jni_token_trampoline_v2_i32(const char *token_utf8, void *user_da
     return 1;
 }
 
-static bool jni_token_trampoline_v2_bool(const char *token_utf8, void *user_data) {
-    return jni_token_trampoline_v2_i32(token_utf8, user_data) > 0;
-}
+_Static_assert(
+    __builtin_types_compatible_p(SwMobileTokenCallbackV2, int32_t (*)(const char *, void *)),
+    "SwMobileTokenCallbackV2 C ABI must be int32_t (*)(const char *, void *)"
+);
 
 static void init_token_context_v2(
     JNIEnv *env,
@@ -407,8 +411,6 @@ static void init_token_context_v2(
     SwMobileTokenCallbackV2 *out_fn,
     void **out_user_data
 ) {
-    (void)jni_token_trampoline_v2_i32;
-    (void)jni_token_trampoline_v2_bool;
     ctx->env = NULL;
     ctx->callback_obj = NULL;
     ctx->on_token_method = NULL;
@@ -431,6 +433,8 @@ static void init_token_context_v2(
         if (cb_cls != NULL) {
             (*env)->DeleteLocalRef(env, cb_cls);
         }
+        *out_fn = jni_token_trampoline_v2_i32;
+        *out_user_data = ctx;
         return;
     }
     jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onToken", "(Ljava/lang/String;)Z");
@@ -441,16 +445,14 @@ static void init_token_context_v2(
             ctx->pending_exception = (*env)->ExceptionOccurred(env);
             (*env)->ExceptionClear(env);
         }
+        *out_fn = jni_token_trampoline_v2_i32;
+        *out_user_data = ctx;
         return;
     }
     ctx->env = env;
     ctx->callback_obj = callback;
     ctx->on_token_method = mid;
-    *out_fn = __builtin_choose_expr(
-        __builtin_types_compatible_p(SwMobileTokenCallbackV2, int32_t (*)(const char *, void *)),
-        jni_token_trampoline_v2_i32,
-        jni_token_trampoline_v2_bool
-    );
+    *out_fn = jni_token_trampoline_v2_i32;
     *out_user_data = ctx;
 }
 

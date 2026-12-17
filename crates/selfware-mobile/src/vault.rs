@@ -349,7 +349,7 @@ pub const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
 pub const RECOVERY_KDF_V2_ID: &str = "pbkdf2-hmac-sha256-v2";
 
 /// Returns `true` when `key` is too short, all-zero, or matches well-known public/documentation
-/// example keys (`000102..1f`, `010203..20`, `deadbeef * 8`).
+/// example keys (`000102..1f`, `010203..20`, `deadbeef * 8`, `[0xA7; 32]` former public harness key).
 pub fn is_forbidden_weak_or_example_key(key: &[u8]) -> bool {
     if key.len() < 32 || key.iter().all(|&b| b == 0) || key.iter().all(|&b| b == 0xff) {
         return true;
@@ -362,8 +362,10 @@ pub fn is_forbidden_weak_or_example_key(key: &[u8]) -> bool {
         0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
         0xbe, 0xef,
     ];
+    const FORMER_HARNESS_EXAMPLE_KEY_32: [u8; 32] = [0xa7u8; 32];
     let is_deadbeef = head == DEADBEEF_32;
-    is_seq_zero || is_seq_one || is_deadbeef
+    let is_former_harness_key = head == FORMER_HARNESS_EXAMPLE_KEY_32;
+    is_seq_zero || is_seq_one || is_deadbeef || is_former_harness_key
 }
 
 /// Pure-Rust RFC 2898 `PBKDF2-HMAC-SHA256` with precomputed inner/outer SHA-256 midstates
@@ -4188,22 +4190,27 @@ mod tests {
         let root_reader = tmp.0.clone();
         let reader_ready = Arc::new(Barrier::new(2));
         let reader_ready_bg = Arc::clone(&reader_ready);
+        let ex_guard_releasing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ex_guard_releasing_bg = Arc::clone(&ex_guard_releasing);
         let reader_thread = std::thread::spawn(move || {
             let v_reader = EncryptedVault::open(&root_reader, raw_key).expect("open reader");
             reader_ready_bg.wait();
-            let t0 = Instant::now();
             let loaded = v_reader.load_bundle("cas_app").expect("load after unlock");
-            (t0.elapsed(), loaded.version)
+            let saw_release = ex_guard_releasing_bg.load(std::sync::atomic::Ordering::Acquire);
+            (Instant::now(), saw_release, loaded.version)
         });
         reader_ready.wait();
+        let hold_start = Instant::now();
         std::thread::sleep(Duration::from_millis(60));
+        ex_guard_releasing.store(true, std::sync::atomic::Ordering::Release);
         drop(ex_guard);
 
-        let (waited, loaded_ver) = reader_thread.join().expect("join reader");
+        let (finished_at, saw_release, loaded_ver) = reader_thread.join().expect("join reader");
+        let waited = finished_at.saturating_duration_since(hold_start);
         assert_eq!(loaded_ver, 2);
         assert!(
-            waited >= Duration::from_millis(40),
-            "OS flock LOCK_EX must block sibling handle LOCK_SH until released (waited {waited:?})"
+            saw_release && waited >= Duration::from_millis(40),
+            "OS flock LOCK_EX must block sibling handle LOCK_SH until released (saw_release={saw_release}, waited={waited:?})"
         );
 
         // 6. Rollback advances monotonic CAS revision so pre-rollback revision 2 cannot cause an ABA overwrite!

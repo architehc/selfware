@@ -325,13 +325,15 @@ class DesignSystemAccessibilityTest {
                 }
 
                 req.path == "/api/mesh/approvals" && req.method == "GET" -> {
-                    observedPollHeaders[MeshSignedPollHeaders.HEADER_DEVICE] =
-                        req.headers[MeshSignedPollHeaders.HEADER_DEVICE].orEmpty()
-                    observedPollHeaders[MeshSignedPollHeaders.HEADER_TIMESTAMP] =
-                        req.headers[MeshSignedPollHeaders.HEADER_TIMESTAMP].orEmpty()
+                    val reqDevice = req.headers[MeshSignedPollHeaders.HEADER_DEVICE].orEmpty()
+                    val reqTsStr = req.headers[MeshSignedPollHeaders.HEADER_TIMESTAMP].orEmpty()
+                    observedPollHeaders[MeshSignedPollHeaders.HEADER_DEVICE] = reqDevice
+                    observedPollHeaders[MeshSignedPollHeaders.HEADER_TIMESTAMP] = reqTsStr
                     observedPollHeaders[MeshSignedPollHeaders.HEADER_SIGNATURE] =
                         req.headers[MeshSignedPollHeaders.HEADER_SIGNATURE].orEmpty()
 
+                    val expiresAtMs = 1_700_000_300_000L
+                    val polledAtMs = 1_700_000_050_000L
                     val cardObj = JSONObject().apply {
                         put("approval_id", approvalId)
                         put("tool_name", "file_edit")
@@ -341,11 +343,31 @@ class DesignSystemAccessibilityTest {
                         put("payload_sha256", payloadSha)
                         put("biometric_challenge_nonce", challengeNonce)
                         put("created_at_ms", 1_700_000_000_000L)
-                        put("expires_at_ms", 1_700_000_300_000L)
+                        put("expires_at_ms", expiresAtMs)
                     }
+                    val digestLine = "$approvalId:${payloadSha.lowercase()}:${challengeNonce.lowercase()}:$expiresAtMs"
+                    val approvalsDigest = MeshWireValidator.sha256Hex(digestLine.toByteArray(StandardCharsets.UTF_8))
+                    val pollAckTranscript = MeshWireValidator.buildPollAckTranscript(
+                        deviceId = reqDevice,
+                        requestTsMs = reqTsStr.toLongOrNull() ?: polledAtMs,
+                        polledAtUnixMs = polledAtMs,
+                        count = 1,
+                        approvalsDigestSha256Lower = approvalsDigest
+                    )
+                    val pollSigHex = MeshWireValidator.encodeHex(
+                        Signature.getInstance("Ed25519").apply {
+                            initSign(desktopEdKp.private)
+                            update(pollAckTranscript.toByteArray(StandardCharsets.UTF_8))
+                        }.sign()
+                    )
                     val resp = JSONObject().apply {
                         put("approvals", JSONArray().put(cardObj))
                         put("count", 1)
+                        put("polled_at_unix_ms", polledAtMs)
+                        put("approvals_digest_sha256", approvalsDigest)
+                        put("desktop_public_key_hex", desktopPkHex)
+                        put("desktop_fingerprint_hex", desktopFpHex)
+                        put("desktop_signature_hex", pollSigHex)
                         put("cloud_bytes_sent", 0)
                     }.toString().toByteArray(StandardCharsets.UTF_8)
                     MiniHttpReply(statusCode = 200, body = resp)
@@ -353,10 +375,11 @@ class DesignSystemAccessibilityTest {
 
                 req.path == "/api/mesh/approvals/$approvalId/decide" && req.method == "POST" -> {
                     val reqBody = JSONObject(req.bodyUtf8)
+                    val reqDeviceId = reqBody.getString("device_id")
                     val sigDerHex = reqBody.getString("biometric_p256_sig_der_hex")
                     val ts = reqBody.getLong("timestamp_ms")
                     val expectedTranscript = MeshWireValidator.buildBiometricAssertionTranscript(
-                        deviceId = reqBody.getString("device_id"),
+                        deviceId = reqDeviceId,
                         approvalId = approvalId,
                         biometricChallengeNonce = reqBody.getString("biometric_challenge_nonce"),
                         payloadSha256 = reqBody.getString("payload_sha256"),
@@ -370,6 +393,26 @@ class DesignSystemAccessibilityTest {
                     }
                     val sigValid = verifier.verify(MeshWireValidator.decodeHexOrNull(sigDerHex)!!)
                     assertTrue("Server must receive valid EC P-256 SHA256withECDSA signature", sigValid)
+                    val decidedAtMs = 1_700_000_050_000L
+
+                    fun signDecideAck(hwAttested: Boolean): String {
+                        val decideAckTranscript = MeshWireValidator.buildDecideAckTranscript(
+                            approvalId = approvalId,
+                            deviceId = reqDeviceId,
+                            decision = "once",
+                            permissionAnswer = "once",
+                            payloadSha256 = payloadSha,
+                            toctouVerified = true,
+                            hardwareAttestationVerified = hwAttested,
+                            decidedAtUnixMs = decidedAtMs
+                        )
+                        return MeshWireValidator.encodeHex(
+                            Signature.getInstance("Ed25519").apply {
+                                initSign(desktopEdKp.private)
+                                update(decideAckTranscript.toByteArray(StandardCharsets.UTF_8))
+                            }.sign()
+                        )
+                    }
 
                     when (decideMode.get()) {
                         0 -> {
@@ -381,11 +424,16 @@ class DesignSystemAccessibilityTest {
                                 put("status", "decided")
                                 put("approval_id", approvalId)
                                 put("decision", "once")
+                                put("permission_answer", "once")
                                 put("payload_sha256", payloadSha)
                                 put("biometric_key_signature_valid", true)
                                 put("hardware_attestation_verified", false)
                                 put("biometric_verified", false)
                                 put("toctou_verified", true)
+                                put("decided_at_unix_ms", decidedAtMs)
+                                put("desktop_public_key_hex", desktopPkHex)
+                                put("desktop_fingerprint_hex", desktopFpHex)
+                                put("desktop_signature_hex", signDecideAck(hwAttested = false))
                                 put("cloud_bytes_sent", 0)
                             }.toString().toByteArray()
                             MiniHttpReply(statusCode = 200, body = unattestedAck)
@@ -395,11 +443,16 @@ class DesignSystemAccessibilityTest {
                                 put("status", "decided")
                                 put("approval_id", approvalId)
                                 put("decision", "once")
+                                put("permission_answer", "once")
                                 put("payload_sha256", payloadSha)
                                 put("biometric_key_signature_valid", true)
                                 put("hardware_attestation_verified", true)
                                 put("biometric_verified", true)
                                 put("toctou_verified", true)
+                                put("decided_at_unix_ms", decidedAtMs)
+                                put("desktop_public_key_hex", desktopPkHex)
+                                put("desktop_fingerprint_hex", desktopFpHex)
+                                put("desktop_signature_hex", signDecideAck(hwAttested = true))
                                 put("cloud_bytes_sent", 0)
                             }.toString().toByteArray()
                             MiniHttpReply(statusCode = 200, body = okAck)

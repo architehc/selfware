@@ -539,7 +539,9 @@ fn main() {
 
     let vault_dir = TempBenchDir::new("vault");
     let rustc_dir = TempBenchDir::new("rustc");
-    let vault = EncryptedVault::open(vault_dir.path(), [0xA5u8; 32]).expect("open encrypted vault");
+    let mut device_key = [0u8; 32];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut device_key);
+    let vault = EncryptedVault::open(vault_dir.path(), device_key).expect("open encrypted vault");
     let (pq_id, _) =
         PqIdentityMaterial::load_or_create_in_vault(&vault).expect("create ML-DSA-65 identity");
     let scm = WorkspaceScm::new(&vault);

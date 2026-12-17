@@ -1737,6 +1737,41 @@ internal object TestAndroidKeyAttestationChainBuilder {
         )
     }
 
+    /** `[2] EXPLICIT SET { INTEGER 2 (SIGN), INTEGER 3 (VERIFY) }` */
+    val PURPOSE_SIGN_VERIFY_DER: ByteArray = byteArrayOf(
+        0xA2.toByte(), 0x08, 0x31, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03
+    )
+
+    /** `[503] EXPLICIT NULL` (`NO_AUTH_REQUIRED`) */
+    val NO_AUTH_REQUIRED_DER: ByteArray = byteArrayOf(
+        0xBF.toByte(), 0x83.toByte(), 0x77, 0x02, 0x05, 0x00
+    )
+
+    /** `[504] EXPLICIT INTEGER 2` (`HW_AUTH_BIOMETRIC`) */
+    val USER_AUTH_BIOMETRIC_DER: ByteArray = byteArrayOf(
+        0xBF.toByte(), 0x83.toByte(), 0x78, 0x03, 0x02, 0x01, 0x02
+    )
+
+    /** `[504] EXPLICIT INTEGER 1` (`HW_AUTH_PASSWORD` / PIN) */
+    val USER_AUTH_PIN_ONLY_DER: ByteArray = byteArrayOf(
+        0xBF.toByte(), 0x83.toByte(), 0x78, 0x03, 0x02, 0x01, 0x01
+    )
+
+    /** `[505] EXPLICIT INTEGER 300` (`AUTH_TIMEOUT = 300s > 30s`) */
+    val AUTH_TIMEOUT_300S_DER: ByteArray = byteArrayOf(
+        0xBF.toByte(), 0x83.toByte(), 0x79, 0x04, 0x02, 0x02, 0x01, 0x2C
+    )
+
+    /** `[505] EXPLICIT INTEGER 15` (`AUTH_TIMEOUT = 15s <= 30s`) */
+    val AUTH_TIMEOUT_15S_DER: ByteArray = byteArrayOf(
+        0xBF.toByte(), 0x83.toByte(), 0x79, 0x03, 0x02, 0x01, 0x0F
+    )
+
+    val DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS: List<ByteArray> = listOf(
+        PURPOSE_SIGN_VERIFY_DER,
+        USER_AUTH_BIOMETRIC_DER
+    )
+
     fun buildTwoCertChainDerHex(
         leafKp: KeyPair,
         rootKp: KeyPair,
@@ -1744,7 +1779,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
         attestationSecurityLevel: Int,
         keyMintSecurityLevel: Int,
         notBefore: Date,
-        notAfter: Date
+        notAfter: Date,
+        softwareEnforcedElements: List<ByteArray> = emptyList(),
+        hardwareEnforcedElements: List<ByteArray> = DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS
     ): List<String> {
         val rootDer = buildX509V3CertificateDer(
             serial = 1L,
@@ -1760,7 +1797,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
         val keyDesc = buildKeyDescriptionDer(
             attestationSecurityLevel = attestationSecurityLevel,
             keyMintSecurityLevel = keyMintSecurityLevel,
-            attestationChallenge = attestationChallenge
+            attestationChallenge = attestationChallenge,
+            softwareEnforcedElements = softwareEnforcedElements,
+            hardwareEnforcedElements = hardwareEnforcedElements
         )
         val leafDer = buildX509V3CertificateDer(
             serial = 2L,
@@ -1784,7 +1823,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
         attestationSecurityLevel: Int,
         keyMintSecurityLevel: Int,
         notBefore: Date,
-        notAfter: Date
+        notAfter: Date,
+        softwareEnforcedElements: List<ByteArray> = emptyList(),
+        hardwareEnforcedElements: List<ByteArray> = DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS
     ): List<String> {
         val rootCn = "Google Hardware Attestation Root Test"
         val interCn = "Android StrongBox Attestation Intermediate CA"
@@ -1813,7 +1854,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
         val keyDesc = buildKeyDescriptionDer(
             attestationSecurityLevel = attestationSecurityLevel,
             keyMintSecurityLevel = keyMintSecurityLevel,
-            attestationChallenge = attestationChallenge
+            attestationChallenge = attestationChallenge,
+            softwareEnforcedElements = softwareEnforcedElements,
+            hardwareEnforcedElements = hardwareEnforcedElements
         )
         val leafDer = buildX509V3CertificateDer(
             serial = 3L,
@@ -1836,7 +1879,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
     private fun buildKeyDescriptionDer(
         attestationSecurityLevel: Int,
         keyMintSecurityLevel: Int,
-        attestationChallenge: ByteArray
+        attestationChallenge: ByteArray,
+        softwareEnforcedElements: List<ByteArray> = emptyList(),
+        hardwareEnforcedElements: List<ByteArray> = DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS
     ): ByteArray = derSequence(
         derInteger(200L), // attestationVersion
         derEnumerated(attestationSecurityLevel), // attestationSecurityLevel
@@ -1844,8 +1889,8 @@ internal object TestAndroidKeyAttestationChainBuilder {
         derEnumerated(keyMintSecurityLevel), // keyMintSecurityLevel
         derOctetString(attestationChallenge), // attestationChallenge
         derOctetString(ByteArray(0)), // uniqueId
-        derSequence(), // softwareEnforced
-        derSequence() // hardwareEnforced
+        derSequence(*softwareEnforcedElements.toTypedArray()), // softwareEnforced
+        derSequence(*hardwareEnforcedElements.toTypedArray()) // hardwareEnforced
     )
 
     private fun buildX509V3CertificateDer(

@@ -136,6 +136,12 @@ const MAX_PROMPT_INPUT_CHARS: usize = 131_072;
 /// AAD domain binding for the PQ recovery snapshot envelope (`pbkdf2-hmac-sha256-v2`, `210_000` rounds).
 const PQ_SNAPSHOT_AAD: &[u8] = b"selfware-mobile:pq-recovery-trait-v2|pbkdf2-hmac-sha256-v2|210000";
 
+/// Legacy v1 AAD domain binding for pre-v2 `SWPQ1:` recovery snapshots (read-only migration to v2).
+const LEGACY_PQ_SNAPSHOT_AAD_V1: &[u8] = b"selfware-mobile:pq-recovery-trait-v1";
+
+/// Legacy v1 KDF identifier accepted strictly for one-way migration into `pbkdf2-hmac-sha256-v2`.
+pub const LEGACY_PQ_SNAPSHOT_KDF_V1_ID: &str = "hkdf-sha256-v1";
+
 /// Envelope version tag for PQ-sealed timeline snapshots.
 const PQ_SNAPSHOT_PREFIX: &str = "SWPQ1";
 
@@ -143,6 +149,7 @@ const PQ_SNAPSHOT_PREFIX: &str = "SWPQ1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Swpq1EnvelopeV2 {
     kdf: String,
+    #[serde(default)]
     iterations: u32,
     salt: String,
     nonce: String,
@@ -3018,6 +3025,147 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
                 )
             })?;
         Ok(Zeroizing::new(plaintext))
+    }
+}
+
+fn derive_legacy_v1_pq_snapshot_key(
+    recovery_key: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, HealthDiagnosticsError> {
+    if is_forbidden_weak_or_example_key(recovery_key) {
+        return Err(HealthDiagnosticsError::Recovery(
+            "recovery key must be >= 32 non-zero non-example bytes".to_string(),
+        ));
+    }
+    let prk = Zeroizing::new(crate::ed25519_mesh::hmac_sha256(salt, recovery_key));
+    Ok(hkdf_expand_sha256(&prk, LEGACY_PQ_SNAPSHOT_AAD_V1))
+}
+
+fn decrypt_legacy_v1_pq_snapshot_components(
+    recovery_key: &[u8],
+    salt_hex: &str,
+    nonce_hex: &str,
+    cipher_hex: &str,
+) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
+    let salt_vec = hex::decode(salt_hex).map_err(|_| {
+        HealthDiagnosticsError::Recovery("invalid legacy v1 snapshot salt encoding".to_string())
+    })?;
+    let nonce_vec = hex::decode(nonce_hex).map_err(|_| {
+        HealthDiagnosticsError::Recovery("invalid legacy v1 snapshot nonce encoding".to_string())
+    })?;
+    let ciphertext = hex::decode(cipher_hex).map_err(|_| {
+        HealthDiagnosticsError::Recovery(
+            "invalid legacy v1 snapshot ciphertext encoding".to_string(),
+        )
+    })?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+        return Err(HealthDiagnosticsError::Recovery(
+            "corrupt legacy v1 PQ snapshot envelope lengths".to_string(),
+        ));
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let derived = derive_legacy_v1_pq_snapshot_key(recovery_key, &salt)?;
+    let cipher = Aes256Gcm::new((&*derived).into());
+    let nonce = Nonce::from_slice(&nonce_vec);
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &ciphertext,
+                aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+            },
+        )
+        .map_err(|_| {
+            HealthDiagnosticsError::Recovery(
+                "legacy v1 PQ snapshot AEAD authentication failed (wrong recovery key or tampered ciphertext)"
+                    .to_string(),
+            )
+        })?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// Open a `"SWPQ1:..."` recovery snapshot envelope, transparently migrating genuine legacy `v1`
+/// (`"hkdf-sha256-v1"` JSON or pre-v2 `"SWPQ1:<salt_hex>:<nonce_hex>:<cipher_hex>"`) envelopes into
+/// a freshly re-sealed `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds, fresh CSPRNG salt + nonce)
+/// envelope while keeping strict downgrade rejection on any `v2` envelope with `iterations != 210_000`.
+///
+/// Returns `(plaintext, None)` when `sealed` is already a valid `210,000`-round `v2` envelope,
+/// or `(plaintext, Some(migrated_v2_envelope))` when a legacy `v1` envelope was decrypted and upgraded.
+pub fn open_pq_recovery_snapshot_with_legacy_migration(
+    recovery_key_hex: &str,
+    sealed: &str,
+) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+    let key_bytes = parse_and_validate_recovery_key_hex(recovery_key_hex)?;
+    let trimmed = sealed.trim();
+    let prefix_tag = format!("{PQ_SNAPSHOT_PREFIX}:");
+    let Some(body) = trimmed.strip_prefix(&prefix_tag) else {
+        return Err(HealthDiagnosticsError::Recovery(
+            "invalid PQ snapshot envelope framing".to_string(),
+        ));
+    };
+    let adapter = HkdfSha256AesGcmPqAdapter;
+
+    if body.trim_start().starts_with('{') {
+        let env: Swpq1EnvelopeV2 = serde_json::from_str(body).map_err(|e| {
+            HealthDiagnosticsError::Recovery(format!("malformed SWPQ1 JSON envelope: {e}"))
+        })?;
+        if env.kdf == RECOVERY_KDF_V2_ID {
+            if env.iterations != RECOVERY_PBKDF2_ITERATIONS {
+                return Err(HealthDiagnosticsError::Recovery(format!(
+                    "rejected downgraded v2 PQ snapshot iterations={} (expected {})",
+                    env.iterations, RECOVERY_PBKDF2_ITERATIONS
+                )));
+            }
+            let pt = adapter.open_snapshot(recovery_key_hex, trimmed)?;
+            return Ok((pt, None));
+        }
+        if env.kdf == LEGACY_PQ_SNAPSHOT_KDF_V1_ID {
+            let pt = decrypt_legacy_v1_pq_snapshot_components(
+                &key_bytes,
+                &env.salt,
+                &env.nonce,
+                &env.ciphertext,
+            )?;
+            let migrated = adapter.seal_snapshot(recovery_key_hex, &pt)?;
+            return Ok((pt, Some(migrated)));
+        }
+        return Err(HealthDiagnosticsError::Recovery(format!(
+            "unsupported PQ snapshot KDF '{}' (expected '{}' or legacy '{}')",
+            env.kdf, RECOVERY_KDF_V2_ID, LEGACY_PQ_SNAPSHOT_KDF_V1_ID
+        )));
+    }
+
+    let mut parts = body.split(':');
+    let (Some(salt_hex), Some(nonce_hex), Some(cipher_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HealthDiagnosticsError::Recovery(
+            "invalid legacy v1 SWPQ1 colon-delimited framing".to_string(),
+        ));
+    };
+    let pt = decrypt_legacy_v1_pq_snapshot_components(&key_bytes, salt_hex, nonce_hex, cipher_hex)?;
+    let migrated = adapter.seal_snapshot(recovery_key_hex, &pt)?;
+    Ok((pt, Some(migrated)))
+}
+
+/// Explicitly migrate a legacy `v1` `"SWPQ1:..."` recovery snapshot (`"hkdf-sha256-v1"` JSON or
+/// `"SWPQ1:<salt_hex>:<nonce_hex>:<cipher_hex>"`) into a fresh `"pbkdf2-hmac-sha256-v2"`
+/// (`210,000` rounds, fresh CSPRNG salt + nonce) envelope.
+///
+/// Rejects weak/example keys and rejects `v2` envelopes claiming `iterations != 210_000` fail-closed.
+pub fn migrate_legacy_pq_recovery_snapshot_to_v2(
+    recovery_key_hex: &str,
+    legacy_sealed: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), HealthDiagnosticsError> {
+    let (pt, migrated_opt) =
+        open_pq_recovery_snapshot_with_legacy_migration(recovery_key_hex, legacy_sealed)?;
+    match migrated_opt {
+        Some(migrated_v2) => Ok((pt, migrated_v2)),
+        None => {
+            let resealed = HkdfSha256AesGcmPqAdapter.seal_snapshot(recovery_key_hex, &pt)?;
+            Ok((pt, resealed))
+        }
     }
 }
 
@@ -8098,12 +8246,12 @@ mod tests {
             0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
             0xde, 0xad, 0xbe, 0xef,
         ];
-        for bad_key in [seq_zero, seq_one, deadbeef, [0u8; 32]] {
+        for bad_key in [seq_zero, seq_one, deadbeef, [0xa7u8; 32], [0u8; 32]] {
             let bad_hex = hex::encode(bad_key);
             assert!(adapter.seal_snapshot(&bad_hex, b"payload").is_err());
         }
 
-        let recovery_key_hex = hex::encode([0xa7u8; 32]);
+        let recovery_key_hex = hex::encode([0x93u8; 32]);
         let sealed = adapter
             .seal_snapshot(&recovery_key_hex, b"private-health-snapshot-v2")
             .expect("seal SWPQ1 v2 snapshot");
@@ -8124,5 +8272,94 @@ mod tests {
         downgraded["kdf"] = serde_json::json!("sha256-v1");
         let bad_wire = format!("SWPQ1:{}", serde_json::to_string(&downgraded).unwrap());
         assert!(adapter.open_snapshot(&recovery_key_hex, &bad_wire).is_err());
+
+        let mut iter_downgraded = env_json;
+        iter_downgraded["iterations"] = serde_json::json!(1_000);
+        let bad_iter_wire = format!("SWPQ1:{}", serde_json::to_string(&iter_downgraded).unwrap());
+        assert!(adapter
+            .open_snapshot(&recovery_key_hex, &bad_iter_wire)
+            .is_err());
+        assert!(
+            open_pq_recovery_snapshot_with_legacy_migration(&recovery_key_hex, &bad_iter_wire)
+                .is_err(),
+            "v2 envelope with iterations=1000 must still fail closed under legacy migration opener"
+        );
+        assert!(
+            migrate_legacy_pq_recovery_snapshot_to_v2(&recovery_key_hex, &bad_iter_wire).is_err(),
+            "v2 envelope with iterations=1000 must fail closed on migrate_legacy_pq_recovery_snapshot_to_v2"
+        );
+    }
+
+    #[test]
+    fn p2_9_legacy_v1_swpq1_snapshot_migrates_cleanly_to_pbkdf2_210k_v2() {
+        let adapter = HkdfSha256AesGcmPqAdapter;
+        let strong_key = [0x5cu8; 32];
+        let recovery_key_hex = hex::encode(strong_key);
+        let salt_v1 = [0x31u8; 16];
+        let nonce_v1 = [0x42u8; 12];
+        let derived_v1 = derive_legacy_v1_pq_snapshot_key(&strong_key, &salt_v1)
+            .expect("derive legacy v1 snapshot key");
+        let cipher_v1 = Aes256Gcm::new((&*derived_v1).into());
+        let ct_v1 = cipher_v1
+            .encrypt(
+                Nonce::from_slice(&nonce_v1),
+                Payload {
+                    msg: b"legacy-v1-health-timeline-payload",
+                    aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+                },
+            )
+            .expect("encrypt legacy v1 snapshot");
+
+        // 1. Pre-v2 colon-separated `SWPQ1:<salt>:<nonce>:<ciphertext>` migrates to fresh 210k v2!
+        let legacy_colon = format!(
+            "SWPQ1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&ct_v1)
+        );
+        let (pt_colon, migrated_v2_opt) =
+            open_pq_recovery_snapshot_with_legacy_migration(&recovery_key_hex, &legacy_colon)
+                .expect("migrate legacy colon SWPQ1 to v2");
+        assert_eq!(&*pt_colon, b"legacy-v1-health-timeline-payload");
+        let migrated_v2 = migrated_v2_opt.expect("legacy v1 must return Some(migrated_v2)");
+        let mig_json: serde_json::Value =
+            serde_json::from_str(migrated_v2.strip_prefix("SWPQ1:").unwrap())
+                .expect("parse migrated v2 JSON");
+        assert_eq!(mig_json["kdf"], "pbkdf2-hmac-sha256-v2");
+        assert_eq!(mig_json["iterations"], 210_000);
+        assert_ne!(mig_json["salt"].as_str().unwrap(), hex::encode(salt_v1));
+        assert_ne!(mig_json["nonce"].as_str().unwrap(), hex::encode(nonce_v1));
+
+        // Strict v2 opener reads the migrated envelope directly, and opening v2 returns None for migration.
+        let opened_v2 = adapter
+            .open_snapshot(&recovery_key_hex, &migrated_v2)
+            .expect("strict v2 open migrated envelope");
+        assert_eq!(&*opened_v2, b"legacy-v1-health-timeline-payload");
+        let (_, second_mig) =
+            open_pq_recovery_snapshot_with_legacy_migration(&recovery_key_hex, &migrated_v2)
+                .expect("v2 open returns None migration");
+        assert!(second_mig.is_none());
+
+        // 2. JSON `"hkdf-sha256-v1"` legacy envelope also migrates cleanly to 210k v2!
+        let legacy_json_env = format!(
+            "SWPQ1:{}",
+            serde_json::json!({
+                "kdf": "hkdf-sha256-v1",
+                "iterations": 1,
+                "salt": hex::encode(salt_v1),
+                "nonce": hex::encode(nonce_v1),
+                "ciphertext": hex::encode(&ct_v1),
+            })
+        );
+        let (pt_json, migrated_from_json) =
+            migrate_legacy_pq_recovery_snapshot_to_v2(&recovery_key_hex, &legacy_json_env)
+                .expect("migrate hkdf-sha256-v1 JSON envelope to v2");
+        assert_eq!(&*pt_json, b"legacy-v1-health-timeline-payload");
+        assert_eq!(
+            &*adapter
+                .open_snapshot(&recovery_key_hex, &migrated_from_json)
+                .expect("open migrated v2"),
+            b"legacy-v1-health-timeline-payload"
+        );
     }
 }

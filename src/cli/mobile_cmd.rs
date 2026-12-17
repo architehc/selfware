@@ -3144,7 +3144,13 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
         .is_some_and(|s| !s.is_empty());
     let clean_spki = spki_sha256.map(str::trim).filter(|s| !s.is_empty());
     let clean_p256 = p256_pubkey_hex.map(str::trim).filter(|s| !s.is_empty());
-    let clean_app_id = apple_app_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_app_id = match apple_app_id {
+        Some(raw) => Some(
+            crate::evolve::server::device_mesh::validate_apple_app_id(raw)
+                .map_err(|e| anyhow::anyhow!("invalid --apple-app-id: {e}"))?,
+        ),
+        None => None,
+    };
 
     if !has_pem_or_json && clean_spki.is_none() && clean_p256.is_none() && clean_app_id.is_none() {
         bail!(
@@ -3181,7 +3187,7 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
         enrolled_items += 1;
     }
     if let Some(app_id) = clean_app_id {
-        hub.set_expected_apple_app_id(Some(app_id.to_string()))
+        hub.set_expected_apple_app_id(Some(app_id))
             .map_err(|e| anyhow::anyhow!("failed setting expected Apple App ID: {e}"))?;
         enrolled_items += 1;
     }
@@ -4743,5 +4749,27 @@ mod tests {
         let unrev = unrevoke_mesh_attestation_serial_for_project(tmp.path(), "deadbeef").unwrap();
         assert_eq!(unrev["unrevoked"], json!(true));
         assert_eq!(unrev["revoked_serial_count"], json!(1));
+
+        // 6. Malformed `--apple-app-id` values (missing TeamID, lowercase TeamID, < 2 bundle segments, empty) fail closed.
+        for bad_app_id in [
+            "",
+            "design.selfware",
+            "team123456.design.selfware.substrate",
+            "AB.design.selfware.substrate",
+            "TEAM123456.single",
+        ] {
+            assert!(
+                enroll_mesh_trusted_roots_for_project(
+                    tmp.path(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(bad_app_id),
+                )
+                .is_err(),
+                "expected malformed --apple-app-id '{bad_app_id}' to fail closed"
+            );
+        }
     }
 }

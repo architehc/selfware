@@ -3466,6 +3466,7 @@ impl Agent {
             start_time: std::time::Instant,
             activation_schema: Option<Value>,
             yolo_auto_approved: bool,
+            mesh_toctou_guard: Option<super::PendingMeshToctouGuard>,
         }
 
         let mut validated: Vec<ValidatedTool> = Vec::with_capacity(tool_calls.len());
@@ -3786,6 +3787,7 @@ impl Agent {
             // Fire PreToolUse hooks (may skip execution)
             let pre_ctx = HookContext::pre_tool(&name, &args_str);
             if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
+                self.pending_mesh_toctou_guard = None;
                 if yolo_auto_approved {
                     self.yolo_manager.release_reserved_operation();
                 }
@@ -3818,6 +3820,7 @@ impl Agent {
             });
             self.emit_event(AgentEvent::ToolStarted { name: name.clone() });
 
+            let mesh_toctou_guard = self.pending_mesh_toctou_guard.take();
             validated.push(ValidatedTool {
                 name,
                 args_str,
@@ -3827,6 +3830,7 @@ impl Agent {
                 start_time,
                 activation_schema,
                 yolo_auto_approved,
+                mesh_toctou_guard,
             });
         }
 
@@ -3891,12 +3895,18 @@ impl Agent {
                     let tool_ref = self.tools.get(&tool_name);
                     let cancel = batch_cancel.clone();
                     let root = self.tools.workspace_root().clone();
+                    let mesh_guard = vt.mesh_toctou_guard.clone();
 
                     futures.push(async move {
                         let Some(tool) = tool_ref else {
                             let msg = format!("Unknown tool: {}", tool_name);
                             return (idx, (false, msg.clone(), msg));
                         };
+                        if let Some(guard) = mesh_guard.filter(|g| g.tool_name == tool_name) {
+                            if let Err(toctou_err) = guard.verify_live() {
+                                return (idx, (false, toctou_err.clone(), toctou_err));
+                            }
+                        }
                         let start = std::time::Instant::now();
                         let execution = run_tool_bounded(
                             crate::observability::telemetry::track_tool_execution(
@@ -4622,6 +4632,7 @@ impl Agent {
         // Fire PreToolUse hooks (may skip execution)
         let pre_ctx = HookContext::pre_tool(&name, &args_str);
         if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
+            self.pending_mesh_toctou_guard = None;
             if yolo_auto_approved {
                 self.yolo_manager.release_reserved_operation();
             }
@@ -5347,6 +5358,7 @@ impl Agent {
         use_native_fc: bool,
         reserve_in_flight: bool,
     ) -> Result<(bool, bool)> {
+        self.pending_mesh_toctou_guard = None;
         let mut yolo_auto_approved = false;
         // In Yolo/Daemon mode `needs_confirmation()` below always says "no
         // need to ask" -- but the YoloManager still enforces a hard floor:
@@ -5392,9 +5404,12 @@ impl Agent {
                     // or supervised background run -- fail closed on this call with
                     // an actionable skip message rather than hanging on stdin/TUI
                     // or aborting an extra-long autonomous run.
-                    if (!self.is_interactive() && !self.has_tui_renderer())
-                        || self.is_unattended_autonomous()
-                    {
+                    let can_route_remote_mesh = self.has_active_attested_mesh_bridge()
+                        && !self.supervised_background
+                        && self.subagent_depth == 0;
+                    let has_confirmation_channel =
+                        self.is_interactive() || self.has_tui_renderer() || can_route_remote_mesh;
+                    if !has_confirmation_channel || self.is_unattended_autonomous() {
                         let sanitized_args =
                             sanitize_tool_args_value_for_audit(Some(name), &args_value);
                         self.yolo_manager.record_operation(
@@ -5640,6 +5655,122 @@ impl Agent {
             .into());
         }
 
+        // Originate a live Sovereign Device Mesh `PendingApprovalCard` whenever an active
+        // non-revoked hardware-attested mobile device is paired and this agent is the
+        // foreground root session (`!supervised_background && subagent_depth == 0`).
+        type StagedMeshApproval = (
+            std::sync::Arc<crate::evolve::server::device_mesh::DeviceMeshHub>,
+            crate::evolve::server::device_mesh::PendingApprovalCard,
+            tokio::sync::oneshot::Receiver<crate::safety::confirm_view::PermissionAnswer>,
+            Option<super::PendingMeshToctouGuard>,
+        );
+        let mut mesh_stage_error: Option<String> = None;
+        let staged_mesh: Option<StagedMeshApproval> = if !self.supervised_background
+            && self.subagent_depth == 0
+        {
+            if let Some(hub) = self
+                .device_mesh_hub
+                .clone()
+                .filter(|h| h.has_active_attested_paired_devices())
+            {
+                let workspace_root = self.tools.workspace_root().path();
+                let mesh_risk_label = if matches!(
+                    name,
+                    "file_edit"
+                        | "file_multi_edit"
+                        | "file_write"
+                        | "file_delete"
+                        | "file_fim_edit"
+                        | "patch_apply"
+                ) {
+                    risk.label()
+                } else if risk == crate::safety::confirm_view::RiskTag::WritesWorkspace {
+                    crate::safety::confirm_view::RiskTag::RunsCommand.label()
+                } else {
+                    risk.label()
+                };
+                let summary_text = body
+                    .first()
+                    .map(|l| l.text.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("{name} {mesh_risk_label}"));
+                let mut preview_lines: Vec<String> = full_diff
+                    .as_deref()
+                    .unwrap_or(&body)
+                    .iter()
+                    .map(|l| l.text.clone())
+                    .collect();
+                if let Some(why) = reason {
+                    preview_lines.push(format!(
+                        "Why: {}",
+                        crate::safety::confirm_view::sanitize_line(why, 600)
+                    ));
+                }
+                let preview_text = preview_lines.join("\n");
+                let ttl_ms = self
+                    .confirmation_timeout
+                    .map(|d| (d.as_millis() as u64).clamp(5_000, 900_000))
+                    .unwrap_or(300_000);
+                let pre_guard =
+                    match crate::evolve::server::device_mesh::extract_and_snapshot_tool_call_targets(
+                        &workspace_root,
+                        name,
+                        &args_value,
+                        mesh_risk_label,
+                    ) {
+                        Ok(Some((target_paths, _bytes, expected_payload_sha256))) => {
+                            Some(super::PendingMeshToctouGuard {
+                                tool_name: name.to_string(),
+                                target_paths,
+                                canonical_args:
+                                    crate::evolve::server::device_mesh::canonical_tool_call_args_bytes(
+                                        name,
+                                        &args_value,
+                                    ),
+                                expected_payload_sha256,
+                            })
+                        }
+                        Ok(None) => None,
+                        Err(err) => {
+                            mesh_stage_error = Some(err);
+                            None
+                        }
+                    };
+                if mesh_stage_error.is_none() {
+                    match hub.stage_tool_call_approval(
+                        &workspace_root,
+                        name,
+                        &args_value,
+                        mesh_risk_label,
+                        &summary_text,
+                        &preview_text,
+                        ttl_ms,
+                    ) {
+                        Ok((card, rx)) => {
+                            let final_guard = pre_guard.map(|mut g| {
+                                g.expected_payload_sha256 = card.payload_sha256.clone();
+                                g
+                            });
+                            Some((hub, card, rx, final_guard))
+                        }
+                        Err(err) => {
+                            mesh_stage_error = Some(err);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref stage_err) = mesh_stage_error {
+            warn!("Sovereign Device Mesh approval staging rejected '{name}': {stage_err}");
+        }
+
         // When TUI is active, route the confirmation through the TUI's own
         // permission modal instead of writing to stdout/stdin (which the TUI
         // owns) or auto-approving.
@@ -5665,23 +5796,106 @@ impl Agent {
                         .map(crate::safety::confirm_view::FullDiffView::new),
                 },
             });
-            let decision = match self.await_tui_permission_response().await {
-                PermissionAnswer::Once => ConfirmDecision::ExecuteOnce,
-                PermissionAnswer::AlwaysTool => ConfirmDecision::AlwaysAllow,
-                PermissionAnswer::ShellRule => ConfirmDecision::AllowShellRule,
-                PermissionAnswer::EnableYolo => ConfirmDecision::EnableYolo,
-                PermissionAnswer::Deny => ConfirmDecision::Skip,
+            let (answer, answered_by_mesh, mesh_guard_opt) =
+                if let Some((hub, card, mesh_rx, guard_opt)) = staged_mesh {
+                    let tui_fut = self.await_tui_permission_response();
+                    tokio::pin!(tui_fut);
+                    tokio::pin!(mesh_rx);
+                    tokio::select! {
+                        tui_ans = &mut tui_fut => {
+                            hub.cancel_pending_approval(&card.approval_id);
+                            (tui_ans, false, None)
+                        }
+                        mesh_res = &mut mesh_rx => match mesh_res {
+                            Ok(mesh_ans) => (mesh_ans, true, guard_opt),
+                            Err(_) => (tui_fut.await, false, None),
+                        }
+                    }
+                } else {
+                    (self.await_tui_permission_response().await, false, None)
+                };
+            let decision = if answered_by_mesh {
+                match answer {
+                    PermissionAnswer::Once => ConfirmDecision::ExecuteOnce,
+                    _ => ConfirmDecision::Skip,
+                }
+            } else {
+                match answer {
+                    PermissionAnswer::Once => ConfirmDecision::ExecuteOnce,
+                    PermissionAnswer::AlwaysTool => ConfirmDecision::AlwaysAllow,
+                    PermissionAnswer::ShellRule => ConfirmDecision::AllowShellRule,
+                    PermissionAnswer::EnableYolo => ConfirmDecision::EnableYolo,
+                    PermissionAnswer::Deny => ConfirmDecision::Skip,
+                }
             };
             if self.apply_confirm_decision(name, decision, standing_answers, shell_rule) {
+                if answered_by_mesh {
+                    self.pending_mesh_toctou_guard = mesh_guard_opt;
+                }
                 return Ok(true);
             }
-            let denial = "Tool execution denied via TUI permission prompt";
+            let denial = if answered_by_mesh {
+                "Tool execution denied via Sovereign Device Mesh remote approval"
+            } else {
+                "Tool execution denied via TUI permission prompt"
+            };
             self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
             self.push_tool_skip_message(name, call_id, use_native_fc, denial);
             return Ok(false);
         }
 
         if !self.is_interactive() {
+            if let Some((hub, card, mesh_rx, guard_opt)) = staged_mesh {
+                use crate::safety::confirm_view::PermissionAnswer;
+                let wait_dur = self
+                    .confirmation_timeout
+                    .unwrap_or_else(|| std::time::Duration::from_secs(300));
+                let cancel = self.cancel_token();
+                let mesh_outcome = tokio::select! {
+                    res = tokio::time::timeout(wait_dur, mesh_rx) => Some(res),
+                    _ = async {
+                        loop {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    } => None,
+                };
+                match mesh_outcome {
+                    Some(Ok(Ok(answer))) => {
+                        let decision = match answer {
+                            PermissionAnswer::Once => ConfirmDecision::ExecuteOnce,
+                            _ => ConfirmDecision::Skip,
+                        };
+                        if self.apply_confirm_decision(name, decision, standing_answers, shell_rule)
+                        {
+                            self.pending_mesh_toctou_guard = guard_opt;
+                            return Ok(true);
+                        }
+                        let denial =
+                            "Tool execution denied via Sovereign Device Mesh remote approval";
+                        self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
+                        self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+                        return Ok(false);
+                    }
+                    _ => {
+                        hub.cancel_pending_approval(&card.approval_id);
+                        return Err(crate::errors::AgentError::ConfirmationRequired {
+                            tool_name: name.to_string(),
+                        }
+                        .into());
+                    }
+                }
+            }
+            if let Some(stage_err) = mesh_stage_error {
+                let denial = format!(
+                    "Tool execution blocked before remote mesh approval staging: {stage_err}"
+                );
+                self.record_failed_tool_attempt(name, args_str, "mesh_toctou_rejected", &denial);
+                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                return Ok(false);
+            }
             // Fail closed with the TYPED confirmation error, not an untyped
             // anyhow. `AgentError::ConfirmationRequired` is recognised
             // (it is produced nowhere else at runtime) in exactly two places:
@@ -5736,6 +5950,17 @@ impl Agent {
             standing_answers,
             full_diff.is_some(),
         );
+        let mut active_cli_mesh = staged_mesh;
+        let esc_paused_arc = Arc::clone(&self.esc_paused);
+        let esc_pause_ack_arc = Arc::clone(&self.esc_pause_ack);
+        let confirm_timeout = self.confirmation_timeout;
+        enum CliOrMeshOutcome {
+            Cli(std::result::Result<Option<String>, std::io::Error>),
+            Mesh(
+                crate::safety::confirm_view::PermissionAnswer,
+                Option<super::PendingMeshToctouGuard>,
+            ),
+        }
         // `v` pages the full diff and asks the same question again — it is
         // never an answer (see `confirm_step`).
         let response = loop {
@@ -5745,18 +5970,60 @@ impl Agent {
             // the answer the moment the question is printed.
             super::execution::discard_pending_stdin();
             cli_prompt!("\x1b[0m\x1b[1m\x1b[97m{}\x1b[0m", question);
-            let response = super::execution::read_line_pausing_esc_bounded(
-                &self.esc_paused,
-                &self.esc_pause_ack,
+            let read_fut = super::execution::read_line_pausing_esc_bounded(
+                &esc_paused_arc,
+                &esc_pause_ack_arc,
                 tokio::time::Duration::from_millis(super::execution::ESC_PAUSE_DEADLINE_MS),
-                self.confirmation_timeout,
-            )
-            .await;
+                confirm_timeout,
+            );
+            let step_outcome =
+                if let Some((ref hub, ref card, ref mut mesh_rx, ref mut guard_opt)) =
+                    active_cli_mesh
+                {
+                    tokio::pin!(read_fut);
+                    tokio::select! {
+                        cli_res = &mut read_fut => CliOrMeshOutcome::Cli(cli_res),
+                        mesh_res = mesh_rx => match mesh_res {
+                            Ok(mesh_ans) => CliOrMeshOutcome::Mesh(mesh_ans, guard_opt.take()),
+                            Err(_) => {
+                                let _ = (hub, card);
+                                active_cli_mesh = None;
+                                CliOrMeshOutcome::Cli(read_fut.await)
+                            }
+                        }
+                    }
+                } else {
+                    CliOrMeshOutcome::Cli(read_fut.await)
+                };
+            let response = match step_outcome {
+                CliOrMeshOutcome::Cli(cli_res) => cli_res,
+                CliOrMeshOutcome::Mesh(mesh_ans, mesh_guard_opt) => {
+                    let decision = match mesh_ans {
+                        crate::safety::confirm_view::PermissionAnswer::Once => {
+                            ConfirmDecision::ExecuteOnce
+                        }
+                        _ => ConfirmDecision::Skip,
+                    };
+                    if self.apply_confirm_decision(name, decision, standing_answers, shell_rule) {
+                        self.pending_mesh_toctou_guard = mesh_guard_opt;
+                        return Ok(true);
+                    }
+                    let skip_msg =
+                        "Tool execution denied via Sovereign Device Mesh remote approval";
+                    self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
+                    cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
+                    self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+                    return Ok(false);
+                }
+            };
             if let (Ok(Some(line)), Some(full)) = (&response, &full_diff) {
                 if confirm_step(parse_confirm_response(line), true) == ConfirmStep::ShowFullDiff {
                     self.show_full_diff(full).await;
                     continue;
                 }
+            }
+            if let Some((hub, card, _, _)) = active_cli_mesh.take() {
+                hub.cancel_pending_approval(&card.approval_id);
             }
             break response;
         };
@@ -7186,6 +7453,23 @@ impl Agent {
         };
 
         let timeout_secs = self.config.agent.step_timeout_secs.max(1);
+
+        if let Some(mesh_guard) = self.pending_mesh_toctou_guard.take() {
+            if mesh_guard.tool_name == name {
+                if let Err(toctou_err) = mesh_guard.verify_live() {
+                    self.log_tool_call_with_deferred_session(
+                        name,
+                        args_str,
+                        &toctou_err,
+                        false,
+                        start_time,
+                        false,
+                        deferred_session_log,
+                    );
+                    return Ok((false, toctou_err.clone(), toctou_err));
+                }
+            }
+        }
 
         // For tools that spawn an OS subprocess, emit structured progress events
         // around the spawn so live observers (StderrProgressEmitter, trace recording)
@@ -9888,6 +10172,299 @@ mod taint_airlock_dispatch_tests {
                 && blocked_img_msg.content.text().contains("/taint clear"),
             "base64_png must be stripped and replaced with /taint clear refusal: {}",
             blocked_img_msg.content.text()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_originates_mesh_approvals_for_file_multi_edit_and_patch_apply_and_autoloads_hub()
+    {
+        use crate::evolve::server::device_mesh::{
+            build_approval_decision_transcript, build_biometric_assertion_transcript,
+            build_biometric_key_bind_transcript, build_hardware_biometric_attestation_transcript,
+            build_pair_transcript, build_poll_approvals_transcript, ed25519_public_key,
+            ed25519_sign, hmac_sha256, p256_encode_der_signature, p256_public_key_uncompressed,
+            p256_sign_sha256_rfc6979, standalone_router, totp_6digit, DeviceMeshHub,
+            HardwareBiometricAttestationEnvelope, PairDeviceRequest,
+            BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE,
+            HEADER_MESH_SIGNATURE, HEADER_MESH_TIMESTAMP,
+        };
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let ws = tempfile::tempdir().expect("ws");
+        let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
+        std::fs::create_dir_all(ws_canon.join("src")).unwrap();
+        std::fs::write(ws_canon.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws_canon.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+
+        // Initialize git repo so `patch_apply` (`git apply`) operates cleanly in `ws_canon`.
+        let _ = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&ws_canon)
+            .output();
+
+        // 1. Persist hub identity, trusted P-256 root, and attested paired device on disk so `Agent::new` auto-loads it.
+        let hub_setup = Arc::new(
+            DeviceMeshHub::load_or_create(
+                &ws_canon,
+                "http://127.0.0.1:8787/v1",
+                "lfm3-1.7b-gsq-1gb",
+            )
+            .expect("load_or_create mesh hub"),
+        );
+        let root_sk = [0x61u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        hub_setup
+            .register_trusted_attestation_root_p256("test_hw_root", &root_pk)
+            .unwrap();
+        hub_setup.save_trusted_roots_to_disk().unwrap();
+
+        let bootstrap = hub_setup.bootstrap_for_endpoint("http://127.0.0.1:7777");
+        let secret = *bootstrap.shared_secret();
+        let dev_seed = [0x62u8; 32];
+        let dev_pk_hex = hex::encode(ed25519_public_key(&dev_seed));
+        let bio_sk = [0x63u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).unwrap();
+        let bio_hex = hex::encode(bio_pk);
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let totp = totp_6digit(&secret, ts_ms, DEFAULT_TOTP_STEP_SECS);
+        let pair_tx = build_pair_transcript("phone-agent-01", &dev_pk_hex, &totp, ts_ms);
+        let bind_tx =
+            build_biometric_key_bind_transcript("phone-agent-01", &dev_pk_hex, &bio_hex, ts_ms);
+        let attest_tx = build_hardware_biometric_attestation_transcript(
+            "phone-agent-01",
+            "ios",
+            &bio_hex,
+            true,
+        );
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let pair_req = PairDeviceRequest {
+            device_id: "phone-agent-01".to_string(),
+            device_name: "Agent Phone".to_string(),
+            platform: "ios".to_string(),
+            device_public_key_hex: dev_pk_hex,
+            totp_code: totp,
+            timestamp_ms: ts_ms,
+            hmac_hex: hex::encode(hmac_sha256(&secret, pair_tx.as_bytes())),
+            device_signature_hex: hex::encode(ed25519_sign(&dev_seed, pair_tx.as_bytes())),
+            biometric_pubkey_hex: Some(bio_hex.clone()),
+            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+            biometric_key_bind_sig_hex: Some(hex::encode(ed25519_sign(
+                &dev_seed,
+                bind_tx.as_bytes(),
+            ))),
+            biometric_hardware_attestation: Some(HardwareBiometricAttestationEnvelope {
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                biometric_pubkey_hex: bio_hex.clone(),
+                attestation_root_pubkey_hex: hex::encode(root_pk),
+                attestation_cert_signature_hex: hex::encode(attest_sig),
+                key_provenance: "secure_enclave".to_string(),
+                hardware_backed: true,
+                ..Default::default()
+            }),
+        };
+        let setup_router = standalone_router(Arc::clone(&hub_setup));
+        let pair_http = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/mesh/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&pair_req).unwrap()))
+            .unwrap();
+        let pair_resp = setup_router.oneshot(pair_http).await.unwrap();
+        assert_eq!(pair_resp.status(), axum::http::StatusCode::OK);
+        drop(hub_setup);
+
+        // 2. Construct `Agent` in Normal mode (headless) and verify it auto-loads `device_mesh_hub`.
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:8787/v1");
+        cfg.safety.allowed_paths = vec!["./**".to_string(), format!("{}/**", ws_canon.display())];
+        cfg.execution_mode = crate::config::ExecutionMode::Normal;
+        cfg.agent.native_function_calling = true;
+
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone()),
+            Agent::new(cfg),
+        )
+        .await
+        .unwrap();
+        agent.set_test_workspace_root(ws_canon.clone());
+        assert!(
+            agent.has_active_attested_mesh_bridge(),
+            "Agent::new must auto-load persisted active attested DeviceMeshHub"
+        );
+        let live_hub = Arc::clone(agent.device_mesh_hub().expect("autoloaded mesh hub"));
+        let mesh_app = standalone_router(Arc::clone(&live_hub));
+
+        // Helper to poll pending card and submit signed remote decision (`"once"` or `"deny"`).
+        let decide_next_polled_card = |app: axum::Router, decision: &'static str| {
+            let bio_hex_cl = bio_hex.clone();
+            tokio::spawn(async move {
+                let mut found_card: Option<serde_json::Value> = None;
+                for _ in 0..400 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    let poll_sig = ed25519_sign(
+                        &dev_seed,
+                        build_poll_approvals_transcript("phone-agent-01", now_ms).as_bytes(),
+                    );
+                    let req = axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/mesh/approvals")
+                        .header(HEADER_MESH_DEVICE, "phone-agent-01")
+                        .header(HEADER_MESH_TIMESTAMP, now_ms.to_string())
+                        .header(HEADER_MESH_SIGNATURE, hex::encode(poll_sig))
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = app.clone().oneshot(req).await.unwrap();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if body["count"].as_u64().unwrap_or(0) > 0 {
+                        found_card = Some(body["approvals"][0].clone());
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+                let card = found_card.expect("timed out waiting for staged mesh approval card");
+                let appr_id = card["approval_id"].as_str().unwrap();
+                let sha = card["payload_sha256"].as_str().unwrap();
+                let nonce = card["biometric_challenge_nonce"].as_str().unwrap();
+                let dec_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                let ed_sig = ed25519_sign(
+                    &dev_seed,
+                    build_approval_decision_transcript(appr_id, sha, decision, dec_ts, "face_id")
+                        .as_bytes(),
+                );
+                let bio_tx = build_biometric_assertion_transcript(
+                    "phone-agent-01",
+                    appr_id,
+                    nonce,
+                    sha,
+                    decision,
+                    dec_ts,
+                    "face_id",
+                );
+                let bio_sig = hex::encode(p256_encode_der_signature(
+                    &p256_sign_sha256_rfc6979(&bio_sk, bio_tx.as_bytes()).unwrap(),
+                ));
+                let dec_body = serde_json::json!({
+                    "device_id": "phone-agent-01",
+                    "payload_sha256": sha,
+                    "decision": decision,
+                    "timestamp_ms": dec_ts,
+                    "biometric_modality": "face_id",
+                    "signature_hex": hex::encode(ed_sig),
+                    "biometric_pubkey_hex": bio_hex_cl,
+                    "biometric_challenge_nonce": nonce,
+                    "biometric_assertion_sig_hex": bio_sig,
+                });
+                let dec_req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/mesh/approvals/{appr_id}/decide"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&dec_body).unwrap()))
+                    .unwrap();
+                let dec_resp = app.oneshot(dec_req).await.unwrap();
+                assert_eq!(dec_resp.status(), axum::http::StatusCode::OK);
+            })
+        };
+
+        // 3. Dispatch `file_multi_edit` -> mobile approves `"once"` -> both files mutate cleanly!
+        let approver1 = decide_next_polled_card(mesh_app.clone(), "once");
+        let multi_args = serde_json::json!({
+            "edits": [
+                { "path": "src/one.rs", "old_str": "{ 1 }", "new_str": "{ 100 }" },
+                { "path": "src/two.rs", "old_str": "{ 2 }", "new_str": "{ 200 }" }
+            ]
+        })
+        .to_string();
+        agent
+            .execute_tool_batch(vec![(
+                "file_multi_edit".to_string(),
+                multi_args,
+                Some("call_mesh_multi".to_string()),
+            )])
+            .await
+            .unwrap();
+        approver1.await.unwrap();
+        let last_after_multi = agent
+            .messages
+            .last()
+            .map(|m| m.content.text().to_string())
+            .unwrap_or_default();
+        assert_eq!(
+            std::fs::read_to_string(ws_canon.join("src/one.rs")).unwrap(),
+            "pub fn one() -> i32 { 100 }\n",
+            "tool msg: {last_after_multi}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws_canon.join("src/two.rs")).unwrap(),
+            "pub fn two() -> i32 { 200 }\n",
+            "tool msg: {last_after_multi}"
+        );
+
+        // 4. Dispatch `patch_apply` -> mobile denies `"deny"` -> skipped cleanly without modifying disk!
+        let diff_text = "\
+diff --git a/src/one.rs b/src/one.rs
+--- a/src/one.rs
++++ b/src/one.rs
+@@ -1 +1 @@
+-pub fn one() -> i32 { 100 }
++pub fn one() -> i32 { 999 }
+diff --git a/src/new_from_patch.rs b/src/new_from_patch.rs
+new file mode 100644
+--- /dev/null
++++ b/src/new_from_patch.rs
+@@ -0,0 +1 @@
++pub fn created_by_patch() -> bool { true }
+";
+        let patch_args = serde_json::json!({ "diff": diff_text }).to_string();
+        let denier = decide_next_polled_card(mesh_app.clone(), "deny");
+        agent
+            .execute_tool_batch(vec![(
+                "patch_apply".to_string(),
+                patch_args.clone(),
+                Some("call_mesh_patch_deny".to_string()),
+            )])
+            .await
+            .unwrap();
+        denier.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws_canon.join("src/one.rs")).unwrap(),
+            "pub fn one() -> i32 { 100 }\n"
+        );
+        assert!(!ws_canon.join("src/new_from_patch.rs").exists());
+
+        // 5. Dispatch a distinct `patch_apply` -> mobile approves `"once"` -> patch applies!
+        let diff_text_approved = diff_text.replace("999", "777");
+        let patch_args_approved = serde_json::json!({ "diff": diff_text_approved }).to_string();
+        let approver2 = decide_next_polled_card(mesh_app, "once");
+        agent
+            .execute_tool_batch(vec![(
+                "patch_apply".to_string(),
+                patch_args_approved,
+                Some("call_mesh_patch_once".to_string()),
+            )])
+            .await
+            .unwrap();
+        approver2.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws_canon.join("src/one.rs")).unwrap(),
+            "pub fn one() -> i32 { 777 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws_canon.join("src/new_from_patch.rs")).unwrap(),
+            "pub fn created_by_patch() -> bool { true }\n"
         );
     }
 }

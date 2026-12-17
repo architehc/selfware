@@ -291,6 +291,13 @@ impl EvolveServer {
         &self.mesh_hub
     }
 
+    /// Replace the [`device_mesh::DeviceMeshHub`] attached to this server (e.g. to share a live
+    /// hub instance with an in-process [`crate::agent::Agent`]).
+    pub fn with_mesh_hub(mut self, mesh_hub: Arc<device_mesh::DeviceMeshHub>) -> Self {
+        self.mesh_hub = mesh_hub;
+        self
+    }
+
     /// Access the shared [`crate::supervision::RunSupervisor`] backing `/api/phi/agents`.
     pub fn run_supervisor(&self) -> &Arc<crate::supervision::RunSupervisor> {
         &self.run_supervisor

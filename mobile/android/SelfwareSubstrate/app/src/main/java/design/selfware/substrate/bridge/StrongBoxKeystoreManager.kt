@@ -151,13 +151,22 @@ class StrongBoxKeystoreManager(
         }
     }
 
+    data class ParsedAuthorizationList(
+        val purposes: Set<Int>? = null,
+        val noAuthRequired: Boolean = false,
+        val userAuthType: Int? = null,
+        val authTimeoutSeconds: Int? = null
+    )
+
     data class ParsedAndroidKeyAttestationExtension(
         val attestationVersion: Int,
         val attestationSecurityLevel: Int,
         val keyMintVersion: Int,
         val keyMintSecurityLevel: Int,
         val attestationChallenge: ByteArray,
-        val uniqueId: ByteArray
+        val uniqueId: ByteArray,
+        val softwareEnforced: ParsedAuthorizationList = ParsedAuthorizationList(),
+        val hardwareEnforced: ParsedAuthorizationList = ParsedAuthorizationList(userAuthType = HW_AUTH_BIOMETRIC)
     ) {
         val isHardwareAttestedSecurityLevel: Boolean
             get() = isHardwareAttestationSecurityLevel(attestationSecurityLevel) &&
@@ -285,8 +294,20 @@ class StrongBoxKeystoreManager(
             securityLevel = level,
             insideSecureHardware = insideSecure
         )
-        val hwEnforced = keyInfo.isUserAuthenticationRequired &&
-            keyInfo.isUserAuthenticationRequirementEnforcedBySecureHardware
+        val authType = if (sdkInt >= Build.VERSION_CODES.R) {
+            keyInfo.userAuthenticationType
+        } else {
+            KeyProperties.AUTH_BIOMETRIC_STRONG
+        }
+        val hwEnforced = isHardwareBiometricKeyInfoCompliant(
+            isUserAuthenticationRequired = keyInfo.isUserAuthenticationRequired,
+            isUserAuthenticationRequirementEnforcedBySecureHardware =
+                keyInfo.isUserAuthenticationRequirementEnforcedBySecureHardware,
+            isInvalidatedByBiometricEnrollment = keyInfo.isInvalidatedByBiometricEnrollment,
+            userAuthenticationValidityDurationSeconds = keyInfo.userAuthenticationValidityDurationSeconds,
+            sdkInt = sdkInt,
+            userAuthenticationType = authType
+        )
         classified to hwEnforced
     }.getOrDefault(KeystoreSecurityLevel.UNMEASURED to false)
 
@@ -1211,6 +1232,9 @@ class StrongBoxKeystoreManager(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
         }
         kpg.initialize(builder.build())
         kpg.generateKeyPair()
@@ -1337,6 +1361,14 @@ class StrongBoxKeystoreManager(
         const val ATTESTATION_SECURITY_LEVEL_SOFTWARE = 0
         const val ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT = 1
         const val ATTESTATION_SECURITY_LEVEL_STRONGBOX = 2
+        const val KM_TAG_PURPOSE = 2
+        const val KM_PURPOSE_SIGN = 2
+        const val KM_TAG_NO_AUTH_REQUIRED = 503
+        const val KM_TAG_USER_AUTH_TYPE = 504
+        const val KM_TAG_AUTH_TIMEOUT = 505
+        const val HW_AUTH_PASSWORD = 1
+        const val HW_AUTH_BIOMETRIC = 2
+        const val MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS = 30
         private const val SECP256R1_CURVE = "secp256r1"
         private const val WRAPPED_KEY_FILENAME = "selfware_vault_key_v1.gcm"
         const val PROVISION_LOCK_FILENAME = ".keystore_provision.lock"
@@ -1611,6 +1643,29 @@ class StrongBoxKeystoreManager(
             }
         }
 
+        fun isHardwareBiometricKeyInfoCompliant(
+            isUserAuthenticationRequired: Boolean,
+            isUserAuthenticationRequirementEnforcedBySecureHardware: Boolean,
+            isInvalidatedByBiometricEnrollment: Boolean,
+            userAuthenticationValidityDurationSeconds: Int,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            userAuthenticationType: Int = KeyProperties.AUTH_BIOMETRIC_STRONG
+        ): Boolean {
+            if (!isUserAuthenticationRequired ||
+                !isUserAuthenticationRequirementEnforcedBySecureHardware ||
+                !isInvalidatedByBiometricEnrollment
+            ) {
+                return false
+            }
+            if (userAuthenticationValidityDurationSeconds > MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS) {
+                return false
+            }
+            if (sdkInt >= Build.VERSION_CODES.R && userAuthenticationType != KeyProperties.AUTH_BIOMETRIC_STRONG) {
+                return false
+            }
+            return true
+        }
+
         fun isHardwareAttestationSecurityLevel(level: Int): Boolean =
             level == ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT ||
                 level == ATTESTATION_SECURITY_LEVEL_STRONGBOX
@@ -1689,10 +1744,48 @@ class StrongBoxKeystoreManager(
             val keyMintSecurityLevel = seq.readSmallNonNegativeInt(expectedTag = 0x0A, label = "keyMintSecurityLevel")
             val attestationChallenge = seq.readElement(expectedTag = 0x04, label = "attestationChallenge")
             val uniqueId = seq.readElement(expectedTag = 0x04, label = "uniqueId")
-            seq.readElement(expectedTag = 0x30, label = "softwareEnforced AuthorizationList")
-            seq.readElement(expectedTag = 0x30, label = "hardwareEnforced AuthorizationList")
+            val softwareEnforcedRaw = seq.readElement(expectedTag = 0x30, label = "softwareEnforced AuthorizationList")
+            val hardwareEnforcedRaw = seq.readElement(expectedTag = 0x30, label = "hardwareEnforced AuthorizationList")
             if (seq.hasRemaining()) {
                 throw SecurityException("Unexpected trailing fields in KeyDescription ASN.1 SEQUENCE.")
+            }
+
+            val softwareEnforced = parseAuthorizationListSequence(softwareEnforcedRaw, "softwareEnforced")
+            val hardwareEnforced = parseAuthorizationListSequence(hardwareEnforcedRaw, "hardwareEnforced")
+
+            if (hardwareEnforced.noAuthRequired || softwareEnforced.noAuthRequired) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation with NO_AUTH_REQUIRED (tag 503); hardware biometric authentication is mandatory."
+                )
+            }
+            if (hardwareEnforced.userAuthType != HW_AUTH_BIOMETRIC) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: hardwareEnforced USER_AUTH_TYPE (tag 504) must equal 2 (HW_AUTH_BIOMETRIC), got hardware=${hardwareEnforced.userAuthType}, software=${softwareEnforced.userAuthType}."
+                )
+            }
+            if (softwareEnforced.userAuthType != null && softwareEnforced.userAuthType != HW_AUTH_BIOMETRIC) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: softwareEnforced USER_AUTH_TYPE (tag 504) permits non-biometric credential (${softwareEnforced.userAuthType})."
+                )
+            }
+            if (hardwareEnforced.authTimeoutSeconds != null &&
+                hardwareEnforced.authTimeoutSeconds > MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS
+            ) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: hardwareEnforced AUTH_TIMEOUT (${hardwareEnforced.authTimeoutSeconds}s) exceeds ${MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS}s maximum."
+                )
+            }
+            if (softwareEnforced.authTimeoutSeconds != null &&
+                softwareEnforced.authTimeoutSeconds > MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS
+            ) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: softwareEnforced AUTH_TIMEOUT (${softwareEnforced.authTimeoutSeconds}s) exceeds ${MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS}s maximum."
+                )
+            }
+            if (hardwareEnforced.purposes != null && KM_PURPOSE_SIGN !in hardwareEnforced.purposes) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: hardwareEnforced PURPOSE (tag 2) does not permit SIGN (2): ${hardwareEnforced.purposes}."
+                )
             }
 
             return ParsedAndroidKeyAttestationExtension(
@@ -1701,7 +1794,80 @@ class StrongBoxKeystoreManager(
                 keyMintVersion = keyMintVersion,
                 keyMintSecurityLevel = keyMintSecurityLevel,
                 attestationChallenge = attestationChallenge,
-                uniqueId = uniqueId
+                uniqueId = uniqueId,
+                softwareEnforced = softwareEnforced,
+                hardwareEnforced = hardwareEnforced
+            )
+        }
+
+        private fun parseAuthorizationListSequence(
+            sequenceContent: ByteArray,
+            listLabel: String
+        ): ParsedAuthorizationList {
+            val cursor = Asn1DerCursor(sequenceContent)
+            var purposes: Set<Int>? = null
+            var noAuthRequired = false
+            var userAuthType: Int? = null
+            var authTimeoutSeconds: Int? = null
+
+            while (cursor.hasRemaining()) {
+                val (tagNumber, explicitContent) = cursor.readContextSpecificExplicitElement(listLabel)
+                when (tagNumber) {
+                    KM_TAG_PURPOSE -> {
+                        val setCursor = Asn1DerCursor(explicitContent)
+                        val setBytes = setCursor.readElement(expectedTag = 0x31, label = "$listLabel.purpose SET")
+                        if (setCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.purpose EXPLICIT tag.")
+                        }
+                        val itemsCursor = Asn1DerCursor(setBytes)
+                        val parsedSet = LinkedHashSet<Int>()
+                        while (itemsCursor.hasRemaining()) {
+                            parsedSet += itemsCursor.readSmallNonNegativeInt(
+                                expectedTag = 0x02,
+                                label = "$listLabel.purpose INTEGER"
+                            )
+                        }
+                        purposes = parsedSet
+                    }
+                    KM_TAG_NO_AUTH_REQUIRED -> {
+                        val nullCursor = Asn1DerCursor(explicitContent)
+                        val nullBody = nullCursor.readElement(expectedTag = 0x05, label = "$listLabel.noAuthRequired NULL")
+                        if (nullBody.isNotEmpty() || nullCursor.hasRemaining()) {
+                            throw SecurityException("Malformed ASN.1 NULL in $listLabel.noAuthRequired (tag 503).")
+                        }
+                        noAuthRequired = true
+                    }
+                    KM_TAG_USER_AUTH_TYPE -> {
+                        val intCursor = Asn1DerCursor(explicitContent)
+                        userAuthType = intCursor.readSmallNonNegativeInt(
+                            expectedTag = 0x02,
+                            label = "$listLabel.userAuthType INTEGER"
+                        )
+                        if (intCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.userAuthType (tag 504).")
+                        }
+                    }
+                    KM_TAG_AUTH_TIMEOUT -> {
+                        val intCursor = Asn1DerCursor(explicitContent)
+                        authTimeoutSeconds = intCursor.readSmallNonNegativeInt(
+                            expectedTag = 0x02,
+                            label = "$listLabel.authTimeout INTEGER"
+                        )
+                        if (intCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.authTimeout (tag 505).")
+                        }
+                    }
+                    else -> {
+                        // Valid unrelated KeyMint AuthorizationList tag (e.g., algorithm, keySize, digest, ecCurve, rootOfTrust).
+                    }
+                }
+            }
+
+            return ParsedAuthorizationList(
+                purposes = purposes,
+                noAuthRequired = noAuthRequired,
+                userAuthType = userAuthType,
+                authTimeoutSeconds = authTimeoutSeconds
             )
         }
 
@@ -1931,6 +2097,54 @@ class StrongBoxKeystoreManager(
             private var pos: Int = 0
 
             fun hasRemaining(): Boolean = pos < data.size
+
+            fun readContextSpecificExplicitElement(label: String): Pair<Int, ByteArray> {
+                if (pos >= data.size) {
+                    throw SecurityException("Unexpected EOF while reading ASN.1 context tag in $label.")
+                }
+                val first = data[pos].toInt() and 0xFF
+                pos += 1
+                // Context-specific (class 10b = 0x80) EXPLICIT constructed (0x20) -> 0xA0..0xBF
+                if ((first and 0xE0) != 0xA0) {
+                    throw SecurityException(
+                        "Expected context-specific constructed EXPLICIT ASN.1 tag in $label, got 0x${first.toString(16)}."
+                    )
+                }
+                val lowBits = first and 0x1F
+                val tagNumber = if (lowBits < 0x1F) {
+                    lowBits
+                } else {
+                    var acc = 0
+                    var octetsRead = 0
+                    while (true) {
+                        if (pos >= data.size) {
+                            throw SecurityException("Unexpected EOF inside high-tag-number ASN.1 tag in $label.")
+                        }
+                        val b = data[pos].toInt() and 0xFF
+                        pos += 1
+                        if (octetsRead == 0 && (b and 0x7F) == 0) {
+                            throw SecurityException("Non-minimal ASN.1 high-tag-number leading zero octet in $label.")
+                        }
+                        octetsRead += 1
+                        if (octetsRead > 4) {
+                            throw SecurityException("ASN.1 high-tag-number overflow in $label.")
+                        }
+                        acc = (acc shl 7) or (b and 0x7F)
+                        if ((b and 0x80) == 0) break
+                    }
+                    if (acc < 31) {
+                        throw SecurityException("Non-minimal ASN.1 high-tag-number ($acc < 31) in $label.")
+                    }
+                    acc
+                }
+                val len = readLength("$label[$tagNumber]")
+                if (len < 0 || pos + len > data.size) {
+                    throw SecurityException("ASN.1 length $len out of bounds for $label[$tagNumber].")
+                }
+                val slice = data.copyOfRange(pos, pos + len)
+                pos += len
+                return tagNumber to slice
+            }
 
             fun readElement(expectedTag: Int, label: String): ByteArray {
                 if (pos >= data.size) {

@@ -316,6 +316,83 @@ pub fn build_poll_approvals_transcript(device_id: &str, timestamp_ms: u64) -> St
     format!("selfware-mesh-poll-approvals:v1:{device_id}:{timestamp_ms}")
 }
 
+/// Build the canonical transcript signed by the desktop hub in `GET /api/mesh/approvals` responses.
+pub fn build_poll_approvals_ack_transcript(
+    device_id: &str,
+    request_ts_ms: u64,
+    polled_at_unix_ms: u64,
+    count: usize,
+    approvals_digest_sha256: &str,
+) -> String {
+    let dev = device_id.trim();
+    let digest_lower = approvals_digest_sha256.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-poll-ack:v1:{dev}:{request_ts_ms}:{polled_at_unix_ms}:{count}:{digest_lower}"
+    )
+}
+
+/// Build the canonical transcript signed by the desktop hub in `POST /api/mesh/approvals/:id/decide` responses.
+#[allow(clippy::too_many_arguments)]
+pub fn build_decide_ack_transcript(
+    approval_id: &str,
+    device_id: &str,
+    decision: &str,
+    permission_answer: &str,
+    payload_sha256: &str,
+    toctou_verified: bool,
+    hardware_attestation_verified: bool,
+    decided_at_unix_ms: u64,
+) -> String {
+    let appr = approval_id.trim();
+    let dev = device_id.trim();
+    let decision_lower = decision.trim().to_ascii_lowercase();
+    let permission_answer_lower = permission_answer.trim().to_ascii_lowercase();
+    let payload_sha256_lower = payload_sha256.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-decide-ack:v1:{appr}:{dev}:{decision_lower}:{permission_answer_lower}:{payload_sha256_lower}:{toctou_verified}:{hardware_attestation_verified}:{decided_at_unix_ms}"
+    )
+}
+
+/// Validate an Apple App ID in `<TeamID>.<BundleID>` format (e.g. `A1B2C3D4E5.design.selfware.substrate`),
+/// requiring a `4..=16`-character ASCII alphanumeric `TeamID` followed by `.` and at least
+/// two non-empty bundle identifier segments.
+pub fn validate_apple_app_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(
+            "Apple App Attest app_id must be non-empty <TeamID>.<BundleID> (<= 256 chars)"
+                .to_string(),
+        );
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 3 {
+        return Err(
+            "Apple App Attest app_id must have <TeamID>.<BundleID> format with at least two bundle ID segments"
+                .to_string(),
+        );
+    }
+    let team_id = parts[0];
+    if !(4..=16).contains(&team_id.len()) || !team_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(
+            "Apple App Attest app_id TeamID must be 4..=16 ASCII alphanumeric characters"
+                .to_string(),
+        );
+    }
+    for seg in &parts[1..] {
+        if seg.is_empty()
+            || !seg.as_bytes()[0].is_ascii_alphanumeric()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "invalid bundle identifier segment '{seg}' in Apple App Attest app_id"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Build the canonical colon-delimited transcript signed for `POST /api/mesh/approvals/:id/decide`.
 pub fn build_approval_decision_transcript(
     approval_id: &str,
@@ -328,6 +405,43 @@ pub fn build_approval_decision_transcript(
     let dec = decision.trim().to_ascii_lowercase();
     let modality = biometric_modality.trim().to_ascii_lowercase();
     format!("{approval_id}:{digest}:{dec}:{timestamp_ms}:{modality}")
+}
+
+/// Build the canonical transcript signed by a paired device's transport Ed25519 key
+/// during `POST /api/mesh/pair` to enroll its dedicated hardware-biometric public key.
+pub fn build_biometric_key_bind_transcript(
+    device_id: &str,
+    device_public_key_hex: &str,
+    biometric_pubkey_hex: &str,
+    timestamp_ms: u64,
+) -> String {
+    let dev = device_id.trim();
+    let pk = device_public_key_hex.trim().to_ascii_lowercase();
+    let bio_pk = biometric_pubkey_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-biometric-bind:v1:{dev}:{pk}:{bio_pk}:{timestamp_ms}")
+}
+
+/// Build the canonical transcript signed by the paired device's dedicated hardware-biometric
+/// key (Secure Enclave / StrongBox) over the server-issued `biometric_challenge_nonce`
+/// for `POST /api/mesh/approvals/:id/decide`.
+pub fn build_biometric_assertion_transcript(
+    device_id: &str,
+    approval_id: &str,
+    biometric_challenge_nonce: &str,
+    payload_sha256: &str,
+    decision: &str,
+    timestamp_ms: u64,
+    biometric_modality: &str,
+) -> String {
+    let dev = device_id.trim();
+    let appr = approval_id.trim();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let dec = decision.trim().to_ascii_lowercase();
+    let modality = biometric_modality.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-biometric-assertion:v1:{dev}:{appr}:{nonce}:{digest}:{dec}:{timestamp_ms}:{modality}"
+    )
 }
 
 const MASK51: u64 = (1u64 << 51) - 1;
@@ -3219,6 +3333,10 @@ pub struct VerifiedPlatformAttestation {
     pub root_spki_sha256: [u8; 32],
     /// Verified normalized certificate serial numbers from leaf `[0]` to root `[last]`.
     pub chain_serials_hex: Vec<String>,
+    /// Verified Apple App Attest `credCert` uncompressed P-256 public key when format is `apple_app_attest_cbor_v1`.
+    pub app_attest_cred_p256: Option<[u8; 65]>,
+    /// Verified Apple App Attest `authData.rpIdHash` when format is `apple_app_attest_cbor_v1`.
+    pub app_attest_rp_id_hash: Option<[u8; 32]>,
 }
 
 fn check_cert_validity_and_revocation(
@@ -3379,11 +3497,209 @@ fn verify_x509_chain_against_policy(
     Ok((chain, anchor))
 }
 
+#[derive(Debug, Clone, Default)]
+struct ParsedAndroidAuthorizationList {
+    purposes: Option<Vec<u32>>,
+    no_auth_required: bool,
+    user_auth_type: Option<u32>,
+    auth_timeout: Option<u64>,
+}
+
+fn der_read_any_tag_tlv(input: &[u8]) -> Result<(u8, u32, &[u8], &[u8]), String> {
+    if input.is_empty() {
+        return Err("truncated ASN.1 DER tag".to_string());
+    }
+    let first = input[0];
+    let class_pc = first & 0xe0;
+    let low_tag = first & 0x1f;
+    let (tag_num, after_tag) = if low_tag < 0x1f {
+        (u32::from(low_tag), &input[1..])
+    } else {
+        let mut idx = 1usize;
+        let mut acc = 0u32;
+        let mut saw_end = false;
+        while idx < input.len() {
+            let b = input[idx];
+            if idx == 1 && (b & 0x7f) == 0 {
+                return Err("non-minimal leading zero in ASN.1 high-tag-number varint".to_string());
+            }
+            if idx > 5 {
+                return Err("ASN.1 high-tag-number exceeds u32".to_string());
+            }
+            acc = acc
+                .checked_shl(7)
+                .and_then(|v| v.checked_add(u32::from(b & 0x7f)))
+                .ok_or_else(|| "ASN.1 high-tag-number overflow".to_string())?;
+            idx += 1;
+            if (b & 0x80) == 0 {
+                saw_end = true;
+                break;
+            }
+        }
+        if !saw_end {
+            return Err("truncated ASN.1 high-tag-number varint".to_string());
+        }
+        if acc < 31 {
+            return Err("non-minimal ASN.1 high-tag-number encoding (< 31)".to_string());
+        }
+        (acc, &input[idx..])
+    };
+
+    if after_tag.is_empty() {
+        return Err("truncated ASN.1 DER length".to_string());
+    }
+    let first_len = after_tag[0];
+    let (len_hdr_bytes, val_len) = if (first_len & 0x80) == 0 {
+        (1usize, usize::from(first_len))
+    } else {
+        let num_bytes = usize::from(first_len & 0x7f);
+        if num_bytes == 0 || num_bytes > 4 {
+            return Err("indefinite or oversized ASN.1 DER length encoding".to_string());
+        }
+        if after_tag.len() < 1 + num_bytes {
+            return Err("truncated multi-byte ASN.1 DER length".to_string());
+        }
+        if after_tag[1] == 0 {
+            return Err("non-minimal leading zero in ASN.1 DER length".to_string());
+        }
+        let mut len = 0usize;
+        for &b in &after_tag[1..1 + num_bytes] {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 128 {
+            return Err("non-minimal multi-byte ASN.1 DER length (< 128)".to_string());
+        }
+        (1 + num_bytes, len)
+    };
+    let end = len_hdr_bytes
+        .checked_add(val_len)
+        .ok_or_else(|| "ASN.1 DER length overflow".to_string())?;
+    if after_tag.len() < end {
+        return Err("ASN.1 DER value exceeds enclosing buffer".to_string());
+    }
+    Ok((
+        class_pc,
+        tag_num,
+        &after_tag[len_hdr_bytes..end],
+        &after_tag[end..],
+    ))
+}
+
+fn der_read_u64(input: &[u8]) -> Result<(u64, &[u8]), String> {
+    let (bytes, rest) = der_read_nonneg_int_bytes(input)?;
+    if bytes.len() > 8 {
+        return Err("ASN.1 INTEGER exceeds u64".to_string());
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        val = (val << 8) | u64::from(b);
+    }
+    Ok((val, rest))
+}
+
+fn parse_android_authorization_list(
+    mut cursor: &[u8],
+    list_name: &str,
+) -> Result<ParsedAndroidAuthorizationList, String> {
+    let mut out = ParsedAndroidAuthorizationList::default();
+    let mut seen_tags = BTreeSet::new();
+    while !cursor.is_empty() {
+        let (class_pc, tag_num, body, next) = der_read_any_tag_tlv(cursor)
+            .map_err(|e| format!("Android {list_name} AuthorizationList DER error: {e}"))?;
+        if class_pc != 0xa0 {
+            return Err(format!(
+                "Android {list_name} AuthorizationList entry must be context-specific EXPLICIT constructed (0xA0), got 0x{class_pc:02x}"
+            ));
+        }
+        if !seen_tags.insert(tag_num) {
+            return Err(format!(
+                "Android {list_name} AuthorizationList contains duplicate tag [{tag_num}]"
+            ));
+        }
+        match tag_num {
+            2 => {
+                let (set_tag, _raw, mut set_cur, set_tail) = der_read_tlv(body)
+                    .map_err(|e| format!("Android {list_name} PURPOSE (tag 2) invalid SET: {e}"))?;
+                if set_tag != 0x31 || !set_tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} PURPOSE (tag 2) must wrap a single DER SET OF INTEGER"
+                    ));
+                }
+                let mut purposes = Vec::new();
+                while !set_cur.is_empty() {
+                    let (p, after_p) = der_read_small_u32(set_cur).map_err(|e| {
+                        format!("Android {list_name} PURPOSE (tag 2) invalid INTEGER: {e}")
+                    })?;
+                    purposes.push(p);
+                    set_cur = after_p;
+                }
+                out.purposes = Some(purposes);
+            }
+            503 => {
+                if !body.is_empty() {
+                    let (null_tag, _raw, null_body, null_tail) =
+                        der_read_tlv(body).map_err(|e| {
+                            format!("Android {list_name} NO_AUTH_REQUIRED (tag 503) DER error: {e}")
+                        })?;
+                    if null_tag != 0x05 || !null_body.is_empty() || !null_tail.is_empty() {
+                        return Err(format!(
+                            "Android {list_name} NO_AUTH_REQUIRED (tag 503) must wrap ASN.1 NULL"
+                        ));
+                    }
+                }
+                out.no_auth_required = true;
+            }
+            504 => {
+                let (auth_type, tail) = der_read_small_u32(body).map_err(|e| {
+                    format!("Android {list_name} USER_AUTH_TYPE (tag 504) invalid INTEGER: {e}")
+                })?;
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} USER_AUTH_TYPE (tag 504) has trailing bytes"
+                    ));
+                }
+                out.user_auth_type = Some(auth_type);
+            }
+            505 => {
+                let (timeout_secs, tail) = der_read_u64(body).map_err(|e| {
+                    format!("Android {list_name} AUTH_TIMEOUT (tag 505) invalid INTEGER: {e}")
+                })?;
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} AUTH_TIMEOUT (tag 505) has trailing bytes"
+                    ));
+                }
+                out.auth_timeout = Some(timeout_secs);
+            }
+            _ => {
+                if body.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} AuthorizationList tag [{tag_num}] has empty EXPLICIT body"
+                    ));
+                }
+                let mut inner = body;
+                while !inner.is_empty() {
+                    let (_, _, _, rem) = der_read_any_tag_tlv(inner).map_err(|e| {
+                        format!(
+                            "Android {list_name} AuthorizationList tag [{tag_num}] malformed inner DER: {e}"
+                        )
+                    })?;
+                    inner = rem;
+                }
+            }
+        }
+        cursor = next;
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 struct ParsedAndroidKeyDescription {
     attestation_security_level: u8,
     keymaster_security_level: u8,
     attestation_challenge: Vec<u8>,
+    software_enforced: ParsedAndroidAuthorizationList,
+    hardware_enforced: ParsedAndroidAuthorizationList,
 }
 
 fn parse_android_key_attestation_extension(
@@ -3412,20 +3728,84 @@ fn parse_android_key_attestation_extension(
         return Err("Android KeyDescription uniqueId must be OCTET STRING".to_string());
     }
     // 7. softwareEnforced AuthorizationList SEQUENCE
-    let (sw_tag, _sw_raw, _sw_val, cur) = der_read_tlv(cur)?;
+    let (sw_tag, _sw_raw, sw_val, cur) = der_read_tlv(cur)?;
     if sw_tag != 0x30 {
         return Err("Android KeyDescription softwareEnforced must be SEQUENCE".to_string());
     }
     // 8. hardwareEnforced / teeEnforced AuthorizationList SEQUENCE
-    let (hw_tag, _hw_raw, _hw_val, end) = der_read_tlv(cur)?;
+    let (hw_tag, _hw_raw, hw_val, end) = der_read_tlv(cur)?;
     if hw_tag != 0x30 || !end.is_empty() {
         return Err("Android KeyDescription hardwareEnforced must be final SEQUENCE".to_string());
     }
+    let software_enforced = parse_android_authorization_list(sw_val, "softwareEnforced")?;
+    let hardware_enforced = parse_android_authorization_list(hw_val, "hardwareEnforced")?;
     Ok(ParsedAndroidKeyDescription {
         attestation_security_level,
         keymaster_security_level,
         attestation_challenge: ch_val.to_vec(),
+        software_enforced,
+        hardware_enforced,
     })
+}
+
+fn enforce_android_hardware_biometric_policy(
+    key_desc: &ParsedAndroidKeyDescription,
+) -> Result<(), String> {
+    if key_desc.hardware_enforced.no_auth_required || key_desc.software_enforced.no_auth_required {
+        return Err(
+            "Android Key Attestation rejected: NO_AUTH_REQUIRED (tag 503) is set".to_string(),
+        );
+    }
+    match key_desc.hardware_enforced.user_auth_type {
+        Some(2) => {}
+        Some(other) => {
+            return Err(format!(
+                "Android Key Attestation rejected: hardwareEnforced USER_AUTH_TYPE (tag 504) is {other} (expected HW_AUTH_BIOMETRIC == 2)"
+            ));
+        }
+        None => {
+            if key_desc.software_enforced.user_auth_type.is_some() {
+                return Err(
+                    "Android Key Attestation rejected: USER_AUTH_TYPE (tag 504) is only in softwareEnforced (hardwareEnforced HW_AUTH_BIOMETRIC == 2 required)"
+                        .to_string(),
+                );
+            }
+            return Err(
+                "Android Key Attestation rejected: missing hardwareEnforced USER_AUTH_TYPE (tag 504 == 2)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(sw_auth) = key_desc.software_enforced.user_auth_type {
+        if sw_auth != 2 {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced USER_AUTH_TYPE (tag 504) is {sw_auth} (expected HW_AUTH_BIOMETRIC == 2)"
+            ));
+        }
+    }
+    if let Some(hw_timeout) = key_desc.hardware_enforced.auth_timeout {
+        if hw_timeout > 30 {
+            return Err(format!(
+                "Android Key Attestation rejected: hardwareEnforced AUTH_TIMEOUT (tag 505) is {hw_timeout}s (> 30s limit)"
+            ));
+        }
+    }
+    if let Some(sw_timeout) = key_desc.software_enforced.auth_timeout {
+        if sw_timeout > 30 {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced AUTH_TIMEOUT (tag 505) is {sw_timeout}s (> 30s limit)"
+            ));
+        }
+    }
+    if let Some(ref purposes) = key_desc.hardware_enforced.purposes {
+        if !purposes.contains(&2) {
+            return Err(
+                "Android Key Attestation rejected: hardwareEnforced PURPOSE (tag 2) does not contain KM_PURPOSE_SIGN (2)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_apple_app_attest_nonce_extension(ext_octets: &[u8]) -> Result<[u8; 32], String> {
@@ -3713,6 +4093,21 @@ pub fn build_platform_biometric_attestation_transcript(
     }
 }
 
+/// Build the canonical Apple App Attest key-binding transcript signed by a separate Secure Enclave
+/// biometric P-256 key (`biometric_pubkey_hex`) and committed inside `app_attest_client_data_json`.
+pub fn build_app_attest_key_bind_transcript(
+    device_id: &str,
+    key_id: &str,
+    biometric_pubkey_hex: &str,
+    challenge_nonce_hex: &str,
+) -> String {
+    let dev = device_id.trim();
+    let kid = key_id.trim().to_ascii_lowercase();
+    let bio_pk = biometric_pubkey_hex.trim().to_ascii_lowercase();
+    let nonce = challenge_nonce_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-app-attest-key-bind:v1:{dev}:{kid}:{bio_pk}:{nonce}")
+}
+
 /// Platform hardware-keystore / Secure-Enclave cryptographic attestation proof
 /// binding a non-exportable NIST P-256 (`secp256r1`) biometric public key to `(device_id, platform)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3762,6 +4157,13 @@ pub struct HardwareBiometricAttestationProof {
     /// Exact UTF-8 JSON `clientData` string hashed into `DCAppAttestService` for `"apple_app_attest_cbor_v1"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_attest_client_data_json: Option<String>,
+    /// Optional Apple App ID (`<TeamID>.<BundleID>`) verified against `authData.rpIdHash` for `"apple_app_attest_cbor_v1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_app_id: Option<String>,
+    /// Optional hex P-256 `ECDSA-SHA256` signature by `biometric_pubkey_hex` proving possession of a separate
+    /// Secure Enclave biometric key committed inside `app_attest_client_data_json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_enrollment_signature_hex: Option<String>,
     /// Optional hex challenge nonce bound into Android `attestationChallenge` or Apple `clientData`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_nonce_hex: Option<String>,
@@ -3781,6 +4183,8 @@ impl Default for HardwareBiometricAttestationProof {
             app_attest_object_b64: None,
             app_attest_key_id: None,
             app_attest_client_data_json: None,
+            app_attest_app_id: None,
+            biometric_enrollment_signature_hex: None,
             challenge_nonce_hex: None,
         }
     }
@@ -3919,6 +4323,8 @@ impl HardwareBiometricAttestationProof {
                     root_p256_uncompressed: Some(root_uncompressed),
                     root_spki_sha256: root_spki_sha,
                     chain_serials_hex: Vec::new(),
+                    app_attest_cred_p256: None,
+                    app_attest_rp_id_hash: None,
                 })
             }
             ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 => {
@@ -3988,6 +4394,7 @@ impl HardwareBiometricAttestationProof {
                             .to_string(),
                     );
                 }
+                enforce_android_hardware_biometric_policy(&key_desc)?;
 
                 let candidate_platforms: &[&str] = if plat_lower == "seeker" {
                     &["android", "seeker"]
@@ -4049,6 +4456,8 @@ impl HardwareBiometricAttestationProof {
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
+                    app_attest_cred_p256: None,
+                    app_attest_rp_id_hash: None,
                 })
             }
             ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1 => {
@@ -4099,14 +4508,29 @@ impl HardwareBiometricAttestationProof {
                 if ct_eq(rp_id_hash, &[0u8; 32]) {
                     return Err("Apple App Attest authData rpIdHash is all zeros".to_string());
                 }
+                let mut rp_id_hash_arr = [0u8; 32];
+                rp_id_hash_arr.copy_from_slice(rp_id_hash);
                 if let Some(ref expected_rp) = policy.expected_apple_rp_id_hash {
-                    if !ct_eq(rp_id_hash, expected_rp) {
+                    if !ct_eq(&rp_id_hash_arr, expected_rp) {
                         return Err(
                             "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
                                 .to_string(),
                         );
                     }
                 }
+                let validated_env_app_id = match self.app_attest_app_id.as_deref() {
+                    Some(raw_app_id) => {
+                        let valid_id = validate_apple_app_id(raw_app_id)?;
+                        if !ct_eq(&sha256_bytes(valid_id.as_bytes()), &rp_id_hash_arr) {
+                            return Err(
+                                "Apple App Attest app_attest_app_id SHA-256 mismatches authData rpIdHash"
+                                    .to_string(),
+                            );
+                        }
+                        Some(valid_id)
+                    }
+                    None => None,
+                };
                 let sign_count = u32::from_be_bytes([
                     parsed_cbor.auth_data[33],
                     parsed_cbor.auth_data[34],
@@ -4146,7 +4570,7 @@ impl HardwareBiometricAttestationProof {
                     }
                 }
 
-                // Verify clientData JSON binds (device_id, "ios", biometric_pubkey_hex, challenge_nonce_hex).
+                // Verify clientData JSON binds (app_id, device_id, "ios", biometric_pubkey_hex, challenge_nonce_hex).
                 let cd_json: serde_json::Value = serde_json::from_str(client_data_raw)
                     .map_err(|e| format!("invalid app_attest_client_data_json: {e}"))?;
                 if cd_json.get("simulator").and_then(serde_json::Value::as_bool) == Some(true)
@@ -4156,6 +4580,39 @@ impl HardwareBiometricAttestationProof {
                         .is_some_and(|s| s.eq_ignore_ascii_case("simulator"))
                 {
                     return Err("simulator environment rejected in App Attest clientData".to_string());
+                }
+                let validated_cd_app_id = match cd_json
+                    .get("app_id")
+                    .or_else(|| cd_json.get("app_attest_app_id"))
+                {
+                    Some(cd_app_val) if !cd_app_val.is_null() => {
+                        let raw_cd_app = cd_app_val.as_str().ok_or_else(|| {
+                            "Apple App Attest clientData app_id must be a string".to_string()
+                        })?;
+                        let valid_cd_app = validate_apple_app_id(raw_cd_app)?;
+                        if !ct_eq(&sha256_bytes(valid_cd_app.as_bytes()), &rp_id_hash_arr) {
+                            return Err(
+                                "Apple App Attest clientData app_id SHA-256 mismatches authData rpIdHash"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(ref env_id) = validated_env_app_id {
+                            if !ct_eq(valid_cd_app.as_bytes(), env_id.as_bytes()) {
+                                return Err(
+                                    "Apple App Attest clientData app_id mismatches envelope app_attest_app_id"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Some(valid_cd_app)
+                    }
+                    _ => None,
+                };
+                if validated_env_app_id.is_none() && validated_cd_app_id.is_none() {
+                    return Err(
+                        "Apple App Attest requires app_attest_app_id or clientData app_id in <TeamID>.<BundleID> format"
+                            .to_string(),
+                    );
                 }
                 let cd_dev = cd_json
                     .get("device_id")
@@ -4209,8 +4666,8 @@ impl HardwareBiometricAttestationProof {
                             .to_string(),
                     );
                 }
+                let cd_nonce_norm = hex_encode(&cd_nonce_bytes);
                 if let Some(ref top_nonce_hex) = clean_nonce {
-                    let cd_nonce_norm = hex_encode(&cd_nonce_bytes);
                     if !ct_eq(cd_nonce_norm.as_bytes(), top_nonce_hex.as_bytes()) {
                         return Err(
                             "Apple App Attest clientData challenge_nonce_hex mismatches challenge_nonce_hex"
@@ -4258,6 +4715,139 @@ impl HardwareBiometricAttestationProof {
                     );
                 }
 
+                // Require cryptographic approval-key binding between `cred_p256` and `bio_uncompressed`:
+                // Either `ct_eq(&cred_p256, &bio_uncompressed)` OR `biometric_enrollment_signature_hex`
+                // MUST be committed inside `clientData` (so OID 1.2.840.113635.100.8.2 attests it!),
+                // match `self.biometric_enrollment_signature_hex` if supplied, and verify under `bio_uncompressed`.
+                let cd_enroll_sig_opt = match cd_json.get("biometric_enrollment_signature_hex") {
+                    Some(v) if !v.is_null() => {
+                        let s = v
+                            .as_str()
+                            .ok_or_else(|| {
+                                "Apple App Attest clientData biometric_enrollment_signature_hex must be a string"
+                                    .to_string()
+                            })?
+                            .trim();
+                        if s.is_empty() {
+                            return Err(
+                                "Apple App Attest clientData biometric_enrollment_signature_hex must not be empty"
+                                    .to_string(),
+                            );
+                        }
+                        Some(s.to_string())
+                    }
+                    _ => None,
+                };
+                let env_enroll_sig_opt = match self.biometric_enrollment_signature_hex.as_deref() {
+                    Some(raw) => {
+                        let s = raw.trim();
+                        if s.is_empty() {
+                            return Err(
+                                "Apple App Attest biometric_enrollment_signature_hex must not be empty"
+                                    .to_string(),
+                            );
+                        }
+                        Some(s.to_string())
+                    }
+                    None => None,
+                };
+                let same_cred_and_bio = ct_eq(&cred_p256, &bio_uncompressed);
+                if !same_cred_and_bio && cd_enroll_sig_opt.is_none() {
+                    return Err(
+                        "Apple App Attest separate biometric_pubkey_hex requires biometric_enrollment_signature_hex committed in app_attest_client_data_json"
+                            .to_string(),
+                    );
+                }
+                if cd_enroll_sig_opt.is_some() || env_enroll_sig_opt.is_some() {
+                    let cd_sig_hex = cd_enroll_sig_opt.ok_or_else(|| {
+                        "Apple App Attest biometric_enrollment_signature_hex must be present inside app_attest_client_data_json"
+                            .to_string()
+                    })?;
+                    let enroll_sig_bytes = hex_decode(&cd_sig_hex).map_err(|e| {
+                        format!(
+                            "invalid biometric_enrollment_signature_hex in App Attest clientData: {e}"
+                        )
+                    })?;
+                    if let Some(ref env_sig_hex) = env_enroll_sig_opt {
+                        let env_sig_bytes = hex_decode(env_sig_hex).map_err(|e| {
+                            format!("invalid biometric_enrollment_signature_hex on envelope: {e}")
+                        })?;
+                        if !ct_eq(&enroll_sig_bytes, &env_sig_bytes) {
+                            return Err(
+                                "Apple App Attest envelope biometric_enrollment_signature_hex mismatches clientData"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    let key_id_hex = hex_encode(&key_id_32b);
+                    let effective_nonce = clean_nonce.as_deref().unwrap_or(&cd_nonce_norm);
+                    let bio_candidates = [
+                        self.biometric_pubkey_hex.trim(),
+                        cd_bio.trim(),
+                        canonical_bio_hex.as_str(),
+                    ];
+                    let mut enroll_sig_verified = false;
+                    for bio_cand in bio_candidates {
+                        let bio_lower = bio_cand.to_ascii_lowercase();
+                        let tx_platform = build_platform_biometric_attestation_transcript(
+                            device_id,
+                            "ios",
+                            bio_cand,
+                            Some(effective_nonce),
+                        );
+                        let tx_bio_v1 = format!(
+                            "selfware-mesh-biometric-attestation:v1:{}:ios:{}:{}",
+                            device_id.trim(),
+                            bio_lower,
+                            effective_nonce
+                        );
+                        let tx_bind_hex = build_app_attest_key_bind_transcript(
+                            device_id,
+                            &key_id_hex,
+                            bio_cand,
+                            effective_nonce,
+                        );
+                        let tx_bind_raw_lower = build_app_attest_key_bind_transcript(
+                            device_id,
+                            key_id_raw,
+                            bio_cand,
+                            effective_nonce,
+                        );
+                        let tx_bind_raw_exact = format!(
+                            "selfware-mesh-app-attest-key-bind:v1:{}:{}:{}:{}",
+                            device_id.trim(),
+                            key_id_raw,
+                            bio_lower,
+                            effective_nonce
+                        );
+                        for cand_tx in [
+                            tx_platform.as_str(),
+                            tx_bio_v1.as_str(),
+                            tx_bind_hex.as_str(),
+                            tx_bind_raw_lower.as_str(),
+                            tx_bind_raw_exact.as_str(),
+                        ] {
+                            if p256_verify_sha256(
+                                &bio_uncompressed,
+                                cand_tx.as_bytes(),
+                                &enroll_sig_bytes,
+                            ) {
+                                enroll_sig_verified = true;
+                                break;
+                            }
+                        }
+                        if enroll_sig_verified {
+                            break;
+                        }
+                    }
+                    if !enroll_sig_verified {
+                        return Err(
+                            "Apple App Attest biometric_enrollment_signature_hex failed P-256 ECDSA-SHA256 verification under biometric_pubkey_hex"
+                                .to_string(),
+                        );
+                    }
+                }
+
                 let root_p256 = match anchor.public_key {
                     X509SubjectPublicKey::EcP256(pk) => Some(pk),
                     _ => None,
@@ -4278,6 +4868,8 @@ impl HardwareBiometricAttestationProof {
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
+                    app_attest_cred_p256: Some(cred_p256),
+                    app_attest_rp_id_hash: Some(rp_id_hash_arr),
                 })
             }
             other => Err(format!(
@@ -4944,10 +5536,63 @@ mod tests {
         test_der_tlv(0x30, &ext)
     }
 
-    fn test_der_android_key_desc_ext(
+    fn test_der_high_tag_tlv(tag_bytes: &[u8], body: &[u8]) -> Vec<u8> {
+        let len = body.len();
+        let mut out = Vec::with_capacity(tag_bytes.len() + len + 4);
+        out.extend_from_slice(tag_bytes);
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn test_der_android_hw_biometric_auth_list(
+        purposes: &[u8],
+        no_auth_required: bool,
+        user_auth_type: Option<u8>,
+        auth_timeout_secs: Option<u16>,
+    ) -> Vec<u8> {
+        let mut list = Vec::new();
+        if !purposes.is_empty() {
+            let mut set_body = Vec::new();
+            for &p in purposes {
+                set_body.extend_from_slice(&test_der_uint(&[p]));
+            }
+            let set_tlv = test_der_tlv(0x31, &set_body);
+            list.extend_from_slice(&test_der_tlv(0xa2, &set_tlv)); // [2] PURPOSE
+        }
+        if no_auth_required {
+            list.extend_from_slice(&test_der_high_tag_tlv(&[0xbf, 0x83, 0x77], &[0x05, 0x00]));
+        }
+        if let Some(auth_t) = user_auth_type {
+            list.extend_from_slice(&test_der_high_tag_tlv(
+                &[0xbf, 0x83, 0x78],
+                &test_der_uint(&[auth_t]),
+            ));
+        }
+        if let Some(timeout) = auth_timeout_secs {
+            list.extend_from_slice(&test_der_high_tag_tlv(
+                &[0xbf, 0x83, 0x79],
+                &test_der_uint(&timeout.to_be_bytes()),
+            ));
+        }
+        list
+    }
+
+    fn test_der_android_key_desc_ext_with_auth_lists(
         attest_sec_level: u8,
         keymaster_sec_level: u8,
         challenge: &[u8],
+        sw_list_body: &[u8],
+        hw_list_body: &[u8],
     ) -> Vec<u8> {
         let mut kd = Vec::new();
         kd.extend_from_slice(&test_der_uint(&300u16.to_be_bytes()));
@@ -4956,12 +5601,27 @@ mod tests {
         kd.extend_from_slice(&test_der_tlv(0x0a, &[keymaster_sec_level]));
         kd.extend_from_slice(&test_der_tlv(0x04, challenge));
         kd.extend_from_slice(&test_der_tlv(0x04, &[]));
-        kd.extend_from_slice(&test_der_tlv(0x30, &[]));
-        kd.extend_from_slice(&test_der_tlv(0x30, &[]));
+        kd.extend_from_slice(&test_der_tlv(0x30, sw_list_body));
+        kd.extend_from_slice(&test_der_tlv(0x30, hw_list_body));
         let kd_seq = test_der_tlv(0x30, &kd);
         let mut ext = test_der_tlv(0x06, OID_ANDROID_KEY_ATTESTATION);
         ext.extend_from_slice(&test_der_tlv(0x04, &kd_seq));
         test_der_tlv(0x30, &ext)
+    }
+
+    fn test_der_android_key_desc_ext(
+        attest_sec_level: u8,
+        keymaster_sec_level: u8,
+        challenge: &[u8],
+    ) -> Vec<u8> {
+        let hw_list = test_der_android_hw_biometric_auth_list(&[2], false, Some(2), Some(15));
+        test_der_android_key_desc_ext_with_auth_lists(
+            attest_sec_level,
+            keymaster_sec_level,
+            challenge,
+            &[],
+            &hw_list,
+        )
     }
 
     fn test_der_apple_nonce_ext(nonce32: &[u8; 32]) -> Vec<u8> {
@@ -5436,6 +6096,82 @@ mod tests {
         assert!(proof
             .verify_for_device_with_policy("seeker-ch2-01", "android", &empty_roots_policy)
             .is_err());
+
+        // 6. `P0 #2`: Reject weak/unauthenticated Android `AuthorizationList` policies fail-closed!
+        let bad_auth_cases: Vec<(&str, Vec<u8>, Vec<u8>, &str)> = vec![
+            (
+                "NO_AUTH_REQUIRED in hardwareEnforced",
+                Vec::new(),
+                test_der_android_hw_biometric_auth_list(&[2], true, Some(2), None),
+                "NO_AUTH_REQUIRED",
+            ),
+            (
+                "NO_AUTH_REQUIRED in softwareEnforced",
+                test_der_android_hw_biometric_auth_list(&[], true, None, None),
+                test_der_android_hw_biometric_auth_list(&[2], false, Some(2), None),
+                "NO_AUTH_REQUIRED",
+            ),
+            (
+                "softwareEnforced-only USER_AUTH_TYPE=2",
+                test_der_android_hw_biometric_auth_list(&[], false, Some(2), None),
+                test_der_android_hw_biometric_auth_list(&[2], false, None, None),
+                "softwareEnforced",
+            ),
+            (
+                "PIN/password USER_AUTH_TYPE=1",
+                Vec::new(),
+                test_der_android_hw_biometric_auth_list(&[2], false, Some(1), None),
+                "USER_AUTH_TYPE",
+            ),
+            (
+                "PIN|BIOMETRIC USER_AUTH_TYPE=3",
+                Vec::new(),
+                test_der_android_hw_biometric_auth_list(&[2], false, Some(3), None),
+                "USER_AUTH_TYPE",
+            ),
+            (
+                "AUTH_TIMEOUT=31s (> 30s limit)",
+                Vec::new(),
+                test_der_android_hw_biometric_auth_list(&[2], false, Some(2), Some(31)),
+                "AUTH_TIMEOUT",
+            ),
+            (
+                "PURPOSE={VERIFY(3)} missing SIGN(2)",
+                Vec::new(),
+                test_der_android_hw_biometric_auth_list(&[3], false, Some(2), Some(10)),
+                "PURPOSE",
+            ),
+        ];
+        for (case_label, sw_body, hw_body, expected_substr) in bad_auth_cases {
+            let bad_leaf = test_build_x509_cert_der(
+                &[0x30, 0xbb, 0x01],
+                "Android StrongBox Intermediate CA",
+                "Android Bad Policy Leaf",
+                "20250101000000Z",
+                "20300101000000Z",
+                &leaf_spki,
+                &[
+                    test_der_basic_constraints_ext(false),
+                    test_der_android_key_desc_ext_with_auth_lists(
+                        2,
+                        2,
+                        &challenge_sha,
+                        &sw_body,
+                        &hw_body,
+                    ),
+                ],
+                TestCertSigner::P256(&inter_sk),
+            );
+            let mut bad_proof = proof.clone();
+            bad_proof.x509_chain_der_hex[0] = hex_encode(&bad_leaf);
+            let err = bad_proof
+                .verify_for_device_with_policy("seeker-ch2-01", "android", &policy)
+                .unwrap_err();
+            assert!(
+                err.contains(expected_substr),
+                "case '{case_label}' expected '{expected_substr}', got '{err}'"
+            );
+        }
     }
 
     #[test]
@@ -5480,11 +6216,21 @@ mod tests {
         let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("se bio p256 pk");
         let bio_pk_hex = hex_encode(&bio_pk);
         let challenge_nonce_hex = "0123456789abcdef0123456789abcdef";
+        let app_id = "TEAM999999.design.selfware.substrate";
+        let key_bind_tx = build_app_attest_key_bind_transcript(
+            "iphone-16-pro",
+            &hex_encode(&key_id_bytes),
+            &bio_pk_hex,
+            challenge_nonce_hex,
+        );
+        let enroll_sig_der = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&bio_sk, key_bind_tx.as_bytes()).expect("sign key bind"),
+        );
+        let enroll_sig_hex = hex_encode(&enroll_sig_der);
         let client_data_json = format!(
-            "{{\"biometric_pubkey_hex\":\"{bio_pk_hex}\",\"challenge_nonce_hex\":\"{challenge_nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{enroll_sig_hex}\",\"biometric_pubkey_hex\":\"{bio_pk_hex}\",\"challenge_nonce_hex\":\"{challenge_nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
         );
 
-        let app_id = "TEAM999999.design.selfware.substrate";
         let rp_id_hash = sha256_bytes(app_id.as_bytes());
         let mut auth_data = Vec::with_capacity(87);
         auth_data.extend_from_slice(&rp_id_hash);
@@ -5548,8 +6294,10 @@ mod tests {
             hardware_backed: true,
             attestation_format: Some(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string()),
             app_attest_object_b64: Some(base64_encode_standard(&cbor)),
-            app_attest_key_id: Some(key_id_b64),
+            app_attest_key_id: Some(key_id_b64.clone()),
             app_attest_client_data_json: Some(client_data_json),
+            app_attest_app_id: Some(app_id.to_string()),
+            biometric_enrollment_signature_hex: Some(enroll_sig_hex.clone()),
             challenge_nonce_hex: Some(challenge_nonce_hex.to_string()),
             ..Default::default()
         };
@@ -5564,13 +6312,15 @@ mod tests {
         assert_eq!(verified.canonical_provenance, "secure_enclave");
         assert_eq!(verified.biometric_p256_uncompressed, bio_pk);
         assert_eq!(verified.root_spki_sha256, apple_root_pin);
+        assert_eq!(verified.app_attest_cred_p256, Some(cred_pk));
+        assert_eq!(verified.app_attest_rp_id_hash, Some(rp_id_hash));
 
         // Tampered clientData (e.g. modified nonce) must fail OID 1.2.840.113635.100.8.2 nonce verification!
         let mut tampered_proof = proof.clone();
         let bad_nonce = "ffffffffffffffffffffffffffffffff";
         tampered_proof.challenge_nonce_hex = Some(bad_nonce.to_string());
         tampered_proof.app_attest_client_data_json = Some(format!(
-            "{{\"biometric_pubkey_hex\":\"{bio_pk_hex}\",\"challenge_nonce_hex\":\"{bad_nonce}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{enroll_sig_hex}\",\"biometric_pubkey_hex\":\"{bio_pk_hex}\",\"challenge_nonce_hex\":\"{bad_nonce}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
         ));
         let tamper_err = tampered_proof
             .verify_for_device_with_policy("iphone-16-pro", "ios", &policy)
@@ -5588,5 +6338,98 @@ mod tests {
         assert!(proof
             .verify_for_device_with_policy("iphone-16-pro", "ios", &wrong_rp_policy)
             .is_err());
+
+        // `P0 #2`: Separate `bio_pk != cred_pk` WITHOUT `biometric_enrollment_signature_hex` in clientData MUST fail closed!
+        let unbound_cd = format!(
+            "{{\"app_id\":\"{app_id}\",\"biometric_pubkey_hex\":\"{bio_pk_hex}\",\"challenge_nonce_hex\":\"{challenge_nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+        );
+        let mut unbound_nonce_in = auth_data.clone();
+        unbound_nonce_in.extend_from_slice(&sha256_bytes(unbound_cd.as_bytes()));
+        let unbound_cred_cert = test_build_x509_cert_der(
+            &[0x03, 0x04],
+            "Apple App Attest CA 1",
+            "Apple App Attest Unbound Credential",
+            "20250101000000Z",
+            "20300101000000Z",
+            &cred_spki,
+            &[
+                test_der_basic_constraints_ext(false),
+                test_der_apple_nonce_ext(&sha256_bytes(&unbound_nonce_in)),
+            ],
+            TestCertSigner::P384(&apple_inter_sk),
+        );
+        let mut unbound_cbor = test_cbor_head(5, 3);
+        unbound_cbor.extend_from_slice(&test_cbor_text("fmt"));
+        unbound_cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+        unbound_cbor.extend_from_slice(&test_cbor_text("attStmt"));
+        unbound_cbor.extend_from_slice(&test_cbor_head(5, 1));
+        unbound_cbor.extend_from_slice(&test_cbor_text("x5c"));
+        unbound_cbor.extend_from_slice(&test_cbor_head(4, 2));
+        unbound_cbor.extend_from_slice(&test_cbor_bytes(&unbound_cred_cert));
+        unbound_cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        unbound_cbor.extend_from_slice(&test_cbor_text("authData"));
+        unbound_cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+
+        let unbound_proof = HardwareBiometricAttestationProof {
+            app_attest_object_b64: Some(base64_encode_standard(&unbound_cbor)),
+            app_attest_client_data_json: Some(unbound_cd),
+            biometric_enrollment_signature_hex: None,
+            ..proof.clone()
+        };
+        let unbound_err = unbound_proof
+            .verify_for_device_with_policy("iphone-16-pro", "ios", &policy)
+            .expect_err("unbound separate Secure Enclave biometric key must fail closed");
+        assert!(
+            unbound_err.contains("biometric_enrollment_signature_hex"),
+            "{unbound_err}"
+        );
+
+        // Invalid `<TeamID>.<BundleID>` (missing TeamID / single-segment bundle ID) must fail closed!
+        let mut bad_appid_proof = proof.clone();
+        bad_appid_proof.app_attest_app_id = Some("not_a_team_bundle_id".to_string());
+        assert!(bad_appid_proof
+            .verify_for_device_with_policy("iphone-16-pro", "ios", &policy)
+            .is_err());
+    }
+
+    #[test]
+    fn poll_approvals_ack_and_decide_ack_transcripts_roundtrip_ed25519() {
+        let desktop_sk = [0x5au8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+
+        let poll_tx = build_poll_approvals_ack_transcript(
+            "iphone-16-pro",
+            1_780_000_100,
+            1_780_000_105,
+            2,
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+        );
+        assert_eq!(
+            poll_tx,
+            "selfware-mesh-poll-ack:v1:iphone-16-pro:1780000100:1780000105:2:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        );
+        let poll_sig = ed25519_sign(&desktop_sk, poll_tx.as_bytes());
+        assert!(ed25519_verify(&desktop_pk, poll_tx.as_bytes(), &poll_sig));
+
+        let decide_tx = build_decide_ack_transcript(
+            "appr_12345",
+            "iphone-16-pro",
+            "Once",
+            "Once",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            true,
+            true,
+            1_780_000_250,
+        );
+        assert_eq!(
+            decide_tx,
+            "selfware-mesh-decide-ack:v1:appr_12345:iphone-16-pro:once:once:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:true:true:1780000250"
+        );
+        let decide_sig = ed25519_sign(&desktop_sk, decide_tx.as_bytes());
+        assert!(ed25519_verify(
+            &desktop_pk,
+            decide_tx.as_bytes(),
+            &decide_sig
+        ));
     }
 }

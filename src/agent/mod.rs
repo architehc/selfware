@@ -1177,6 +1177,38 @@ pub(crate) const ESCALATED_EDIT_ARGS_WINDOW_SIZE: usize = 64;
 ///
 /// The agent maintains conversation state, manages tool calls through a safety
 /// checker, supports checkpointing for task resumption, and implements an
+/// Pre-execution TOCTOU snapshot armed when a Sovereign Device Mesh remote approval releases `"once"`
+/// for a workspace-mutating tool (`file_edit`, `file_multi_edit`, `file_write`, `file_delete`,
+/// `file_fim_edit`, `patch_apply`) and re-verified immediately before `tool.execute(...)`.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingMeshToctouGuard {
+    pub tool_name: String,
+    pub target_paths: Vec<std::path::PathBuf>,
+    pub canonical_args: Vec<u8>,
+    pub expected_payload_sha256: String,
+}
+
+impl PendingMeshToctouGuard {
+    pub(crate) fn verify_live(&self) -> std::result::Result<(), String> {
+        let bytes = crate::evolve::server::device_mesh::read_workspace_targets_payload(
+            &self.target_paths,
+            &self.canonical_args,
+        )?;
+        let live_sha = crate::evolve::server::device_mesh::sha256_hex(&bytes);
+        if crate::evolve::server::device_mesh::ct_eq(
+            live_sha.as_bytes(),
+            self.expected_payload_sha256.as_bytes(),
+        ) {
+            Ok(())
+        } else {
+            Err(format!(
+                "TOCTOU pre-execution check failed for '{}': workspace target file(s) changed after remote approval decision (expected {}, got {})",
+                self.tool_name, self.expected_payload_sha256, live_sha
+            ))
+        }
+    }
+}
+
 /// observe-orient-decide-act cognitive loop.
 pub struct Agent {
     /// Opt-in, workspace-scoped activity receipts consumed by the Phi UI.
@@ -1817,6 +1849,10 @@ pub struct Agent {
     pub(crate) device_journal: crate::session::device_journal::DeviceTransactionJournal,
     /// Shared interactive approval broker bridging CLI/TUI/Web Panel R4 approvals.
     pub(crate) approval_broker: Option<Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    /// Optional Sovereign Device Mesh Hub originating TOCTOU-checked remote mobile approvals (`P0 #3` / `P1 #8`).
+    pub(crate) device_mesh_hub: Option<Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+    /// One-shot pre-execution TOCTOU guard armed on remote `"once"` approval of workspace-mutating tools.
+    pub(crate) pending_mesh_toctou_guard: Option<PendingMeshToctouGuard>,
     /// First-encounter session latch for the R4 "Did you know?" micro-explanation.
     pub(crate) r4_walkthrough_tip_shown: bool,
     /// Suggested workdirs already handled or dismissed in this session.
@@ -2607,6 +2643,12 @@ impl Agent {
         compressor.set_key_root(path_key_root.clone());
         compressor.set_cancel_token(Arc::clone(&cancelled));
         let governor = ConcurrencyGovernor::shared_from_config(&config.concurrency);
+        let device_mesh_hub =
+            crate::evolve::server::device_mesh::DeviceMeshHub::try_autoload_if_active_attested(
+                &path_key_root,
+                &config.endpoint,
+                &config.model,
+            );
 
         let tool_schema_in_prompt = !initial_native_fc;
         #[cfg(feature = "resilience")]
@@ -2824,6 +2866,8 @@ impl Agent {
             session_taint: crate::safety::taint_airlock::SessionTaintState::default(),
             device_journal: crate::session::device_journal::DeviceTransactionJournal::new(),
             approval_broker: None,
+            device_mesh_hub,
+            pending_mesh_toctou_guard: None,
             r4_walkthrough_tip_shown: false,
             dismissed_workdir_mismatches: HashSet::new(),
             r4_persist_overrides: None,
@@ -5282,6 +5326,37 @@ impl Agent {
             .is_some_and(|b| b.has_web_operator())
     }
 
+    /// Attach a shared [`crate::evolve::server::device_mesh::DeviceMeshHub`] for Sovereign Mesh remote approvals.
+    pub fn with_device_mesh_hub(
+        mut self,
+        hub: Arc<crate::evolve::server::device_mesh::DeviceMeshHub>,
+    ) -> Self {
+        self.device_mesh_hub = Some(hub);
+        self
+    }
+
+    /// Replace or clear the attached [`crate::evolve::server::device_mesh::DeviceMeshHub`].
+    pub fn set_device_mesh_hub(
+        &mut self,
+        hub: Option<Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+    ) {
+        self.device_mesh_hub = hub;
+    }
+
+    /// Borrow the attached [`crate::evolve::server::device_mesh::DeviceMeshHub`], if any.
+    pub fn device_mesh_hub(
+        &self,
+    ) -> Option<&Arc<crate::evolve::server::device_mesh::DeviceMeshHub>> {
+        self.device_mesh_hub.as_ref()
+    }
+
+    /// Returns `true` when an active non-revoked hardware-attested mobile device is paired on `device_mesh_hub`.
+    pub fn has_active_attested_mesh_bridge(&self) -> bool {
+        self.device_mesh_hub
+            .as_ref()
+            .is_some_and(|hub| hub.has_active_attested_paired_devices())
+    }
+
     /// Snapshot operator availability for R4 fail-closed interactive prompting.
     pub fn interactive_assist_context(&self) -> workdir_assist::InteractiveAssistContext {
         let is_tty = self.is_interactive();
@@ -5643,6 +5718,7 @@ impl Agent {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn apply_device_tx_entry(
         &mut self,
         verb: &str,
@@ -5664,6 +5740,7 @@ impl Agent {
         .await
     }
 
+    #[allow(clippy::result_large_err)]
     async fn apply_device_tx_entry_with_boot_ops<S, R>(
         &mut self,
         verb: &str,

@@ -75,6 +75,9 @@ object SelfwareCoreJni {
     var isLoaded: Boolean = false
         private set
 
+    val isNativeLoaded: Boolean
+        get() = isLoaded
+
     @Volatile
     var loadError: String? = null
         private set
@@ -89,6 +92,25 @@ object SelfwareCoreJni {
             loadError = err.message
                 ?: "libselfware_mobile.so / libselfware_mobile_jni.so not found in jniLibs/arm64-v8a"
         }
+    }
+
+    /**
+     * Explicitly loads host-compiled `libselfware_mobile` + `libselfware_mobile_jni` (`.dylib` / `.so`)
+     * for real end-to-end JNI -> Rust FFI contract tests on desktop JVMs (`P0 #1`).
+     */
+    @Synchronized
+    internal fun loadHostNativeLibrariesForTest(hostLibDir: File): Boolean {
+        if (isLoaded) return true
+        val coreFile = File(hostLibDir, System.mapLibraryName("selfware_mobile"))
+        val jniFile = File(hostLibDir, System.mapLibraryName("selfware_mobile_jni"))
+        require(coreFile.isFile && jniFile.isFile) {
+            "Missing host native libraries in ${hostLibDir.absolutePath}: expected ${coreFile.name} and ${jniFile.name}"
+        }
+        System.load(coreFile.absolutePath)
+        System.load(jniFile.absolutePath)
+        isLoaded = true
+        loadError = null
+        return true
     }
 
     /** Maps to `sw_mobile_init(vault_dir_utf8, device_key_32, device_key_len, privacy_mode)`. */
@@ -1064,21 +1086,28 @@ object SelfwareCoreJni {
                 )
             }
         }
-        val verdict = when {
-            findings.any { it.severity == "block" } -> "block"
-            findings.isNotEmpty() -> "warn"
-            else -> "safe"
+        // When native libselfware_mobile.so is NOT loaded, NEVER return ALLOW/SAFE ("safe")!
+        // Explicit deterministic hijack/allowance findings return BLOCK; all other transactions fail closed as UNKNOWN_BLOCKED.
+        val hasExplicitBlockFinding = findings.any { it.severity == "block" }
+        val failClosedVerdict = if (hasExplicitBlockFinding) {
+            PreflightSecurityVerdict.BLOCK
+        } else {
+            PreflightSecurityVerdict.UNKNOWN_BLOCKED
+        }
+        val explanationText = if (hasExplicitBlockFinding) {
+            findings.joinToString("; ") { it.summary }
+        } else {
+            "UNKNOWN / BLOCKED: Native Rust Seeker transaction preflight engine (libselfware_mobile.so) is not loaded."
         }
         return SeekerTxPreflightReport(
-            riskLevel = verdict,
-            verdict = verdict,
-            requiresExplicitBlock = verdict == "block",
+            rawRiskLevel = failClosedVerdict.wireValue,
+            rawVerdict = failClosedVerdict.wireValue,
+            rawRequiresExplicitBlock = true,
             findings = findings,
-            explanation = if (verdict == "safe") "Transaction passed offline Seeker preflight." else findings.joinToString("; ") { it.summary },
-            hapticTrigger = if (verdict == "safe") null else HapticTriggerSpec("warning_double", 0.9, 120),
+            explanation = explanationText,
+            hapticTrigger = HapticTriggerSpec("warning_double", 0.9, 120),
             decodedInstructionCount = ixArr.length(),
-            securityVerdict = PreflightSecurityVerdict.fromStrictWire(verdict)
-                ?: PreflightSecurityVerdict.UNKNOWN_BLOCKED
+            requestedSecurityVerdict = failClosedVerdict
         )
     }
 
@@ -1132,7 +1161,59 @@ object SelfwareCoreJni {
             put("inputs", inputsJson)
             put("op_generation", opGeneration)
             if (!widgetKind.isNullOrBlank()) {
-                put("widget_kind", widgetKind.trim())
+                val cleanKind = widgetKind.trim()
+                put("widget_kind", cleanKind)
+                if (cleanKind.equals("FlashcardDeck", ignoreCase = true) ||
+                    cleanKind.equals("flashcards", ignoreCase = true)
+                ) {
+                    (inputs["id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        put("record_id", it)
+                    }
+                    (inputs["fsrs_grade"] ?: inputs["rating"] ?: inputs["grade"])
+                        ?.let { (it as? Number)?.toInt() ?: it.toString().toIntOrNull() }
+                        ?.takeIf { it in 1..4 }
+                        ?.let { put("fsrs_grade", it) }
+                    val repsVal = (inputs["reps"] ?: inputs["prev_reps"])
+                        ?.let { (it as? Number)?.toLong() ?: it.toString().toLongOrNull() }
+                        ?.takeIf { it >= 0L }
+                    if (repsVal != null) {
+                        put("prev_reps", repsVal)
+                    }
+                    val lapsesVal = (inputs["lapses"] ?: inputs["prev_lapses"])
+                        ?.let { (it as? Number)?.toLong() ?: it.toString().toLongOrNull() }
+                        ?.takeIf { it >= 0L }
+                    if (lapsesVal != null) {
+                        put("prev_lapses", lapsesVal)
+                    }
+                    (inputs["stability_days"] ?: inputs["prev_stability_days"] ?: inputs["stability"])
+                        ?.let { (it as? Number)?.toDouble() ?: it.toString().toDoubleOrNull() }
+                        ?.takeIf { it.isFinite() && it > 0.0 }
+                        ?.let { put("prev_stability_days", it) }
+                    (inputs["difficulty"] ?: inputs["prev_difficulty"])
+                        ?.let { (it as? Number)?.toDouble() ?: it.toString().toDoubleOrNull() }
+                        ?.takeIf { it.isFinite() && it in 1.0..10.0 }
+                        ?.let { put("prev_difficulty", it) }
+                    val currentDayVal = inputs["current_day"]
+                        ?.let { (it as? Number)?.toLong() ?: it.toString().toLongOrNull() }
+                        ?.takeIf { it >= 0L }
+                    if (currentDayVal != null) {
+                        put("current_day", currentDayVal)
+                    }
+                    val lastReviewDayVal = inputs["last_review_day"]
+                        ?.let { (it as? Number)?.toLong() ?: it.toString().toLongOrNull() }
+                        ?.takeIf { it >= 0L }
+                    val explicitElapsed = inputs["elapsed_days"]
+                        ?.let { (it as? Number)?.toDouble() ?: it.toString().toDoubleOrNull() }
+                        ?.takeIf { it.isFinite() && it >= 0.0 }
+                    val resolvedElapsed = explicitElapsed ?: if (currentDayVal != null && lastReviewDayVal != null) {
+                        (currentDayVal - lastReviewDayVal).coerceAtLeast(0L).toDouble()
+                    } else {
+                        null
+                    }
+                    if (resolvedElapsed != null) {
+                        put("elapsed_days", resolvedElapsed)
+                    }
+                }
             }
             if (searchQuery != null) {
                 put("search_query", searchQuery)
@@ -1597,14 +1678,36 @@ interface MeshCoreBridge {
  * Uses non-blocking reader refcounting so lock-free `cancelOperation` / `cancelActiveOperation`
  * and lifecycle background/memory notifications never block the Android UI thread behind active GGUF synthesis (`P1 #5`).
  */
-class SelfwareSubstrateClient(
+class SelfwareSubstrateClient private constructor(
     val modelsDir: File,
     val vaultDir: File,
-    private val keystoreManager: StrongBoxKeystoreManager,
-    val privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
-    val maxContext: Int = 4096,
-    val kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0
+    private val keystoreManager: StrongBoxKeystoreManager?,
+    val privacyMode: PrivacyMode,
+    val maxContext: Int,
+    val kvPrecision: KvPrecision,
+    private val nativePairLanNodeOverride: ((Long, String) -> String?)?,
+    syntheticTestHandle: Long,
+    rawHostTestKey32: ByteArray? = null
 ) : Closeable, MeshCoreBridge {
+
+    constructor(
+        modelsDir: File,
+        vaultDir: File,
+        keystoreManager: StrongBoxKeystoreManager,
+        privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+        maxContext: Int = 4096,
+        kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0
+    ) : this(
+        modelsDir = modelsDir,
+        vaultDir = vaultDir,
+        keystoreManager = keystoreManager,
+        privacyMode = privacyMode,
+        maxContext = maxContext,
+        kvPrecision = kvPrecision,
+        nativePairLanNodeOverride = null,
+        syntheticTestHandle = 0L,
+        rawHostTestKey32 = null
+    )
 
     private val lock = ReentrantLock()
     private val handleReleasedCondition = lock.newCondition()
@@ -1617,6 +1720,7 @@ class SelfwareSubstrateClient(
 
     private val nextOpSeq = AtomicLong(1L)
     private val activeCallbacks = ConcurrentHashMap<Long, AtomicBoolean>()
+    private val observedAppVersions = ConcurrentHashMap<String, Int>()
 
     private var activePersonaFallback: PersonaId = SelfwarePersonaFallback.DEFAULT_PERSONA
     private var modelsLoadedAttempted: Boolean = false
@@ -1639,28 +1743,54 @@ class SelfwareSubstrateClient(
         modelsDir.mkdirs()
         vaultDir.mkdirs()
 
-        check(SelfwareCoreJni.isLoaded) {
-            "Native Rust core libselfware_mobile.so is not loaded: ${SelfwareCoreJni.loadError}"
-        }
-
-        val provisioned = keystoreManager.loadOrCreateVaultKey32()
-        strongBoxBacked = provisioned.strongBoxBacked
-        keyProvenance = provisioned.provenance
-        keystoreSecurityLevel = provisioned.securityLevel
-        try {
-            require(provisioned.key32.size == StrongBoxKeystoreManager.VAULT_KEY_BYTES) {
+        if (nativePairLanNodeOverride != null && syntheticTestHandle != 0L) {
+            strongBoxBacked = true
+            keyProvenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX
+            keystoreSecurityLevel = StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX
+            handle = syntheticTestHandle
+            urgentRawHandle = syntheticTestHandle
+        } else if (rawHostTestKey32 != null) {
+            check(SelfwareCoreJni.isLoaded) {
+                "Native Rust core libselfware_mobile is not loaded: ${SelfwareCoreJni.loadError}"
+            }
+            require(rawHostTestKey32.size == StrongBoxKeystoreManager.VAULT_KEY_BYTES) {
                 "Vault key must be 32 bytes."
             }
+            strongBoxBacked = true
+            keyProvenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX
+            keystoreSecurityLevel = StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX
             handle = SelfwareCoreJni.nativeInit(
                 vaultDir = vaultDir.absolutePath,
-                deviceKey32 = provisioned.key32,
+                deviceKey32 = rawHostTestKey32,
                 privacyMode = privacyMode.wireValue
             )
             check(handle != 0L) { "sw_mobile_init returned null handle (0)." }
             urgentRawHandle = handle
             AirGapTransferPolicyController.global.registerNativeHandle(handle)
-        } finally {
-            provisioned.zeroize()
+        } else {
+            check(SelfwareCoreJni.isLoaded) {
+                "Native Rust core libselfware_mobile.so is not loaded: ${SelfwareCoreJni.loadError}"
+            }
+            val ks = requireNotNull(keystoreManager) { "StrongBoxKeystoreManager is required" }
+            val provisioned = ks.loadOrCreateVaultKey32()
+            strongBoxBacked = provisioned.strongBoxBacked
+            keyProvenance = provisioned.provenance
+            keystoreSecurityLevel = provisioned.securityLevel
+            try {
+                require(provisioned.key32.size == StrongBoxKeystoreManager.VAULT_KEY_BYTES) {
+                    "Vault key must be 32 bytes."
+                }
+                handle = SelfwareCoreJni.nativeInit(
+                    vaultDir = vaultDir.absolutePath,
+                    deviceKey32 = provisioned.key32,
+                    privacyMode = privacyMode.wireValue
+                )
+                check(handle != 0L) { "sw_mobile_init returned null handle (0)." }
+                urgentRawHandle = handle
+                AirGapTransferPolicyController.global.registerNativeHandle(handle)
+            } finally {
+                provisioned.zeroize()
+            }
         }
     }
 
@@ -1670,6 +1800,7 @@ class SelfwareSubstrateClient(
     override fun cancelOperation(operationId: Long): Int {
         if (operationId <= 0L) {
             activeCallbacks.values.forEach { it.set(true) }
+            needsOpGenRefresh.set(true)
         } else {
             activeCallbacks[operationId]?.set(true)
         }
@@ -1691,6 +1822,7 @@ class SelfwareSubstrateClient(
     /** Lock-free cancellation of an active long-running native operation (`P1 #5`). */
     fun cancelActiveOperation(): Boolean {
         activeCallbacks.values.forEach { it.set(true) }
+        needsOpGenRefresh.set(true)
         val h = urgentRawHandle
         if (h == 0L) return false
         val cancelledV1 = SelfwareCoreJni.cancelActiveOperation(h)
@@ -1703,6 +1835,12 @@ class SelfwareSubstrateClient(
         event: MobileLifecycleEvent,
         thermalLevel: MobileThermalLevel
     ): Boolean {
+        if (event == MobileLifecycleEvent.BACKGROUND ||
+            event == MobileLifecycleEvent.MEMORY_WARNING ||
+            thermalLevel == MobileThermalLevel.CRITICAL
+        ) {
+            needsOpGenRefresh.set(true)
+        }
         val h = urgentRawHandle
         return if (h != 0L) SelfwareCoreJni.notifyLifecycleUrgent(h, event, thermalLevel) else false
     }
@@ -1710,6 +1848,7 @@ class SelfwareSubstrateClient(
     fun probeDevice(): DeviceProbeReport = withHandle { h ->
         val json = SelfwareCoreJni.nativeProbeDeviceJson(h)
             ?: error("sw_mobile_probe_device_json returned null")
+        recordRuntimeOpGenFromJson(json)
         SelfwareJsonParser.parseDeviceProbeReport(json)
     }
 
@@ -1753,6 +1892,7 @@ class SelfwareSubstrateClient(
                 activeAppIdUtf8 = activeAppId?.takeIf { it.isNotEmpty() },
                 callback = callback
             ) ?: error("sw_mobile_voice_command_v2 returned null")
+            recordRuntimeOpGenFromJson(json)
             if (cancelFlag.get()) {
                 throw CancellationException("Voice command cancelled")
             }
@@ -1802,6 +1942,7 @@ class SelfwareSubstrateClient(
                 visionDigestJsonUtf8 = visionDigestJson?.takeIf { it.isNotEmpty() },
                 callback = callback
             ) ?: error("sw_mobile_voice_command_with_context returned null")
+            recordRuntimeOpGenFromJson(json)
             if (cancelFlag.get()) {
                 throw CancellationException("Voice command cancelled")
             }
@@ -1841,6 +1982,7 @@ class SelfwareSubstrateClient(
         )
         val json = SelfwareCoreJni.nativeDispatchAction(h, fence.appId, payloadJson)
             ?: error("sw_mobile_dispatch_action returned null")
+        recordRuntimeOpGenFromJson(json)
         val result = SelfwareJsonParser.parseActionDispatchResult(json)
         if (!result.ok && !result.error.isNullOrEmpty()) {
             throw IllegalStateException(result.error)
@@ -1850,34 +1992,50 @@ class SelfwareSubstrateClient(
                 "Action dispatch app_id mismatch: expected '${fence.appId}', got '${result.appId}'"
             )
         }
+        if (result.renderedState.version >= 1) {
+            observedAppVersions[fence.appId] = result.renderedState.version
+        }
         result.copy(
             expectedVersion = result.expectedVersion ?: fence.expectedVersion,
             opGeneration = result.opGeneration ?: fence.opGeneration
         )
     }
 
-    /** Dispatches an interactive widget action via `sw_mobile_dispatch_action` and returns live `RenderedAppState`. */
+    /**
+     * Dispatches an interactive widget action via `sw_mobile_dispatch_action` and returns live `RenderedAppState`,
+     * automatically populating `(opGeneration = currentRuntimeOpGeneration, expectedVersion = activeVersion, widgetKind)`
+     * fences when omitted (`P2 #9`).
+     */
     fun dispatchAction(
         appId: String,
         actionId: String,
         inputs: Map<String, Any?> = emptyMap(),
         searchQuery: String? = null,
         activeTab: String? = null,
-        expectedVersion: Int = 1,
-        opGeneration: Long = 1L,
+        expectedVersion: Int? = null,
+        opGeneration: Long? = null,
         widgetKind: String? = null
-    ): ActionDispatchResult = dispatchFencedWidgetAction(
-        fence = WidgetOperationFence(
-            opGeneration = opGeneration.coerceAtLeast(1L),
-            appId = appId,
-            expectedVersion = expectedVersion.coerceAtLeast(1)
-        ),
-        actionId = actionId,
-        widgetKind = widgetKind,
-        inputs = inputs,
-        searchQuery = searchQuery,
-        activeTab = activeTab
-    )
+    ): ActionDispatchResult {
+        val resolvedOpGen = (opGeneration ?: currentRuntimeOpGeneration).coerceAtLeast(1L)
+        val resolvedExpectedVer = (
+            expectedVersion
+                ?: observedAppVersions[appId]
+                ?: runCatching { getMicroApp(appId).version }.getOrNull()
+                ?: 1
+            ).coerceAtLeast(1)
+        return dispatchFencedWidgetAction(
+            fence = WidgetOperationFence(
+                opGeneration = resolvedOpGen,
+                appId = appId,
+                expectedVersion = resolvedExpectedVer
+            ),
+            actionId = actionId,
+            widgetKind = widgetKind,
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        )
+    }
 
     fun routeVoiceIntent(transcript: String): VoiceIntentResult = withHandle { h ->
         val json = SelfwareCoreJni.nativeRouteVoiceIntent(h, transcript)
@@ -1909,10 +2067,15 @@ class SelfwareSubstrateClient(
                     }
                 }
             ) ?: error("sw_mobile_build_or_edit_micro_app_v2 returned null")
+            recordRuntimeOpGenFromJson(json)
             if (cancelFlag.get()) {
                 throw CancellationException("Micro-app synthesis cancelled")
             }
-            SelfwareJsonParser.parseMicroAppBundle(json)
+            SelfwareJsonParser.parseMicroAppBundle(json).also { bundle ->
+                if (bundle.appId.isNotEmpty() && bundle.version >= 1) {
+                    observedAppVersions[bundle.appId] = bundle.version
+                }
+            }
         } finally {
             activeCallbacks.remove(opToken)
         }
@@ -1921,9 +2084,10 @@ class SelfwareSubstrateClient(
     fun listMicroApps(): List<MicroAppBundle> = withHandle { h ->
         val json = SelfwareCoreJni.nativeListMicroAppsJson(h)
             ?: error("sw_mobile_list_micro_apps_json returned null")
+        recordRuntimeOpGenFromJson(json)
         val summaries = SelfwareJsonParser.parseMicroAppList(json)
         summaries.map { summary ->
-            if (summary.ui.id.startsWith("placeholder-")) {
+            val resolved = if (summary.ui.id.startsWith("placeholder-")) {
                 runCatching {
                     val detailJson = SelfwareCoreJni.nativeGetMicroAppJson(h, summary.appId)
                     if (detailJson != null) SelfwareJsonParser.parseMicroAppBundle(detailJson) else summary
@@ -1931,20 +2095,34 @@ class SelfwareSubstrateClient(
             } else {
                 summary
             }
+            if (resolved.appId.isNotEmpty() && resolved.version >= 1) {
+                observedAppVersions[resolved.appId] = resolved.version
+            }
+            resolved
         }
     }
 
     fun getMicroApp(appId: String): MicroAppBundle = withHandle { h ->
         val json = SelfwareCoreJni.nativeGetMicroAppJson(h, appId)
             ?: error("sw_mobile_get_micro_app_json returned null")
-        SelfwareJsonParser.parseMicroAppBundle(json)
+        recordRuntimeOpGenFromJson(json)
+        SelfwareJsonParser.parseMicroAppBundle(json).also { bundle ->
+            if (bundle.appId.isNotEmpty() && bundle.version >= 1) {
+                observedAppVersions[bundle.appId] = bundle.version
+            }
+        }
     }
 
     fun rollbackMicroApp(appId: String, targetVersion: Long = 0L): MicroAppBundle =
         ensureVaultProvisionedForWriteLocked { h ->
             val json = SelfwareCoreJni.nativeRollbackMicroApp(h, appId, targetVersion)
                 ?: error("sw_mobile_rollback_micro_app returned null")
-            SelfwareJsonParser.parseMicroAppBundle(json)
+            recordRuntimeOpGenFromJson(json)
+            SelfwareJsonParser.parseMicroAppBundle(json).also { bundle ->
+                if (bundle.appId.isNotEmpty() && bundle.version >= 1) {
+                    observedAppVersions[bundle.appId] = bundle.version
+                }
+            }
         }
 
     fun privacyLedger(): PrivacyLedger = withHandle { h ->
@@ -2022,7 +2200,12 @@ class SelfwareSubstrateClient(
         biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial?
     ): MeshPairHandshakeBundle = withHandle { h ->
         if (biometricKeyMaterial != null) {
-            StrongBoxKeystoreManager.requireHardwareApprovalProvenance(biometricKeyMaterial.provenance)
+            StrongBoxKeystoreManager.requireHardwareApprovalProvenance(
+                provenance = biometricKeyMaterial.provenance,
+                userAuthEnforcedByHardware = biometricKeyMaterial.userAuthEnforcedByHardware,
+                attestationChainSize = biometricKeyMaterial.x509ChainDerHex.size,
+                attestationSecurityLevel = biometricKeyMaterial.attestationSecurityLevel
+            )
         }
         val payload = JSONObject().apply {
             put("pairing_uri", pairingUri)
@@ -2031,52 +2214,35 @@ class SelfwareSubstrateClient(
             put("platform", platform)
             if (timestampMs > 0L) put("timestamp_ms", timestampMs)
             if (biometricKeyMaterial != null) {
-                put("biometric_key_algorithm", "p256_ecdsa_sha256")
+                val hwAttestObj = JSONObject().apply {
+                    put("algorithm", "p256_ecdsa_sha256")
+                    put("biometric_pubkey_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
+                    put("key_provenance", biometricKeyMaterial.provenance.wireValue)
+                    put("hardware_backed", biometricKeyMaterial.provenance.allowedForRemoteApprovalRelease)
+                    put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
+                    if (biometricKeyMaterial.challengeNonceHex.isNotBlank()) {
+                        put("challenge_nonce_hex", biometricKeyMaterial.challengeNonceHex)
+                    }
+                    val hexChainArr = JSONArray()
+                    biometricKeyMaterial.x509ChainDerHex.forEach { hexChainArr.put(it) }
+                    put("x509_chain_der_hex", hexChainArr)
+                    biometricKeyMaterial.attestationRootPubkeyHex?.takeIf { it.isNotBlank() }?.let {
+                        put("attestation_root_pubkey_hex", it)
+                    }
+                    biometricKeyMaterial.attestationCertSignatureHex?.takeIf { it.isNotBlank() }?.let {
+                        put("attestation_cert_signature_hex", it)
+                    }
+                }
+                put("hardware_attestation", hwAttestObj)
                 put("biometric_p256_pubkey_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
-                put("p256_public_key_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
-                put("biometric_p256_spki_hex", biometricKeyMaterial.publicKeySpkiDerHex)
-                put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
-                put("hardware_attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
-                put("key_provenance", biometricKeyMaterial.provenance.wireValue)
-                put("hardware_backed", biometricKeyMaterial.provenance.allowedForRemoteApprovalRelease)
-                put("biometric_modality", biometricKeyMaterial.biometricModality)
-                if (biometricKeyMaterial.challengeNonceHex.isNotBlank()) {
-                    put("challenge_nonce_hex", biometricKeyMaterial.challengeNonceHex)
-                }
-                if (biometricKeyMaterial.attestationChallengeSha256Hex.isNotBlank()) {
-                    put("attestation_challenge_sha256_hex", biometricKeyMaterial.attestationChallengeSha256Hex)
-                }
-                if (biometricKeyMaterial.biometricEnrollmentSignatureHex.isNotBlank()) {
-                    put("biometric_enrollment_signature_hex", biometricKeyMaterial.biometricEnrollmentSignatureHex)
-                }
-                if (biometricKeyMaterial.attestationSecurityLevel != null) {
-                    put("attestation_security_level", biometricKeyMaterial.attestationSecurityLevel)
-                }
-                biometricKeyMaterial.attestationRootPubkeyHex?.takeIf { it.isNotBlank() }?.let {
-                    put("attestation_root_pubkey_hex", it)
-                }
-                biometricKeyMaterial.attestationCertSignatureHex?.takeIf { it.isNotBlank() }?.let {
-                    put("attestation_cert_signature_hex", it)
-                }
-                val hexChainArr = JSONArray()
-                biometricKeyMaterial.x509ChainDerHex.forEach { hexChainArr.put(it) }
-                put("x509_chain_der_hex", hexChainArr)
-                val chainArr = JSONArray()
-                biometricKeyMaterial.attestationChainDerBase64.forEach { chainArr.put(it) }
-                put("attestation_chain_der_base64", chainArr)
-                biometricKeyMaterial.x509ChainDerHex.firstOrNull()?.let { leafHex ->
-                    put("hardware_attestation_proof_hex", leafHex)
-                    put("biometric_attestation_proof_hex", leafHex)
-                } ?: biometricKeyMaterial.attestationChainDerBase64.firstOrNull()?.let { leafB64 ->
-                    val leafBytes = Base64.getDecoder().decode(leafB64)
-                    val leafHex = MeshWireValidator.encodeHex(leafBytes)
-                    put("hardware_attestation_proof_hex", leafHex)
-                    put("biometric_attestation_proof_hex", leafHex)
-                }
             }
         }.toString()
-        val json = SelfwareCoreJni.nativePairLanNode(h, payload)
-            ?: error("sw_mobile_pair_lan_node returned null")
+        val nativeInvoker = nativePairLanNodeOverride
+        val json = if (nativeInvoker != null) {
+            nativeInvoker(h, payload)
+        } else {
+            SelfwareCoreJni.nativePairLanNode(h, payload)
+        } ?: error("sw_mobile_pair_lan_node returned null")
         SelfwareJsonParser.parseMeshPairHandshakeBundle(json)
     }
 
@@ -2136,7 +2302,6 @@ class SelfwareSubstrateClient(
             if (!p256PublicKeyX963Hex.isNullOrBlank()) {
                 put("biometric_key_algorithm", "p256_ecdsa_sha256")
                 put("biometric_p256_pubkey_hex", p256PublicKeyX963Hex)
-                put("p256_public_key_hex", p256PublicKeyX963Hex)
             }
             if (!p256PublicKeyDerHex.isNullOrBlank()) {
                 put("biometric_p256_spki_hex", p256PublicKeyDerHex)
@@ -2163,6 +2328,26 @@ class SelfwareSubstrateClient(
     }
 
     private val lifecycleDispatchSeq = AtomicLong(0L)
+    private val observedRuntimeOpGeneration = AtomicLong(1L)
+    private val needsOpGenRefresh = AtomicBoolean(true)
+
+    private fun recordRuntimeOpGenFromJson(json: String) {
+        if (!json.contains("\"op_generation\"")) return
+        val m = OP_GEN_JSON_REGEX.find(json) ?: return
+        val parsed = m.groupValues.getOrNull(1)?.toLongOrNull() ?: return
+        if (parsed >= 1L) {
+            observedRuntimeOpGeneration.set(parsed)
+            needsOpGenRefresh.set(false)
+        }
+    }
+
+    val currentRuntimeOpGeneration: Long
+        get() {
+            if (needsOpGenRefresh.get()) {
+                runCatching { probeDevice() }
+            }
+            return observedRuntimeOpGeneration.get().coerceAtLeast(1L)
+        }
 
     fun onLifecycleEvent(event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {
         lifecycleDispatchSeq.incrementAndGet()
@@ -2238,6 +2423,9 @@ class SelfwareSubstrateClient(
         inputs: Map<String, Any?> = emptyMap(),
         searchQuery: String? = null,
         activeTab: String? = null,
+        expectedVersion: Int? = null,
+        opGeneration: Long? = null,
+        widgetKind: String? = null,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     ): ActionDispatchResult = runOffMainThread(ioDispatcher) {
         dispatchAction(
@@ -2245,7 +2433,10 @@ class SelfwareSubstrateClient(
             actionId = actionId,
             inputs = inputs,
             searchQuery = searchQuery,
-            activeTab = activeTab
+            activeTab = activeTab,
+            expectedVersion = expectedVersion,
+            opGeneration = opGeneration,
+            widgetKind = widgetKind
         )
     }
 
@@ -2316,7 +2507,7 @@ class SelfwareSubstrateClient(
         val raw = SelfwareCoreJni.nativePeripheralsRevoke(h, appId)
             ?: error("sw_mobile_peripherals_revoke returned null")
         if (appId.isNullOrBlank() || appId == "*") {
-            keystoreManager.deleteSocialByoToken()
+            keystoreManager?.deleteSocialByoToken()
         }
         JSONObject(raw)
     }
@@ -2507,7 +2698,7 @@ class SelfwareSubstrateClient(
             ?: error("sw_mobile_health_wipe_all_json returned null")
         val parsed = HealthJsonParser.parseWipeResult(raw)
         val platformKeyDeleted = if (parsed.ok && parsed.requiresPlatformKeyDelete) {
-            keystoreManager.deleteAllHardwareKeys()
+            requireNotNull(keystoreManager) { "StrongBoxKeystoreManager is required" }.deleteAllHardwareKeys()
         } else {
             false
         }
@@ -2535,7 +2726,8 @@ class SelfwareSubstrateClient(
         modelsDir.mkdirs()
         vaultDir.mkdirs()
 
-        val provisioned = keystoreManager.loadOrCreateVaultKey32()
+        val ks = requireNotNull(keystoreManager) { "StrongBoxKeystoreManager is required" }
+        val provisioned = ks.loadOrCreateVaultKey32()
         try {
             require(provisioned.key32.size == StrongBoxKeystoreManager.VAULT_KEY_BYTES) {
                 "Vault key must be 32 bytes."
@@ -2584,7 +2776,7 @@ class SelfwareSubstrateClient(
         if (handle != 0L) {
             runCatching { SelfwareCoreJni.nativeHealthWipeAllJson(handle) }
         }
-        runCatching { keystoreManager.deleteVaultKey() }
+        runCatching { keystoreManager?.deleteVaultKey() }
         vaultWipedPendingReinit = true
     }
 
@@ -2995,7 +3187,7 @@ class SelfwareSubstrateClient(
             ?: error("sw_mobile_pq_shred_identity_json returned null")
         val obj = JSONObject(raw)
         if (alsoDeleteHardwareKeys) {
-            obj.put("platform_hardware_keys_deleted", keystoreManager.deleteAllHardwareKeys())
+            obj.put("platform_hardware_keys_deleted", keystoreManager?.deleteAllHardwareKeys() ?: false)
         }
         obj
     }
@@ -3293,7 +3485,7 @@ class SelfwareSubstrateClient(
             modelsLoadedAttempted = false
             lastLoadedModelsDir = modelsDir
         }
-        if (handleToDestroy != 0L) {
+        if (handleToDestroy != 0L && nativePairLanNodeOverride == null) {
             SelfwareCoreJni.nativeDestroy(handleToDestroy)
         }
     }
@@ -3363,9 +3555,44 @@ class SelfwareSubstrateClient(
     }
 
     companion object {
+        private val OP_GEN_JSON_REGEX = Regex(""""op_generation"\s*:\s*([0-9]+)""")
         private val LIFECYCLE_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "sw-mobile-lifecycle-io").apply { isDaemon = true }
         }
+
+        internal fun createForJvmContractTest(
+            modelsDir: File,
+            vaultDir: File,
+            privacyMode: PrivacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING,
+            syntheticTestHandle: Long = 0x5E1F_4A2EL,
+            nativePairLanNodeSpy: (Long, String) -> String?
+        ): SelfwareSubstrateClient = SelfwareSubstrateClient(
+            modelsDir = modelsDir,
+            vaultDir = vaultDir,
+            keystoreManager = null,
+            privacyMode = privacyMode,
+            maxContext = 4096,
+            kvPrecision = KvPrecision.ROTATED_Q4_0,
+            nativePairLanNodeOverride = nativePairLanNodeSpy,
+            syntheticTestHandle = syntheticTestHandle
+        )
+
+        internal fun createWithRealHostJniForTest(
+            modelsDir: File,
+            vaultDir: File,
+            rawKey32: ByteArray,
+            privacyMode: PrivacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+        ): SelfwareSubstrateClient = SelfwareSubstrateClient(
+            modelsDir = modelsDir,
+            vaultDir = vaultDir,
+            keystoreManager = null,
+            privacyMode = privacyMode,
+            maxContext = 4096,
+            kvPrecision = KvPrecision.ROTATED_Q4_0,
+            nativePairLanNodeOverride = null,
+            syntheticTestHandle = 0L,
+            rawHostTestKey32 = rawKey32
+        )
     }
 }
 
@@ -4358,7 +4585,8 @@ data class AirGapSocketTelemetry(
     val blockedRequests: Long = 0L,
     val cancelledTasks: Long = 0L,
     val activeTaskCount: Int = 0,
-    val hardLocked: Boolean = true
+    val hardLocked: Boolean = true,
+    val modelDownloadTxBytes: Long = 0L
 )
 
 data class AirGapHttpResponse(
@@ -4579,6 +4807,7 @@ class AirGapNetworkController(
 
     private var lanTxBytes: Long = 0L
     private var lanRxBytes: Long = 0L
+    private var modelDownloadTxBytes: Long = 0L
     private var modelDownloadRxBytes: Long = 0L
     private var blockedRequests: Long = 0L
     private var cancelledTasks: Long = 0L
@@ -5227,8 +5456,19 @@ class AirGapNetworkController(
                             )
                         }
 
+                        val hopHeaders = LinkedHashMap<String, String>().apply {
+                            put("User-Agent", "SelfwareSubstrateAndroid/1.0")
+                            putAll(activeHeaders)
+                            if (existingBytes > 0L) {
+                                put("Range", "bytes=$existingBytes-")
+                            }
+                        }
                         val code = opened.responseCode
-                        estimatedHeaderTx += 256L
+                        estimatedHeaderTx += estimateHttpRequestTxBytes(
+                            method = "GET",
+                            url = currentTargetUrl,
+                            headers = hopHeaders
+                        )
                         if (code in 300..399) {
                             val location = opened.getHeaderField("Location")
                             ManagedTaskHandle.disconnectQuietly(opened)
@@ -5400,6 +5640,7 @@ class AirGapNetworkController(
                     lanTxBytes += outcome.txBytes.coerceAtLeast(0L)
                     lanRxBytes += outcome.rxBytes.coerceAtLeast(0L)
                 } else if (outcome.purpose.startsWith("verified_model_download")) {
+                    modelDownloadTxBytes += outcome.txBytes.coerceAtLeast(0L)
                     modelDownloadRxBytes += outcome.rxBytes.coerceAtLeast(0L)
                 }
             }
@@ -5446,7 +5687,8 @@ class AirGapNetworkController(
         blockedRequests = blockedRequests,
         cancelledTasks = cancelledTasks,
         activeTaskCount = activeTasks.size,
-        hardLocked = hardLocked
+        hardLocked = hardLocked,
+        modelDownloadTxBytes = modelDownloadTxBytes
     )
 
     private fun publishSnapshotLocked() {
@@ -5470,6 +5712,45 @@ class AirGapNetworkController(
 
         /** Process-wide shared controller coordinating ModelManager downloads, ControlPlane mesh requests, and PrivacyLedger Hard Lock. */
         val shared: AirGapNetworkController = AirGapNetworkController(initiallyHardLocked = true)
+
+        /**
+         * Deterministically estimates wire HTTP/1.1 request header + body TX bytes (`P1 #5` & `AGENTS.md` Rule 4)
+         * under `tx_accounting_basis = "estimated_headers_measured_body"`.
+         */
+        fun estimateHttpRequestTxBytes(
+            method: String = "GET",
+            url: URL,
+            headers: Map<String, String> = emptyMap(),
+            bodyBytesLen: Long = 0L
+        ): Long {
+            val cleanMethod = method.trim().uppercase(Locale.US).ifEmpty { "GET" }
+            val pathPart = url.path?.takeIf { it.isNotEmpty() } ?: "/"
+            val targetPathWithQuery = if (!url.query.isNullOrEmpty()) "$pathPart?${url.query}" else pathPart
+            val hostAuthority = buildString {
+                append(url.host.orEmpty())
+                if (url.port > 0 && url.port != url.defaultPort) {
+                    append(':').append(url.port)
+                }
+            }
+            // Request line: "<METHOD> <PATH?QUERY> HTTP/1.1\r\n"
+            var headerBytes = (cleanMethod.toByteArray(StandardCharsets.UTF_8).size +
+                1 +
+                targetPathWithQuery.toByteArray(StandardCharsets.UTF_8).size +
+                " HTTP/1.1\r\n".length).toLong()
+            val hasExplicitHost = headers.keys.any { it.equals("Host", ignoreCase = true) }
+            if (!hasExplicitHost && hostAuthority.isNotEmpty()) {
+                headerBytes += ("Host: ".length + hostAuthority.toByteArray(StandardCharsets.UTF_8).size + 2).toLong()
+            }
+            for ((k, v) in headers) {
+                headerBytes += (k.toByteArray(StandardCharsets.UTF_8).size +
+                    2 + // ": "
+                    v.toByteArray(StandardCharsets.UTF_8).size +
+                    2).toLong() // "\r\n"
+            }
+            // Connection & Accept-Encoding standard HttpURLConnection headers + terminating "\r\n"
+            headerBytes += "Accept-Encoding: identity\r\nConnection: Keep-Alive\r\n\r\n".length.toLong()
+            return (headerBytes + bodyBytesLen.coerceAtLeast(0L)).coerceAtLeast(1L)
+        }
 
         fun stripIpv6Brackets(raw: String): String {
             val trimmed = raw.trim()
@@ -5846,7 +6127,9 @@ data class TransactionalDecisionOutcome(
     val decision: String? = null,
     val serverAck: MeshDecisionServerAck? = null,
     val errorCode: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val verifiedDeviceId: String? = null,
+    val verifiedDesktopPublicKeyHex: String? = null
 ) {
     companion object {
         fun keepPendingFailure(
@@ -6117,7 +6400,13 @@ class DeviceMeshHubClient(
                 }
             )
         }
-        val envelope = SelfwareJsonParser.parseMeshPollApprovalsEnvelope(httpResp.bodyUtf8)
+        val envelope = SelfwareJsonParser.parseAndVerifyMeshPollApprovalsEnvelope(
+            json = httpResp.bodyUtf8,
+            expectedDeviceId = signedHeaders.deviceId,
+            requestTimestampMs = signedHeaders.timestampMs,
+            expectedDesktopPublicKeyHex = active.qrPinnedDesktopPubkeyHex,
+            nowUnixMs = clockMs()
+        )
         return envelope.approvals
     }
 
@@ -6301,13 +6590,16 @@ class DeviceMeshHubClient(
                 requestedDecision = canonicalDecision,
                 approvalExpiresAtUnixMs = card.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = card.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = verifyNowMs
+                nowUnixMs = verifyNowMs,
+                expectedDeviceId = active.deviceId,
+                expectedDesktopPublicKeyHex = active.qrPinnedDesktopPubkeyHex,
+                requireDesktopSignature = true
             )
-            if (!serverAck.toctouVerified) {
+            if (canonicalDecision == "once" && !serverAck.toctouVerified) {
                 return TransactionalDecisionOutcome.keepPendingFailure(
                     approvalId = card.approvalId,
                     errorCode = "toctou_unverified",
-                    errorMessage = "Desktop hub reported toctou_verified == false; approval kept pending."
+                    errorMessage = "Desktop hub reported toctou_verified == false for 'once' decision; approval kept pending."
                 )
             }
 
@@ -6316,7 +6608,9 @@ class DeviceMeshHubClient(
                 keepPending = false,
                 approvalId = card.approvalId,
                 decision = canonicalDecision,
-                serverAck = serverAck
+                serverAck = serverAck,
+                verifiedDeviceId = active.deviceId,
+                verifiedDesktopPublicKeyHex = active.qrPinnedDesktopPubkeyHex
             )
         } catch (err: Throwable) {
             val code = if (err.message?.contains("toctou_verified == false") == true) {

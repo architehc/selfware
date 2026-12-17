@@ -203,10 +203,31 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         return ["reachable": connectOk, "port": port, "latency_ms": ms]
     }
 
-    nonisolated private static func probeHttpsHead(_ urlString: String) -> [String: Any] {
+    nonisolated public static func probeHttpsHead(
+        _ urlString: String,
+        policyController: AirGapPolicyController = .shared,
+        client: (any SelfwareSubstrateManaging)? = nil
+    ) -> [String: Any] {
         guard let url = URL(string: urlString) else {
             return ["reachable": false, "error": "bad_url"]
         }
+        if policyController.airGapHardLocked {
+            _ = try? client?.recordNetworkOutcome(
+                NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "HEAD",
+                    txBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "air_gap_hard_locked",
+                    hardLocked: true
+                )
+            )
+            return ["reachable": false, "blocked": true, "error": "air_gap_hard_locked"]
+        }
+
         let sem = DispatchSemaphore(value: 0)
         var out: [String: Any] = ["reachable": false, "error": "timeout"]
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -214,23 +235,109 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 3.5
         cfg.timeoutIntervalForResource = 4.0
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        let ownerKey = "DeviceEndpointProbe.\(UUID().uuidString)"
         let session = URLSession(configuration: cfg)
+        policyController.registerSession(session, ownerKey: ownerKey)
+        defer {
+            policyController.unregisterSession(ownerKey: ownerKey)
+            session.invalidateAndCancel()
+        }
+
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
         req.setValue("SelfwareDeviceProbe/0.9.17", forHTTPHeaderField: "User-Agent")
+        let txBytes = AirGapNetworkController.estimateHttpRequestTxBytes(for: req)
 
-        let task = session.dataTask(with: req) { _, response, error in
+        final class ProbeTokenBox: @unchecked Sendable {
+            var token: UUID?
+        }
+        let tokenBox = ProbeTokenBox()
+
+        let task = session.dataTask(with: req) { data, response, error in
+            policyController.completeTask(tokenBox.token)
             let ms = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 10.0).rounded() / 10.0
-            if let http = response as? HTTPURLResponse {
+            let rxBytes = UInt64(data?.count ?? 0)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            if policyController.airGapHardLocked {
+                out = ["reachable": false, "blocked": true, "latency_ms": ms, "error": "air_gap_hard_locked"]
+                _ = try? client?.recordNetworkOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: urlString,
+                        method: "HEAD",
+                        statusCode: statusCode,
+                        txBytes: txBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: true,
+                        blockReason: "cancelled_by_hard_lock",
+                        hardLocked: true
+                    )
+                )
+            } else if let http = response as? HTTPURLResponse {
                 out = ["reachable": true, "http_status": http.statusCode, "latency_ms": ms]
+                _ = try? client?.recordNetworkOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: urlString,
+                        method: "HEAD",
+                        statusCode: http.statusCode,
+                        txBytes: txBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        hardLocked: false
+                    )
+                )
             } else if let error {
                 out = ["reachable": false, "latency_ms": ms, "error": error.localizedDescription]
+                _ = try? client?.recordNetworkOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: urlString,
+                        method: "HEAD",
+                        statusCode: statusCode,
+                        txBytes: txBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        blockReason: error.localizedDescription,
+                        hardLocked: false
+                    )
+                )
             }
             sem.signal()
         }
+
+        guard let token = policyController.authorizeAndRegisterTask(
+            task: task,
+            purpose: .authorizedEndpointProbe,
+            url: url,
+            session: session,
+            ownerKey: ownerKey
+        ) else {
+            task.cancel()
+            _ = try? client?.recordNetworkOutcome(
+                NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "HEAD",
+                    txBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "air_gap_hard_locked",
+                    hardLocked: true
+                )
+            )
+            return ["reachable": false, "blocked": true, "error": "air_gap_hard_locked"]
+        }
+        tokenBox.token = token
         task.resume()
         _ = sem.wait(timeout: .now() + 4.5)
-        session.invalidateAndCancel()
+        policyController.completeTask(token)
         return out
     }
 
@@ -372,6 +479,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         try? FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
 
         var rustSection: [String: Any] = [:]
+        var probeClientForNetworkAccounting: SelfwareCoreClient?
         do {
             let keychain = SelfwareKeychainVaultKey(
                 service: "design.selfware.probe",
@@ -385,6 +493,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 maxContext: 4096,
                 kvPrecision: .q8_0
             )
+            probeClientForNetworkAccounting = client
             let ledger = try client.privacyLedger()
             let dp = try client.probeDevice()
             let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: false)
@@ -450,14 +559,17 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         } catch {
             rustSection = ["vault_init_ok": false, "error": error.localizedDescription]
         }
-        try? FileManager.default.removeItem(at: tmpRoot)
+        defer {
+            probeClientForNetworkAccounting?.close()
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
 
-        // 6. Optional Network & Endpoint Reachability Probe (strictly after Air-Gap 0 B check)
+        // 6. Optional Network & Endpoint Reachability Probe (strictly after Air-Gap 0 B check and gated by AirGapPolicyController.shared)
         let networkSection: [String: Any] = [
             "loopback_127_0_0_1": probeLoopback(),
-            "huggingface_co": probeHttpsHead("https://huggingface.co"),
-            "api_hubapi_com": probeHttpsHead("https://api.hubapi.com"),
-            "dns_google": probeHttpsHead("https://dns.google"),
+            "huggingface_co": probeHttpsHead("https://huggingface.co", client: probeClientForNetworkAccounting),
+            "api_hubapi_com": probeHttpsHead("https://api.hubapi.com", client: probeClientForNetworkAccounting),
+            "dns_google": probeHttpsHead("https://dns.google", client: probeClientForNetworkAccounting),
         ]
 
         let rootObj: [String: Any] = [

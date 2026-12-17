@@ -390,8 +390,34 @@ class SovereignLanControlClient(
             return bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
         }
 
-        fun parseAndVerifyRemoteApprovalsJson(rawJson: String): List<MobilePendingApproval> {
+        fun parseAndVerifyRemoteApprovalsJson(
+            rawJson: String,
+            expectedDeviceId: String? = null,
+            requestTimestampMs: Long? = null,
+            expectedDesktopPublicKeyHex: String? = null,
+            nowUnixMs: Long = System.currentTimeMillis()
+        ): List<MobilePendingApproval> {
             val trimmed = rawJson.trim()
+            if (!expectedDesktopPublicKeyHex.isNullOrBlank() &&
+                !expectedDeviceId.isNullOrBlank() &&
+                requestTimestampMs != null &&
+                requestTimestampMs > 0L
+            ) {
+                try {
+                    SelfwareJsonParser.parseAndVerifyMeshPollApprovalsEnvelope(
+                        json = trimmed,
+                        expectedDeviceId = expectedDeviceId,
+                        requestTimestampMs = requestTimestampMs,
+                        expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
+                        nowUnixMs = nowUnixMs
+                    )
+                } catch (err: Exception) {
+                    throw SecurityException(
+                        "Remote approvals poll-ack Ed25519 signature verification failed: ${err.message}",
+                        err
+                    )
+                }
+            }
             val arr: JSONArray = try {
                 when {
                     trimmed.startsWith("[") -> JSONArray(trimmed)
@@ -477,7 +503,9 @@ class SovereignLanControlClient(
 class RemoteApprovalTransactionCoordinator(
     initialPreviewApprovals: List<MobilePendingApproval> = listOf(PreviewApprovalCard),
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
-    private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
+    private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+    private val pinnedDeviceId: String? = null,
+    private val pinnedDesktopPublicKeyHex: String? = null
 ) {
     val previewApprovals: MutableList<MobilePendingApproval> =
         initialPreviewApprovals.filter { it.isLocalPreview }.toMutableList()
@@ -534,7 +562,9 @@ class RemoteApprovalTransactionCoordinator(
         onSubmitRemoteDecision: ((MobilePendingApproval, String, HardwareApprovalAssertion, String?) -> VerifiedLanHttpResponse?)? = null,
         onGuardrailHaptic: () -> Unit = {},
         onVerifiedHaptic: () -> Unit = {},
-        nowUnixMs: Long = System.currentTimeMillis()
+        nowUnixMs: Long = System.currentTimeMillis(),
+        expectedDeviceId: String? = pinnedDeviceId,
+        expectedDesktopPublicKeyHex: String? = pinnedDesktopPublicKeyHex
     ): ApprovalTransactionOutcome {
         val cleanDecision = decision.trim().lowercase(Locale.US)
 
@@ -638,13 +668,16 @@ class RemoteApprovalTransactionCoordinator(
                 requestedDecision = cleanDecision,
                 approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = nowUnixMs
+                nowUnixMs = nowUnixMs,
+                expectedDeviceId = expectedDeviceId,
+                expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
+                requireDesktopSignature = !expectedDesktopPublicKeyHex.isNullOrBlank()
             )
         } catch (err: Throwable) {
             return failClosed("desktop MeshDecideAckEnvelope verification failed: ${err.message ?: err.javaClass.simpleName}")
         }
 
-        if (!verifiedAck.toctouVerified) {
+        if (cleanDecision != "deny" && cleanDecision != "reject" && !verifiedAck.toctouVerified) {
             return failClosed("desktop reported toctou_verified == false; keeping approval pending")
         }
 
@@ -912,7 +945,9 @@ class ControlPlaneCoordinator(
         approval: MobilePendingApproval,
         decision: String,
         onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)?,
-        nowUnixMs: Long = clockMs()
+        nowUnixMs: Long = clockMs(),
+        expectedDeviceId: String? = null,
+        expectedDesktopPublicKeyHex: String? = null
     ): Boolean {
         val canonical = decision.trim().lowercase(Locale.US)
         if (previewSandboxMode || approval.isLocalPreview) {
@@ -960,12 +995,14 @@ class ControlPlaneCoordinator(
                     "BLOCKED: Missing verified desktop MeshDecideAckEnvelope; approval kept pending."
                 return false
             }
-            if (!ack.toctouVerified) {
+            if (canonical == "once" && !ack.toctouVerified) {
                 liveLastReceipt = null
                 liveErrorNote =
                     "BLOCKED: Desktop hub reported toctou_verified == false; approval kept pending."
                 return false
             }
+            val resolvedExpectedDeviceId = expectedDeviceId ?: outcome.verifiedDeviceId ?: ack.deviceId
+            val resolvedExpectedDesktopPk = expectedDesktopPublicKeyHex ?: outcome.verifiedDesktopPublicKeyHex
             val commitCheck = runCatching {
                 ack.verifyForCommit(
                     expectedApprovalId = approval.approvalId,
@@ -973,7 +1010,9 @@ class ControlPlaneCoordinator(
                     requestedDecision = canonical,
                     approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                     approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                    nowUnixMs = nowUnixMs
+                    nowUnixMs = nowUnixMs,
+                    expectedDeviceId = resolvedExpectedDeviceId,
+                    expectedDesktopPublicKeyHex = resolvedExpectedDesktopPk
                 )
             }
             if (commitCheck.isFailure) {
@@ -1066,7 +1105,7 @@ fun ControlPlaneModalOverlay(
     lanSessionKey: ByteArray? = null,
     initialPreviewSandboxMode: Boolean = false,
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
-    livePdvrCards: List<PdvrTraceCardModel> = PreviewPdvrCards,
+    livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
     showLocalPreviewSandbox: Boolean = true,

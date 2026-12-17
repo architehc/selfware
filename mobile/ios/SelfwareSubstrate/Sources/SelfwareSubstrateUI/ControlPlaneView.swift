@@ -118,6 +118,41 @@ public struct SovereignPinnedEndpointPlan: Equatable, Sendable {
     public let verifiedPrimaryIp: String
     public let allVerifiedIps: [String]
     public let pinnedUrl: URL
+    public let measuredRemoteIp: String?
+    public let tlsPeerCertificateSummary: String?
+
+    public init(
+        originalUrl: URL,
+        originalHostHeader: String,
+        verifiedPrimaryIp: String,
+        allVerifiedIps: [String],
+        pinnedUrl: URL,
+        measuredRemoteIp: String? = nil,
+        tlsPeerCertificateSummary: String? = nil
+    ) {
+        self.originalUrl = originalUrl
+        self.originalHostHeader = originalHostHeader
+        self.verifiedPrimaryIp = verifiedPrimaryIp
+        self.allVerifiedIps = allVerifiedIps
+        self.pinnedUrl = pinnedUrl
+        self.measuredRemoteIp = measuredRemoteIp
+        self.tlsPeerCertificateSummary = tlsPeerCertificateSummary
+    }
+
+    public func withConnectionTelemetry(
+        measuredRemoteIp: String?,
+        tlsPeerCertificateSummary: String?
+    ) -> SovereignPinnedEndpointPlan {
+        SovereignPinnedEndpointPlan(
+            originalUrl: originalUrl,
+            originalHostHeader: originalHostHeader,
+            verifiedPrimaryIp: measuredRemoteIp ?? verifiedPrimaryIp,
+            allVerifiedIps: allVerifiedIps,
+            pinnedUrl: pinnedUrl,
+            measuredRemoteIp: measuredRemoteIp,
+            tlsPeerCertificateSummary: tlsPeerCertificateSummary
+        )
+    }
 
     public func makePinnedUrlRequest(
         method: String = "GET",
@@ -138,13 +173,52 @@ public struct SovereignPinnedEndpointPlan: Equatable, Sendable {
 }
 
 /// Dedicated `URLSessionTaskDelegate` that unconditionally blocks ALL HTTP redirects (`P0 #4`),
-/// verifies TLS `ServerTrust` against the canonical hostname (`P1 #5`), and records blocked `3xx` codes.
+/// verifies TLS `ServerTrust` against the canonical hostname (`P1 #5`), validates actual socket `remoteAddress`
+/// via `URLSessionTaskMetrics` (`P1 #8`), and records blocked `3xx` codes.
 public final class NoRedirectUrlSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct TaskConnectionPolicy {
+        let host: String
+        let expectedTlsHost: String?
+        let authorizedCanonicalIps: Set<String>
+    }
+
     private let lock = NSLock()
     private var blockedStatusByTaskId: [Int: Int] = [:]
+    private var connectionPolicyByTaskId: [Int: TaskConnectionPolicy] = [:]
+    private var measuredRemoteIpByTaskId: [Int: String] = [:]
+    private var tlsPeerSummaryByTaskId: [Int: String] = [:]
+    private var peerIpViolationByTaskId: [Int: SovereignLanValidationError] = [:]
 
     public override init() {
         super.init()
+    }
+
+    public func registerAuthorizedPeerIps(
+        _ verifiedIps: [String],
+        host: String,
+        expectedTlsHost: String?,
+        forTaskId taskId: Int
+    ) {
+        let canonicalSet = Set(verifiedIps.compactMap { AirGapNetworkController.canonicalizeIpAddress($0) })
+        lock.lock()
+        connectionPolicyByTaskId[taskId] = TaskConnectionPolicy(
+            host: host,
+            expectedTlsHost: expectedTlsHost,
+            authorizedCanonicalIps: canonicalSet
+        )
+        lock.unlock()
+    }
+
+    public func consumeTaskConnectionTelemetry(
+        forTaskId taskId: Int
+    ) -> (measuredRemoteIp: String?, tlsPeerCertificateSummary: String?, peerIpViolation: SovereignLanValidationError?) {
+        lock.lock()
+        defer { lock.unlock() }
+        connectionPolicyByTaskId.removeValue(forKey: taskId)
+        let ip = measuredRemoteIpByTaskId.removeValue(forKey: taskId)
+        let tls = tlsPeerSummaryByTaskId.removeValue(forKey: taskId)
+        let violation = peerIpViolationByTaskId.removeValue(forKey: taskId)
+        return (ip, tls, violation)
     }
 
     public func consumeBlockedRedirectStatus(forTaskId taskId: Int) -> Int? {
@@ -165,7 +239,11 @@ public final class NoRedirectUrlSessionDelegate: NSObject, URLSessionTaskDelegat
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        let canonicalHost = (task.originalRequest?.url?.host ?? challenge.protectionSpace.host)
+        lock.lock()
+        let policyExpectedHost = connectionPolicyByTaskId[task.taskIdentifier]?.expectedTlsHost
+        lock.unlock()
+
+        let canonicalHost = (policyExpectedHost ?? task.originalRequest?.url?.host ?? challenge.protectionSpace.host)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard !canonicalHost.isEmpty else {
@@ -176,9 +254,63 @@ public final class NoRedirectUrlSessionDelegate: NSObject, URLSessionTaskDelegat
         SecTrustSetPolicies(serverTrust, sslPolicy)
         var trustErr: CFError?
         if SecTrustEvaluateWithError(serverTrust, &trustErr) {
+            if let certSummary = AirGapNetworkController.summarizeTlsPeerTrust(serverTrust) {
+                lock.lock()
+                tlsPeerSummaryByTaskId[task.taskIdentifier] = certSummary
+                lock.unlock()
+            }
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        lock.lock()
+        let policy = connectionPolicyByTaskId[task.taskIdentifier]
+        lock.unlock()
+
+        let expectedHost = policy?.host ?? task.originalRequest?.url?.host ?? "lan"
+        let authorizedIps = policy?.authorizedCanonicalIps ?? Set()
+
+        for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
+            let isRealSocket = (tx.remoteAddress != nil)
+                || (tx.connectEndDate != nil)
+                || (tx.localAddress != nil)
+                || (tx.remotePort != nil)
+            switch AirGapNetworkController.validateConnectedPeerIp(
+                remoteAddress: tx.remoteAddress,
+                isRealSocketTransaction: isRealSocket,
+                authorizedCanonicalIps: authorizedIps,
+                requireMeshBoundary: true,
+                host: expectedHost
+            ) {
+            case .success(let measured):
+                if let measured {
+                    lock.lock()
+                    measuredRemoteIpByTaskId[task.taskIdentifier] = measured
+                    lock.unlock()
+                }
+            case .failure(let netErr):
+                let badIp: String = {
+                    if case .disallowedResolvedIp(_, let ip) = netErr {
+                        return ip
+                    }
+                    return tx.remoteAddress ?? "unverified"
+                }()
+                lock.lock()
+                if peerIpViolationByTaskId[task.taskIdentifier] == nil {
+                    peerIpViolationByTaskId[task.taskIdentifier] = .nonPrivateResolvedIp(
+                        host: expectedHost,
+                        ip: badIp
+                    )
+                }
+                lock.unlock()
+            }
         }
     }
 
@@ -721,6 +853,7 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
         }
         let ownerKey = "SovereignLanTransport.\(UUID().uuidString)"
         let session = URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
+        transferPolicy.registerSession(session, ownerKey: ownerKey)
         defer {
             transferPolicy.unregisterSession(ownerKey: ownerKey)
             session.finishTasksAndInvalidate()
@@ -767,14 +900,26 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
         return await withCheckedContinuation { continuation in
             let box = TaskContinuationBox(continuation: continuation)
             let delegate = self.noRedirectDelegate
+            let expectedTlsHost: String? = (url.scheme?.lowercased() == "https")
+                ? url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased()
+                : nil
+            let originalHostLabel = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased() ?? "lan"
+
             let task = session.dataTask(with: request) { [transferPolicy] data, response, error in
                 let registration = box.snapshotRegistration()
                 transferPolicy.completeTransfer(registration.token)
+                let connTelemetry = registration.taskId >= 0
+                    ? delegate.consumeTaskConnectionTelemetry(forTaskId: registration.taskId)
+                    : (measuredRemoteIp: nil, tlsPeerCertificateSummary: nil, peerIpViolation: nil)
 
                 if registration.taskId >= 0,
                    let blockedCode = delegate.consumeBlockedRedirectStatus(forTaskId: registration.taskId)
                 {
                     box.resumeOnce(.failure(.redirectBlocked(blockedCode)))
+                    return
+                }
+                if let ipViolation = connTelemetry.peerIpViolation {
+                    box.resumeOnce(.failure(.validationFailed(ipViolation)))
                     return
                 }
                 if let error {
@@ -813,8 +958,19 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
                     box.resumeOnce(.failure(.invalidResponseTranscriptMac))
                     return
                 }
-                box.resumeOnce(.success((payload, http, plan)))
+                let enrichedPlan = plan.withConnectionTelemetry(
+                    measuredRemoteIp: connTelemetry.measuredRemoteIp,
+                    tlsPeerCertificateSummary: connTelemetry.tlsPeerCertificateSummary
+                )
+                box.resumeOnce(.success((payload, http, enrichedPlan)))
             }
+
+            delegate.registerAuthorizedPeerIps(
+                plan.allVerifiedIps,
+                host: originalHostLabel,
+                expectedTlsHost: expectedTlsHost,
+                forTaskId: task.taskIdentifier
+            )
 
             guard let token = transferPolicy.registerTransfer(
                 task: task,
@@ -823,6 +979,7 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
                 session: session,
                 ownerKey: ownerKey
             ) else {
+                _ = delegate.consumeTaskConnectionTelemetry(forTaskId: task.taskIdentifier)
                 box.resumeOnce(.failure(.transferBlockedByAirGapPolicy))
                 task.cancel()
                 return
@@ -1169,6 +1326,8 @@ public struct FrostCheckpointEntry: Identifiable, Equatable, Sendable {
 /// - Honest Production defaults (`pendingApprovals = []`, `pdvrCards = []`, `checkpoints = []`,
 ///   `contextUsedTokens = nil` -> `"UNMEASURED"`, `budgetUsedPercent = nil` -> `"UNMEASURED"`)
 /// - Isolated Preview Sandbox (`-SELFWARE_CONTROL_PREVIEW` or explicit toggle) that never calls FFI or alters `PrivacyLedger`.
+public typealias ControlPlaneViewModel = ControlPlaneStore
+
 @MainActor
 public final class ControlPlaneStore: ObservableObject {
     public static let previewLaunchArgument = "-SELFWARE_CONTROL_PREVIEW"
@@ -1182,8 +1341,9 @@ public final class ControlPlaneStore: ObservableObject {
     @Published public var executionMode: ExecutionMode = .askFirst
     @Published public var selectedRole: SwarmWorkerRole = .all
 
-    // Explicit Preview Sandbox mode flag (`false` by default in production)
+    // Explicit Preview Sandbox mode flag (`false` by default in production) & monotonic mode-transition generation fence (`P1 #8`)
     @Published public private(set) var isPreviewMode: Bool
+    @Published public private(set) var modeTransitionGeneration: UInt64 = 0
 
     // Live Production State (strictly empty / unmeasured until real measured telemetry arrives)
     @Published public var isRunPaused: Bool = false
@@ -1407,9 +1567,11 @@ public final class ControlPlaneStore: ObservableObject {
         return false
     }
 
-    /// Explicitly switches between Live Production Mode (`false`) and isolated Preview Sandbox Mode (`true`).
+    /// Explicitly switches between Live Production Mode (`false`) and isolated Preview Sandbox Mode (`true`),
+    /// incrementing `modeTransitionGeneration` so any in-flight async pair/poll/decide task from the previous mode is fenced.
     public func setPreviewMode(_ enabled: Bool) {
         guard isPreviewMode != enabled else { return }
+        modeTransitionGeneration &+= 1
         activeApprovalSheet = nil
         isPreviewMode = enabled
         if enabled && previewApprovals.isEmpty {
@@ -1544,6 +1706,17 @@ public final class ControlPlaneStore: ObservableObject {
         isOperationActive = false
     }
 
+    /// Throwing cancellation entrypoint failing closed (`SelfwareCoreError.cancellationUnavailable`)
+    /// whenever `client == nil`, `handle == nil`, or native `sw_mobile_cancel_operation` is unavailable (`P1 #8`).
+    @discardableResult
+    public func cancelActiveNativeOperation() throws -> Int32 {
+        let opId = activeOperationId ?? 0
+        guard let client else {
+            throw SelfwareCoreError.cancellationUnavailable("Native substrate client is unavailable.")
+        }
+        return try client.cancelOperationChecked(opId)
+    }
+
     public func togglePauseKillSwitch() {
         if isPreviewMode {
             previewIsRunPaused.toggle()
@@ -1564,16 +1737,21 @@ public final class ControlPlaneStore: ObservableObject {
 
         let opId = activeOperationId ?? 0
         let rc = client?.cancelOperation(opId) ?? -1
+        SelfwareHaptics.milestoneGuardrail()
+        guard rc >= 0 else {
+            let err = SelfwareCoreError.cancellationUnavailable(
+                "Native sw_mobile_cancel_operation unavailable (rc=\(rc)); operation remains unconfirmed."
+            )
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return
+        }
         onCancelActiveOperation?()
         activeOperationId = nil
         isOperationActive = false
         isRunPaused = true
-        SelfwareHaptics.milestoneGuardrail()
-        if rc >= 0 {
-            meshStatusNote = "Abort signal sent to native operation #\(opId)."
-        } else {
-            meshStatusNote = "Cancellation requested, but native handle was unavailable."
-        }
+        lastDecisionError = nil
+        meshStatusNote = "Abort signal sent to native operation #\(opId)."
     }
 
     public func resumeCheckpoint(_ checkpoint: FrostCheckpointEntry) {
@@ -1584,6 +1762,7 @@ public final class ControlPlaneStore: ObservableObject {
 
     @discardableResult
     public func resumeCheckpointAsync(_ checkpoint: FrostCheckpointEntry) async -> Result<String, Error> {
+        let gen = modeTransitionGeneration
         if isPreviewMode {
             previewIsRunPaused = false
             SelfwareHaptics.milestoneVerified()
@@ -1594,6 +1773,9 @@ public final class ControlPlaneStore: ObservableObject {
 
         if let onRollbackCheckpoint {
             let outcome = await onRollbackCheckpoint(checkpoint)
+            guard modeTransitionGeneration == gen else {
+                return .failure(MeshProtocolError.modeTransitionFenced)
+            }
             switch outcome {
             case .success(let summary):
                 isRunPaused = false
@@ -1623,6 +1805,9 @@ public final class ControlPlaneStore: ObservableObject {
             let reverted = try await exec.run {
                 try client.rollbackMicroApp(appId: targetAppId)
             }
+            guard modeTransitionGeneration == gen else {
+                return .failure(MeshProtocolError.modeTransitionFenced)
+            }
             isRunPaused = false
             lastDecisionError = nil
             let summary = "Recovered \(reverted.name) to encrypted vault snapshot v\(reverted.version)."
@@ -1630,6 +1815,9 @@ public final class ControlPlaneStore: ObservableObject {
             SelfwareHaptics.milestoneVerified()
             return .success(summary)
         } catch {
+            guard modeTransitionGeneration == gen else {
+                return .failure(MeshProtocolError.modeTransitionFenced)
+            }
             lastDecisionError = error.localizedDescription
             meshStatusNote = "Checkpoint recovery failed: \(error.localizedDescription)"
             SelfwareHaptics.milestoneGuardrail()
@@ -1683,6 +1871,7 @@ public final class ControlPlaneStore: ObservableObject {
         modifyNote: String?,
         airGapHardLock: Bool
     ) async -> ApprovalDecisionOutcome {
+        let gen = modeTransitionGeneration
         guard !approval.isLocalPreview else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Preview card is forbidden in live remote approval queue."
@@ -1764,11 +1953,17 @@ public final class ControlPlaneStore: ObservableObject {
                   modifyNote: modifyNote
               )
         else {
+            guard modeTransitionGeneration == gen else {
+                return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
+            }
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Hardware signature missing, cancelled, or unverified."
             lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedSigningFailed(reason: "Hardware signature nil or verification failed")
+        }
+        guard modeTransitionGeneration == gen else {
+            return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
         }
 
         approvalSubmissionStates[approval.approvalId] = .submitting
@@ -1803,6 +1998,9 @@ public final class ControlPlaneStore: ObservableObject {
             approvalId: approval.approvalId,
             decision: canonicalDecision
         )
+        guard modeTransitionGeneration == gen else {
+            return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
+        }
 
         switch transportResult {
         case .failure(let err):
@@ -1817,6 +2015,12 @@ public final class ControlPlaneStore: ObservableObject {
             let verifiedAck: MeshDecideAckEnvelope
             do {
                 verifiedAck = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: responseData)
+                if verifiedAck.desktopSignatureHex != nil {
+                    try verifiedAck.verifyDesktopSignature(
+                        expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
+                        deviceId: pairedDeviceId
+                    )
+                }
                 try verifiedAck.verifyForCommit(
                     expectedApproval: approval,
                     requestedDecision: canonicalDecision,
@@ -1857,6 +2061,7 @@ public final class ControlPlaneStore: ObservableObject {
         preSharedSecret: Data,
         airGapHardLock: Bool
     ) async -> Result<String, SovereignLanTransportError> {
+        let gen = modeTransitionGeneration
         guard !airGapHardLock, !transferPolicy.airGapHardLocked else {
             SelfwareHaptics.milestoneGuardrail()
             return .failure(.airGapHardLocked)
@@ -1934,6 +2139,14 @@ public final class ControlPlaneStore: ObservableObject {
             sessionSecret: preSharedSecret,
             nonce: handshakeNonce
         )
+        guard modeTransitionGeneration == gen else {
+            self.qrPinnedMeshSession = previousSession
+            self.pairedEndpoint = previousEndpoint
+            self.pairedDesktopPublicKeyHex = previousPk
+            self.pairedDesktopFingerprintHex = previousFp
+            self.pairedSessionSecret = previousSecret
+            return .failure(.transferBlockedByAirGapPolicy)
+        }
 
         switch response {
         case .failure(let err):
@@ -1978,6 +2191,7 @@ public final class ControlPlaneStore: ObservableObject {
     public func refreshFromDesktopMeshAsync(
         airGapHardLock: Bool
     ) async -> Result<[MobilePendingApproval], SovereignLanTransportError> {
+        let gen = modeTransitionGeneration
         guard !airGapHardLock, !transferPolicy.airGapHardLocked else {
             meshStatusNote = "Air-Gap Hard Lock active — LAN polling disabled (0 B egress)."
             return .failure(.airGapHardLocked)
@@ -2005,6 +2219,9 @@ public final class ControlPlaneStore: ObservableObject {
             sessionSecret: sessionSecret,
             nonce: requestNonce
         )
+        guard modeTransitionGeneration == gen else {
+            return .failure(.transferBlockedByAirGapPolicy)
+        }
 
         switch outcome {
         case .failure(let err):
@@ -2057,6 +2274,7 @@ public final class ControlPlaneStore: ObservableObject {
         pairingUri: String,
         deviceName: String = "Selfware iOS"
     ) async -> Result<MeshPairAckEnvelope, Error> {
+        let gen = modeTransitionGeneration
         guard !isPreviewMode else {
             let err = MeshProtocolError.invalidEndpoint(
                 "Preview Sandbox Mode is active. Disable Preview Mode before pairing a real desktop node."
@@ -2101,6 +2319,9 @@ public final class ControlPlaneStore: ObservableObject {
             let parsedQr = try await exec.run {
                 try client.meshParsePairingUri(pairingUri, unixMs: nowMs)
             }
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
             let pinnedQrEndpoint = parsedQr.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             let pinnedQrDesktopPk = parsedQr.desktopPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !pinnedQrEndpoint.isEmpty,
@@ -2125,10 +2346,13 @@ public final class ControlPlaneStore: ObservableObject {
                 deviceId: deviceId,
                 timestampMs: nowMs
             )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
             guard enrollment.provenance.isAllowedForRemoteApprovalRelease else {
                 throw MeshProtocolError.untrustedBiometricKeyProvenance(enrollment.provenance)
             }
-            // P0 #1: Enforce genuine DCAppAttestService CBOR binding (`apple_app_attest_cbor_v1`); refuse any self-signed enrollment proof!
+            // P0 #1 & P0 #2: Enforce genuine DCAppAttestService CBOR binding (`apple_app_attest_cbor_v1`) + approval key binding!
             try enrollment.verifyPlatformAppAttestBinding(
                 expectedDeviceId: deviceId,
                 expectedPlatform: "ios"
@@ -2143,6 +2367,9 @@ public final class ControlPlaneStore: ObservableObject {
                     timestampMs: nowMs,
                     hardwareEnrollment: enrollment
                 )
+            }
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
             }
 
             let trimmedEndpoint = handshake.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -2159,29 +2386,17 @@ public final class ControlPlaneStore: ObservableObject {
                 )
             }
 
-            var wireBody = handshake.requestBody
-            wireBody["attestation_format"] = .string(enrollment.attestationFormat)
-            wireBody["biometric_key_algorithm"] = .string(enrollment.algorithm)
-            wireBody["biometric_pubkey_hex"] = .string(enrollment.p256PublicKeyX963Hex)
-            wireBody["biometric_p256_pubkey_hex"] = .string(enrollment.p256PublicKeyX963Hex)
-            wireBody["biometric_p256_spki_hex"] = .string(enrollment.p256PublicKeyDerHex)
-            wireBody["biometric_enrollment_signature_hex"] = .string(enrollment.biometricEnrollmentSignatureHex)
-            wireBody["biometric_modality"] = .string(enrollment.biometricModality)
-            wireBody["key_provenance"] = .string(enrollment.provenance.rawValue)
-            wireBody["hardware_backed"] = .bool(true)
-            if let objB64 = enrollment.appAttestObjectB64 {
-                wireBody["app_attest_object_b64"] = .string(objB64)
+            // P0 #1: Send `handshake.requestBody` directly from `sw_mobile_pair_lan_node` (requiring Ed25519
+            // `biometric_key_bind_sig_hex` and nested `biometric_hardware_attestation` matching Desktop `PairDeviceRequest`)!
+            guard case .string(let bindSig) = handshake.requestBody["biometric_key_bind_sig_hex"],
+                  !bindSig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  case .object = handshake.requestBody["biometric_hardware_attestation"]
+            else {
+                throw MeshProtocolError.desktopSignatureInvalid(
+                    "Handshake requestBody lacks native Ed25519 biometric_key_bind_sig_hex or nested biometric_hardware_attestation."
+                )
             }
-            if let keyId = enrollment.appAttestKeyId {
-                wireBody["app_attest_key_id"] = .string(keyId)
-            }
-            if let clientJson = enrollment.appAttestClientDataJson {
-                wireBody["app_attest_client_data_json"] = .string(clientJson)
-            }
-            if let nonceHex = enrollment.challengeNonceHex {
-                wireBody["challenge_nonce_hex"] = .string(nonceHex)
-            }
-            let bodyData = try JSONEncoder().encode(wireBody)
+            let bodyData = try JSONEncoder().encode(handshake.requestBody)
 
             // P1 #5: `recordOutcomeOnCompletion: false` so HTTP TX+RX and desktop ack verification are recorded ONCE.
             let response = try await net.performMeshRequest(
@@ -2191,6 +2406,9 @@ public final class ControlPlaneStore: ObservableObject {
                 purpose: "lan_pairing",
                 recordOutcomeOnCompletion: false
             )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
 
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
@@ -2206,7 +2424,8 @@ public final class ControlPlaneStore: ObservableObject {
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: false,
                         blockReason: "http_status_\(response.statusCode)",
-                        hardLocked: false
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
                     )
                 )
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
@@ -2235,7 +2454,8 @@ public final class ControlPlaneStore: ObservableObject {
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
                         blockReason: "invalid_desktop_ack",
-                        hardLocked: false
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
                     )
                 )
                 throw error
@@ -2257,10 +2477,40 @@ public final class ControlPlaneStore: ObservableObject {
                 timestampMs: handshake.timestampMs,
                 desktopPublicKeyHex: ack.desktopPublicKeyHex,
                 desktopFingerprintHex: ack.desktopFingerprintHex,
-                desktopSignatureHex: ack.desktopSignatureHex
+                desktopSignatureHex: ack.desktopSignatureHex,
+                tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
             )
-            net.emitOutcome(verifiedOutcome)
-            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+            // P1 #8 bullet 1: Require native `sw_mobile_record_network_outcome` to succeed with `ok == true`
+            // and `paired_ack_verified == true` (durably persisting `VaultPairedMeshSession`) BEFORE marking paired!
+            let persistedLedger = try await exec.run {
+                try net.emitOutcomeChecked(verifiedOutcome)
+            }
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
+            if let nativeClient = client as? SelfwareSubstrateClient {
+                guard nativeClient.currentQrPinnedSession?.desktopAckVerified == true else {
+                    throw MeshProtocolError.desktopSignatureInvalid(
+                        "Native vault did not confirm paired_ack_verified == true."
+                    )
+                }
+            } else if persistedLedger == nil {
+                let directLedger = try await exec.run {
+                    try client.recordNetworkOutcome(verifiedOutcome)
+                }
+                guard directLedger != nil else {
+                    throw MeshProtocolError.desktopSignatureInvalid(
+                        "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
+                    )
+                }
+            }
+            let refreshedLedger: PrivacyLedger?
+            if let persistedLedger {
+                refreshedLedger = persistedLedger
+            } else {
+                refreshedLedger = try? await exec.run { try client.privacyLedger() }
+            }
+            if let refreshedLedger {
                 onLedgerUpdated?(refreshedLedger)
             }
 
@@ -2283,6 +2533,9 @@ public final class ControlPlaneStore: ObservableObject {
             self.pairedDesktopFingerprintHex = previousFp
             if previousSession == nil {
                 (client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
+            }
+            if case MeshProtocolError.modeTransitionFenced = error {
+                return .failure(error)
             }
             self.lastDecisionError = error.localizedDescription
             self.meshStatusNote = "Pairing failed: \(error.localizedDescription)"
@@ -2321,6 +2574,7 @@ public final class ControlPlaneStore: ObservableObject {
     public func pollDesktopApprovals(
         airGapHardLock: Bool = false
     ) async -> Result<[MobilePendingApproval], Error> {
+        let gen = modeTransitionGeneration
         if isPreviewMode {
             previewStatusNote = "Preview sandbox active — demo fixtures shown (0 LAN bytes)."
             return .success(previewApprovals)
@@ -2370,6 +2624,9 @@ public final class ControlPlaneStore: ObservableObject {
                     timestampMs: nowMs
                 )
             }
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
             let response = try await net.performMeshRequest(
                 url: url,
                 method: "GET",
@@ -2377,13 +2634,34 @@ public final class ControlPlaneStore: ObservableObject {
                 body: nil,
                 purpose: "mesh_poll"
             )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
             let envelope = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: response.body)
+            // P0 #3 & P1 #8 bullet 2: Require valid Ed25519 `desktopSignatureHex` over `selfware-mesh-poll-ack:v1:...`
+            // bound to `requestTimestampMs` and `approvalsDigestSha256` before accepting any live approval queue!
+            try envelope.verifyDesktopSignature(
+                expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
+                deviceId: signedHeaders.deviceId,
+                requestTimestampMs: signedHeaders.timestampMs
+            )
             let decodedApprovals = envelope.approvals
+            for item in decodedApprovals {
+                if item.isLocalPreview
+                    || item.approvalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !MeshHexCodec.isValidLowerOrUpperHex(item.payloadSha256, byteCount: 32)
+                    || !MeshHexCodec.isValidMeshSlug(item.biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), minLen: 8, maxLen: 128)
+                {
+                    throw MeshProtocolError.invalidApprovalCard(
+                        "Polled approval '\(item.approvalId)' failed integrity or nonce validation."
+                    )
+                }
+            }
             let decodedCount = envelope.count
             self.pendingApprovals = decodedApprovals
             for item in decodedApprovals where self.approvalSubmissionStates[item.approvalId] == nil {
@@ -2392,13 +2670,18 @@ public final class ControlPlaneStore: ObservableObject {
             self.lastDecisionError = nil
             self.meshStatusNote = "Synced \(decodedCount) live approval(s) from \(url.host ?? "LAN")."
             if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
-                onLedgerUpdated?(refreshedLedger)
+                if modeTransitionGeneration == gen {
+                    onLedgerUpdated?(refreshedLedger)
+                }
             }
             if !decodedApprovals.isEmpty {
                 SelfwareHaptics.milestoneApproval()
             }
             return .success(decodedApprovals)
         } catch {
+            if case MeshProtocolError.modeTransitionFenced = error {
+                return .failure(error)
+            }
             self.lastDecisionError = error.localizedDescription
             self.meshStatusNote = "Approval sync failed: \(error.localizedDescription)"
             SelfwareHaptics.milestoneGuardrail()
@@ -2414,6 +2697,7 @@ public final class ControlPlaneStore: ObservableObject {
         decision: String,
         modifyNote: String? = nil
     ) async -> Result<MeshDecideAckEnvelope, Error> {
+        let gen = modeTransitionGeneration
         if isPreviewMode {
             _ = recordPreviewSandboxDecision(for: approval, decision: decision, modifyNote: modifyNote)
             let previewAck = MeshDecideAckEnvelope(
@@ -2526,6 +2810,9 @@ public final class ControlPlaneStore: ObservableObject {
                 decision: canonicalDecision,
                 timestampMs: nowMs
             )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
             guard assertion.provenance.isAllowedForRemoteApprovalRelease else {
                 throw MeshProtocolError.untrustedBiometricKeyProvenance(assertion.provenance)
             }
@@ -2548,10 +2835,18 @@ public final class ControlPlaneStore: ObservableObject {
                     hardwareAssertion: assertion
                 )
             }
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
 
             var wireBody = signedBundle.requestBody
             if wireBody["biometric_challenge_nonce"] == nil {
                 wireBody["biometric_challenge_nonce"] = .string(trimmedNonce)
+            }
+            if let assertionB64 = assertion.appAttestAssertionB64,
+               wireBody["app_attest_assertion_b64"] == nil
+            {
+                wireBody["app_attest_assertion_b64"] = .string(assertionB64)
             }
             if wireBody["biometric_p256_sig_der_hex"] == nil {
                 wireBody["biometric_key_algorithm"] = .string(assertion.algorithm)
@@ -2570,6 +2865,9 @@ public final class ControlPlaneStore: ObservableObject {
                 body: bodyData,
                 purpose: "mesh_decide"
             )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
+            }
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
@@ -2577,10 +2875,18 @@ public final class ControlPlaneStore: ObservableObject {
 
             let commitNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
             let ack = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: response.body)
+            // P0 #3 & P1 #8 bullet 2: Require valid Ed25519 `desktopSignatureHex` over `selfware-mesh-decide-ack:v1:...`
+            // AND `verifyForCommit` (`toctouVerified == true` for `"once"`, `toctouVerified == false` allowed for `"deny"` once signed)!
+            try ack.verifyDesktopSignature(
+                expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
+                deviceId: deviceId
+            )
             try ack.verifyForCommit(
                 expectedApproval: approval,
                 requestedDecision: canonicalDecision,
-                nowUnixMs: commitNowMs
+                nowUnixMs: commitNowMs,
+                expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
+                deviceId: deviceId
             )
 
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
@@ -2602,10 +2908,18 @@ public final class ControlPlaneStore: ObservableObject {
             }
 
             if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
-                onLedgerUpdated?(refreshedLedger)
+                if modeTransitionGeneration == gen {
+                    onLedgerUpdated?(refreshedLedger)
+                }
             }
             return .success(ack)
         } catch {
+            if case MeshProtocolError.modeTransitionFenced = error {
+                if approvalSubmissionStates[approval.approvalId] == .submitting {
+                    approvalSubmissionStates[approval.approvalId] = .pending
+                }
+                return .failure(error)
+            }
             failDecisionKeepingPending(approvalId: approval.approvalId, error: error)
             return .failure(error)
         }

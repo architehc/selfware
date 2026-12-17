@@ -283,6 +283,10 @@ sealed interface ModelDownloadState {
     data object VerifyingSha256 : ModelDownloadState
     data class Installed(val sha256Hex: String, val verified: Boolean) : ModelDownloadState
     data class Failed(val reason: String) : ModelDownloadState
+
+    companion object {
+        fun Error(reason: String): Failed = Failed(reason)
+    }
 }
 
 internal fun isExpectedSha256Matched(
@@ -468,6 +472,75 @@ internal fun verifyAndInstallDownloadedPartFile(
         throw t
     }
 
+    val backupPath = finalPath.resolveSibling("${finalPath.fileName}.bak")
+    if (Files.isSymbolicLink(backupPath)) {
+        deleteRegularFileNoFollow(stagedPath)
+        throw IllegalStateException("Refusing symbolic link at backup path ${backupPath.fileName}")
+    }
+    val hadExisting = Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
+    if (hadExisting) {
+        if (!Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+            deleteRegularFileNoFollow(stagedPath)
+            throw IllegalStateException("Refusing non-regular destination path ${finalPath.fileName}")
+        }
+        if (Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
+            check(!Files.isSymbolicLink(backupPath)) {
+                "Refusing symbolic link at backup path ${backupPath.fileName}"
+            }
+            Files.delete(backupPath)
+        }
+        try {
+            Files.copy(
+                finalPath,
+                backupPath,
+                StandardCopyOption.REPLACE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS
+            )
+            fsyncRegularFile(backupPath)
+            check(!Files.isSameFile(finalPath, backupPath)) {
+                "Backup copy at ${backupPath.fileName} must not alias ${finalPath.fileName}"
+            }
+            fsyncDirectoryBestEffort(parentPath)
+        } catch (copyErr: Throwable) {
+            deleteRegularFileNoFollow(backupPath)
+            deleteRegularFileNoFollow(stagedPath)
+            throw IllegalStateException("Failed to stage durable backup copy of existing ${entry.filename}", copyErr)
+        }
+    }
+
+    fun restoreBackupToFinalOnFailure() {
+        if (hadExisting &&
+            !Files.isSymbolicLink(backupPath) &&
+            Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
+        ) {
+            check(!Files.isSymbolicLink(finalPath)) {
+                "Refusing rollback over symbolic link at ${finalPath.fileName}"
+            }
+            if (Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+                check(!Files.isSameFile(finalPath, backupPath)) {
+                    "Refusing rollback from aliased backup path ${backupPath.fileName}"
+                }
+            }
+            fsyncRegularFile(backupPath)
+            try {
+                Files.move(
+                    backupPath,
+                    finalPath,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    backupPath,
+                    finalPath,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+            fsyncRegularFile(finalPath)
+            fsyncDirectoryBestEffort(parentPath)
+        }
+    }
+
     try {
         atomicMover(stagedPath, finalPath)
         check(
@@ -479,42 +552,6 @@ internal fun verifyAndInstallDownloadedPartFile(
         }
         fsyncDirectoryBestEffort(parentPath)
     } catch (_: AtomicMoveNotSupportedException) {
-        val backupPath = finalPath.resolveSibling("${finalPath.fileName}.bak")
-        if (Files.isSymbolicLink(backupPath)) {
-            deleteRegularFileNoFollow(stagedPath)
-            throw IllegalStateException("Refusing symbolic link at backup path ${backupPath.fileName}")
-        }
-        val hadExisting = Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
-        if (hadExisting) {
-            if (!Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
-                deleteRegularFileNoFollow(stagedPath)
-                throw IllegalStateException("Refusing non-regular destination path ${finalPath.fileName}")
-            }
-            if (Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
-                check(!Files.isSymbolicLink(backupPath)) {
-                    "Refusing symbolic link at backup path ${backupPath.fileName}"
-                }
-                Files.delete(backupPath)
-            }
-            try {
-                Files.copy(
-                    finalPath,
-                    backupPath,
-                    StandardCopyOption.REPLACE_EXISTING,
-                    LinkOption.NOFOLLOW_LINKS
-                )
-                fsyncRegularFile(backupPath)
-                check(!Files.isSameFile(finalPath, backupPath)) {
-                    "Backup copy at ${backupPath.fileName} must not alias ${finalPath.fileName}"
-                }
-                fsyncDirectoryBestEffort(parentPath)
-            } catch (copyErr: Throwable) {
-                deleteRegularFileNoFollow(backupPath)
-                deleteRegularFileNoFollow(stagedPath)
-                throw IllegalStateException("Failed to stage durable backup copy of existing ${entry.filename}", copyErr)
-            }
-        }
-
         val siblingTmpPath = finalPath.resolveSibling("${finalPath.fileName}.install-${UUID.randomUUID()}.tmp")
         if (Files.isSymbolicLink(siblingTmpPath) || Files.exists(siblingTmpPath, LinkOption.NOFOLLOW_LINKS)) {
             deleteRegularFileNoFollow(backupPath)
@@ -555,28 +592,15 @@ internal fun verifyAndInstallDownloadedPartFile(
                 !Files.isSymbolicLink(backupPath) &&
                 Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
             ) {
-                check(!Files.isSymbolicLink(finalPath)) {
-                    "Refusing rollback over symbolic link at ${finalPath.fileName}"
-                }
-                val liveIntact = Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
-                    Files.size(finalPath) == Files.size(backupPath)
+                val liveIntact = !Files.isSymbolicLink(finalPath) &&
+                    Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
+                    Files.size(finalPath) == Files.size(backupPath) &&
+                    computeFileSha256Hex(finalPath).equals(computeFileSha256Hex(backupPath), ignoreCase = true)
                 if (liveIntact) {
                     deleteRegularFileNoFollow(backupPath)
                 } else {
-                    if (Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)) {
-                        check(!Files.isSameFile(finalPath, backupPath)) {
-                            "Refusing rollback from aliased backup path ${backupPath.fileName}"
-                        }
-                    }
-                    fsyncRegularFile(backupPath)
-                    Files.move(
-                        backupPath,
-                        finalPath,
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE
-                    )
+                    restoreBackupToFinalOnFailure()
                 }
-                fsyncDirectoryBestEffort(parentPath)
             }
             deleteRegularFileNoFollow(stagedPath)
             throw t
@@ -584,31 +608,54 @@ internal fun verifyAndInstallDownloadedPartFile(
 
         deleteRegularFileNoFollow(stagedPath)
         fsyncDirectoryBestEffort(parentPath)
-        if (hadExisting && !Files.isSymbolicLink(backupPath)) {
-            Files.deleteIfExists(backupPath)
-            fsyncDirectoryBestEffort(parentPath)
-        }
     } catch (t: Throwable) {
         deleteRegularFileNoFollow(stagedPath)
+        if (hadExisting &&
+            !Files.isSymbolicLink(backupPath) &&
+            Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
+        ) {
+            val liveIntact = !Files.isSymbolicLink(finalPath) &&
+                Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
+                Files.size(finalPath) == Files.size(backupPath) &&
+                computeFileSha256Hex(finalPath).equals(computeFileSha256Hex(backupPath), ignoreCase = true)
+            if (liveIntact) {
+                deleteRegularFileNoFollow(backupPath)
+            } else {
+                restoreBackupToFinalOnFailure()
+            }
+        }
         throw t
     }
 
-    // Re-verify regular file, exact expectedSizeBytes, and SHA-256 over the relocated destination file (`P0 #3`)!
+    // Re-verify regular file, exact expectedSizeBytes, and SHA-256 over the relocated destination file (`P0 #3` & `P1 #7`),
+    // keeping `backupPath` intact on disk until `relocatedSha256Hex.equals(expected, ignoreCase = true)` succeeds!
     if (Files.isSymbolicLink(finalPath) || !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isSymbolicLink(finalPath)) {
+            deleteRegularFileNoFollow(finalPath)
+            restoreBackupToFinalOnFailure()
+        }
         return@withLock ModelDownloadState.Failed("Relocated destination ${entry.filename} is not a regular file.")
     }
-    if (entry.expectedSizeBytes > 0L && Files.size(finalPath) != entry.expectedSizeBytes) {
+    val relocatedSize = Files.size(finalPath)
+    if (entry.expectedSizeBytes > 0L && relocatedSize != entry.expectedSizeBytes) {
         deleteRegularFileNoFollow(finalPath)
+        restoreBackupToFinalOnFailure()
         return@withLock ModelDownloadState.Failed(
-            "Relocated destination size (${Files.size(finalPath)} B) != expectedSizeBytes (${entry.expectedSizeBytes} B)."
+            "Relocated destination size ($relocatedSize B) != expectedSizeBytes (${entry.expectedSizeBytes} B)."
         )
     }
     val relocatedSha256Hex = computeFileSha256Hex(finalPath)
     if (!relocatedSha256Hex.equals(expected, ignoreCase = true)) {
         deleteRegularFileNoFollow(finalPath)
+        restoreBackupToFinalOnFailure()
         return@withLock ModelDownloadState.Failed(
-            "Post-relocation SHA-256 verification failed on destination ${entry.filename}; file rejected and deleted."
+            "Post-relocation SHA-256 verification failed on destination ${entry.filename}; file rejected and prior model restored."
         )
+    }
+
+    if (hadExisting && !Files.isSymbolicLink(backupPath)) {
+        Files.deleteIfExists(backupPath)
+        fsyncDirectoryBestEffort(parentPath)
     }
 
     ModelDownloadState.Installed(relocatedSha256Hex, true)
@@ -1599,6 +1646,18 @@ internal suspend fun downloadResumableSha256(
  * - Enforces exact pinned `entry.expectedSizeBytes` ceiling while streaming to `.part` (aborting & deleting `.part` immediately on oversize or length mismatch)
  * - Re-computes SHA-256 over the relocated destination file before marking installed.
  */
+internal fun estimateHttpRequestTxBytes(
+    method: String = "GET",
+    url: URL,
+    headers: Map<String, String> = emptyMap(),
+    bodyBytesLen: Long = 0L
+): Long = AirGapNetworkController.estimateHttpRequestTxBytes(
+    method = method,
+    url = url,
+    headers = headers,
+    bodyBytesLen = bodyBytesLen
+)
+
 internal suspend fun downloadResumableSha256(
     entry: AndroidModelCatalogEntry,
     modelsDir: File,
@@ -1607,6 +1666,9 @@ internal suspend fun downloadResumableSha256(
     dnsResolver: ((String) -> Array<InetAddress>)? = null,
     requestHeaders: Map<String, String> = emptyMap(),
     maxHops: Int = AirGapNetworkController.MAX_HUGGING_FACE_REDIRECT_HOPS,
+    onRecordNetworkOutcome: ((design.selfware.substrate.bridge.NetworkSocketOutcome) -> Unit)? = { outcome ->
+        AirGapNetworkController.shared.emitOutcome(outcome)
+    },
     onState: (ModelDownloadState) -> Unit
 ) = withContext(Dispatchers.IO) {
     MODEL_INSTALL_WRITER_MUTEX.withLock {
@@ -1618,11 +1680,64 @@ internal suspend fun downloadResumableSha256(
         )
         if (handle == null || policyController.isHardLocked) {
             handle?.close()
+            onRecordNetworkOutcome?.invoke(
+                design.selfware.substrate.bridge.NetworkSocketOutcome(
+                    purpose = "verified_model_download",
+                    url = entry.downloadUrl,
+                    method = "GET",
+                    txBytes = 0L,
+                    rxBytes = 0L,
+                    blocked = true,
+                    blockReason = "air_gap_hard_locked",
+                    hardLocked = true,
+                    estimatedHeaderTxBytes = 0L,
+                    measuredBodyTxBytes = 0L,
+                    txAccountingBasis = design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ZERO_BLOCKED
+                )
+            )
             emitDownloadState(
                 ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock policy controller (0 B egress)."),
                 onState
             )
             return@withLock
+        }
+
+        var estimatedHeaderTx = 0L
+        var rxThisSession = 0L
+        var lastResolvedIp: String? = null
+        var outcomeRecorded = false
+
+        fun emitSingleOutcome(
+            urlForOutcome: String = entry.downloadUrl,
+            statusCode: Int? = null,
+            blocked: Boolean = false,
+            blockReason: String? = null,
+            hardLockedFlag: Boolean = false
+        ) {
+            if (outcomeRecorded) return
+            outcomeRecorded = true
+            val basis = if (blocked && estimatedHeaderTx == 0L) {
+                design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ZERO_BLOCKED
+            } else {
+                design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+            }
+            onRecordNetworkOutcome?.invoke(
+                design.selfware.substrate.bridge.NetworkSocketOutcome(
+                    purpose = "verified_model_download",
+                    url = urlForOutcome,
+                    resolvedIp = lastResolvedIp,
+                    method = "GET",
+                    statusCode = statusCode,
+                    txBytes = estimatedHeaderTx,
+                    rxBytes = rxThisSession,
+                    blocked = blocked,
+                    blockReason = blockReason,
+                    hardLocked = hardLockedFlag,
+                    estimatedHeaderTxBytes = estimatedHeaderTx,
+                    measuredBodyTxBytes = 0L,
+                    txAccountingBasis = basis
+                )
+            )
         }
 
         try {
@@ -1632,6 +1747,11 @@ internal suspend fun downloadResumableSha256(
                     return@executeTransfer
                 }
                 if (!AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
+                    emitSingleOutcome(
+                        urlForOutcome = entry.downloadUrl,
+                        blocked = true,
+                        blockReason = "unpinned_model_download_url"
+                    )
                     emitDownloadState(
                         ModelDownloadState.Failed("Blocked unpinned model download URL: ${entry.downloadUrl}"),
                         onState
@@ -1682,31 +1802,49 @@ internal suspend fun downloadResumableSha256(
                         }
                         val hopHost = AirGapNetworkController.stripIpv6Brackets(currentTargetUrl.host ?: "").trim()
                         if (hopHost.isEmpty() || !AirGapNetworkController.isAllowedHuggingFaceRedirectHost(hopHost)) {
+                            emitSingleOutcome(
+                                urlForOutcome = currentTargetUrl.toString(),
+                                blocked = true,
+                                blockReason = "untrusted_redirect_host"
+                            )
                             throw SecurityException("Blocked untrusted redirect host '$hopHost'")
                         }
                         val resolvedHopAddresses: List<InetAddress>? = if (effectiveDnsResolver != null) {
-                            AirGapNetworkController.validateAllResolvedGlobalUnicastOrThrow(hopHost, effectiveDnsResolver)
+                            try {
+                                AirGapNetworkController.validateAllResolvedGlobalUnicastOrThrow(hopHost, effectiveDnsResolver)
+                            } catch (dnsErr: Throwable) {
+                                emitSingleOutcome(
+                                    urlForOutcome = currentTargetUrl.toString(),
+                                    blocked = true,
+                                    blockReason = dnsErr.message ?: "disallowed_wan_dns"
+                                )
+                                throw dnsErr
+                            }
                         } else {
                             null
                         }
+                        lastResolvedIp = resolvedHopAddresses?.firstOrNull()?.hostAddress
 
                         tx.ensurePermittedOrThrow()
                         if (policyController.isHardLocked) {
                             throw SecurityException("Aborted by Air-Gap Hard Lock.")
                         }
 
+                        val hopHeaders = LinkedHashMap<String, String>().apply {
+                            put("User-Agent", "SelfwareSubstrateAndroid/1.0")
+                            putAll(activeHeaders)
+                            if (existingBytes > 0L) {
+                                put("Range", "bytes=$existingBytes-")
+                            }
+                        }
                         val opened = connectionFactory(currentTargetUrl).apply {
                             instanceFollowRedirects = false
                             connectTimeout = 15_000
                             readTimeout = 30_000
                             useCaches = false
                             requestMethod = "GET"
-                            setRequestProperty("User-Agent", "SelfwareSubstrateAndroid/1.0")
-                            for ((k, v) in activeHeaders) {
+                            for ((k, v) in hopHeaders) {
                                 setRequestProperty(k, v)
-                            }
-                            if (existingBytes > 0L) {
-                                setRequestProperty("Range", "bytes=$existingBytes-")
                             }
                         }
                         if (opened is HttpsURLConnection && !resolvedHopAddresses.isNullOrEmpty()) {
@@ -1723,6 +1861,11 @@ internal suspend fun downloadResumableSha256(
 
                         tx.ensurePermittedOrThrow()
                         val code = opened.responseCode
+                        estimatedHeaderTx += estimateHttpRequestTxBytes(
+                            method = "GET",
+                            url = currentTargetUrl,
+                            headers = hopHeaders
+                        )
                         if (code in 300..399) {
                             val location = opened.getHeaderField("Location")
                             runCatching { opened.disconnect() }
@@ -1731,14 +1874,32 @@ internal suspend fun downloadResumableSha256(
                                 location.isNullOrBlank() ||
                                 hops >= effectiveMaxHops
                             ) {
+                                emitSingleOutcome(
+                                    urlForOutcome = currentTargetUrl.toString(),
+                                    statusCode = code,
+                                    blocked = true,
+                                    blockReason = "redirect_blocked_$code"
+                                )
                                 throw AirGapNetworkException.RedirectBlocked(code)
                             }
                             val resolvedRedirect = try {
                                 currentTargetUrl.toURI().resolve(location.trim()).toString()
                             } catch (err: Exception) {
+                                emitSingleOutcome(
+                                    urlForOutcome = location,
+                                    statusCode = code,
+                                    blocked = true,
+                                    blockReason = "malformed_redirect_location"
+                                )
                                 throw AirGapNetworkException.RedirectBlocked(code)
                             }
                             if (!AirGapNetworkController.isAllowedHuggingFaceCdnRedirectUrl(resolvedRedirect)) {
+                                emitSingleOutcome(
+                                    urlForOutcome = resolvedRedirect,
+                                    statusCode = code,
+                                    blocked = true,
+                                    blockReason = "untrusted_redirect_host"
+                                )
                                 throw AirGapNetworkException.RedirectBlocked(code)
                             }
                             val nextUrl = URL(resolvedRedirect)
@@ -1758,6 +1919,12 @@ internal suspend fun downloadResumableSha256(
                     val code = activeConn.responseCode
                     val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
                     if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                        emitSingleOutcome(
+                            urlForOutcome = currentTargetUrl.toString(),
+                            statusCode = code,
+                            blocked = false,
+                            blockReason = "http_$code"
+                        )
                         emitDownloadState(ModelDownloadState.Failed("HTTP $code while downloading ${entry.filename}"), onState)
                         return@executeTransfer
                     }
@@ -1796,6 +1963,7 @@ internal suspend fun downloadResumableSha256(
                                 }
                                 output.write(buf, 0, n)
                                 written += n
+                                rxThisSession += n
                                 val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
                                 emitDownloadState(ModelDownloadState.Downloading(ratio), onState)
                             }
@@ -1812,6 +1980,13 @@ internal suspend fun downloadResumableSha256(
                             )
                         }
                     }
+
+                    emitSingleOutcome(
+                        urlForOutcome = currentTargetUrl.toString(),
+                        statusCode = code,
+                        blocked = false,
+                        hardLockedFlag = false
+                    )
                 } finally {
                     runCatching { conn?.disconnect() }
                 }
@@ -1822,12 +1997,29 @@ internal suspend fun downloadResumableSha256(
                 emitDownloadState(outcome, onState)
             }
         } catch (cancelled: CancellationException) {
+            emitSingleOutcome(
+                blocked = true,
+                blockReason = "cancelled_by_hard_lock",
+                hardLockedFlag = true
+            )
             emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
             throw cancelled
         } catch (sec: SecurityException) {
+            val hardLockedAbort = handle.isCancelled || policyController.isHardLocked
+            emitSingleOutcome(
+                blocked = true,
+                blockReason = sec.message ?: "security_blocked",
+                hardLockedFlag = hardLockedAbort
+            )
             emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
         } catch (e: Exception) {
-            val msg = if (handle.isCancelled || policyController.isHardLocked) {
+            val hardLockedAbort = handle.isCancelled || policyController.isHardLocked
+            emitSingleOutcome(
+                blocked = hardLockedAbort || e is AirGapNetworkException,
+                blockReason = e.message ?: "download_failed",
+                hardLockedFlag = hardLockedAbort
+            )
+            val msg = if (hardLockedAbort) {
                 "Aborted by Air-Gap Hard Lock."
             } else {
                 e.message ?: "Download failed"

@@ -10280,13 +10280,43 @@ pub fn build_capability_tiered_prompt_with_kv_override(
     };
 
     let builder_system_prompt = match tier {
-        DeviceCapabilityTier::Tier0Constrained4Gb => format!(
-            "Selfware Micro-App Builder (compact Tier 0, 0 B cloud egress, local-only).\n\
-             {builder_hardware_header}{app_scope}\n\
-             Output ONLY one minified single-line MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
-             Required keys: id, title, version, description, swl_workflow(name,triggers,actions,guardrails), ui_tree, created_by_model, kv_precision=\"{kv_label}\". Optional: accent_hex, layout_template, ambient_curve.\n\
-             Keep to 1 Metric + 1 Form (<= 2 inputs) + 1 primary Button. Always include ForbidNetworkEgress and RequireLocalStorageOnly."
-        ),
+        DeviceCapabilityTier::Tier0Constrained4Gb => {
+            let mut p = format!(
+                "Selfware Micro-App Builder (compact Tier 0, 0 B cloud egress, local-only).\n\
+                 {builder_hardware_header}{app_scope}\n\
+                 Output ONLY one minified single-line MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
+                 Required keys: id, title, version, description, swl_workflow(name,triggers,actions,guardrails), ui_tree, created_by_model, kv_precision=\"{kv_label}\". Optional: accent_hex, layout_template, ambient_curve.\n\
+                 Keep to 1 Metric + 1 Form (<= 2 inputs) + 1 primary Button. Always include ForbidNetworkEgress and RequireLocalStorageOnly."
+            );
+            if let Some(service_map) = map {
+                let restrictions: Vec<String> = service_map
+                    .interfaces
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e.status,
+                            InterfaceAvailability::HardwareAbsent
+                                | InterfaceAvailability::DisabledByUser
+                                | InterfaceAvailability::RestrictedByAirGap
+                        )
+                    })
+                    .filter_map(|e| {
+                        let r = e.platform_restriction.as_deref()?.trim();
+                        if r.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}: {r}", e.interface.as_str()))
+                        }
+                    })
+                    .collect();
+                if !restrictions.is_empty() {
+                    p.push_str("\nRestricted/absent peripherals: ");
+                    p.push_str(&restrictions.join("; "));
+                    p.push('.');
+                }
+            }
+            p
+        }
         DeviceCapabilityTier::Tier1Balanced8Gb => {
             let mut p = format!(
                 "You are Selfware Mobile Builder (LFM3-1.7B GSQ-RCO, {kv_label} KV, 100% sovereign on-device, 0 B cloud egress).\n\

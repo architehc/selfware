@@ -22,11 +22,15 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
      - Inspects `mobile/ios/SelfwareSubstrate/Package.swift` (`.iOS(.vN)`), reporting the
        exact `Package.swift` major version honestly and enforcing `N >= 17` whenever
        `require_package_swift_ios17=True` (`--require-package-swift-ios17`).
-  3. Release Version Alignment (`0.9.20`):
-     - Verifies `version = "0.9.20"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.20"` in
-       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.20"` in
+  3. Release Version & SDK Minimum Alignment (`0.9.20` / `versionCode = 920` / `iOS >= 17.0` / `Android API 29+`):
+     - Verifies `version = "0.9.20"` in root `Cargo.toml` and `crates/selfware-mobile/Cargo.toml`,
+       `MARKETING_VERSION: "0.9.20"` in `mobile/ios/SelfwareSubstrateApp/project.yml`,
+       `versionName = "0.9.20"`, `versionCode = 920`, `minSdk = 29`, and `targetSdk = 35` in
        `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.20` in `mobile/README.md`.
-  4. `MS8` Artifact-Bound Receipt Verification (`verify_receipt_bound_to_artifacts`):
+  4. `MS8` Artifact-Bound Receipt Verification & Outcome-Derived Emission (`verify_receipt_bound_to_artifacts`):
+     - Derives suite outcomes directly from measured JSON evidence (`--derive-outcomes-from-json`),
+       JUnit XML reports (`--derive-outcomes-from-junit`), and raw `am instrument -w -r` streams
+       (`--parse-am-instrument-log`), refusing to emit passing receipts on failed, skipped, or 0-test runs.
      - Fails closed if any required `.apk`, `androidTest.apk`, `.ipa`, or `.xcframework`
        digest is missing, zero/placeholder, symlinked, empty on disk, or drifted from
        on-disk bytes, or if any BrowserStack / simulator / emulator / CI outcome != `"passed"`.
@@ -44,6 +48,7 @@ import os
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
@@ -51,6 +56,9 @@ SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
 EXPECTED_C99_SYMBOL_COUNT = 146
 EXPECTED_JNI_SYMBOL_COUNT = 110
 EXPECTED_RELEASE_VERSION = "0.9.20"
+EXPECTED_ANDROID_VERSION_CODE = 920
+EXPECTED_ANDROID_MIN_SDK = 29
+EXPECTED_ANDROID_TARGET_SDK = 35
 MIN_IOS_MAJOR_VERSION = 17
 
 CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
@@ -154,7 +162,10 @@ _README_JNI_COUNT_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 _README_STALE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("stale_ios_16_target", re.compile(r"\biOS\s+16\+", re.IGNORECASE)),
-    ("stale_v0_10_0_claim", re.compile(r"\bv0\.10\.0\b", re.IGNORECASE)),
+    ("stale_v0_10_0_claim", re.compile(r"\bv?0\.10\.0(?:-alpha\.\d+)?\b", re.IGNORECASE)),
+    ("stale_v0_9_15_claim", re.compile(r"\bv?0\.9\.15\b", re.IGNORECASE)),
+    ("stale_min_sdk_31_claim", re.compile(r"\bminSdk\s*=\s*31\b")),
+    ("stale_android_12_min_target", re.compile(r"Android\s+12\+\s*/\s*API\s+31\+", re.IGNORECASE)),
 )
 
 
@@ -545,7 +556,11 @@ def verify_ios_deployment_targets(
     }
 
 
-def _extract_cargo_root_version(cargo_toml_text: str) -> Optional[str]:
+def _extract_cargo_root_version(
+    cargo_toml_text: str,
+    *,
+    workspace_version: Optional[str] = None,
+) -> Optional[str]:
     in_pkg = False
     for raw_line in cargo_toml_text.splitlines():
         line = raw_line.split("#", 1)[0].strip()
@@ -559,6 +574,18 @@ def _extract_cargo_root_version(cargo_toml_text: str) -> Optional[str]:
             m = re.match(r'^version\s*=\s*"([^"]+)"\s*$', line)
             if m:
                 return m.group(1)
+            if re.match(r"^version\.workspace\s*=\s*true\s*$", line) or re.match(
+                r"^version\s*=\s*\{\s*workspace\s*=\s*true\s*\}\s*$",
+                line,
+            ):
+                return workspace_version
+    return None
+
+
+def _expected_version_code_for_version(version_str: str) -> Optional[int]:
+    parts = version_str.strip().split(".")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        return int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2])
     return None
 
 
@@ -566,15 +593,25 @@ def verify_version_alignment(
     repo_root: pathlib.Path,
     *,
     expected_version: str = EXPECTED_RELEASE_VERSION,
+    expected_version_code: Optional[int] = None,
+    expected_android_min_sdk: int = EXPECTED_ANDROID_MIN_SDK,
+    expected_android_target_sdk: int = EXPECTED_ANDROID_TARGET_SDK,
 ) -> Dict[str, Any]:
-    """Verify `0.9.20` release version alignment across `Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
+    """Verify `0.9.20` (`versionCode = 920`) and Android `minSdk = 29` / `targetSdk = 35` alignment across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
     cargo_path = repo_root / "Cargo.toml"
+    mobile_crate_cargo_path = repo_root / "crates" / "selfware-mobile" / "Cargo.toml"
     project_yml_path = repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
     gradle_path = repo_root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
     readme_path = repo_root / "mobile" / "README.md"
 
+    want_version_code = (
+        expected_version_code
+        if expected_version_code is not None
+        else (_expected_version_code_for_version(expected_version) or EXPECTED_ANDROID_VERSION_CODE)
+    )
+
     errors: List[str] = []
-    for req in (cargo_path, project_yml_path, readme_path):
+    for req in (cargo_path, mobile_crate_cargo_path, project_yml_path, gradle_path, readme_path):
         if not req.is_file():
             errors.append(f"missing_required_file:{req}")
     if errors:
@@ -584,6 +621,15 @@ def verify_version_alignment(
     if cargo_ver != expected_version:
         errors.append(f"cargo_toml_version_mismatch:got={cargo_ver},expected={expected_version}")
 
+    mobile_crate_ver = _extract_cargo_root_version(
+        mobile_crate_cargo_path.read_text(encoding="utf-8"),
+        workspace_version=cargo_ver,
+    )
+    if mobile_crate_ver != expected_version:
+        errors.append(
+            f"selfware_mobile_cargo_toml_version_mismatch:got={mobile_crate_ver},expected={expected_version}"
+        )
+
     yml_text = project_yml_path.read_text(encoding="utf-8")
     mkt_versions = re.findall(r'^\s*MARKETING_VERSION:\s*"?([^"\s]+)"?\s*$', yml_text, re.MULTILINE)
     if not mkt_versions:
@@ -591,16 +637,42 @@ def verify_version_alignment(
     elif any(v != expected_version for v in mkt_versions):
         errors.append(f"project_yml_MARKETING_VERSION_mismatch:got={mkt_versions},expected={expected_version}")
 
-    gradle_ver: Optional[str] = None
-    if gradle_path.is_file():
-        g_text = gradle_path.read_text(encoding="utf-8")
-        gm = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', g_text, re.MULTILINE)
-        if gm:
-            gradle_ver = gm.group(1)
-            if gradle_ver != expected_version:
-                errors.append(
-                    f"android_gradle_versionName_mismatch:got={gradle_ver},expected={expected_version}"
-                )
+    g_text = strip_c_and_rust_comments(gradle_path.read_text(encoding="utf-8"))
+    gm_name = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', g_text, re.MULTILINE)
+    gradle_ver: Optional[str] = gm_name.group(1) if gm_name else None
+    if gradle_ver is None:
+        errors.append("android_gradle_missing_versionName")
+    elif gradle_ver != expected_version:
+        errors.append(
+            f"android_gradle_versionName_mismatch:got={gradle_ver},expected={expected_version}"
+        )
+
+    gm_code = re.search(r"^\s*versionCode\s*=\s*(\d+)\s*$", g_text, re.MULTILINE)
+    gradle_version_code: Optional[int] = int(gm_code.group(1)) if gm_code else None
+    if gradle_version_code is None:
+        errors.append("android_gradle_missing_versionCode")
+    elif gradle_version_code != want_version_code:
+        errors.append(
+            f"android_gradle_versionCode_mismatch:got={gradle_version_code},expected={want_version_code}"
+        )
+
+    gm_min_sdk = re.search(r"^\s*minSdk\s*=\s*(\d+)\s*$", g_text, re.MULTILINE)
+    gradle_min_sdk: Optional[int] = int(gm_min_sdk.group(1)) if gm_min_sdk else None
+    if gradle_min_sdk is None:
+        errors.append("android_gradle_missing_minSdk")
+    elif gradle_min_sdk != expected_android_min_sdk:
+        errors.append(
+            f"android_gradle_minSdk_mismatch:got={gradle_min_sdk},expected={expected_android_min_sdk}"
+        )
+
+    gm_target_sdk = re.search(r"^\s*targetSdk\s*=\s*(\d+)\s*$", g_text, re.MULTILINE)
+    gradle_target_sdk: Optional[int] = int(gm_target_sdk.group(1)) if gm_target_sdk else None
+    if gradle_target_sdk is None:
+        errors.append("android_gradle_missing_targetSdk")
+    elif gradle_target_sdk != expected_android_target_sdk:
+        errors.append(
+            f"android_gradle_targetSdk_mismatch:got={gradle_target_sdk},expected={expected_android_target_sdk}"
+        )
 
     readme_text = readme_path.read_text(encoding="utf-8")
     readme_meta = extract_readme_documented_counts(readme_text)
@@ -615,9 +687,16 @@ def verify_version_alignment(
     return {
         "ok": len(errors) == 0,
         "expected_version": expected_version,
+        "expected_version_code": want_version_code,
+        "expected_android_min_sdk": expected_android_min_sdk,
+        "expected_android_target_sdk": expected_android_target_sdk,
         "cargo_toml_version": cargo_ver,
+        "selfware_mobile_cargo_toml_version": mobile_crate_ver,
         "project_yml_marketing_versions": mkt_versions,
         "android_gradle_version_name": gradle_ver,
+        "android_gradle_version_code": gradle_version_code,
+        "android_gradle_min_sdk": gradle_min_sdk,
+        "android_gradle_target_sdk": gradle_target_sdk,
         "mobile_readme_versions": readme_meta["versions_found"],
         "errors": errors,
     }
@@ -1204,6 +1283,915 @@ def _parse_kv_pairs(pairs: Sequence[str], flag_name: str) -> Dict[str, str]:
     return parsed
 
 
+def derive_outcome_from_junit_path(xml_dir_or_file: Union[str, os.PathLike[str]]) -> Dict[str, Any]:
+    """Derive an honest suite outcome (`passed`, `failed`, `skipped`, `unverified`) from a JUnit XML file or directory."""
+    p = pathlib.Path(xml_dir_or_file)
+    if p.is_symlink():
+        return {
+            "status": "failed",
+            "verified": False,
+            "xml_files_count": 0,
+            "suites_seen": 0,
+            "tests_total": 0,
+            "passed_tests": 0,
+            "failed_tests": 0,
+            "error_tests": 0,
+            "skipped_tests": 0,
+            "reasons": [f"symlink_junit_path_rejected:{p}"],
+        }
+    if not p.exists():
+        return {
+            "status": "failed",
+            "verified": False,
+            "xml_files_count": 0,
+            "suites_seen": 0,
+            "tests_total": 0,
+            "passed_tests": 0,
+            "failed_tests": 0,
+            "error_tests": 0,
+            "skipped_tests": 0,
+            "reasons": [f"missing_junit_path:{p}"],
+        }
+
+    xml_files: List[pathlib.Path] = []
+    if p.is_file():
+        xml_files.append(p)
+    elif p.is_dir():
+        for root_str, dirnames, filenames in os.walk(p, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur_root = pathlib.Path(root_str)
+            for dname in dirnames:
+                dp = cur_root / dname
+                if dp.is_symlink():
+                    return {
+                        "status": "failed",
+                        "verified": False,
+                        "xml_files_count": 0,
+                        "suites_seen": 0,
+                        "tests_total": 0,
+                        "passed_tests": 0,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "reasons": [f"symlink_dir_in_junit_tree:{dp}"],
+                    }
+            for fname in filenames:
+                if not fname.lower().endswith(".xml"):
+                    continue
+                fp = cur_root / fname
+                if fp.is_symlink():
+                    return {
+                        "status": "failed",
+                        "verified": False,
+                        "xml_files_count": 0,
+                        "suites_seen": 0,
+                        "tests_total": 0,
+                        "passed_tests": 0,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "reasons": [f"symlink_xml_in_junit_tree:{fp}"],
+                    }
+                xml_files.append(fp)
+        xml_files.sort()
+    else:
+        return {
+            "status": "failed",
+            "verified": False,
+            "xml_files_count": 0,
+            "suites_seen": 0,
+            "tests_total": 0,
+            "passed_tests": 0,
+            "failed_tests": 0,
+            "error_tests": 0,
+            "skipped_tests": 0,
+            "reasons": [f"unsupported_junit_path:{p}"],
+        }
+
+    if not xml_files:
+        return {
+            "status": "failed",
+            "verified": False,
+            "xml_files_count": 0,
+            "suites_seen": 0,
+            "tests_total": 0,
+            "passed_tests": 0,
+            "failed_tests": 0,
+            "error_tests": 0,
+            "skipped_tests": 0,
+            "reasons": [f"zero_junit_xml_files_in:{p}"],
+        }
+
+    suites_seen = 0
+    tests_total = 0
+    passed_tests = 0
+    failed_tests = 0
+    error_tests = 0
+    skipped_tests = 0
+    reasons: List[str] = []
+
+    for xf in xml_files:
+        try:
+            root = ET.parse(xf).getroot()
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "verified": False,
+                "xml_files_count": len(xml_files),
+                "suites_seen": suites_seen,
+                "tests_total": tests_total,
+                "passed_tests": passed_tests,
+                "failed_tests": failed_tests,
+                "error_tests": error_tests,
+                "skipped_tests": skipped_tests,
+                "reasons": [f"malformed_junit_xml:{xf}:{exc}"],
+            }
+
+        if root.tag == "testsuite" and root.find("./testsuite") is None:
+            suites = [root]
+        else:
+            suites = [el for el in root.iter("testsuite") if el.find("./testsuite") is None]
+
+        for st in suites:
+            if "tests" not in st.attrib:
+                return {
+                    "status": "failed",
+                    "verified": False,
+                    "xml_files_count": len(xml_files),
+                    "suites_seen": suites_seen,
+                    "tests_total": tests_total,
+                    "passed_tests": passed_tests,
+                    "failed_tests": failed_tests,
+                    "error_tests": error_tests,
+                    "skipped_tests": skipped_tests,
+                    "reasons": [f"junit_testsuite_missing_tests_attr:{xf}"],
+                }
+            try:
+                attr_t = int(st.attrib["tests"])
+                attr_f = int(st.attrib.get("failures", "0") or 0)
+                attr_e = int(st.attrib.get("errors", "0") or 0)
+                attr_sk = int(st.attrib.get("skipped", "0") or 0) + int(
+                    st.attrib.get("disabled", "0") or 0
+                )
+            except ValueError as exc:
+                return {
+                    "status": "failed",
+                    "verified": False,
+                    "xml_files_count": len(xml_files),
+                    "suites_seen": suites_seen,
+                    "tests_total": tests_total,
+                    "passed_tests": passed_tests,
+                    "failed_tests": failed_tests,
+                    "error_tests": error_tests,
+                    "skipped_tests": skipped_tests,
+                    "reasons": [f"junit_testsuite_non_int_counts:{xf}:{exc}"],
+                }
+
+            if attr_t < 0 or attr_f < 0 or attr_e < 0 or attr_sk < 0:
+                return {
+                    "status": "failed",
+                    "verified": False,
+                    "xml_files_count": len(xml_files),
+                    "suites_seen": suites_seen,
+                    "tests_total": tests_total,
+                    "passed_tests": passed_tests,
+                    "failed_tests": failed_tests,
+                    "error_tests": error_tests,
+                    "skipped_tests": skipped_tests,
+                    "reasons": [f"junit_testsuite_negative_counts:{xf}"],
+                }
+            if (attr_f + attr_e + attr_sk) > attr_t:
+                return {
+                    "status": "failed",
+                    "verified": False,
+                    "xml_files_count": len(xml_files),
+                    "suites_seen": suites_seen,
+                    "tests_total": tests_total,
+                    "passed_tests": passed_tests,
+                    "failed_tests": failed_tests,
+                    "error_tests": error_tests,
+                    "skipped_tests": skipped_tests,
+                    "reasons": [f"junit_testsuite_inconsistent_counts:{xf}"],
+                }
+
+            tcs = list(st.findall("./testcase"))
+            tc_f = sum(1 for tc in tcs if tc.find("./failure") is not None)
+            tc_e = sum(1 for tc in tcs if tc.find("./error") is not None)
+            tc_sk = sum(1 for tc in tcs if tc.find("./skipped") is not None)
+
+            eff_f = max(attr_f, tc_f)
+            eff_e = max(attr_e, tc_e)
+            eff_sk = max(attr_sk, tc_sk)
+            eff_t = max(attr_t, len(tcs)) if tcs else attr_t
+            if (eff_f + eff_e + eff_sk) > eff_t:
+                return {
+                    "status": "failed",
+                    "verified": False,
+                    "xml_files_count": len(xml_files),
+                    "suites_seen": suites_seen,
+                    "tests_total": tests_total,
+                    "passed_tests": passed_tests,
+                    "failed_tests": failed_tests,
+                    "error_tests": error_tests,
+                    "skipped_tests": skipped_tests,
+                    "reasons": [f"junit_testcase_children_exceed_suite_total:{xf}"],
+                }
+
+            suites_seen += 1
+            tests_total += eff_t
+            failed_tests += eff_f
+            error_tests += eff_e
+            skipped_tests += eff_sk
+            passed_tests += eff_t - eff_f - eff_e - eff_sk
+
+    if suites_seen <= 0:
+        status = "failed"
+        reasons.append("no_junit_testsuite_elements_found")
+    elif failed_tests > 0 or error_tests > 0:
+        status = "failed"
+        reasons.append(f"junit_failures_or_errors:failures={failed_tests},errors={error_tests}")
+    elif skipped_tests > 0:
+        status = "skipped"
+        reasons.append(f"junit_skipped_tests:{skipped_tests}")
+    elif passed_tests <= 0 or tests_total <= 0:
+        status = "failed"
+        reasons.append("junit_zero_executed_passing_tests")
+    else:
+        status = "passed"
+
+    return {
+        "status": status,
+        "verified": status == "passed",
+        "xml_files_count": len(xml_files),
+        "suites_seen": suites_seen,
+        "tests_total": tests_total,
+        "passed_tests": passed_tests,
+        "failed_tests": failed_tests,
+        "error_tests": error_tests,
+        "skipped_tests": skipped_tests,
+        "reasons": reasons,
+    }
+
+
+def _map_stage_status_to_receipt_status(raw_stage_status: Any) -> str:
+    s = str(raw_stage_status).strip().upper()
+    if s == "PASS" or s == "PASSED":
+        return "passed"
+    if s == "FAIL" or s == "FAILED":
+        return "failed"
+    if s == "SKIP" or s == "SKIPPED":
+        return "skipped"
+    if s in ("DRY_RUN", "DRY-RUN"):
+        return "dry_run"
+    return "unverified"
+
+
+def derive_stage_outcomes_from_validation_report(
+    report_json_path: Union[str, os.PathLike[str]],
+) -> Tuple[Dict[str, str], List[str]]:
+    """Derive per-stage outcome mapping directly from `mobile_simulator_validation.sh` `mobile_validation_report.json`."""
+    p = pathlib.Path(report_json_path)
+    if p.is_symlink() or not p.is_file():
+        return {}, [f"missing_or_symlink_validation_report:{p}"]
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {}, [f"invalid_validation_report_json:{p}:{exc}"]
+    if not isinstance(data, Mapping):
+        return {}, [f"validation_report_not_a_mapping:{p}"]
+
+    stages = data.get("stages")
+    if not isinstance(stages, Sequence) or isinstance(stages, (str, bytes)) or len(stages) == 0:
+        return {}, [f"validation_report_missing_or_empty_stages:{p}"]
+
+    stage_outcomes: Dict[str, str] = {}
+    errors: List[str] = []
+    for idx, st in enumerate(stages):
+        if not isinstance(st, Mapping):
+            errors.append(f"stage_row_not_a_mapping:{idx}")
+            continue
+        sid = str(st.get("id", "")).strip() or f"stage_{idx}"
+        mapped = _map_stage_status_to_receipt_status(st.get("status"))
+        stage_outcomes[sid] = mapped
+        if mapped != "passed":
+            errors.append(f"stage_{sid}={mapped}")
+
+    raw_outcomes = data.get("outcomes")
+    if isinstance(raw_outcomes, Mapping):
+        for ok_k, ok_v in raw_outcomes.items():
+            k_str = str(ok_k).strip()
+            if not k_str:
+                continue
+            v_str = str(ok_v).strip().lower()
+            norm_v = v_str if v_str in VALID_RECEIPT_STATUSES else "unverified"
+            if k_str not in stage_outcomes:
+                stage_outcomes[k_str] = norm_v
+                if norm_v != "passed":
+                    errors.append(f"outcome_{k_str}={norm_v}")
+
+    missing_hashes = data.get("missing_artifact_hashes")
+    if isinstance(missing_hashes, Sequence) and not isinstance(missing_hashes, (str, bytes)):
+        if len(missing_hashes) > 0:
+            stage_outcomes["artifact_hash_binding"] = "failed"
+            errors.append(f"missing_artifact_hashes:{list(missing_hashes)}")
+
+    if data.get("overall_status") != "PASS" or data.get("verified") is not True:
+        errors.append(
+            f"validation_report_not_verified:overall_status={data.get('overall_status')!r},verified={data.get('verified')!r}"
+        )
+
+    return stage_outcomes, errors
+
+
+def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Dict[str, Any]:
+    """Derive an honest suite outcome (`passed`, `failed`, `dry_run`, `skipped`, `unverified`) strictly from a JSON evidence file."""
+    p = pathlib.Path(json_path)
+    if p.is_symlink():
+        return {
+            "status": "failed",
+            "verified": False,
+            "reasons": [f"symlink_json_evidence_rejected:{p}"],
+        }
+    if not p.is_file():
+        return {
+            "status": "failed",
+            "verified": False,
+            "reasons": [f"missing_json_evidence:{p}"],
+        }
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "verified": False,
+            "reasons": [f"invalid_json_evidence:{p}:{exc}"],
+        }
+    if not isinstance(data, Mapping):
+        return {
+            "status": "failed",
+            "verified": False,
+            "reasons": [f"json_evidence_not_a_mapping:{p}"],
+        }
+
+    # Case 1: Repository contract report (`--check-repo-contracts` output or `check_all_repo_contracts` dict).
+    rc_candidate: Optional[Mapping[str, Any]] = None
+    if isinstance(data.get("repo_contracts"), Mapping):
+        rc_candidate = data["repo_contracts"]
+    elif "abi_and_readme_parity" in data and "version_alignment" in data:
+        rc_candidate = data
+    if rc_candidate is not None:
+        sub_ok = all(
+            isinstance(rc_candidate.get(k), Mapping) and rc_candidate[k].get("ok") is True
+            for k in ("abi_and_readme_parity", "ios_deployment_targets", "version_alignment")
+        )
+        top_ok = (data.get("ok") is not False) and (rc_candidate.get("ok") is True)
+        status_ok = rc_candidate.get("status") == "VERIFIED_REPO_CONTRACTS"
+        if top_ok and sub_ok and status_ok:
+            return {"status": "passed", "verified": True, "reasons": []}
+        return {
+            "status": "failed",
+            "verified": False,
+            "reasons": [f"repo_contracts_failed:status={rc_candidate.get('status')!r}"],
+        }
+
+    # Case 2: `mobile_simulator_validation.sh` `mobile_validation_report.json` / `summary.json`.
+    if isinstance(data.get("stages"), Sequence) and not isinstance(data.get("stages"), (str, bytes)):
+        stage_outcomes, stage_errors = derive_stage_outcomes_from_validation_report(p)
+        summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
+        sum_failed = _as_strict_int(summary.get("failed", 0))
+        sum_skipped = _as_strict_int(summary.get("skipped", 0))
+        sum_passed = _as_strict_int(summary.get("passed", 0))
+        if not stage_outcomes:
+            return {"status": "failed", "verified": False, "reasons": stage_errors or ["empty_stages"]}
+        vals = list(stage_outcomes.values())
+        if (
+            any(v == "failed" for v in vals)
+            or (sum_failed is None or sum_failed > 0)
+            or data.get("overall_status") == "FAIL"
+        ):
+            return {
+                "status": "failed",
+                "verified": False,
+                "stage_outcomes": stage_outcomes,
+                "reasons": stage_errors or ["validation_report_stage_failed"],
+            }
+        if (
+            any(v == "skipped" for v in vals)
+            or (sum_skipped is None or sum_skipped > 0)
+            or "SKIP" in str(data.get("overall_status", "")).upper()
+        ):
+            return {
+                "status": "skipped",
+                "verified": False,
+                "stage_outcomes": stage_outcomes,
+                "reasons": stage_errors or ["validation_report_stage_skipped"],
+            }
+        if (
+            any(v != "passed" for v in vals)
+            or (sum_passed is not None and sum_passed <= 0)
+            or data.get("overall_status") != "PASS"
+            or data.get("verified") is not True
+        ):
+            return {
+                "status": "unverified",
+                "verified": False,
+                "stage_outcomes": stage_outcomes,
+                "reasons": stage_errors or ["validation_report_unverified"],
+            }
+        return {
+            "status": "passed",
+            "verified": True,
+            "stage_outcomes": stage_outcomes,
+            "reasons": [],
+        }
+
+    # Case 3: General JSON test / simulator / emulator / receipt evidence.
+    reasons: List[str] = []
+    if data.get("dry_run") is True or data.get("dryRun") is True:
+        return {"status": "dry_run", "verified": False, "reasons": ["dry_run_evidence"]}
+
+    raw_status = data.get("status", data.get("outcome"))
+    norm_status = str(raw_status).strip().lower() if isinstance(raw_status, str) else ""
+    if norm_status == "dry-run":
+        norm_status = "dry_run"
+    if norm_status == "dry_run":
+        return {"status": "dry_run", "verified": False, "reasons": ["status=dry_run"]}
+
+    has_hard_fail = False
+    has_skip = norm_status == "skipped"
+
+    if norm_status in ("failed", "error", "fail_closed"):
+        has_hard_fail = True
+        reasons.append(f"status={raw_status!r}")
+    elif raw_status is not None and not isinstance(raw_status, bool) and norm_status not in (
+        "passed",
+        "skipped",
+        "unverified",
+    ):
+        has_hard_fail = True
+        reasons.append(f"unrecognized_status={raw_status!r}")
+
+    if "ok" in data and data["ok"] is not True:
+        has_hard_fail = True
+        reasons.append(f"ok={data['ok']!r}")
+    if "verified" in data and data["verified"] is not True:
+        if norm_status != "skipped":
+            reasons.append(f"verified={data['verified']!r}")
+
+    if "exit_code" in data:
+        ec = _as_strict_int(data["exit_code"])
+        if ec is None or ec != 0:
+            has_hard_fail = True
+            reasons.append(f"exit_code={data['exit_code']!r}")
+
+    for fail_key in ("failures", "failed", "failed_tests", "errors", "error_tests"):
+        if fail_key in data:
+            fv = _as_strict_int(data[fail_key])
+            if fv is None or fv != 0:
+                has_hard_fail = True
+                reasons.append(f"{fail_key}={data[fail_key]!r}")
+
+    for skip_key in ("skipped", "skipped_tests", "ignored", "assumption_failures"):
+        if skip_key in data:
+            sv = _as_strict_int(data[skip_key])
+            if sv is None or sv < 0:
+                has_hard_fail = True
+                reasons.append(f"{skip_key}={data[skip_key]!r}")
+            elif sv > 0:
+                has_skip = True
+                reasons.append(f"{skip_key}={sv}")
+
+    for false_flag in ("simulated", "unexecuted", "is_local_preview", "isLocalPreview", "log_missing", "logMissing"):
+        if false_flag in data and data[false_flag] is not False:
+            reasons.append(f"{false_flag}={data[false_flag]!r}")
+
+    for mode_key in ("execution_mode", "mode"):
+        if mode_key in data and data[mode_key] is not None:
+            mv = str(data[mode_key]).strip().lower()
+            if mv in _NON_EXECUTED_MODES:
+                if mv == "skipped":
+                    has_skip = True
+                elif mv in ("dry_run", "dry-run"):
+                    return {"status": "dry_run", "verified": False, "reasons": [f"{mode_key}={mv}"]}
+                reasons.append(f"{mode_key}={data[mode_key]!r}")
+
+    for assert_key in ("assertions", "assertion_outcomes"):
+        if assert_key in data:
+            a_ok, a_reasons = _assertions_all_passed(data[assert_key])
+            if not a_ok:
+                has_hard_fail = True
+                reasons.extend(a_reasons)
+
+    # Validate on-device installed APK SHA-256 parity when present in connected Android evidence.
+    upstream_arts = data.get("upstream_manifest_artifacts")
+    if isinstance(upstream_arts, Mapping) or (
+        "installed_device_apk_sha256" in data or "installed_device_test_apk_sha256" in data
+    ):
+        dev_apk_sha = str(data.get("installed_device_apk_sha256", "")).strip().lower()
+        dev_test_sha = str(data.get("installed_device_test_apk_sha256", "")).strip().lower()
+        if "installed_device_apk_sha256" in data and not is_valid_nonzero_sha256(dev_apk_sha):
+            has_hard_fail = True
+            reasons.append("invalid_installed_device_apk_sha256")
+        if "installed_device_test_apk_sha256" in data and not is_valid_nonzero_sha256(dev_test_sha):
+            has_hard_fail = True
+            reasons.append("invalid_installed_device_test_apk_sha256")
+        if isinstance(upstream_arts, Mapping):
+            up_apk = upstream_arts.get("apk")
+            up_test = upstream_arts.get("android_test_apk")
+            exp_apk = (
+                str(up_apk.get("sha256", "")).strip().lower()
+                if isinstance(up_apk, Mapping)
+                else str(up_apk or "").strip().lower()
+            )
+            exp_test = (
+                str(up_test.get("sha256", "")).strip().lower()
+                if isinstance(up_test, Mapping)
+                else str(up_test or "").strip().lower()
+            )
+            if exp_apk and dev_apk_sha and dev_apk_sha != exp_apk:
+                has_hard_fail = True
+                reasons.append(f"installed_device_apk_sha256_mismatch:{dev_apk_sha}!={exp_apk}")
+            if exp_test and dev_test_sha and dev_test_sha != exp_test:
+                has_hard_fail = True
+                reasons.append(f"installed_device_test_apk_sha256_mismatch:{dev_test_sha}!={exp_test}")
+
+    positive_proofs = 0
+    zero_count_seen = False
+
+    for count_key in ("executed_tests", "executed", "passed_tests"):
+        if count_key in data:
+            cv = _as_strict_int(data[count_key])
+            if cv is None or cv <= 0:
+                zero_count_seen = True
+                reasons.append(f"{count_key}={data[count_key]!r}")
+            else:
+                positive_proofs += 1
+
+    if "passed" in data and not isinstance(data["passed"], bool):
+        pv = _as_strict_int(data["passed"])
+        if pv is None or pv <= 0:
+            zero_count_seen = True
+            reasons.append(f"passed={data['passed']!r}")
+        else:
+            positive_proofs += 1
+
+    for map_count_key in ("xctest_counts", "test_counts", "suite_counts"):
+        if map_count_key in data:
+            mc = data[map_count_key]
+            if not isinstance(mc, Mapping) or len(mc) == 0:
+                zero_count_seen = True
+                reasons.append(f"empty_or_invalid_{map_count_key}")
+            else:
+                bad_bundles = [
+                    f"{bk}={bv!r}"
+                    for bk, bv in mc.items()
+                    if (_as_strict_int(bv) is None or (_as_strict_int(bv) or 0) <= 0)
+                ]
+                if bad_bundles:
+                    zero_count_seen = True
+                    reasons.extend(bad_bundles)
+                else:
+                    positive_proofs += 1
+
+    if any(k in data for k in ("outcomes", "suites", "sessions")):
+        ev_ok, ev_failures, _ = _evaluate_receipt_outcomes(data)
+        if ev_ok:
+            positive_proofs += 1
+        else:
+            for ef in ev_failures:
+                if "skipped" in ef:
+                    has_skip = True
+                else:
+                    has_hard_fail = True
+                reasons.append(ef)
+
+    if has_hard_fail:
+        return {"status": "failed", "verified": False, "reasons": reasons}
+    if has_skip:
+        return {"status": "skipped", "verified": False, "reasons": reasons}
+    if zero_count_seen:
+        return {"status": "failed", "verified": False, "reasons": reasons}
+    if reasons:
+        return {"status": "unverified", "verified": False, "reasons": reasons}
+    if positive_proofs <= 0:
+        return {
+            "status": "unverified",
+            "verified": False,
+            "reasons": ["missing_positive_executed_test_counts_or_outcomes"],
+        }
+    if norm_status != "passed" and data.get("verified") is not True:
+        return {
+            "status": "unverified",
+            "verified": False,
+            "reasons": ["missing_passed_status_or_verified_true"],
+        }
+
+    return {"status": "passed", "verified": True, "reasons": []}
+
+
+def parse_am_instrument_raw_log(raw_text: str) -> Dict[str, Any]:
+    """Strictly parse `adb shell am instrument -w -r` raw `INSTRUMENTATION_STATUS` / `INSTRUMENTATION_STATUS_CODE` output."""
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    cur_status: Dict[str, str] = {}
+    last_status_key: Optional[str] = None
+    result_fields: Dict[str, str] = {}
+    last_result_key: Optional[str] = None
+    in_result = False
+
+    started_cases: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    completed_cases: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    case_order: List[Tuple[str, str, str]] = []
+    status_codes: List[int] = []
+    declared_numtests: Optional[int] = None
+    instrumentation_code: Optional[int] = None
+    hard_failures: List[str] = []
+
+    passed_tests = 0
+    failures = 0
+    errors = 0
+    skipped_tests = 0
+
+    for line in normalized.split("\n"):
+        if line.startswith("INSTRUMENTATION_STATUS:"):
+            in_result = False
+            last_result_key = None
+            rest = line[len("INSTRUMENTATION_STATUS:") :].lstrip(" ")
+            if "=" in rest:
+                k, v = rest.split("=", 1)
+                k_clean = k.strip()
+                cur_status[k_clean] = v
+                last_status_key = k_clean
+            else:
+                last_status_key = None
+        elif line.startswith("INSTRUMENTATION_STATUS_CODE:"):
+            in_result = False
+            last_status_key = None
+            last_result_key = None
+            code_str = line[len("INSTRUMENTATION_STATUS_CODE:") :].strip()
+            try:
+                code = int(code_str)
+            except ValueError:
+                hard_failures.append(f"invalid_instrumentation_status_code:{code_str!r}")
+                cur_status = {}
+                continue
+
+            status_codes.append(code)
+            cls = cur_status.get("class", "").strip()
+            tname = cur_status.get("test", "").strip()
+            cur_idx = cur_status.get("current", "").strip()
+            num_raw = cur_status.get("numtests", "").strip()
+            stack = cur_status.get("stack", "").strip()
+            stream_msg = cur_status.get("stream", "").strip()
+            if num_raw.isdigit():
+                declared_numtests = max(declared_numtests or 0, int(num_raw))
+
+            case_key = (cls or "unknown", tname or f"unnamed_{len(status_codes)}", cur_idx or str(len(case_order) + 1))
+            if started_cases and (cls or tname):
+                # Match existing started key if `current` was omitted on one side
+                for existing_k in started_cases:
+                    if existing_k[0] == (cls or "unknown") and existing_k[1] == (tname or "") and (
+                        existing_k[2] == cur_idx or not cur_idx
+                    ):
+                        case_key = existing_k
+                        break
+
+            if code == 1:
+                if case_key not in started_cases:
+                    started_cases[case_key] = {
+                        "classname": case_key[0],
+                        "name": case_key[1],
+                    }
+                    case_order.append(case_key)
+            elif code == 0:
+                if case_key not in case_order:
+                    case_order.append(case_key)
+                passed_tests += 1
+                completed_cases[case_key] = {
+                    "classname": case_key[0],
+                    "name": case_key[1],
+                    "status": "passed",
+                    "status_code": 0,
+                    "message": "",
+                }
+            elif code == -2:
+                if case_key not in case_order:
+                    case_order.append(case_key)
+                failures += 1
+                completed_cases[case_key] = {
+                    "classname": case_key[0],
+                    "name": case_key[1],
+                    "status": "failed",
+                    "status_code": -2,
+                    "message": stack or stream_msg or "Assertion failed",
+                }
+            elif code in (-3, -4):
+                if case_key not in case_order:
+                    case_order.append(case_key)
+                skipped_tests += 1
+                completed_cases[case_key] = {
+                    "classname": case_key[0],
+                    "name": case_key[1],
+                    "status": "skipped",
+                    "status_code": code,
+                    "message": stack or stream_msg or "Ignored or assumption failure",
+                }
+            elif code < 0:
+                if case_key not in case_order:
+                    case_order.append(case_key)
+                errors += 1
+                completed_cases[case_key] = {
+                    "classname": case_key[0],
+                    "name": case_key[1],
+                    "status": "error",
+                    "status_code": code,
+                    "message": stack or stream_msg or f"Instrumentation error ({code})",
+                }
+            cur_status = {}
+        elif line.startswith("INSTRUMENTATION_RESULT:"):
+            in_result = True
+            last_status_key = None
+            rest = line[len("INSTRUMENTATION_RESULT:") :].lstrip(" ")
+            if "=" in rest:
+                k, v = rest.split("=", 1)
+                k_clean = k.strip()
+                result_fields[k_clean] = v
+                last_result_key = k_clean
+            else:
+                last_result_key = None
+        elif line.startswith("INSTRUMENTATION_CODE:"):
+            in_result = False
+            last_status_key = None
+            last_result_key = None
+            c_raw = line[len("INSTRUMENTATION_CODE:") :].strip()
+            try:
+                instrumentation_code = int(c_raw)
+            except ValueError:
+                hard_failures.append(f"invalid_final_instrumentation_code:{c_raw!r}")
+        elif line.startswith("INSTRUMENTATION_FAILED:") or line.startswith("INSTRUMENTATION_ABORTED:"):
+            in_result = False
+            last_status_key = None
+            last_result_key = None
+            hard_failures.append(line.strip())
+        else:
+            if last_status_key is not None and last_status_key in cur_status:
+                cur_status[last_status_key] = cur_status[last_status_key] + "\n" + line
+            elif in_result and last_result_key is not None and last_result_key in result_fields:
+                result_fields[last_result_key] = result_fields[last_result_key] + "\n" + line
+
+    for skey, sinfo in started_cases.items():
+        if skey not in completed_cases:
+            errors += 1
+            completed_cases[skey] = {
+                "classname": sinfo["classname"],
+                "name": sinfo["name"],
+                "status": "error",
+                "status_code": -1,
+                "message": "Test started (INSTRUMENTATION_STATUS_CODE: 1) without terminal status code (process crash or hang)",
+            }
+            hard_failures.append(f"unfinished_started_test:{sinfo['classname']}#{sinfo['name']}")
+
+    if declared_numtests is not None and len(completed_cases) < declared_numtests:
+        missing_cnt = declared_numtests - len(completed_cases)
+        errors += missing_cnt
+        hard_failures.append(
+            f"truncated_instrumentation_stream:completed={len(completed_cases)},declared={declared_numtests}"
+        )
+
+    if "FAILURES!!!" in normalized:
+        hard_failures.append("failures_banner_present")
+    if "INSTRUMENTATION_FAILED" in normalized:
+        hard_failures.append("instrumentation_failed_present")
+    if "Process crashed" in normalized or "Native crash" in normalized:
+        hard_failures.append("process_crashed_present")
+    if instrumentation_code is not None and instrumentation_code != -1:
+        hard_failures.append(f"instrumentation_code_not_result_ok:{instrumentation_code}")
+
+    ok_matches = re.findall(r"(?m)^\s*OK\s+\((\d+)\s+tests?\)\s*$", normalized)
+    ok_summary_count: Optional[int] = int(ok_matches[-1]) if ok_matches else None
+    if not ok_matches:
+        hard_failures.append("missing_ok_summary_banner")
+    elif (ok_summary_count or 0) <= 0:
+        hard_failures.append("ok_summary_banner_zero_tests")
+
+    time_match = re.search(r"(?m)^\s*Time:\s*([0-9]+(?:\.[0-9]+)?)\s*$", normalized)
+    elapsed_seconds = float(time_match.group(1)) if time_match else 0.0
+
+    executed_tests = passed_tests + failures + errors
+    total_tests = executed_tests + skipped_tests
+    if executed_tests < 1 or passed_tests < 1:
+        hard_failures.append(
+            f"zero_executed_passing_tests:executed={executed_tests},passed={passed_tests}"
+        )
+    if (
+        ok_summary_count is not None
+        and ok_summary_count > 0
+        and ok_summary_count not in (total_tests, executed_tests)
+    ):
+        hard_failures.append(
+            f"ok_summary_count_mismatch:ok_banner={ok_summary_count},measured_total={total_tests}"
+        )
+
+    ordered_testcases = [completed_cases[k] for k in case_order if k in completed_cases]
+
+    if failures > 0 or errors > 0 or hard_failures:
+        if skipped_tests > 0 and failures == 0 and errors == 0 and hard_failures == [
+            f"zero_executed_passing_tests:executed={executed_tests},passed={passed_tests}"
+        ]:
+            status = "skipped"
+        else:
+            status = "failed"
+    elif skipped_tests > 0:
+        status = "skipped"
+    else:
+        status = "passed"
+
+    is_ok = (
+        status == "passed"
+        and executed_tests >= 1
+        and passed_tests >= 1
+        and failures == 0
+        and errors == 0
+        and skipped_tests == 0
+        and len(hard_failures) == 0
+    )
+    return {
+        "ok": is_ok,
+        "status": "passed" if is_ok else status,
+        "verified": is_ok,
+        "executed_tests": executed_tests,
+        "passed_tests": passed_tests,
+        "failures": failures,
+        "errors": errors,
+        "skipped_tests": skipped_tests,
+        "total_tests": total_tests,
+        "declared_numtests": declared_numtests,
+        "ok_summary_tests": ok_summary_count,
+        "instrumentation_code": instrumentation_code,
+        "elapsed_seconds": elapsed_seconds,
+        "status_codes": status_codes,
+        "testcases": ordered_testcases,
+        "failure_reasons": hard_failures,
+    }
+
+
+def write_am_instrument_junit_xml(
+    parsed: Mapping[str, Any],
+    out_xml_path: pathlib.Path,
+    *,
+    suite_name: str = "design.selfware.substrate.installed_artifact_androidTest",
+) -> None:
+    """Write standard JUnit XML from `parse_am_instrument_raw_log` output using pure-stdlib `ElementTree`."""
+    total = int(parsed.get("total_tests", 0))
+    failures = int(parsed.get("failures", 0))
+    errors = int(parsed.get("errors", 0))
+    skipped = int(parsed.get("skipped_tests", 0))
+    elapsed = float(parsed.get("elapsed_seconds", 0.0))
+
+    suite_el = ET.Element(
+        "testsuite",
+        {
+            "name": suite_name,
+            "tests": str(total),
+            "failures": str(failures),
+            "errors": str(errors),
+            "skipped": str(skipped),
+            "time": f"{elapsed:.3f}",
+        },
+    )
+    testcases = parsed.get("testcases")
+    if isinstance(testcases, Sequence) and not isinstance(testcases, (str, bytes)):
+        per_case_time = (elapsed / len(testcases)) if len(testcases) > 0 else 0.0
+        for tc in testcases:
+            if not isinstance(tc, Mapping):
+                continue
+            tc_el = ET.SubElement(
+                suite_el,
+                "testcase",
+                {
+                    "classname": str(tc.get("classname", "unknown")),
+                    "name": str(tc.get("name", "unknown")),
+                    "time": f"{per_case_time:.3f}",
+                },
+            )
+            st = str(tc.get("status", "passed"))
+            msg = str(tc.get("message", ""))
+            if st == "failed":
+                fail_el = ET.SubElement(tc_el, "failure", {"message": msg.splitlines()[0] if msg else "AssertionError"})
+                fail_el.text = msg
+            elif st == "error":
+                err_el = ET.SubElement(tc_el, "error", {"message": msg.splitlines()[0] if msg else "InstrumentationError"})
+                err_el.text = msg
+            elif st == "skipped":
+                sk_el = ET.SubElement(tc_el, "skipped", {"message": msg.splitlines()[0] if msg else "Ignored"})
+                if msg:
+                    sk_el.text = msg
+
+    out_xml_path.parent.mkdir(parents=True, exist_ok=True)
+    xml_bytes = ET.tostring(suite_el, encoding="utf-8", xml_declaration=True)
+    out_xml_path.write_bytes(xml_bytes + b"\n")
+
+
 def _derive_overall_status_from_outcomes(outcomes: Mapping[str, str]) -> str:
     """Derive canonical overall receipt status (`passed`, `failed`, `dry_run`, `skipped`, `unverified`) from suite outcomes."""
     normalized: List[str] = []
@@ -1311,6 +2299,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Executed suite outcome SUITE=passed|failed (repeatable; used with --emit-receipt).",
     )
     ap.add_argument(
+        "--derive-outcomes-from-json",
+        action="append",
+        default=[],
+        help="Derive suite outcome LABEL=JSON_PATH from measured JSON evidence (repeatable; fails closed on 0 tests/skip/fail).",
+    )
+    ap.add_argument(
+        "--derive-outcomes-from-junit",
+        action="append",
+        default=[],
+        help="Derive suite outcome LABEL=XML_DIR_OR_FILE from measured JUnit XML results (repeatable; fails closed on 0 tests/skip/fail).",
+    )
+    ap.add_argument(
+        "--derive-stage-outcomes-from-report",
+        default="",
+        help="Derive per-stage outcomes directly from mobile_simulator_validation.sh mobile_validation_report.json.",
+    )
+    ap.add_argument(
+        "--parse-am-instrument-log",
+        default="",
+        help="Strictly parse raw `adb shell am instrument -w -r` log file and assert >=1 passing test, 0 failures, 0 errors.",
+    )
+    ap.add_argument(
+        "--write-instrument-junit-xml",
+        default="",
+        help="Output JUnit XML file path when --parse-am-instrument-log is used.",
+    )
+    ap.add_argument(
+        "--write-connected-evidence-json",
+        default="",
+        help="Output connected Android test evidence JSON path when --parse-am-instrument-log is used.",
+    )
+    ap.add_argument(
+        "--upstream-apk-manifest",
+        default="",
+        help="Path to android_apk_sha256_manifest.json to bind against installed on-device APK SHA-256 digests.",
+    )
+    ap.add_argument(
+        "--pre-test-device-sha256",
+        default="",
+        help="Path to pre-test on-device `pm path` SHA-256 JSON snapshot.",
+    )
+    ap.add_argument(
+        "--post-test-device-sha256",
+        default="",
+        help="Path to post-test on-device `pm path` SHA-256 JSON snapshot.",
+    )
+    ap.add_argument(
         "--required-artifacts",
         default=",".join(CANONICAL_FOUR_ARTIFACTS),
         help="Comma-separated required artifact keys for --verify-receipt (default: apk,android_test_apk,ipa,xcframework).",
@@ -1331,6 +2366,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.emit_receipt
         or args.verify_receipt
         or args.verify_nm_c99_exports
+        or args.parse_am_instrument_log
     ):
         args.check_repo_contracts = True
 
@@ -1378,9 +2414,184 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         artifact_map = _parse_kv_pairs(args.artifact, "--artifact") if args.artifact else {}
         outcome_map = _parse_kv_pairs(args.outcome, "--outcome") if args.outcome else {}
+        derive_json_map = (
+            _parse_kv_pairs(args.derive_outcomes_from_json, "--derive-outcomes-from-json")
+            if args.derive_outcomes_from_json
+            else {}
+        )
+        derive_junit_map = (
+            _parse_kv_pairs(args.derive_outcomes_from_junit, "--derive-outcomes-from-junit")
+            if args.derive_outcomes_from_junit
+            else {}
+        )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         return 1
+
+    if args.parse_am_instrument_log:
+        inst_path = pathlib.Path(args.parse_am_instrument_log)
+        if inst_path.is_symlink() or not inst_path.is_file():
+            output["am_instrument_parse"] = {
+                "ok": False,
+                "status": "failed",
+                "errors": [f"missing_or_symlink_am_instrument_log:{inst_path}"],
+            }
+            overall_ok = False
+        else:
+            parsed_inst = parse_am_instrument_raw_log(
+                inst_path.read_text(encoding="utf-8", errors="replace")
+            )
+            if args.write_instrument_junit_xml:
+                write_am_instrument_junit_xml(
+                    parsed_inst,
+                    pathlib.Path(args.write_instrument_junit_xml),
+                )
+
+            binding_errors: List[str] = []
+            upstream_manifest_arts: Dict[str, Any] = {}
+            pre_dev: Dict[str, Any] = {}
+            post_dev: Dict[str, Any] = {}
+
+            if args.upstream_apk_manifest:
+                mp = pathlib.Path(args.upstream_apk_manifest)
+                if mp.is_symlink() or not mp.is_file():
+                    binding_errors.append(f"missing_or_symlink_upstream_manifest:{mp}")
+                else:
+                    mobj = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(mobj, Mapping) and isinstance(mobj.get("artifacts"), Mapping):
+                        upstream_manifest_arts = dict(mobj["artifacts"])
+                    else:
+                        binding_errors.append(f"invalid_upstream_manifest_artifacts:{mp}")
+
+            if args.pre_test_device_sha256:
+                prep = pathlib.Path(args.pre_test_device_sha256)
+                if prep.is_symlink() or not prep.is_file():
+                    binding_errors.append(f"missing_or_symlink_pre_test_device_sha256:{prep}")
+                else:
+                    pre_dev = json.loads(prep.read_text(encoding="utf-8"))
+
+            if args.post_test_device_sha256:
+                postp = pathlib.Path(args.post_test_device_sha256)
+                if postp.is_symlink() or not postp.is_file():
+                    binding_errors.append(f"missing_or_symlink_post_test_device_sha256:{postp}")
+                else:
+                    post_dev = json.loads(postp.read_text(encoding="utf-8"))
+
+            installed_apk_sha = str(post_dev.get("installed_device_apk_sha256") or pre_dev.get("installed_device_apk_sha256") or "").strip().lower()
+            installed_test_sha = str(post_dev.get("installed_device_test_apk_sha256") or pre_dev.get("installed_device_test_apk_sha256") or "").strip().lower()
+
+            if args.pre_test_device_sha256 or args.post_test_device_sha256:
+                for label_d, d_obj in (("pre_test", pre_dev), ("post_test", post_dev)):
+                    if not d_obj:
+                        continue
+                    a_sha = str(d_obj.get("installed_device_apk_sha256", "")).strip().lower()
+                    t_sha = str(d_obj.get("installed_device_test_apk_sha256", "")).strip().lower()
+                    if not is_valid_nonzero_sha256(a_sha):
+                        binding_errors.append(f"{label_d}_invalid_device_apk_sha256:{a_sha!r}")
+                    if not is_valid_nonzero_sha256(t_sha):
+                        binding_errors.append(f"{label_d}_invalid_device_test_apk_sha256:{t_sha!r}")
+                    if upstream_manifest_arts:
+                        exp_a = str((upstream_manifest_arts.get("apk") or {}).get("sha256", "")).strip().lower()
+                        exp_t = str((upstream_manifest_arts.get("android_test_apk") or {}).get("sha256", "")).strip().lower()
+                        if a_sha != exp_a:
+                            binding_errors.append(f"{label_d}_device_apk_sha256_mismatch:{a_sha}!={exp_a}")
+                        if t_sha != exp_t:
+                            binding_errors.append(f"{label_d}_device_test_apk_sha256_mismatch:{t_sha}!={exp_t}")
+                if pre_dev and post_dev:
+                    if pre_dev.get("installed_device_apk_sha256") != post_dev.get("installed_device_apk_sha256"):
+                        binding_errors.append("mid_run_device_apk_sha256_drift")
+                    if pre_dev.get("installed_device_test_apk_sha256") != post_dev.get("installed_device_test_apk_sha256"):
+                        binding_errors.append("mid_run_device_test_apk_sha256_drift")
+
+            connected_tested_arts: Dict[str, Dict[str, str]] = {}
+            for art_k, art_p_str in artifact_map.items():
+                nk = normalize_artifact_key(art_k)
+                try:
+                    c_sha = compute_artifact_sha256(art_p_str)
+                    connected_tested_arts[nk] = {"path": art_p_str, "sha256": c_sha}
+                    if upstream_manifest_arts and nk in upstream_manifest_arts:
+                        exp_u = str((upstream_manifest_arts[nk] or {}).get("sha256", "")).strip().lower()
+                        if exp_u and c_sha != exp_u:
+                            binding_errors.append(f"host_staged_{nk}_sha256_mismatch:{c_sha}!={exp_u}")
+                except ValueError as exc:
+                    binding_errors.append(f"invalid_artifact_{nk}:{exc}")
+
+            ev_ok = bool(parsed_inst["ok"] and len(binding_errors) == 0)
+            ev_status = "passed" if ev_ok else (parsed_inst["status"] if parsed_inst["status"] != "passed" else "failed")
+            evidence_payload: Dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "generated_utc": utc_now_iso(),
+                "status": ev_status,
+                "verified": ev_ok,
+                "executed_tests": parsed_inst["executed_tests"],
+                "passed_tests": parsed_inst["passed_tests"],
+                "failures": parsed_inst["failures"],
+                "errors": parsed_inst["errors"],
+                "skipped_tests": parsed_inst["skipped_tests"],
+                "installed_device_apk_sha256": installed_apk_sha or None,
+                "installed_device_test_apk_sha256": installed_test_sha or None,
+                "pre_test_device_verification": pre_dev or None,
+                "post_test_device_verification": post_dev or None,
+                "upstream_manifest_artifacts": upstream_manifest_arts or None,
+                "connected_tested_artifacts": connected_tested_arts or None,
+                "failure_reasons": list(parsed_inst["failure_reasons"]) + binding_errors,
+            }
+            if args.write_connected_evidence_json:
+                ev_out = pathlib.Path(args.write_connected_evidence_json)
+                ev_out.parent.mkdir(parents=True, exist_ok=True)
+                ev_out.write_text(
+                    json.dumps(evidence_payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            output["am_instrument_parse"] = {
+                "ok": ev_ok,
+                "status": ev_status,
+                "executed_tests": parsed_inst["executed_tests"],
+                "passed_tests": parsed_inst["passed_tests"],
+                "failures": parsed_inst["failures"],
+                "errors": parsed_inst["errors"],
+                "skipped_tests": parsed_inst["skipped_tests"],
+                "installed_device_apk_sha256": installed_apk_sha or None,
+                "installed_device_test_apk_sha256": installed_test_sha or None,
+                "failure_reasons": evidence_payload["failure_reasons"],
+            }
+            if not ev_ok:
+                overall_ok = False
+
+    derived_details: Dict[str, Any] = {}
+    if derive_json_map:
+        for label, json_p_str in derive_json_map.items():
+            d_res = derive_outcome_from_json_path(json_p_str)
+            derived_details[label] = d_res
+            outcome_map[label] = d_res["status"]
+            if d_res["status"] != "passed":
+                overall_ok = False
+
+    if derive_junit_map:
+        for label, xml_p_str in derive_junit_map.items():
+            d_res = derive_outcome_from_junit_path(xml_p_str)
+            derived_details[label] = d_res
+            outcome_map[label] = d_res["status"]
+            if d_res["status"] != "passed":
+                overall_ok = False
+
+    if args.derive_stage_outcomes_from_report:
+        st_outcomes, st_errors = derive_stage_outcomes_from_validation_report(
+            args.derive_stage_outcomes_from_report
+        )
+        derived_details["validation_report_stages"] = {
+            "stage_outcomes": st_outcomes,
+            "errors": st_errors,
+        }
+        if not st_outcomes:
+            overall_ok = False
+        for st_id, st_val in st_outcomes.items():
+            outcome_map[st_id] = st_val
+            if st_val != "passed":
+                overall_ok = False
+
+    if derived_details:
+        output["derived_outcomes"] = derived_details
 
     if args.emit_receipt:
         try:
