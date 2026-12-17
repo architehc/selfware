@@ -1296,7 +1296,20 @@ public final class InvisibleForcesAndCoachFallbackStore: @unchecked Sendable {
             guard imu.accelXyz.count <= Self.maxPcmSamples && imu.magUtXyz.count <= Self.maxPcmSamples else {
                 throw SelfwareCoreError.backendError("input cap exceeded for IMU/magnetometer samples")
             }
-            let peakMag = imu.magUtXyz.map { sqrt($0[0]*$0[0] + $0[1]*$0[1] + $0[2]*$0[2]) }.max() ?? 48.0
+            var peakMag: Double = 0.0
+            for vec in imu.magUtXyz where vec.count >= 3 {
+                let vx: Double = vec[0]
+                let vy: Double = vec[1]
+                let vz: Double = vec[2]
+                let sq: Double = vx * vx + vy * vy + vz * vz
+                let mag: Double = sq.squareRoot()
+                if mag > peakMag {
+                    peakMag = mag
+                }
+            }
+            if imu.magUtXyz.isEmpty {
+                peakMag = 48.0
+            }
             return InvisibleForcesScanReport(
                 ok: true,
                 modality: .imuMagnetometerEmf,

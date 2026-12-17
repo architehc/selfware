@@ -2470,7 +2470,11 @@ fn expand_tilde_path(norm: &str) -> Option<PathBuf> {
 
 fn anchor_path_against_cwd(raw: &str, cwd: Option<&Path>) -> String {
     let norm = raw.trim().replace('\\', "/");
-    if norm.is_empty() || is_tilde_or_home_prefixed(&norm) || Path::new(&norm).is_absolute() {
+    if norm.is_empty()
+        || is_tilde_or_home_prefixed(&norm)
+        || norm.starts_with('/')
+        || Path::new(&norm).is_absolute()
+    {
         return norm;
     }
     if let Some(base) = cwd {
@@ -2538,7 +2542,7 @@ fn resolve_simulated_symlink(
                 normalize_symlink_lookup_path(real)
             } else {
                 let real_trimmed = real.trim().replace('\\', "/");
-                if Path::new(&real_trimmed).is_absolute() {
+                if real_trimmed.starts_with('/') || Path::new(&real_trimmed).is_absolute() {
                     normalize_symlink_lookup_path(&real_trimmed)
                 } else {
                     let sym_parent = Path::new(&s_norm)

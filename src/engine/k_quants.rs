@@ -16607,6 +16607,7 @@ thread_local! {
 
 /// Formats accelerated by the ARMv9 SME2 `SMOPA` outer-product prefill engine.
 #[cfg(any(target_arch = "aarch64", test))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 #[inline]
 fn has_sme2_batch_kernel(qtype: GgmlType) -> bool {
     matches!(

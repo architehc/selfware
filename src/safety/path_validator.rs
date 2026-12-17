@@ -663,6 +663,9 @@ impl PathValidator {
         // Check the lexical input BEFORE following magic links. /proc/self/cwd
         // and /proc/self/fd/N can canonicalize into an allowed workspace, which
         // must not erase the caller's use of a protected system namespace.
+        // Also reject root-only OS credential/privilege files (/etc/shadow,
+        // /etc/gshadow, /etc/sudoers, /etc/sudoers.d) lexically before O_NOFOLLOW
+        // open so non-root Linux hosts report PathProtectedSystem rather than EACCES.
         let lexical = normalize_lexical(&resolved);
         if [
             "/proc",
@@ -671,6 +674,14 @@ impl PathValidator {
             "/dev/stdin",
             "/dev/stdout",
             "/dev/stderr",
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d",
+            "/private/etc/shadow",
+            "/private/etc/gshadow",
+            "/private/etc/sudoers",
+            "/private/etc/sudoers.d",
         ]
         .iter()
         .any(|protected| lexical.starts_with(protected))

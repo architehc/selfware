@@ -2097,11 +2097,11 @@ async fn diagnose_folder_access_and_configure_allowed_paths_cover_all_five_root_
     let cfg_path = ws.join("selfware.toml");
     // Local config has bare directory entry without `/**` (root cause #4), is untrusted (#2),
     // and shadows global config (#3) which allows `/ext/**`.
+    let ext_toml = ext.to_string_lossy().replace('\\', "/");
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{}\"]\n",
-            ext.display()
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{ext_toml}\"]\n",
         ),
     )
     .unwrap();
@@ -2136,10 +2136,7 @@ async fn diagnose_folder_access_and_configure_allowed_paths_cover_all_five_root_
     ctx.cwd = Some(ws.clone());
     ctx.allow_disk_write = true;
     ctx.trusted_digest_match = Some(false);
-    ctx.global_toml_content = Some(format!(
-        "[safety]\nallowed_paths = [\"{}/**\"]\n",
-        ext.display()
-    ));
+    ctx.global_toml_content = Some(format!("[safety]\nallowed_paths = [\"{ext_toml}/**\"]\n",));
     let sym_inside = ws.join("linked_ext");
     ctx.symlink_targets.insert(
         sym_inside.to_string_lossy().into_owned(),
@@ -2202,8 +2199,13 @@ async fn diagnose_folder_access_and_configure_allowed_paths_cover_all_five_root_
     // configure_allowed_paths normalizes legitimate folder to `.../canonical/**` and preserves existing entries
     let new_proj = tmp.path().join("clean_proj");
     std::fs::create_dir_all(&new_proj).unwrap();
-    let canon_proj = std::fs::canonicalize(&new_proj).unwrap();
-    let expected_glob = format!("{}/**", canon_proj.display());
+    let (resolved_proj, _) = super::resolve_os_path_with_symlinks(&new_proj).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        resolved_proj,
+        std::fs::canonicalize(&new_proj).unwrap().to_string_lossy()
+    );
+    let expected_glob = format!("{resolved_proj}/**");
 
     let applied = execute_boot_tool_call_async(
         "configure_allowed_paths",

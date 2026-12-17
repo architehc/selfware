@@ -816,6 +816,29 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
         );
     }
 
+    // Specific isolated workspace subdirectories inside Windows `%TEMP%`
+    // (`C:\Users\<user>\AppData\Local\Temp\<subdir>[...]` or `/Users/<user>/AppData/Local/Temp/<subdir>[...]`)
+    // are the Windows equivalent of macOS `/private/var/folders/.../T/<subdir>`.
+    // Blanket `AppData`, `AppData\Roaming\**`, `AppData\Local\<non-temp>\**`, and the
+    // `%TEMP%` root `AppData\Local\Temp` (`len < 7` / `len < 6`) remain strictly blocked.
+    let is_drive_windows_temp_subdir = !is_abs
+        && lex_parts.len() >= 7
+        && is_windows_drive_segment(lex_parts[0])
+        && matches!(lex_parts[1], "users" | "documents and settings")
+        && !lex_parts[2].is_empty()
+        && !matches!(lex_parts[2], "*" | "**")
+        && lex_parts[3..6] == ["appdata", "local", "temp"]
+        && !lex_parts[6].is_empty()
+        && !matches!(lex_parts[6], "*" | "**");
+    let is_root_windows_temp_subdir = is_abs
+        && lex_parts.len() >= 6
+        && matches!(lex_parts[0], "users" | "documents and settings")
+        && !lex_parts[1].is_empty()
+        && !matches!(lex_parts[1], "*" | "**")
+        && lex_parts[2..5] == ["appdata", "local", "temp"]
+        && !lex_parts[5].is_empty()
+        && !matches!(lex_parts[5], "*" | "**");
+
     // Windows drive-letter paths (`C:\...`, `D:/...`, drive-relative `C:Windows`, etc.).
     if let (false, Some(&first)) = (is_abs, lex_parts.first()) {
         let fb = first.as_bytes();
@@ -836,12 +859,14 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
                 if lex_parts.len() <= 3 {
                     return Some("top-level user home root cannot be added to allowed_paths");
                 }
-                if lex_parts.get(3).is_some_and(|&seg3| {
-                    matches!(
-                        seg3,
-                        "appdata" | "application data" | "local settings" | "ntuser.dat"
-                    )
-                }) {
+                if !is_drive_windows_temp_subdir
+                    && lex_parts.get(3).is_some_and(|&seg3| {
+                        matches!(
+                            seg3,
+                            "appdata" | "application data" | "local settings" | "ntuser.dat"
+                        )
+                    })
+                {
                     return Some(
                         "sensitive Windows AppData directory cannot be added to allowed_paths",
                     );
@@ -860,18 +885,21 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
             if lex_parts.len() <= 2 {
                 return Some("top-level user home root cannot be added to allowed_paths");
             }
-            if lex_parts.get(2).is_some_and(|&seg2| {
-                matches!(
-                    seg2,
-                    "appdata" | "application data" | "local settings" | "ntuser.dat"
-                )
-            }) {
+            if !is_root_windows_temp_subdir
+                && lex_parts.get(2).is_some_and(|&seg2| {
+                    matches!(
+                        seg2,
+                        "appdata" | "application data" | "local settings" | "ntuser.dat"
+                    )
+                })
+            {
                 return Some(
                     "sensitive Windows AppData directory cannot be added to allowed_paths",
                 );
             }
         }
         if first == "users"
+            && !is_root_windows_temp_subdir
             && lex_parts.get(2).is_some_and(|&seg2| {
                 matches!(
                     seg2,
@@ -974,15 +1002,17 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
         return Some("sensitive OS system directory cannot be added to allowed_paths");
     }
 
-    let components: Vec<&str> = lex_parts
-        .into_iter()
-        .filter(|c| *c != "~" && *c != "$home")
-        .collect();
-    for &comp in &components {
+    for (idx, &comp) in lex_parts.iter().enumerate() {
+        if comp == "~" || comp == "$home" {
+            continue;
+        }
+        let exempt_windows_temp_appdata =
+            (is_drive_windows_temp_subdir && idx == 3) || (is_root_windows_temp_subdir && idx == 2);
         if matches!(
             comp,
-            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | "secrets" | "appdata"
-        ) {
+            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | "secrets"
+        ) || (comp == "appdata" && !exempt_windows_temp_appdata)
+        {
             return Some("sensitive credential directory cannot be added to allowed_paths");
         }
         if comp == ".env" || comp.starts_with(".env.") || comp.ends_with(".env") {
@@ -12321,6 +12351,41 @@ mod tests {
                 )
                 .is_blocked(),
                 "mobile guardrail must block OS cron injection {bad_mobile}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_user_temp_workspace_subdir_is_allowed_while_appdata_remains_blocked() {
+        for allowed in [
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpMHvbcL\project",
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpMHvbcL\project\**",
+            "C:/Users/alice/AppData/Local/Temp/.tmp123",
+            "/Users/alice/AppData/Local/Temp/.tmp123/workspace",
+        ] {
+            assert_eq!(
+                is_disallowed_allowlist_target(allowed),
+                None,
+                "isolated Windows Temp subdir should be allowed: {allowed}"
+            );
+        }
+
+        for blocked in [
+            r"C:\Users\alice\AppData",
+            r"C:\Users\alice\AppData\**",
+            r"C:\Users\alice\AppData\Roaming\selfware",
+            r"C:\Users\alice\AppData\Local\selfware",
+            r"C:\Users\alice\AppData\Local\Temp",
+            r"C:\Users\alice\AppData\Local\Temp\**",
+            r"C:\Users\alice\AppData\Local\Temp\*\project",
+            r"C:\Users\*\AppData\Local\Temp\.tmp123\project",
+            r"C:\Users\alice\AppData\Local\Temp\.tmp123\..\Roaming\selfware",
+            r"C:\Users\alice\AppData\Local\Temp\.tmp123\.ssh",
+            r"C:\Users\alice\AppData\Local\Temp\.tmp123\appdata",
+        ] {
+            assert!(
+                is_disallowed_allowlist_target(blocked).is_some(),
+                "Windows AppData / blanket Temp path must stay blocked: {blocked}"
             );
         }
     }

@@ -62,6 +62,7 @@ use super::kv_cache::{
 use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
 };
+#[allow(unused_imports)]
 use super::quant_kernels::{
     current_android_tid, current_mobile_thermal_level, detect_cpu_isa, geglu_tanh_mul_inplace,
     rms_norm_inplace, rms_norm_into, vec_add_inplace, CpuIsa, MobilePcorePinGuard,

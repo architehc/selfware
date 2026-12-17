@@ -739,6 +739,7 @@ impl YoloManager {
 
     /// Release a previously reserved operation slot when the tool never ran
     /// (e.g. skipped by a `PreToolUse` hook or cancelled before execution).
+    #[allow(deprecated)]
     pub fn release_reserved_operation(&self) {
         let _ = self
             .reserved_operations

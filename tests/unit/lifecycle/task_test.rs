@@ -170,6 +170,7 @@ fn refused_event_is_a_typed_error_and_changes_nothing() {
 
 /// A deliberately wrong machine: `completed --start--> queued`. The table
 /// accepts it, the oracle must not.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 struct BrokenTaskMachine;
 

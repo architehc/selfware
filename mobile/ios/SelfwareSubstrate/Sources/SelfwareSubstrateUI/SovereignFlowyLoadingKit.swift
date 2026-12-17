@@ -547,18 +547,29 @@ public enum SovereignFlowyMath {
         reduceMotion: Bool = false,
         sampleCount: Int = 48
     ) -> [SovereignFlowyPoint] {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
-        let count = max(8, sampleCount)
-        let layer = Double(max(0, layerIndex))
-        let tau = 2.0 * Double.pi * p
-        let baseY = 0.32 + layer * 0.17
-        return (0..<count).map { idx in
-            let t = Double(idx) / Double(count - 1)
-            let x = 0.04 + 0.92 * t
-            let wave1 = 0.13 * sin(t * 2.0 * Double.pi * (1.15 + 0.15 * layer) + tau + layer * 1.1)
-            let wave2 = 0.055 * cos(t * 3.0 * Double.pi - tau + layer * 2.0)
-            return SovereignFlowyPoint(x: x, y: clampUnit(baseY + wave1 + wave2, minVal: 0.06, maxVal: 0.94))
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count: Int = max(8, sampleCount)
+        let layer: Double = Double(max(0, layerIndex))
+        let tau: Double = 2.0 * Double.pi * p
+        let baseY: Double = 0.32 + layer * 0.17
+        let denom: Double = Double(count - 1)
+        let freq1: Double = 2.0 * Double.pi * (1.15 + 0.15 * layer)
+        let phaseShift1: Double = tau + layer * 1.1
+        let freq2: Double = 3.0 * Double.pi
+        let phaseShift2: Double = layer * 2.0 - tau
+        var points: [SovereignFlowyPoint] = []
+        points.reserveCapacity(count)
+        for idx in 0..<count {
+            let t: Double = Double(idx) / denom
+            let x: Double = 0.04 + 0.92 * t
+            let angle1: Double = t * freq1 + phaseShift1
+            let wave1: Double = 0.13 * sin(angle1)
+            let angle2: Double = t * freq2 + phaseShift2
+            let wave2: Double = 0.055 * cos(angle2)
+            let y: Double = clampUnit(baseY + wave1 + wave2, minVal: 0.06, maxVal: 0.94)
+            points.append(SovereignFlowyPoint(x: x, y: y))
         }
+        return points
     }
 
     /// 2. Translucent organic sumi-e ink petals blooming calmly around `(0.5, 0.5)`.
@@ -569,27 +580,38 @@ public enum SovereignFlowyMath {
         reduceMotion: Bool = false,
         sampleCount: Int = 40
     ) -> [SovereignFlowyPoint] {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
-        let total = max(3, petalCount)
-        let count = max(12, sampleCount)
-        let idxD = Double(petalIndex)
-        let tau = 2.0 * Double.pi * p
-        let baseAngle = (idxD / Double(total)) * 2.0 * Double.pi + 0.35 * sin(tau)
-        let bloom = 0.80 + 0.14 * sin(tau + idxD * (Double.pi / 3.0))
-        let offsetDist = 0.165 * bloom
-        let cx = 0.5 + offsetDist * cos(baseAngle)
-        let cy = 0.5 + offsetDist * sin(baseAngle)
-        let cosA = cos(baseAngle)
-        let sinA = sin(baseAngle)
-        return (0..<count).map { i in
-            let theta = (Double(i) / Double(count)) * 2.0 * Double.pi
-            let rLocal = (0.145 * bloom) * (1.0 + 0.42 * cos(theta) + 0.12 * sin(2.0 * theta + idxD))
-            let lx = rLocal * cos(theta) * 1.18
-            let ly = rLocal * sin(theta) * 0.72
-            let rx = cx + lx * cosA - ly * sinA
-            let ry = cy + lx * sinA + ly * cosA
-            return SovereignFlowyPoint(x: clampUnit(rx), y: clampUnit(ry))
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
+        let total: Int = max(3, petalCount)
+        let count: Int = max(12, sampleCount)
+        let idxD: Double = Double(petalIndex)
+        let tau: Double = 2.0 * Double.pi * p
+        let angleRatio: Double = idxD / Double(total)
+        let baseAngle: Double = angleRatio * 2.0 * Double.pi + 0.35 * sin(tau)
+        let bloomArg: Double = tau + idxD * (Double.pi / 3.0)
+        let bloom: Double = 0.80 + 0.14 * sin(bloomArg)
+        let offsetDist: Double = 0.165 * bloom
+        let cosA: Double = cos(baseAngle)
+        let sinA: Double = sin(baseAngle)
+        let cx: Double = 0.5 + offsetDist * cosA
+        let cy: Double = 0.5 + offsetDist * sinA
+        let countD: Double = Double(count)
+        let radialScale: Double = 0.145 * bloom
+        var points: [SovereignFlowyPoint] = []
+        points.reserveCapacity(count)
+        for i in 0..<count {
+            let theta: Double = (Double(i) / countD) * 2.0 * Double.pi
+            let cosTheta: Double = cos(theta)
+            let sinTheta: Double = sin(theta)
+            let harmonic: Double = 0.12 * sin(2.0 * theta + idxD)
+            let lobe: Double = 1.0 + 0.42 * cosTheta + harmonic
+            let rLocal: Double = radialScale * lobe
+            let lx: Double = rLocal * cosTheta * 1.18
+            let ly: Double = rLocal * sinTheta * 0.72
+            let rx: Double = cx + lx * cosA - ly * sinA
+            let ry: Double = cy + lx * sinA + ly * cosA
+            points.append(SovereignFlowyPoint(x: clampUnit(rx), y: clampUnit(ry)))
         }
+        return points
     }
 
     /// 3. Swirling molten sealing-wax spirals converging into the concentric brass ring (`strandIndex` 0..2).
@@ -599,19 +621,27 @@ public enum SovereignFlowyMath {
         reduceMotion: Bool = false,
         sampleCount: Int = 64
     ) -> [SovereignFlowyPoint] {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
-        let count = max(16, sampleCount)
-        let strand = Double(max(0, strandIndex))
-        let tau = 2.0 * Double.pi * p
-        let turns = 2.1
-        return (0..<count).map { i in
-            let t = Double(i) / Double(count - 1)
-            let theta = strand * (2.0 * Double.pi / 3.0) + t * turns * 2.0 * Double.pi - tau
-            let radius = 0.42 * (1.0 - 0.74 * t) + 0.018 * sin(6.0 * t * Double.pi + tau + strand)
-            let x = clampUnit(0.5 + radius * cos(theta))
-            let y = clampUnit(0.5 + radius * sin(theta))
-            return SovereignFlowyPoint(x: x, y: y)
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count: Int = max(16, sampleCount)
+        let strand: Double = Double(max(0, strandIndex))
+        let tau: Double = 2.0 * Double.pi * p
+        let turns: Double = 2.1
+        let denom: Double = Double(count - 1)
+        let strandOffset: Double = strand * (2.0 * Double.pi / 3.0)
+        let turnSpan: Double = turns * 2.0 * Double.pi
+        var points: [SovereignFlowyPoint] = []
+        points.reserveCapacity(count)
+        for i in 0..<count {
+            let t: Double = Double(i) / denom
+            let theta: Double = strandOffset + t * turnSpan - tau
+            let rippleArg: Double = 6.0 * t * Double.pi + tau + strand
+            let baseRadius: Double = 0.42 * (1.0 - 0.74 * t)
+            let radius: Double = baseRadius + 0.018 * sin(rippleArg)
+            let x: Double = clampUnit(0.5 + radius * cos(theta))
+            let y: Double = clampUnit(0.5 + radius * sin(theta))
+            points.append(SovereignFlowyPoint(x: x, y: y))
         }
+        return points
     }
 
     /// 4. Golden-ratio Fibonacci Lissajous orbital filaments (`orbitIndex` 0..2).
@@ -621,20 +651,24 @@ public enum SovereignFlowyMath {
         reduceMotion: Bool = false,
         sampleCount: Int = 72
     ) -> [SovereignFlowyPoint] {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
-        let count = max(24, sampleCount)
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count: Int = max(24, sampleCount)
         let ratios: [(Double, Double)] = [(2.0, 3.0), (3.0, 5.0), (5.0, 8.0)]
-        let idx = abs(orbitIndex) % ratios.count
+        let idx: Int = abs(orbitIndex) % ratios.count
         let (freqA, freqB) = ratios[idx]
-        let amp = 0.38 - Double(idx) * 0.065
-        let dir = (idx % 2 == 0) ? 1.0 : -1.0
-        let delta = (Double.pi / 4.0) + Double.pi * p * dir
-        return (0..<count).map { i in
-            let u = (Double(i) / Double(count)) * 2.0 * Double.pi
-            let x = clampUnit(0.5 + amp * sin(freqA * u + delta))
-            let y = clampUnit(0.5 + amp * sin(freqB * u))
-            return SovereignFlowyPoint(x: x, y: y)
+        let amp: Double = 0.38 - Double(idx) * 0.065
+        let dir: Double = (idx % 2 == 0) ? 1.0 : -1.0
+        let delta: Double = (Double.pi / 4.0) + Double.pi * p * dir
+        let countD: Double = Double(count)
+        var points: [SovereignFlowyPoint] = []
+        points.reserveCapacity(count)
+        for i in 0..<count {
+            let u: Double = (Double(i) / countD) * 2.0 * Double.pi
+            let x: Double = clampUnit(0.5 + amp * sin(freqA * u + delta))
+            let y: Double = clampUnit(0.5 + amp * sin(freqB * u))
+            points.append(SovereignFlowyPoint(x: x, y: y))
         }
+        return points
     }
 
     /// Orbital node bead gliding along a celestial Lissajous filament.
@@ -643,14 +677,15 @@ public enum SovereignFlowyMath {
         phase: Double,
         reduceMotion: Bool = false
     ) -> SovereignFlowyPoint {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
         let ratios: [(Double, Double)] = [(2.0, 3.0), (3.0, 5.0), (5.0, 8.0)]
-        let idx = abs(orbitIndex) % ratios.count
+        let idx: Int = abs(orbitIndex) % ratios.count
         let (freqA, freqB) = ratios[idx]
-        let amp = 0.38 - Double(idx) * 0.065
-        let dir = (idx % 2 == 0) ? 1.0 : -1.0
-        let delta = (Double.pi / 4.0) + Double.pi * p * dir
-        let u = 2.0 * Double.pi * p + Double(idx) * (2.0 * Double.pi / 3.0)
+        let amp: Double = 0.38 - Double(idx) * 0.065
+        let dir: Double = (idx % 2 == 0) ? 1.0 : -1.0
+        let delta: Double = (Double.pi / 4.0) + Double.pi * p * dir
+        let idxShift: Double = Double(idx) * (2.0 * Double.pi / 3.0)
+        let u: Double = 2.0 * Double.pi * p + idxShift
         return SovereignFlowyPoint(
             x: clampUnit(0.5 + amp * sin(freqA * u + delta)),
             y: clampUnit(0.5 + amp * sin(freqB * u))
@@ -664,18 +699,28 @@ public enum SovereignFlowyMath {
         reduceMotion: Bool = false,
         sampleCount: Int = 56
     ) -> [SovereignFlowyPoint] {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
-        let count = max(12, sampleCount)
-        let band = Double(max(0, bandIndex))
-        let tau = 2.0 * Double.pi * p
-        let centerY = 0.24 + band * 0.17
-        return (0..<count).map { i in
-            let t = Double(i) / Double(count - 1)
-            let x = 0.06 + 0.88 * t
-            let caustic = 0.095 * sin(t * 3.0 * Double.pi + tau + band * 0.85) * cos(t * 1.5 * Double.pi - tau)
-            let shimmer = 0.045 * sin(t * 5.0 * Double.pi - tau + band * 1.4)
-            return SovereignFlowyPoint(x: x, y: clampUnit(centerY + caustic + shimmer, minVal: 0.06, maxVal: 0.94))
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count: Int = max(12, sampleCount)
+        let band: Double = Double(max(0, bandIndex))
+        let tau: Double = 2.0 * Double.pi * p
+        let centerY: Double = 0.24 + band * 0.17
+        let denom: Double = Double(count - 1)
+        let phaseBand1: Double = tau + band * 0.85
+        let phaseBand2: Double = band * 1.4 - tau
+        var points: [SovereignFlowyPoint] = []
+        points.reserveCapacity(count)
+        for i in 0..<count {
+            let t: Double = Double(i) / denom
+            let x: Double = 0.06 + 0.88 * t
+            let argA: Double = t * 3.0 * Double.pi + phaseBand1
+            let argB: Double = t * 1.5 * Double.pi - tau
+            let caustic: Double = 0.095 * sin(argA) * cos(argB)
+            let argC: Double = t * 5.0 * Double.pi + phaseBand2
+            let shimmer: Double = 0.045 * sin(argC)
+            let y: Double = clampUnit(centerY + caustic + shimmer, minVal: 0.06, maxVal: 0.94)
+            points.append(SovereignFlowyPoint(x: x, y: y))
         }
+        return points
     }
 
     /// 6. Four tactile origami / Dieter Rams translucent vellum planes unfolding into balanced Bento cards.
@@ -683,36 +728,51 @@ public enum SovereignFlowyMath {
         phase: Double,
         reduceMotion: Bool = false
     ) -> [SovereignFlowyQuad] {
-        let p = effectivePhase(phase, reduceMotion: reduceMotion)
-        let unfold = 0.5 - 0.5 * cos(2.0 * Double.pi * p)
-        let shear = (1.0 - unfold) * 0.055
+        let p: Double = effectivePhase(phase, reduceMotion: reduceMotion)
+        let unfold: Double = 0.5 - 0.5 * cos(2.0 * Double.pi * p)
+        let shear: Double = (1.0 - unfold) * 0.055
         let targets: [(Double, Double, Double, Double, Double)] = [
             (0.13, 0.15, 0.47, 0.46, -1.0), // Top-left Bento card
             (0.53, 0.15, 0.87, 0.46, 1.0),  // Top-right Bento card
             (0.13, 0.54, 0.47, 0.85, -1.0), // Bottom-left Bento card
             (0.53, 0.54, 0.87, 0.85, 1.0),  // Bottom-right Bento card
         ]
-        return targets.enumerated().map { idx, rect in
+        var quads: [SovereignFlowyQuad] = []
+        quads.reserveCapacity(targets.count)
+        for (idx, rect) in targets.enumerated() {
             let (tx0, ty0, tx1, ty1, side) = rect
-            let foldBiasX = (idx % 2 == 0) ? -0.11 : 0.11
-            let foldBiasY = (idx < 2) ? -0.10 : 0.10
-            let fx0 = 0.5 + foldBiasX - 0.12
-            let fx1 = 0.5 + foldBiasX + 0.12
-            let fy0 = 0.5 + foldBiasY - 0.11
-            let fy1 = 0.5 + foldBiasY + 0.11
+            let foldBiasX: Double = (idx % 2 == 0) ? -0.11 : 0.11
+            let foldBiasY: Double = (idx < 2) ? -0.10 : 0.10
+            let fx0: Double = 0.5 + foldBiasX - 0.12
+            let fx1: Double = 0.5 + foldBiasX + 0.12
+            let fy0: Double = 0.5 + foldBiasY - 0.11
+            let fy1: Double = 0.5 + foldBiasY + 0.11
 
-            let x0 = fx0 + (tx0 - fx0) * unfold
-            let x1 = fx1 + (tx1 - fx1) * unfold
-            let y0 = fy0 + (ty0 - fy0) * unfold
-            let y1 = fy1 + (ty1 - fy1) * unfold
-            let s = shear * side
-            return SovereignFlowyQuad(
-                p0: SovereignFlowyPoint(x: clampUnit(x0 + s, minVal: 0.06, maxVal: 0.94), y: clampUnit(y0 - abs(s) * 0.6, minVal: 0.06, maxVal: 0.94)),
-                p1: SovereignFlowyPoint(x: clampUnit(x1 + s * 0.4, minVal: 0.06, maxVal: 0.94), y: clampUnit(y0 + abs(s) * 0.4, minVal: 0.06, maxVal: 0.94)),
-                p2: SovereignFlowyPoint(x: clampUnit(x1 - s, minVal: 0.06, maxVal: 0.94), y: clampUnit(y1 + abs(s) * 0.6, minVal: 0.06, maxVal: 0.94)),
-                p3: SovereignFlowyPoint(x: clampUnit(x0 - s * 0.4, minVal: 0.06, maxVal: 0.94), y: clampUnit(y1 - abs(s) * 0.4, minVal: 0.06, maxVal: 0.94))
+            let x0: Double = fx0 + (tx0 - fx0) * unfold
+            let x1: Double = fx1 + (tx1 - fx1) * unfold
+            let y0: Double = fy0 + (ty0 - fy0) * unfold
+            let y1: Double = fy1 + (ty1 - fy1) * unfold
+            let s: Double = shear * side
+            let absS: Double = abs(s)
+            let p0 = SovereignFlowyPoint(
+                x: clampUnit(x0 + s, minVal: 0.06, maxVal: 0.94),
+                y: clampUnit(y0 - absS * 0.6, minVal: 0.06, maxVal: 0.94)
             )
+            let p1 = SovereignFlowyPoint(
+                x: clampUnit(x1 + s * 0.4, minVal: 0.06, maxVal: 0.94),
+                y: clampUnit(y0 + absS * 0.4, minVal: 0.06, maxVal: 0.94)
+            )
+            let p2 = SovereignFlowyPoint(
+                x: clampUnit(x1 - s, minVal: 0.06, maxVal: 0.94),
+                y: clampUnit(y1 + absS * 0.6, minVal: 0.06, maxVal: 0.94)
+            )
+            let p3 = SovereignFlowyPoint(
+                x: clampUnit(x0 - s * 0.4, minVal: 0.06, maxVal: 0.94),
+                y: clampUnit(y1 - absS * 0.4, minVal: 0.06, maxVal: 0.94)
+            )
+            quads.append(SovereignFlowyQuad(p0: p0, p1: p1, p2: p2, p3: p3))
         }
+        return quads
     }
 
     /// Unified primary-path facade across all 6 waiting canvas styles for deterministic unit verification.

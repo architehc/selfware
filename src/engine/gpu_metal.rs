@@ -938,6 +938,7 @@ fn validate_kv_write_compressed(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 fn validate_kv_write_turboquant_k3v2(
     n_head_kv: usize,
     head_dim: usize,
