@@ -3060,15 +3060,15 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("seeded_marker_xyz"));
-        for idx in 1..=6 {
+        for item in &report.results[1..=6] {
             assert_eq!(
-                report.results[idx].exec_ok,
+                item.exec_ok,
                 Some(true),
                 "tool {} failed: {:?}",
-                report.results[idx].tool_name,
-                report.results[idx].error
+                item.tool_name,
+                item.error
             );
-            assert!(report.results[idx].overall_pass);
+            assert!(item.overall_pass);
         }
         // R2-11: Non-sandboxable http_request must be skipped (exec_ok == None) with zero
         // network I/O and reported as overall_pass == false (`unexecuted_in_sandbox`) under --execute.

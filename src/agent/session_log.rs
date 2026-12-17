@@ -95,10 +95,7 @@ fn should_sweep_test_temp_dir(name: &str, my_pid: u32, is_older_than_cutoff: boo
     let Some(pid) = extract_test_temp_dir_pid(name) else {
         return false;
     };
-    if pid == my_pid || pid_is_alive(pid) {
-        return false;
-    }
-    true
+    !(pid == my_pid || pid_is_alive(pid))
 }
 
 #[cfg(test)]

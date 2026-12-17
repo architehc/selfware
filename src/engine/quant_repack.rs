@@ -728,7 +728,7 @@ impl GpuSoaWeightSlab {
         );
         let mut quants_16b = Vec::with_capacity(n_blocks * 16);
         let mut scales_raw = Vec::with_capacity(n_blocks);
-        for blk in raw.chunks_exact(BYTES_MXFP4) {
+        for blk in raw.as_chunks::<BYTES_MXFP4>().0 {
             scales_raw.push(blk[0]);
             quants_16b.extend_from_slice(&blk[1..BYTES_MXFP4]);
         }
@@ -756,7 +756,7 @@ impl GpuSoaWeightSlab {
         );
         let mut quants_16b = Vec::with_capacity(n_blocks * 16);
         let mut scales_raw = Vec::with_capacity(n_blocks * 2);
-        for blk in raw.chunks_exact(BYTES_Q4_0) {
+        for blk in raw.as_chunks::<BYTES_Q4_0>().0 {
             scales_raw.extend_from_slice(&blk[0..2]);
             quants_16b.extend_from_slice(&blk[2..BYTES_Q4_0]);
         }

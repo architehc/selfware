@@ -1435,8 +1435,7 @@ public struct ModelManagerView: View {
                     .foregroundStyle(downloadButtonForeground)
                     .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(downloadButtonTint)
+            .selfwareProminentButton(tint: downloadButtonTint)
             .disabled(pairingUriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityIdentifier("sw.models.verifyPairButton")
         }
@@ -1673,8 +1672,7 @@ public struct ModelManagerView: View {
                     .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
                     .foregroundStyle(resolvedFg)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(resolvedTint)
+                .selfwareProminentButton(tint: resolvedTint)
                 .disabled(buttonDisabled)
 
             case .downloading(let progress, _):

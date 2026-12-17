@@ -143,7 +143,7 @@ fn apply_turboquant_rademacher_d2_block_inplace(blk: &mut [f32; QK_Q2_0]) {
 
 #[inline]
 fn apply_turboquant_rademacher_d2_tiled_inplace(buf: &mut [f32]) {
-    for chunk in buf.chunks_exact_mut(QK_Q2_0) {
+    for chunk in buf.as_chunks_mut::<QK_Q2_0>().0 {
         for (v, &mask) in chunk.iter_mut().zip(TURBOQUANT_D2_SIGN_MASKS.iter()) {
             *v = f32::from_bits(v.to_bits() ^ mask);
         }

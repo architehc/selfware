@@ -3416,8 +3416,9 @@ public struct SubstrateRootView: View {
                             )
                         )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(SubstrateAppCoordinator.prominentFillColor(forAccentHex: coordinator.dynamicAccentHex))
+                .selfwareProminentButton(
+                    tint: SubstrateAppCoordinator.prominentFillColor(forAccentHex: coordinator.dynamicAccentHex)
+                )
                 .disabled(
                     coordinator.isMorphing
                         || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

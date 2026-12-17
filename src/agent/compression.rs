@@ -1196,7 +1196,7 @@ fn fit_recent_files_with_omission_note(
             return None;
         }
 
-        let shortest_candidate = format!("{prefix}{}", &notes[2]);
+        let shortest_candidate = format!("{prefix}{}", notes[2]);
         let over = crate::token_count::estimate_message_tokens(&Message::user(&shortest_candidate))
             .saturating_sub(remaining_file_budget)
             .max(1);

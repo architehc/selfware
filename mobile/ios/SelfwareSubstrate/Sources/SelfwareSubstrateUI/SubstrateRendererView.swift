@@ -1679,8 +1679,7 @@ public struct UiNodeView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(prominentButtonTint)
+                .selfwareProminentButton(tint: prominentButtonTint)
                 .accessibilityLabel(node.text ?? "Submit form")
             }
         }
@@ -1778,12 +1777,10 @@ public struct UiNodeView: View {
                 .tint(borderedButtonInkColor)
         case "destructive":
             actionBtn
-                .buttonStyle(.borderedProminent)
-                .tint(SelfwarePalette.statusBlocked)
+                .selfwareProminentButton(tint: SelfwarePalette.statusBlocked)
         default:
             actionBtn
-                .buttonStyle(.borderedProminent)
-                .tint(prominentButtonTint)
+                .selfwareProminentButton(tint: prominentButtonTint)
         }
     }
 
@@ -2693,8 +2690,7 @@ private struct SubstrateTimerView: View {
                         Text(isRunning ? "Pause" : "Start")
                             .foregroundStyle(prominentForegroundColor)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(accentColor)
+                    .selfwareProminentButton(tint: accentColor)
 
                     Button("Reset") {
                         isRunning = false

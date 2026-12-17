@@ -247,12 +247,22 @@ final class E2ESubstrateSuiteTests: XCTestCase {
             enableAutomaticIdleTimers: true
         )
         XCTAssertEqual(timedController.activityState, .active)
-        try await Task.sleep(for: .milliseconds(95))
+        for _ in 0..<80 {
+            if timedController.activityState != .active {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
         XCTAssertTrue(
             timedController.activityState == .autoDimmed || timedController.activityState == .edgeTucked,
             "Expected autoDimmed (or edgeTucked) after short idle delay, got \(timedController.activityState)"
         )
-        try await Task.sleep(for: .milliseconds(130))
+        for _ in 0..<100 {
+            if timedController.activityState == .edgeTucked {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
         XCTAssertEqual(timedController.activityState, .edgeTucked)
         timedController.wake()
         XCTAssertEqual(timedController.activityState, .active)

@@ -8693,10 +8693,7 @@ impl GlobAtom {
             return Ok(true);
         }
         let up = target.to_ascii_uppercase();
-        if up != target && up != lo && self.matches_exact_char(up, true)? {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(up != target && up != lo && self.matches_exact_char(up, true)?)
     }
 }
 

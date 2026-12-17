@@ -756,8 +756,7 @@ final class PhiPersonaCaptionTests: XCTestCase {
                     .frame(maxWidth: .infinity)
                     .foregroundStyle(Color.contrastingForeground(forAccentHex: buttonFgHex, colorScheme: scheme))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(buttonTint)
+                .selfwareProminentButton(tint: buttonTint)
                 .padding(10)
                 .background(SelfwarePalette.panel)
                 .environment(\.colorScheme, scheme)

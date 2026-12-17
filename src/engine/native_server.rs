@@ -1088,15 +1088,14 @@ fn resolve_fast_chip_spec(
     let (arg_key, prop_schema): (&str, &Value) = if props.len() == 1 {
         let (k, v) = props.iter().next()?;
         (k.as_str(), v)
-    } else if let Some(req_arr) = params.get("required").and_then(Value::as_array) {
+    } else {
+        let req_arr = params.get("required").and_then(Value::as_array)?;
         if req_arr.len() != 1 {
             return None;
         }
         let req_key = req_arr[0].as_str()?.trim();
         let schema = props.get(req_key)?;
         (req_key, schema)
-    } else {
-        return None;
     };
 
     if !is_fg_unquoted_key(arg_key) {

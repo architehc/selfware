@@ -1242,10 +1242,9 @@ impl GuardrailEngine {
             (rec.trim(), CombinatorKind::AndThen, inner)
         } else if let Some(rec) = prefix.strip_suffix(".filter") {
             (rec.trim(), CombinatorKind::Filter, inner)
-        } else if let Some(rec) = prefix.strip_suffix(".map") {
-            (rec.trim(), CombinatorKind::Map, inner)
         } else {
-            return None;
+            let rec = prefix.strip_suffix(".map")?;
+            (rec.trim(), CombinatorKind::Map, inner)
         };
 
         if receiver.is_empty() || !Self::looks_like_identifier_or_path(receiver) {

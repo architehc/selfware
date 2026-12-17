@@ -1860,16 +1860,11 @@ fn git_invocation_has_write_or_exec_option(raw_args: &[String]) -> bool {
             return true;
         }
     }
-    if sub == "reflog"
+    sub == "reflog"
         && rest.first().is_some_and(|w| {
             let wl = w.to_ascii_lowercase();
             wl != "show" && !wl.starts_with('-')
         })
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Split a command on shell operators (including unquoted newlines), ignoring

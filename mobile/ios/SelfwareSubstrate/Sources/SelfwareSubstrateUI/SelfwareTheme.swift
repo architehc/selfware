@@ -706,3 +706,37 @@ public struct HonestStatusBadge: View {
             .accessibilityLabel("Status: \(label)")
     }
 }
+
+/// Cross-platform prominent CTA button style that preserves UIKit `.borderedProminent` on iOS/iPadOS
+/// while avoiding AppKit `NSButtonCell`'s unfocused/headless neutral-gray bezel fallback on macOS
+/// (which drops `.tint(...)` and violates WCAG 2.1 AA contrast when `controlActiveState == .inactive`).
+public struct SelfwareProminentButtonStyle: ButtonStyle {
+    private let fill: Color
+    @Environment(\.isEnabled) private var isEnabled
+
+    public init(fill: Color) {
+        self.fill = fill
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(fill.opacity(configuration.isPressed ? 0.84 : 1.0))
+            )
+            .opacity(isEnabled ? 1.0 : 0.45)
+    }
+}
+
+extension View {
+    @ViewBuilder
+    public func selfwareProminentButton(tint: Color) -> some View {
+        #if os(macOS)
+        self.buttonStyle(SelfwareProminentButtonStyle(fill: tint))
+        #else
+        self.buttonStyle(.borderedProminent).tint(tint)
+        #endif
+    }
+}
