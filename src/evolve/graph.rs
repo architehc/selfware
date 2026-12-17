@@ -3114,6 +3114,9 @@ mod tests {
 
         let sub_repo_inv = crate::analysis::repo_inventory::RepoInventory::scan(&sub).unwrap();
         assert!(sub_repo_inv.truncated(), "{sub_repo_inv:?}");
+        // Remove `sub/.GIT` after Step 3 so Step 4 isolates root `.GIT` + `.git` coexistence on
+        // case-sensitive filesystems without counting `sub/.GIT` twice.
+        std::fs::remove_dir_all(sub.join(".GIT")).unwrap();
 
         // 4. On case-sensitive filesystems where `.git` and `.GIT` can coexist at the repo root,
         // verify sibling depth-1 `.GIT` is pruned and recorded while `.git` remains exempt.

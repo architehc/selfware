@@ -275,7 +275,7 @@ jobs:
   ios-xcframework:
     name: Build iOS SelfwareCore.xcframework & Xcode Project
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Checkout

@@ -250,8 +250,7 @@ impl Drop for HoneypotSandbox {
 impl HoneypotSandbox {
     async fn create() -> Result<Self> {
         let tempdir = tempfile::tempdir().context("creating honeypot TempDir")?;
-        let canon_dir =
-            std::fs::canonicalize(tempdir.path()).unwrap_or_else(|_| tempdir.path().to_path_buf());
+        let canon_dir = crate::safety::checker::normalize_path(tempdir.path());
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await

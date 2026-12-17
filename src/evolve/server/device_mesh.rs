@@ -12485,12 +12485,17 @@ mod tests {
         assert_eq!(st_ios_bad, StatusCode::FORBIDDEN, "{body_ios_bad}");
 
         // Valid Apple App Attest CBOR succeeds on a fresh hub that auto-loaded `.selfware/mesh_trusted_roots.json`!
+        if now_unix_ms() % 30_000 >= 25_000 {
+            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let ios_next_step_ms = (now_unix_ms() / 30_000 + 1) * 30_000 + 1_000;
         let req_ios_ok = test_build_signed_pair_request(
             &ios_secret,
             &ios_transport,
             "iphone-cbor-01",
             "ios",
-            now_unix_ms() + 30_000,
+            ios_next_step_ms,
             &ios_bio_hex,
             ios_env,
         );
@@ -12649,6 +12654,13 @@ mod tests {
             .expect("register root2");
         let app2 = standalone_router(hub2.clone());
 
+        // Align away from the tail of a 30s TOTP boundary so `pair_2a` lands deterministically in
+        // step `T - 1` (never `T - 2`) and `pair_2b` lands in step `T`.
+        if now_unix_ms() % 30_000 >= 25_000 {
+            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let pair_2a_prev_step_ms = (now_unix_ms() / 30_000) * 30_000 - 1_000;
         let pair_2a = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev_seed_1,
@@ -12657,7 +12669,7 @@ mod tests {
             "race-phone-02",
             "ios",
             "secure_enclave",
-            now_unix_ms() - 31_000, // step T-1 so step T is free for concurrent re-pair!
+            pair_2a_prev_step_ms,
         );
         let (p2a_st, p2a_body) = send_json(
             app2.clone(),

@@ -425,17 +425,19 @@ function Replace-FileAtomicDurable {
             if (-not [SelfwareNativeMove]::MoveFileExW($SourcePath, $DestinationPath, $flags)) {
                 $win32Err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
                 try {
-                    [System.IO.File]::Replace($SourcePath, $DestinationPath, $null, $true)
+                    [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value, $true)
                 } catch {
-                    throw "Atomic file replacement failed for '$DestinationPath' (Win32 error $win32Err): $($_.Exception.Message)"
+                    try {
+                        [System.IO.File]::Replace($SourcePath, $DestinationPath, $null, $true)
+                    } catch {
+                        throw "Atomic file replacement failed for '$DestinationPath' (Win32 error $win32Err): $($_.Exception.Message)"
+                    }
                 }
             }
         } else {
-            try {
-                [System.IO.File]::Replace($SourcePath, $DestinationPath, $null, $true)
-            } catch [System.PlatformNotSupportedException] {
-                [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
-            }
+            # On POSIX (Linux/macOS pwsh), rename(2) via File::Move(..., overwrite: true) is atomic in-place replacement;
+            # .NET 8+ UnixFileSystem.ReplaceFile throws ArgumentException when PowerShell coerces $null -> "".
+            [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
         }
     } else {
         $destParent = Split-Path -Parent $DestinationPath

@@ -451,8 +451,13 @@ pub(crate) fn unlink_if_same_unlocked_inode(
         }
         _ => false,
     };
-    unlock_and_drop_lease(Some(recheck));
+    // Release the flock BEFORE firing hooks or unlinking (so zero flock is held at
+    // remove_file time), while keeping `recheck`'s open fd alive until remove_file
+    // returns so Linux ext4/tmpfs cannot recycle `expected_ino` to a newly created
+    // replacement file in the post-unlock window.
+    unlock_lease_keep_fd(&recheck);
     if !matches_while_locked {
+        drop(recheck);
         return false;
     }
 
@@ -465,18 +470,27 @@ pub(crate) fn unlink_if_same_unlocked_inode(
     }
 
     if !verify_nofollow_same_single_link_regular_inode(lease_path, expected_dev, expected_ino) {
+        drop(recheck);
         return false;
     }
-    std::fs::remove_file(lease_path).is_ok()
+    let removed = std::fs::remove_file(lease_path).is_ok();
+    drop(recheck);
+    removed
+}
+
+fn unlock_lease_keep_fd(file: &std::fs::File) {
+    #[cfg(unix)]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_UN);
+    }
+    #[cfg(not(unix))]
+    let _ = file;
 }
 
 fn unlock_and_drop_lease(mut lease: Option<std::fs::File>) {
     if let Some(file) = lease.take() {
-        #[cfg(unix)]
-        unsafe {
-            use std::os::fd::AsRawFd;
-            nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_UN);
-        }
+        unlock_lease_keep_fd(&file);
         drop(file);
     }
 }
@@ -535,7 +549,13 @@ impl Drop for LeaseGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(self.dir.join(".lease_pid"));
         let lease_path = self.dir.join(".lease");
-        unlock_and_drop_lease(self.lease_file.take());
+        // Release LOCK_EX immediately while keeping the unlocked fd alive across
+        // `unlink_if_same_unlocked_inode` so ext4/tmpfs cannot recycle `locked_dev_ino`
+        // to a concurrent replacement `.lease` before our post-unlock inode check completes.
+        let pinned_unlocked_fd = self.lease_file.take();
+        if let Some(ref f) = pinned_unlocked_fd {
+            unlock_lease_keep_fd(f);
+        }
 
         #[cfg(all(test, unix))]
         {
@@ -551,6 +571,7 @@ impl Drop for LeaseGuard {
         }
         #[cfg(not(unix))]
         let _ = std::fs::remove_file(&lease_path);
+        drop(pinned_unlocked_fd);
     }
 }
 

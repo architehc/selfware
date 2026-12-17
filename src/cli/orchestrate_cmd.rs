@@ -991,90 +991,99 @@ mod orchestrate_banner_tests {
         use crate::session::checkpoint::TaskStatus;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // 1. Hung upstream connection under tight timeout: checkpoint journal, task lifecycle,
-        //    and returned `Err` all record terminal failure/timeout (never non-terminal).
-        let hung_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hung_addr = hung_listener.local_addr().unwrap();
-        let _hung_srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = hung_listener.accept().await {
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf).await;
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
+        let _exec = crate::test_support::ExecGuard::hold();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws_canon = crate::safety::checker::normalize_path(ws_tmp.path());
+        crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon),
+            Box::pin(async move {
+                // 1. Hung upstream connection under tight timeout: checkpoint journal, task lifecycle,
+                //    and returned `Err` all record terminal failure/timeout (never non-terminal).
+                let hung_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let hung_addr = hung_listener.local_addr().unwrap();
+                let _hung_srv = tokio::spawn(async move {
+                    if let Ok((mut sock, _)) = hung_listener.accept().await {
+                        let mut buf = [0u8; 512];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
 
-        let mut hung_cfg = crate::test_support::mock_agent_config(&format!(
-            "http://127.0.0.1:{}/v1",
-            hung_addr.port()
-        ));
-        hung_cfg.agent.streaming = false;
-        let mut hung_agent = crate::agent::Agent::new(hung_cfg).await.unwrap();
-        let timeout_res = hung_agent
-            .run_orchestrated_task_bounded(
-                "What is 2 + 2?",
-                Duration::from_millis(150),
-                "orchestrate run timed out after 1s".to_string(),
-            )
-            .await;
-        let err = timeout_res.expect_err("hung endpoint must time out");
-        assert!(
-            err.to_string()
-                .contains("orchestrate run timed out after 1s"),
-            "{err:#}"
-        );
-        assert_eq!(
-            hung_agent.current_checkpoint.as_ref().map(|c| &c.status),
-            Some(&TaskStatus::Failed),
-            "timed-out orchestrate run must mark checkpoint Failed"
-        );
-        assert_eq!(
-            hung_agent.task_lifecycle_state(),
-            Some(TaskState::Failed),
-            "timed-out orchestrate run must settle lifecycle to Failed (TaskEvent::Timeout) via finish_forced_cancel"
-        );
-
-        // 2. Fast natural completion under bounded timeout: checkpoint, lifecycle, and `Ok(())` all agree.
-        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fast_addr = fast_listener.local_addr().unwrap();
-        let _fast_srv = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = fast_listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let body = r#"{"id":"1","object":"chat.completion","created":1,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40000,"completion_tokens":4,"total_tokens":40004}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                let mut hung_cfg = crate::test_support::mock_agent_config(&format!(
+                    "http://127.0.0.1:{}/v1",
+                    hung_addr.port()
+                ));
+                hung_cfg.agent.streaming = false;
+                let mut hung_agent = crate::agent::Agent::new(hung_cfg).await.unwrap();
+                let timeout_res = hung_agent
+                    .run_orchestrated_task_bounded(
+                        "What is 2 + 2?",
+                        Duration::from_millis(150),
+                        "orchestrate run timed out after 1s".to_string(),
+                    )
+                    .await;
+                let err = timeout_res.expect_err("hung endpoint must time out");
+                assert!(
+                    err.to_string()
+                        .contains("orchestrate run timed out after 1s"),
+                    "{err:#}"
                 );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
-        let mut fast_cfg = crate::test_support::mock_agent_config(&format!(
-            "http://127.0.0.1:{}/v1",
-            fast_addr.port()
-        ));
-        fast_cfg.agent.streaming = false;
-        let mut fast_agent = crate::agent::Agent::new(fast_cfg).await.unwrap();
-        fast_agent
-            .run_orchestrated_task_bounded(
-                "What is 2 + 2?",
-                Duration::from_secs(10),
-                "orchestrate run timed out after 10s".to_string(),
-            )
-            .await
-            .expect("fast task must complete cleanly");
-        assert!(
-            matches!(
-                fast_agent.current_checkpoint.as_ref().map(|c| &c.status),
-                Some(TaskStatus::Completed | TaskStatus::CompletedWithCaveat)
-            ),
-            "completed run must preserve terminal completed checkpoint"
-        );
-        assert!(
-            fast_agent
-                .task_lifecycle_state()
-                .is_some_and(|s| s.is_terminal()),
-            "completed run must reach terminal lifecycle state"
-        );
+                assert_eq!(
+                    hung_agent.current_checkpoint.as_ref().map(|c| &c.status),
+                    Some(&TaskStatus::Failed),
+                    "timed-out orchestrate run must mark checkpoint Failed"
+                );
+                assert_eq!(
+                    hung_agent.task_lifecycle_state(),
+                    Some(TaskState::Failed),
+                    "timed-out orchestrate run must settle lifecycle to Failed (TaskEvent::Timeout) via finish_forced_cancel"
+                );
+
+                // 2. Fast natural completion under bounded timeout: checkpoint, lifecycle, and `Ok(())` all agree.
+                let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let fast_addr = fast_listener.local_addr().unwrap();
+                let _fast_srv = tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = fast_listener.accept().await {
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"id":"1","object":"chat.completion","created":1,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40000,"completion_tokens":4,"total_tokens":40004}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+                let mut fast_cfg = crate::test_support::mock_agent_config(&format!(
+                    "http://127.0.0.1:{}/v1",
+                    fast_addr.port()
+                ));
+                fast_cfg.agent.streaming = false;
+                let mut fast_agent = crate::agent::Agent::new(fast_cfg).await.unwrap();
+                fast_agent
+                    .run_orchestrated_task_bounded(
+                        "What is 2 + 2?",
+                        Duration::from_secs(10),
+                        "orchestrate run timed out after 10s".to_string(),
+                    )
+                    .await
+                    .expect("fast task must complete cleanly");
+                assert!(
+                    matches!(
+                        fast_agent.current_checkpoint.as_ref().map(|c| &c.status),
+                        Some(TaskStatus::Completed | TaskStatus::CompletedWithCaveat)
+                    ),
+                    "completed run must preserve terminal completed checkpoint"
+                );
+                assert!(
+                    fast_agent
+                        .task_lifecycle_state()
+                        .is_some_and(|s| s.is_terminal()),
+                    "completed run must reach terminal lifecycle state"
+                );
+            }),
+        )
+        .await;
     }
 }

@@ -870,6 +870,29 @@ EOF_SNAP
 }
 
 RESTORE_DIR_IDX=0
+# Restore a backed-up file/symlink over $dst, treating an untouched hard-link pair
+# (`$src -ef $dst`, where GNU coreutils `mv`/`cp` exit 1 with "are the same file")
+# as already in place while still failing closed on genuine rename/copy errors.
+restore_file_or_same_hardlink() {
+  local src="$1"
+  local dst="$2"
+  local mv_err=""
+  if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+    chmod u+w "$dst" 2>/dev/null || true
+  fi
+  if mv_err="$(LC_ALL=C mv "$src" "$dst" </dev/null 2>&1)"; then
+    return 0
+  fi
+  case "$mv_err" in
+    *"are the same file"*)
+      if [ ! -L "$src" ] && [ ! -L "$dst" ] && [ "$src" -ef "$dst" ]; then
+        return 0
+      fi
+      ;;
+  esac
+  cp -RPp "$src" "$dst" 2>/dev/null
+}
+
 restore_backup_dir_in_place() {
   local bdir="$1"
   local rdir="$2"
@@ -903,12 +926,7 @@ restore_backup_dir_in_place() {
           return 1
         fi
       else
-        if [ -f "$rsub" ] && [ ! -L "$rsub" ]; then
-          chmod u+w "$rsub" 2>/dev/null || true
-        fi
-        if ! mv "$bsub" "$rsub" 2>/dev/null; then
-          cp -RPp "$bsub" "$rsub" 2>/dev/null || return 1
-        fi
+        restore_file_or_same_hardlink "$bsub" "$rsub" || return 1
       fi
     fi
   done <<EOF_RESTORE_DIR
@@ -975,14 +993,9 @@ cleanup() {
           fi
         fi
         if { [ ! -d "$backup_item" ] || [ -L "$backup_item" ]; } && [ ! -d "$restore_target" ]; then
-          if [ -f "$restore_target" ] && [ ! -L "$restore_target" ]; then
-            chmod u+w "$restore_target" 2>/dev/null || true
-          fi
-          if ! mv -f "$backup_item" "$restore_target" 2>/dev/null; then
-            if ! cp -RPp "$backup_item" "$restore_target" 2>/dev/null; then
-              restore_failed=1
-              continue
-            fi
+          if ! restore_file_or_same_hardlink "$backup_item" "$restore_target"; then
+            restore_failed=1
+            continue
           fi
         elif [ -d "$backup_item" ] && [ ! -L "$backup_item" ] && [ -d "$restore_target" ] && [ ! -L "$restore_target" ]; then
           chmod_nosymlink_tree "$restore_target"

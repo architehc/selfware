@@ -63,7 +63,10 @@ pub(crate) const DENIED_GLOB_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOpti
     require_literal_leading_dot: false,
 };
 
-/// Convert OS-native path separators to forward slashes for glob matching.
+/// Convert OS-native path separators to forward slashes for glob matching,
+/// stripping Windows extended-length verbatim prefixes (`\\?\` / `//?/`, and
+/// `\\?\UNC\` / `//?/UNC/` -> `//`) so patterns derived from `std::fs::canonicalize()`
+/// match `normalize_path()` outputs without `?` acting as a glob wildcard.
 ///
 /// The `glob` crate treats `\` as an escape character on every platform, so a
 /// Windows path like `C:\foo\bar` cannot be matched by a pattern such as
@@ -72,10 +75,24 @@ pub(crate) const DENIED_GLOB_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOpti
 /// Unix where paths already use `/`.
 pub fn to_glob_form(s: &str) -> String {
     if cfg!(target_os = "windows") {
-        s.replace('\\', "/")
+        windows_str_to_glob_form(s)
     } else {
         s.to_string()
     }
+}
+
+pub(crate) fn windows_str_to_glob_form(s: &str) -> String {
+    let stripped = if let Some(unc_rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix("//?/UNC/"))
+    {
+        format!("//{unc_rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        rest.to_string()
+    } else {
+        s.to_string()
+    };
+    stripped.replace('\\', "/")
 }
 
 impl SafetyChecker {
@@ -354,6 +371,28 @@ mod hot_reload_tests {
                 .check_tool_call_with_registry(&trusted_call, &registry, Some(&taint))
                 .is_ok(),
             "trusted_local_readonly MCP tool must pass taint airlock"
+        );
+    }
+
+    #[test]
+    fn windows_str_to_glob_form_strips_verbatim_prefixes_and_matches_glob() {
+        let allow_pat =
+            windows_str_to_glob_form(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpNLMiZ5/**");
+        let target = windows_str_to_glob_form(
+            r"C:\Users\runneradmin\AppData\Local\Temp\.tmpNLMiZ5\Cargo.toml",
+        );
+        assert_eq!(
+            allow_pat,
+            "C:/Users/runneradmin/AppData/Local/Temp/.tmpNLMiZ5/**"
+        );
+        assert_eq!(
+            target,
+            "C:/Users/runneradmin/AppData/Local/Temp/.tmpNLMiZ5/Cargo.toml"
+        );
+        assert!(glob::Pattern::new(&allow_pat).unwrap().matches(&target));
+        assert_eq!(
+            windows_str_to_glob_form(r"\\?\UNC\fileserver\share\repo\src\lib.rs"),
+            "//fileserver/share/repo/src/lib.rs"
         );
     }
 }

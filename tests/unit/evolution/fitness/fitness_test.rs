@@ -1562,6 +1562,7 @@ fn test_darwinx_non_regression_rejects_unclean_exit_even_when_tests_passed() {
 
 #[test]
 fn build_fitness_metrics_uses_pinned_binary_bytes_and_never_stats_caller_path() {
+    let _exec = crate::test_support::ExecGuard::hold();
     let temp = tempfile::tempdir().expect("tempdir");
     // Caller's mutable path on disk is 2 MiB (simulating a concurrent rebuild).
     let caller_binary = temp.path().join("mutable-selfware-bin");

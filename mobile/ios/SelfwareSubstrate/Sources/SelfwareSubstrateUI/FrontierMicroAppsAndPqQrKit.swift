@@ -479,13 +479,76 @@ public enum Swpqp1MultiQrEngine {
         Swpqp1Claim(index: 7, key: "coach_habit_streak", value: "42_private_days", disclosed: false),
     ]
 
-    public static func ieeeCrc32Hex(_ input: String) -> String {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for b in input.utf8 {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let defaultUndisclosedSecretValues: [String] = defaultEightClaims
+        .filter { !$0.disclosed }
+        .map(\.value)
+
+    private static func uint32ToLowerHex(_ value: UInt32) -> String {
+        var bytes: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..<8 {
+            let shift = UInt32((7 - i) * 4)
+            bytes[i] = hexDigits[Int((value >> shift) & 0x0F)]
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func ieeeCrc32Raw<S: Sequence>(_ utf8: S, seed: UInt32 = 0xFFFF_FFFF) -> UInt32 where S.Element == UInt8 {
+        var crc = seed
+        for b in utf8 {
             let idx = Int((crc ^ UInt32(b)) & 0xFF)
             crc = (crc >> 8) ^ crc32Table[idx]
         }
-        return String(format: "%08x", crc ^ 0xFFFF_FFFF)
+        return crc
+    }
+
+    public static func ieeeCrc32Hex(_ input: String) -> String {
+        let crc = ieeeCrc32Raw(input.utf8) ^ 0xFFFF_FFFF
+        return uint32ToLowerHex(crc)
+    }
+
+    private static func asciiHexEqualsIgnoreCase(_ a: Substring, _ b: String) -> Bool {
+        let au = a.utf8
+        let bu = b.utf8
+        guard au.count == bu.count else { return false }
+        var ai = au.startIndex
+        var bi = bu.startIndex
+        while ai != au.endIndex {
+            let ca = au[ai] | 0x20
+            let cb = bu[bi] | 0x20
+            if ca != cb { return false }
+            au.formIndex(after: &ai)
+            bu.formIndex(after: &bi)
+        }
+        return true
+    }
+
+    private static func utf8ContainsBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+        let n = needle.count
+        if n == 0 { return true }
+        let h = haystack.count
+        if n > h { return false }
+        let first = needle[0]
+        let limit = h - n
+        var i = 0
+        while i <= limit {
+            if haystack[i] == first {
+                var j = 1
+                while j < n && haystack[i + j] == needle[j] {
+                    j += 1
+                }
+                if j == n { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func unescapePipePercent7C(_ sub: Substring) -> String {
+        if !sub.utf8.contains(0x25) {
+            return String(sub)
+        }
+        return String(sub).replacingOccurrences(of: "%7C", with: "|")
     }
 
     public static func sha256Bytes(_ data: Data) -> Data {
@@ -497,12 +560,11 @@ public enum Swpqp1MultiQrEngine {
     }
 
     private static func bytesToHex(_ data: Data) -> String {
-        let digits = Array("0123456789abcdef".utf8)
         var out = [UInt8]()
         out.reserveCapacity(data.count * 2)
         for b in data {
-            out.append(digits[Int(b >> 4)])
-            out.append(digits[Int(b & 0x0F)])
+            out.append(hexDigits[Int(b >> 4)])
+            out.append(hexDigits[Int(b & 0x0F)])
         }
         return String(decoding: out, as: UTF8.self)
     }
@@ -642,21 +704,27 @@ public enum Swpqp1MultiQrEngine {
         undisclosedSecretsToAudit: [String]? = nil
     ) -> Swpqp1RoundtripResult {
         let startNs = DispatchTime.now().uptimeNanoseconds
-        let secrets = undisclosedSecretsToAudit ?? defaultEightClaims.filter { !$0.disclosed }.map(\.value)
-        let leakageBytes: Int64 = secrets.reduce(0) { acc, secret in
-            frames.contains(where: { $0.contains(secret) }) ? acc + Int64(secret.utf8.count) : acc
+        let secrets = undisclosedSecretsToAudit ?? defaultUndisclosedSecretValues
+        let frameByteArrays: [[UInt8]] = frames.map { Array($0.utf8) }
+        var leakageBytes: Int64 = 0
+        for secret in secrets {
+            let needle = Array(secret.utf8)
+            if frameByteArrays.contains(where: { utf8ContainsBytes($0, needle) }) {
+                leakageBytes += Int64(needle.count)
+            }
         }
         if frames.isEmpty {
             return failClosedResult(frames, verifiedCount: 0, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swqr1_empty_frames]")
         }
 
         var chunksByIndex: [Int: String] = [:]
+        chunksByIndex.reserveCapacity(FrontierAndPqQrConstants.swqr1TotalFrames)
         for rawFrame in frames {
-            let parts = rawFrame.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
-            if parts.count != 4 || parts[0] != FrontierAndPqQrConstants.swqr1FramePrefix {
+            let parts = rawFrame.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
+            if parts.count != 4 || parts[0] != FrontierAndPqQrConstants.swqr1FramePrefix[...] {
                 return failClosedResult(frames, verifiedCount: chunksByIndex.count, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swqr1_malformed_header]")
             }
-            let idxParts = parts[1].split(separator: "/").map(String.init)
+            let idxParts = parts[1].split(separator: "/")
             guard idxParts.count == 2,
                   let idx = Int(idxParts[0]),
                   let tot = Int(idxParts[1]),
@@ -665,8 +733,11 @@ public enum Swpqp1MultiQrEngine {
             else {
                 return failClosedResult(frames, verifiedCount: chunksByIndex.count, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swqr1_invalid_frame_bounds]")
             }
-            let expectedCrc = ieeeCrc32Hex("\(parts[1])|\(parts[3])")
-            if expectedCrc.lowercased() != parts[2].lowercased() {
+            var crc = ieeeCrc32Raw(parts[1].utf8)
+            crc = ieeeCrc32Raw(CollectionOfOne(UInt8(ascii: "|")), seed: crc)
+            crc = ieeeCrc32Raw(parts[3].utf8, seed: crc) ^ 0xFFFF_FFFF
+            let expectedCrc = uint32ToLowerHex(crc)
+            if !asciiHexEqualsIgnoreCase(parts[2], expectedCrc) {
                 return failClosedResult(
                     frames,
                     verifiedCount: chunksByIndex.count,
@@ -675,7 +746,7 @@ public enum Swpqp1MultiQrEngine {
                     reason: "REFUSED[swqr1_crc32_tamper_frame_\(idx)]"
                 )
             }
-            chunksByIndex[idx] = parts[3].replacingOccurrences(of: "%7C", with: "|")
+            chunksByIndex[idx] = unescapePipePercent7C(parts[3])
         }
 
         if chunksByIndex.count != FrontierAndPqQrConstants.swqr1TotalFrames {
