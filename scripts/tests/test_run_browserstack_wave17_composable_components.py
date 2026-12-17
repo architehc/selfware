@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -154,6 +155,8 @@ def _make_full_passing_wave17_logs(
 def _build_synthetic_mp4_from_pngs(
     png_bytes_list: List[bytes], out_mp4: pathlib.Path, *, fps: int = 1
 ) -> None:
+    if shutil.which("ffmpeg") is None:
+        raise unittest.SkipTest("ffmpeg binary not installed on bare CI runner")
     with tempfile.TemporaryDirectory(prefix="sw_w17_vid_") as td:
         td_p = pathlib.Path(td)
         for idx, data in enumerate(png_bytes_list, 1):

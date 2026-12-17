@@ -34,13 +34,15 @@ WORKDIR /app
 # Omitting build.rs silently drops the git-SHA version metadata.
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates/selfware-mobile/Cargo.toml ./crates/selfware-mobile/Cargo.toml
+COPY crates/selfware-web/Cargo.toml ./crates/selfware-web/Cargo.toml
 
 # Create dummy source files and directories to build dependencies
-RUN mkdir -p src/bin crates/selfware-mobile/src system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
+RUN mkdir -p src/bin crates/selfware-mobile/src crates/selfware-web/src system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
     echo "fn main() {}" > src/main.rs && \
     echo "// dummy lib" > src/lib.rs && \
     echo "fn main() {}" > crates/selfware-mobile/build.rs && \
     echo "// dummy mobile lib" > crates/selfware-mobile/src/lib.rs && \
+    echo "// dummy web lib" > crates/selfware-web/src/lib.rs && \
     echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
     echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
     echo "fn main() {}" > system_tests/computer_control_test.rs && \

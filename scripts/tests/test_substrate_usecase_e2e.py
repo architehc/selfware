@@ -57,11 +57,21 @@ if str(SCRIPTS_DIR) not in sys.path:
 DEFAULT_ARTIFACT_DIR = pathlib.Path(
     "/Users/ivo/.gemini/antigravity-cli/brain/90e50ec0-cd2a-463e-95e5-3560cbc1c639"
 )
+_HERMETIC_M1_TMP: Optional[tempfile.TemporaryDirectory] = None
 
 
 def get_artifact_dir() -> pathlib.Path:
+    global _HERMETIC_M1_TMP
     override = os.environ.get("SUBSTRATE_ARTIFACT_DIR", "").strip()
-    return pathlib.Path(override) if override else DEFAULT_ARTIFACT_DIR
+    if override:
+        return pathlib.Path(override)
+    if (DEFAULT_ARTIFACT_DIR / "substrate_model_tier_usecase_matrix.svg").is_file():
+        return DEFAULT_ARTIFACT_DIR
+    if _HERMETIC_M1_TMP is None:
+        _HERMETIC_M1_TMP = tempfile.TemporaryDirectory(prefix="sw_m1_visuals_")
+        m1_mod = importlib.import_module("substrate_model_usecase_matrix")
+        m1_mod.main(["--render", "--artifact-dir", _HERMETIC_M1_TMP.name])
+    return pathlib.Path(_HERMETIC_M1_TMP.name)
 
 
 # Grounded baseline files (already on disk in worktree)
@@ -444,14 +454,20 @@ def check_ast_stdlib_only(
     def _is_allowed_top_module(top_name: str) -> bool:
         if top_name in BANNED_THIRD_PARTY_MODULES:
             return False
-        if top_name in sys.builtin_module_names or top_name == "__future__":
+        if (
+            top_name in sys.builtin_module_names
+            or top_name in getattr(sys, "stdlib_module_names", ())
+            or top_name == "__future__"
+        ):
             return True
         if top_name in local_modules:
             return True
         spec = importlib.util.find_spec(top_name)
         if spec is None:
             return False
-        if spec.origin in ("built-in", "frozen", None):
+        if spec.origin in ("built-in", "frozen"):
+            return True
+        if spec.origin is None:
             # Namespace packages under stdlib have submodule_search_locations
             locs = list(spec.submodule_search_locations or [])
             return any(

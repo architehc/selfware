@@ -3965,7 +3965,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-write-bench", action="store_true")
     args = parser.parse_args(argv)
 
-    eff_artifact_dir = None if args.no_artifacts else args.artifact_dir
+    eff_artifact_dir = (
+        None
+        if (
+            args.no_artifacts
+            or (args.verify_only and args.artifact_dir == DEFAULT_ARTIFACT_DIR)
+            or (
+                args.artifact_dir == DEFAULT_ARTIFACT_DIR
+                and not DEFAULT_ARTIFACT_DIR.parents[2].exists()
+            )
+        )
+        else args.artifact_dir
+    )
     res = build_composable_components_dataset(
         out_dir=args.out_dir,
         bench_path=args.bench_out,

@@ -40,6 +40,19 @@ import generate_travel_offline_dataset as gen  # noqa: E402
 
 SEALED_BENCH_PATH = SCRIPTS_DIR / "benchmarks" / "bench_travel_offline_32.jsonl"
 DATASET_DIR = Path("/Users/ivo/.cache/selfware-work/datasets/fg_v5_2_travel_offline")
+_HERMETIC_TRAVEL_TMP: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _get_travel_dataset_dir() -> Path:
+    global _HERMETIC_TRAVEL_TMP
+    if (DATASET_DIR / "manifest.json").is_file():
+        return DATASET_DIR
+    if _HERMETIC_TRAVEL_TMP is None:
+        _HERMETIC_TRAVEL_TMP = tempfile.TemporaryDirectory(prefix="sw_fg_v5_2_travel_")
+        gen.generate_travel_offline_dataset(
+            Path(_HERMETIC_TRAVEL_TMP.name), seed=1337, scale=1.0, disable_rust_oracle=True
+        )
+    return Path(_HERMETIC_TRAVEL_TMP.name)
 
 
 class TestE2ETravelOfflineSuite(unittest.TestCase):
@@ -357,8 +370,9 @@ class TestE2ETravelOfflineSuite(unittest.TestCase):
             self.assertEqual(m1["refusal_codes_covered"], 13)
 
     def test_14_emitted_2000_row_dataset_counts_schema_and_all_9_gates(self) -> None:
-        self.assertTrue(DATASET_DIR.is_dir(), f"Missing dataset dir {DATASET_DIR}")
-        manifest = json.loads((DATASET_DIR / "manifest.json").read_text(encoding="utf-8"))
+        ds_dir = _get_travel_dataset_dir()
+        self.assertTrue(ds_dir.is_dir(), f"Missing dataset dir {ds_dir}")
+        manifest = json.loads((ds_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertTrue(manifest["ok"], f"Manifest failed gates: {manifest['gates_9_status']}")
         self.assertTrue(all(manifest["gates_9_status"].values()))
         self.assertEqual(manifest["counts"], {"train": 1700, "valid": 150, "test": 150, "total": 2000})
@@ -377,24 +391,25 @@ class TestE2ETravelOfflineSuite(unittest.TestCase):
             ("valid_mlx.jsonl", 150),
             ("test_mlx.jsonl", 150),
         ):
-            fp = DATASET_DIR / fname
+            fp = ds_dir / fname
             self.assertTrue(fp.is_file(), f"Missing {fname}")
             lines = [ln for ln in fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(lines), expected_n)
 
     def test_15_emitted_dataset_passes_independent_gatekeeper_and_semantic_oracle(self) -> None:
+        ds_dir = _get_travel_dataset_dir()
         bench_dir = SCRIPTS_DIR / "benchmarks"
         scanner = gk.SealedBenchmarkScanner(
-            gk.collect_benchmark_paths(bench_dir, DATASET_DIR.parent), fuzzy_threshold=0.80
+            gk.collect_benchmark_paths(bench_dir, ds_dir.parent), fuzzy_threshold=0.80
         )
         spec = {
             "name": "fg_v5_2_travel_offline",
-            "dir": DATASET_DIR,
+            "dir": ds_dir,
             "is_legacy": False,
             "splits": {
-                "train": DATASET_DIR / "train.jsonl",
-                "valid": DATASET_DIR / "valid.jsonl",
-                "test": DATASET_DIR / "test.jsonl",
+                "train": ds_dir / "train.jsonl",
+                "valid": ds_dir / "valid.jsonl",
+                "test": ds_dir / "test.jsonl",
             },
         }
         rep, _ = gk.audit_single_dataset(spec, scanner, rust_oracle_bin=None)
@@ -411,7 +426,7 @@ class TestE2ETravelOfflineSuite(unittest.TestCase):
         self.assertEqual(rep["gate7_security_hygiene"]["total_violations"], 0)
 
         # Verify every test-split row passes FG v5 wire + v47 semantic checks
-        for line in (DATASET_DIR / "test.jsonl").read_text(encoding="utf-8").splitlines():
+        for line in (ds_dir / "test.jsonl").read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -455,10 +470,11 @@ class TestE2ETravelOfflineSuite(unittest.TestCase):
             self.assertIsInstance(r["must_not_contain"], list)
 
     def test_17_sealed_bench_zero_leak_against_train_valid_test_exact_norm_jaccard(self) -> None:
+        ds_dir = _get_travel_dataset_dir()
         scanner = gk.SealedBenchmarkScanner([SEALED_BENCH_PATH], fuzzy_threshold=0.80)
         self.assertEqual(scanner.total_benchmark_rows, 32)
         for split_file in ("train.jsonl", "valid.jsonl", "test.jsonl"):
-            for line in (DATASET_DIR / split_file).read_text(encoding="utf-8").splitlines():
+            for line in (ds_dir / split_file).read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 row = json.loads(line)

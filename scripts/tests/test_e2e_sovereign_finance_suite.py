@@ -437,34 +437,45 @@ class TestE2ESovereignFinanceSuite(unittest.TestCase):
 
         # 3. Verify live 2,000-row dataset manifest, split counts, SHA-256 checksums, and ZERO leak against bench_finance_ops_32
         ds_dir = Path("/Users/ivo/.cache/selfware-work/datasets/fg_v5_2_sovereign_finance")
-        manifest_path = ds_dir / "manifest.json"
-        self.assertTrue(manifest_path.is_file(), f"Dataset manifest missing at {manifest_path}")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertTrue(manifest["ok"], f"Dataset manifest not ok: {manifest.get('gates_9_status')}")
-        self.assertEqual(manifest["counts"], {"train": 1700, "valid": 150, "test": 150, "total": 2000})
-        self.assertEqual(manifest["cross_split_overlaps"], 0)
-        self.assertTrue(all(manifest["gates_9_status"].values()))
-        self.assertEqual(manifest["device_groups_covered"], 12)
-        self.assertEqual(manifest["languages_covered"], 6)
-        self.assertEqual(manifest["refusal_codes_covered"], 13)
+        tmp_fin_ctx = None
+        if not (ds_dir / "manifest.json").is_file():
+            tmp_fin_ctx = tempfile.TemporaryDirectory(prefix="sw_fg_v5_2_fin_")
+            ds_dir = Path(tmp_fin_ctx.name)
+            gen.generate_sovereign_finance_dataset(
+                ds_dir, repo_root=REPO_ROOT, disable_rust_oracle=True
+            )
+        try:
+            manifest_path = ds_dir / "manifest.json"
+            self.assertTrue(manifest_path.is_file(), f"Dataset manifest missing at {manifest_path}")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertTrue(manifest["ok"], f"Dataset manifest not ok: {manifest.get('gates_9_status')}")
+            self.assertEqual(manifest["counts"], {"train": 1700, "valid": 150, "test": 150, "total": 2000})
+            self.assertEqual(manifest["cross_split_overlaps"], 0)
+            self.assertTrue(all(manifest["gates_9_status"].values()))
+            self.assertEqual(manifest["device_groups_covered"], 12)
+            self.assertEqual(manifest["languages_covered"], 6)
+            self.assertEqual(manifest["refusal_codes_covered"], 13)
 
-        # Verify SHA-256 hashes on disk & zero exact/fuzzy leak against bench_finance_ops_32
-        fin_scanner = gk.SealedBenchmarkScanner([bench_path], fuzzy_threshold=0.80)
-        for fname, expected_sha in manifest["sha256"].items():
-            fp = ds_dir / fname
-            self.assertTrue(fp.is_file(), f"Missing dataset file {fp}")
-            actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
-            self.assertEqual(actual_sha, expected_sha, f"SHA-256 mismatch for {fname}")
+            # Verify SHA-256 hashes on disk & zero exact/fuzzy leak against bench_finance_ops_32
+            fin_scanner = gk.SealedBenchmarkScanner([bench_path], fuzzy_threshold=0.80)
+            for fname, expected_sha in manifest["sha256"].items():
+                fp = ds_dir / fname
+                self.assertTrue(fp.is_file(), f"Missing dataset file {fp}")
+                actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+                self.assertEqual(actual_sha, expected_sha, f"SHA-256 mismatch for {fname}")
 
-        for split_name in ("train.jsonl", "valid.jsonl", "test.jsonl"):
-            for ln in (ds_dir / split_name).read_text(encoding="utf-8").splitlines():
-                if not ln.strip():
-                    continue
-                obj = json.loads(ln)
-                nu = gk.normalize_text(obj["user_text"])
-                ex, fz = fin_scanner.check_norm(nu)
-                self.assertIsNone(ex, f"Exact leak into {split_name}: {ex}")
-                self.assertIsNone(fz, f"Fuzzy leak into {split_name}: {fz}")
+            for split_name in ("train.jsonl", "valid.jsonl", "test.jsonl"):
+                for ln in (ds_dir / split_name).read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    obj = json.loads(ln)
+                    nu = gk.normalize_text(obj["user_text"])
+                    ex, fz = fin_scanner.check_norm(nu)
+                    self.assertIsNone(ex, f"Exact leak into {split_name}: {ex}")
+                    self.assertIsNone(fz, f"Fuzzy leak into {split_name}: {fz}")
+        finally:
+            if tmp_fin_ctx is not None:
+                tmp_fin_ctx.cleanup()
 
     def test_18_bare_venv_stdlib_only_ast_import_audit(self) -> None:
         # Ensure all 3 new Python files import ONLY stdlib + sibling repo modules (0 pip deps!)

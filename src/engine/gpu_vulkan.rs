@@ -21,9 +21,7 @@
 
 use std::fmt;
 
-#[cfg(unix)]
-use anyhow::ensure;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use super::gguf_preflight::GgmlType;

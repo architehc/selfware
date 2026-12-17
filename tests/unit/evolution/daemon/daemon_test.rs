@@ -6019,10 +6019,16 @@ async fn test_call_llm_uses_measured_messages_tokens_without_16_pad_and_agrees_w
 #[test]
 fn test_classify_failed_candidate_test_output_records_malformed_summary_as_repairable_and_blacklists(
 ) {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
 
     let ok_status = std::process::ExitStatus::from_raw(0);
+    #[cfg(unix)]
     let fail_status = std::process::ExitStatus::from_raw(101 << 8);
+    #[cfg(windows)]
+    let fail_status = std::process::ExitStatus::from_raw(101);
 
     // 1. Candidate printing a malformed/partial `test result:` line (even with exit 0)
     // fails `verified_passing_test_summary` with a malformed-summary message AND is

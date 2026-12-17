@@ -1456,6 +1456,10 @@ impl EncryptedVault {
         if !confined_path_exists(&self.root_dir, &data_path)? {
             return Ok(());
         }
+        let store = self.load_data_unlocked(app_id)?;
+        if store.records.values().all(Vec::is_empty) && store.kv.is_empty() {
+            return Ok(());
+        }
         let snap_dir = app_dir.join("snapshots");
         ensure_private_dir_confined(&self.root_dir, &snap_dir)?;
         let data_snap_path = snap_dir.join(format!("v{version}.data.enc"));
@@ -1463,7 +1467,6 @@ impl EncryptedVault {
             // Immutable: never overwrite an existing versioned data snapshot.
             return Ok(());
         }
-        let store = self.load_data_unlocked(app_id)?;
         let plaintext = Zeroizing::new(serde_json::to_vec(&store)?);
         let ciphertext = self.encrypt_bytes(app_id, "data_snapshot", &plaintext)?;
         atomic_write_file_confined(&self.root_dir, &data_snap_path, &ciphertext)?;
